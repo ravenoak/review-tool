@@ -1,0 +1,52 @@
+---
+source: crates/review-cli/tests/cli.rs
+expression: redact(out.stdout_text())
+---
+{
+  "schema_version": 0,
+  "analyzer_version": "[redacted]",
+  "revisions": {
+    "base": "dc1a9ef3879b1ac5bbb9954c80c7ddda8ecb2779",
+    "head": "3f189d4eb24fff64376523f71c5251260bbe59ad",
+    "merge_base": "dc1a9ef3879b1ac5bbb9954c80c7ddda8ecb2779"
+  },
+  "rules": {
+    "explicit": false,
+    "oids": [
+      "dc1a9ef3879b1ac5bbb9954c80c7ddda8ecb2779"
+    ]
+  },
+  "config": {
+    "source": "builtin",
+    "path": ".review-tool/config.toml",
+    "oid": null
+  },
+  "files": [
+    {
+      "status": "modified",
+      "old_path": "bidi\\u{202e}name.txt",
+      "new_path": "bidi\\u{202e}name.txt",
+      "old_path_bytes_hex": "62696469e280ae6e616d652e747874",
+      "new_path_bytes_hex": "62696469e280ae6e616d652e747874",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "57204e9a7f32b7ad4c0efea85a7bc6b52561e4e6",
+      "new_oid": "6061639420400e3a69f2ede03918e18ce088e864",
+      "similarity_percent": null
+    }
+  ],
+  "hunks": [
+    {
+      "id": "07873fbca24d23f0e1f2b0f6327e2cb1fda975cba9e6a94639fde02d9f51ccfa",
+      "fingerprint": "96e9ad66f6248e4e77d1a6848c7ef2fadef9bbfbdc18f606cf4b9d10d2ec353f",
+      "file": 0,
+      "old_start": 0,
+      "old_len": 1,
+      "new_start": 0,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code"
+    }
+  ],
+  "not_analyzed": []
+}
