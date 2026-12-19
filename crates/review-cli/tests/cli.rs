@@ -767,6 +767,66 @@ fn raw_lists_a_file_over_the_cap_without_reading_it() {
     assert!(out.stdout.len() < 1000);
 }
 
+/// C1, end to end: a file with more hunks than the cap used to hide every
+/// later file from `raw`, and `check` said nothing about it.
+#[test]
+fn raw_shows_what_the_hunk_cap_degraded_and_check_counts_it() {
+    // 12,000 lines, every other one changed: 6,000 hunks, over the 5,000 cap.
+    let lines = |upper: bool| -> Vec<u8> {
+        (0..12_000)
+            .map(|i| {
+                if upper && i % 2 == 1 {
+                    format!("LINE {i}\n")
+                } else {
+                    format!("line {i}\n")
+                }
+            })
+            .collect::<String>()
+            .into_bytes()
+    };
+    let mut repo = RepoBuilder::new();
+    repo.write("a_many.txt", &lines(false));
+    repo.write("zz_auth.py", b"zz old\n");
+    let base = repo.commit("base");
+    repo.write("a_many.txt", &lines(true));
+    repo.write("zz_auth.py", b"zz new: backdoor()\n");
+    let head = repo.commit("head");
+    let s = Scenario { repo, base, head };
+
+    let out = run(&cmd_args("raw", &s, &[]));
+    assert_eq!(out.code, Some(0), "{}", out.stderr_text());
+    let text = out.stdout_text();
+    assert!(
+        text.contains("# not analyzed: hunk_cap_exceeded, plain diff\n"),
+        "{}",
+        &text[..text.len().min(400)]
+    );
+    assert!(
+        text.contains("\n+zz new: backdoor()\n"),
+        "the later file is hidden"
+    );
+    assert!(text.contains("\n+LINE 11999\n"));
+    assert_eq!(text.matches("\n@@ ").count(), 6001);
+
+    let out = run(&cmd_args("check", &s, &[]));
+    assert_eq!(out.code, Some(0), "{}", out.stderr_text());
+    // Two files, both degraded.
+    assert_eq!(
+        out.stdout_text(),
+        "conservation: ok (2 files, 2 hunks, 2 not analyzed)\n"
+    );
+}
+
+#[test]
+fn check_counts_the_files_not_analyzed() {
+    let out = run(&cmd_args("check", &symlink_added(), &[]));
+    assert_eq!(out.code, Some(0), "{}", out.stderr_text());
+    assert_eq!(
+        out.stdout_text(),
+        "conservation: ok (1 files, 1 hunks, 1 not analyzed)\n"
+    );
+}
+
 /// A run that cannot do its job never reports success: a path that is not
 /// readable, a path that is a file, a revision that is not there, and a
 /// command line that means nothing each give a nonzero code and no stdout.

@@ -160,17 +160,18 @@ fn slice<'a, 'b>(lines: &'b [&'a [u8]], start: usize, len: usize) -> Result<&'b 
         .ok_or_else(|| model_error("a hunk lies outside its blob"))
 }
 
-/// The raw diff of `model`, read from the repository at `repo_path`. Nothing
-/// is returned unless the whole diff could be built, so a failure leaves
-/// stdout empty.
+/// The raw diff of `model`, read from the repository at `repo_path`, written
+/// to `out`. Returns how many files could not be shown (their blobs could not
+/// be read after output started); they are marked in the output.
 pub fn render(
     repo_path: &Path,
     model: &Model,
     opts: &Options,
     out: &mut dyn std::io::Write,
-) -> Result<(), Stop> {
+) -> Result<usize, Stop> {
     let text = build(repo_path, model, opts)?;
-    out.write_all(text.as_bytes()).map_err(Stop::write)
+    out.write_all(text.as_bytes()).map_err(Stop::write)?;
+    Ok(0)
 }
 
 /// The whole diff as one string.
@@ -249,4 +250,250 @@ fn build(repo_path: &Path, model: &Model, opts: &Options) -> Result<String, Erro
         }
     }
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use review_core::build_model;
+    use review_testkit::{RepoBuilder, Scenario, large_blob, submodule_added, symlink_added};
+
+    fn model_of(s: &Scenario, opts: &Options) -> Model {
+        build_model(s.repo.path(), &s.base, &s.head, None, opts).expect("model")
+    }
+
+    /// Renders `model` with `opts`: the text and the count of files not shown.
+    fn render_text(s: &Scenario, model: &Model, opts: &Options) -> (String, usize) {
+        let mut out = Vec::new();
+        let missing = render(s.repo.path(), model, opts, &mut out)
+            .unwrap_or_else(|_| panic!("render failed"));
+        (String::from_utf8(out).expect("raw is UTF-8"), missing)
+    }
+
+    fn raw_of(s: &Scenario, opts: &Options) -> String {
+        render_text(s, &model_of(s, opts), opts).0
+    }
+
+    #[test]
+    fn a_retargeted_symlink_shows_both_targets() {
+        let mut repo = RepoBuilder::new();
+        repo.symlink("link", "../../etc/passwd");
+        repo.write("keep.txt", b"keep\n");
+        let base = repo.commit("base");
+        repo.remove("link");
+        repo.symlink("link", "/etc/shadow");
+        let head = repo.commit("head");
+        let s = Scenario { repo, base, head };
+        let text = raw_of(&s, &Options::default());
+        assert!(
+            text.contains("# not analyzed: symlink, plain diff\n"),
+            "{text}"
+        );
+        assert!(text.contains("-../../etc/passwd\n"), "{text}");
+        assert!(text.contains("+/etc/shadow\n"), "{text}");
+        assert!(text.contains("@@ -1,1 +1,1 @@\n"), "{text}");
+    }
+
+    #[test]
+    fn a_retargeted_lfs_pointer_shows_the_changed_lines() {
+        let s = review_testkit::lfs_pointer();
+        let text = raw_of(&s, &Options::default());
+        assert!(
+            text.contains("# not analyzed: lfs_pointer, plain diff\n"),
+            "{text}"
+        );
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        assert!(
+            text.contains(&format!("-oid sha256:{a}\n+oid sha256:{b}\n")),
+            "{text}"
+        );
+        assert!(text.contains("-size 1234\n+size 5678\n"), "{text}");
+    }
+
+    /// Four files with their own text, one changed line each, `f1.txt` first.
+    fn four_files() -> Scenario {
+        let text = |tag: &str, edit: bool| -> Vec<u8> {
+            (0..30)
+                .map(|i| {
+                    if edit && i % 10 == 5 {
+                        format!("{tag} EDITED {i}\n")
+                    } else {
+                        format!("{tag} line {i}\n")
+                    }
+                })
+                .collect::<String>()
+                .into_bytes()
+        };
+        let mut repo = RepoBuilder::new();
+        for i in 1..=4 {
+            repo.write(format!("f{i}.txt"), &text(&format!("file{i}"), false));
+        }
+        let base = repo.commit("base");
+        for i in 1..=4 {
+            repo.write(format!("f{i}.txt"), &text(&format!("file{i}"), true));
+        }
+        let head = repo.commit("head");
+        Scenario { repo, base, head }
+    }
+
+    #[test]
+    fn a_hunk_capped_file_and_every_later_one_show_their_changes() {
+        let s = four_files();
+        // Each file has three hunks. The cap of 4 lets f1 through and degrades
+        // f2 to f4 (the C1 repro: a big file used to hide everything after it).
+        let opts = Options {
+            max_hunks: 4,
+            ..Options::default()
+        };
+        let model = model_of(&s, &opts);
+        assert_eq!(model.not_analyzed.len(), 3);
+        let (text, missing) = render_text(&s, &model, &opts);
+        assert_eq!(missing, 0);
+        assert_eq!(
+            text.matches("# not analyzed: hunk_cap_exceeded, plain diff\n")
+                .count(),
+            3,
+            "{text}"
+        );
+        for i in 1..=4 {
+            assert!(
+                text.contains(&format!("+file{i} EDITED 5\n")),
+                "f{i}: {text}"
+            );
+            assert!(
+                text.contains(&format!("+file{i} EDITED 25\n")),
+                "f{i}: {text}"
+            );
+        }
+        // Three hunks per file, twelve in all, and no more.
+        assert_eq!(text.matches("\n@@ ").count(), 12, "{text}");
+    }
+
+    #[test]
+    fn a_file_degraded_by_the_diff_budget_shows_its_changes() {
+        let s = four_files();
+        // About 840 bytes a file: two fit the model's budget.
+        let opts = Options {
+            max_total_diff_bytes: 2000,
+            ..Options::default()
+        };
+        let model = model_of(&s, &opts);
+        let (text, missing) = render_text(&s, &model, &opts);
+        assert_eq!(missing, 0);
+        assert_eq!(
+            text.matches("# not analyzed: diff_budget_exceeded, plain diff\n")
+                .count(),
+            2,
+            "{text}"
+        );
+        assert!(text.contains("+file3 EDITED 15\n"), "{text}");
+        assert!(text.contains("+file4 EDITED 15\n"), "{text}");
+    }
+
+    #[test]
+    fn the_plain_diff_has_its_own_work_bound() {
+        // Six degraded files, room for two plain diffs: the rest say so, with
+        // the oids, and are not silent.
+        let text = |tag: &str, edit: bool| -> Vec<u8> {
+            (0..30)
+                .map(|i| {
+                    format!(
+                        "{tag} {} {i}\n",
+                        if edit && i == 7 { "EDIT" } else { "line" }
+                    )
+                })
+                .collect::<String>()
+                .into_bytes()
+        };
+        let mut repo = RepoBuilder::new();
+        for i in 1..=6 {
+            repo.write(format!("g{i}.txt"), &text(&format!("file{i}"), false));
+        }
+        let base = repo.commit("base");
+        for i in 1..=6 {
+            repo.write(format!("g{i}.txt"), &text(&format!("file{i}"), true));
+        }
+        let head = repo.commit("head");
+        let s = Scenario { repo, base, head };
+        let opts = Options {
+            max_total_diff_bytes: 1900,
+            ..Options::default()
+        };
+        let model = model_of(&s, &opts);
+        // Two files fit (about 880 bytes each): g3 to g6 degrade.
+        assert_eq!(model.not_analyzed.len(), 4, "{:#?}", model.not_analyzed);
+        let (out, missing) = render_text(&s, &model, &opts);
+        assert_eq!(missing, 0);
+        assert_eq!(
+            out.matches("diff_budget_exceeded, plain diff\n").count(),
+            2,
+            "{out}"
+        );
+        assert_eq!(
+            out.matches("diff_budget_exceeded, plain diff skipped: the raw diff budget is spent\n")
+                .count(),
+            2,
+            "{out}"
+        );
+        assert_eq!(out.matches("\n# old ").count(), 2, "{out}");
+    }
+
+    #[test]
+    fn a_submodule_prints_its_commit_ids_and_looks_nothing_up() {
+        let s = submodule_added();
+        let model = model_of(&s, &Options::default());
+        let new = model.files[0].new_oid.clone().expect("a gitlink id");
+        let text = raw_of(&s, &Options::default());
+        assert!(
+            text.contains(&format!("# submodule none -> {new}\n")),
+            "{text}"
+        );
+        assert!(text.contains("# not analyzed: submodule\n"), "{text}");
+    }
+
+    #[test]
+    fn a_too_large_file_prints_its_ids_and_sizes() {
+        let mut s = large_blob();
+        let opts = Options {
+            max_blob_bytes: 10,
+            ..Options::default()
+        };
+        let model = model_of(&s, &opts);
+        let i = model
+            .files
+            .iter()
+            .position(|f| f.new_path.as_deref() == Some("big.txt"))
+            .expect("big.txt");
+        let (old, new) = (
+            model.files[i].old_oid.clone().unwrap(),
+            model.files[i].new_oid.clone().unwrap(),
+        );
+        let size =
+            |s: &mut Scenario, oid: &str| s.repo.git(&["cat-file", "-s", oid]).trim().to_owned();
+        let (old_size, new_size) = (size(&mut s, &old), size(&mut s, &new));
+        let text = raw_of(&s, &opts);
+        assert!(text.contains("# not analyzed: too_large\n"), "{text}");
+        assert!(
+            text.contains(&format!("# old {old} {old_size} bytes\n")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("# new {new} {new_size} bytes\n")),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_blob_that_cannot_be_read_is_a_marked_line_not_silence() {
+        let s = symlink_added();
+        let mut model = model_of(&s, &Options::default());
+        model.files[0].new_oid = Some("1".repeat(40));
+        let (text, missing) = render_text(&s, &model, &Options::default());
+        assert_eq!(missing, 1, "{text}");
+        assert!(
+            text.contains("# not analyzed: symlink, plain diff unavailable: "),
+            "{text}"
+        );
+    }
 }
