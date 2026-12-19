@@ -145,6 +145,11 @@ pub(crate) fn validate(opts: &Options) -> Result<(), Error> {
             "rename_limit must be above 0: gix reads 0 as no limit".into(),
         ));
     }
+    if opts.max_total_diff_bytes == 0 {
+        return Err(Error::Usage(
+            "max_total_diff_bytes must be above 0: a model needs some bytes to diff".into(),
+        ));
+    }
     Ok(())
 }
 

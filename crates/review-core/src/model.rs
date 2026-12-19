@@ -1,6 +1,8 @@
 //! The review model: what `build_model` returns and the CLI prints.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::rc::Rc;
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -273,20 +275,49 @@ fn read_config(repo: &Repo, rules_commit: gix::ObjectId, opts: &Options) -> Resu
     Ok(config)
 }
 
-/// Line hunks are counted against `max_hunks` across the files, in path order.
-/// After the first file that would pass the cap, every file that has line
-/// changes degrades (ADR 0009).
+/// The bounds on work in one `build_model` call, and what it has reused.
+///
+/// * Line hunks are counted against `max_hunks` across the files, in path
+///   order. After the first file that would pass the cap, every file that has
+///   line changes degrades (ADR 0009).
+/// * The bytes the line diff reads are counted against `max_total_diff_bytes`
+///   (old plus new, when a pair is diffed). After the first pair that would
+///   pass it, every file that has line changes degrades the same way, as
+///   `diff_budget_exceeded` (R30).
+/// * The result for a pair of blob ids is kept, so paths that point at the same
+///   two blobs are read and diffed once, and counted once.
 #[derive(Default)]
-struct HunkBudget {
-    used: usize,
-    spent: bool,
+struct Work {
+    hunks_used: usize,
+    hunks_spent: bool,
+    diff_bytes_used: u64,
+    diff_spent: bool,
+    pairs: HashMap<(Option<gix::ObjectId>, Option<gix::ObjectId>), Rc<Pair>>,
 }
 
-/// What the engine knows about one file: its bytes (when read), its line hunks
-/// (when analyzed) and the reasons it is not fully analyzed.
+/// What reading and diffing the two blobs of a pair gives. A function of the
+/// two ids only, so it is the same for every path that holds the pair.
+struct Pair {
+    /// Binary or an LFS pointer: not diffed.
+    skip: Option<Reason>,
+    non_utf8: bool,
+    /// The two sides hold the same bytes.
+    equal: bool,
+    /// The bytes and hunks, kept only for a pair that was diffed.
+    diffed: Option<Diffed>,
+}
+
+struct Diffed {
+    old: Rc<Vec<u8>>,
+    new: Rc<Vec<u8>>,
+    hunks: Vec<LineHunk>,
+}
+
+/// What the engine knows about one file: its bytes (when diffed), its line
+/// hunks (when analyzed) and the reasons it is not fully analyzed.
 struct Unit {
-    old: Vec<u8>,
-    new: Vec<u8>,
+    old: Rc<Vec<u8>>,
+    new: Rc<Vec<u8>>,
     hunks: Vec<LineHunk>,
     reasons: Vec<Reason>,
 }
@@ -294,8 +325,8 @@ struct Unit {
 impl Unit {
     fn skipped(reason: Reason) -> Unit {
         Unit {
-            old: Vec::new(),
-            new: Vec::new(),
+            old: Rc::default(),
+            new: Rc::default(),
             hunks: Vec::new(),
             reasons: vec![reason],
         }
@@ -365,15 +396,67 @@ pub(crate) fn is_lfs_pointer(bytes: &[u8]) -> bool {
     oid_ok && size_ok
 }
 
-/// Reads and classifies one file. A gitlink and a symlink are decided by mode,
-/// before any object is looked up (a gitlink's id is not in the object store).
-/// Sizes come from the object header, before a blob is read.
-fn analyze(
+/// Reads, classifies and diffs one pair of blobs, or finds it done already.
+fn pair_for(
     repo: &Repo,
     c: &FileChange,
     opts: &Options,
-    budget: &mut HunkBudget,
-) -> Result<Unit, Error> {
+    work: &mut Work,
+) -> Result<Rc<Pair>, Error> {
+    let key = (c.old_oid, c.new_oid);
+    if let Some(done) = work.pairs.get(&key) {
+        return Ok(Rc::clone(done));
+    }
+    let read = |id: Option<gix::ObjectId>| match id {
+        Some(id) => {
+            #[cfg(test)]
+            BLOB_READS.with(|c| c.set(c.get() + 1));
+            repo.read_blob(id)
+        }
+        None => Ok(Vec::new()),
+    };
+    let (old, new) = (read(c.old_oid)?, read(c.new_oid)?);
+    let mut pair = Pair {
+        skip: None,
+        non_utf8: false,
+        equal: old == new,
+        diffed: None,
+    };
+    if is_binary(&old) || is_binary(&new) {
+        pair.skip = Some(Reason::Binary);
+    } else if is_lfs_pointer(&old) || is_lfs_pointer(&new) {
+        pair.skip = Some(Reason::LfsPointer);
+    } else {
+        // Text with a byte that is not UTF-8 still gets a line diff: it is
+        // listed, not hidden.
+        pair.non_utf8 = std::str::from_utf8(&old).is_err() || std::str::from_utf8(&new).is_err();
+        // Equal bytes (a pure rename, a mode change) have no line changes and
+        // need no diff. After either bound is spent nothing is diffed.
+        if !pair.equal && !work.hunks_spent && !work.diff_spent {
+            let bytes = (old.len() as u64).saturating_add(new.len() as u64);
+            if work.diff_bytes_used.saturating_add(bytes) > opts.max_total_diff_bytes {
+                work.diff_spent = true;
+            } else {
+                work.diff_bytes_used += bytes;
+                let hunks = diff(&old, &new);
+                pair.diffed = Some(Diffed {
+                    old: Rc::new(old),
+                    new: Rc::new(new),
+                    hunks,
+                });
+            }
+        }
+    }
+    let pair = Rc::new(pair);
+    work.pairs.insert(key, Rc::clone(&pair));
+    Ok(pair)
+}
+
+/// Classifies one file. A gitlink and a symlink are decided by mode, before
+/// any object is looked up (a gitlink's id is not in the object store). Sizes
+/// come from the object header, before a blob is read. Two ids that are the
+/// same blob (a mode-only change) are not read at all (R30).
+fn analyze(repo: &Repo, c: &FileChange, opts: &Options, work: &mut Work) -> Result<Unit, Error> {
     use gix::objs::tree::EntryKind::{Commit, Link};
     let kinds = [c.old_mode, c.new_mode].map(|m| m.map(mode_kind));
     if kinds.contains(&Some(Commit)) {
@@ -388,49 +471,58 @@ fn analyze(
             return Ok(Unit::skipped(Reason::TooLarge));
         }
     }
-    let read = |id: Option<gix::ObjectId>| match id {
-        Some(id) => {
-            #[cfg(test)]
-            BLOB_READS.with(|c| c.set(c.get() + 1));
-            repo.read_blob(id)
-        }
-        None => Ok(Vec::new()),
+    let unchanged = Unit {
+        old: Rc::default(),
+        new: Rc::default(),
+        hunks: Vec::new(),
+        reasons: Vec::new(),
     };
-    let (old, new) = (read(c.old_oid)?, read(c.new_oid)?);
-    if is_binary(&old) || is_binary(&new) {
-        return Ok(Unit::skipped(Reason::Binary));
+    if c.old_oid.is_some() && c.old_oid == c.new_oid {
+        return Ok(unchanged);
     }
-    if is_lfs_pointer(&old) || is_lfs_pointer(&new) {
-        return Ok(Unit::skipped(Reason::LfsPointer));
+    let pair = pair_for(repo, c, opts, work)?;
+    if let Some(reason) = pair.skip {
+        return Ok(Unit::skipped(reason));
     }
-
-    // Text with a byte that is not UTF-8 still gets a line diff: it is listed,
-    // not hidden.
     let mut reasons = Vec::new();
-    if std::str::from_utf8(&old).is_err() || std::str::from_utf8(&new).is_err() {
+    if pair.non_utf8 {
         reasons.push(Reason::NonUtf8);
     }
-    let mut hunks = Vec::new();
-    // Equal bytes (a pure rename, a mode change) have no line changes and need
-    // no diff.
-    if old != new {
-        if budget.spent {
-            reasons.push(Reason::HunkCapExceeded);
-        } else {
-            let found = diff(&old, &new);
-            if budget.used.saturating_add(found.len()) > opts.max_hunks {
-                budget.spent = true;
-                reasons.push(Reason::HunkCapExceeded);
-            } else {
-                budget.used += found.len();
-                hunks = found;
-            }
-        }
+    if pair.equal {
+        return Ok(Unit {
+            reasons,
+            ..unchanged
+        });
     }
+    // The hunk cap is checked first, as before the budget existed, then the
+    // diff budget. Both stay spent for every later file.
+    if work.hunks_spent {
+        reasons.push(Reason::HunkCapExceeded);
+        return Ok(Unit {
+            reasons,
+            ..unchanged
+        });
+    }
+    let Some(diffed) = pair.diffed.as_ref().filter(|_| !work.diff_spent) else {
+        reasons.push(Reason::DiffBudgetExceeded);
+        return Ok(Unit {
+            reasons,
+            ..unchanged
+        });
+    };
+    if work.hunks_used.saturating_add(diffed.hunks.len()) > opts.max_hunks {
+        work.hunks_spent = true;
+        reasons.push(Reason::HunkCapExceeded);
+        return Ok(Unit {
+            reasons,
+            ..unchanged
+        });
+    }
+    work.hunks_used += diffed.hunks.len();
     Ok(Unit {
-        old,
-        new,
-        hunks,
+        old: Rc::clone(&diffed.old),
+        new: Rc::clone(&diffed.new),
+        hunks: diffed.hunks.clone(),
         reasons,
     })
 }
@@ -470,9 +562,9 @@ pub fn build_model(
     let (changes, stats) = file_changes(&repo, merge_base, head_id, opts)?;
     let mut files = Vec::with_capacity(changes.len());
     let mut hunks = Vec::new();
-    let mut budget = HunkBudget::default();
+    let mut work = Work::default();
     for (index, c) in changes.iter().enumerate() {
-        let unit = analyze(&repo, c, opts, &mut budget)?;
+        let unit = analyze(&repo, c, opts, &mut work)?;
         for reason in &unit.reasons {
             not_analyzed.push((display_path(c).to_vec(), *reason));
         }
@@ -498,7 +590,7 @@ pub fn build_model(
                 new_start: 0,
                 new_len: 0,
             };
-            (vec![none], identity, Vec::new(), Vec::new())
+            (vec![none], identity, Rc::default(), Rc::default())
         } else {
             let identity = line_file_identity(modes.0, modes.1);
             (unit.hunks, identity, unit.old, unit.new)

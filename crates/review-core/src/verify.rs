@@ -74,7 +74,7 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 /// 3. Per file, from the blobs named by the model. A file with one zero-line
 ///    hunk must have no line changes (`zero_line_changed`): equal bytes, or a
 ///    symlink, submodule, over-cap, binary or LFS-pointer file, or a claimed
-///    `hunk_cap_exceeded`. A file with line hunks:
+///    `hunk_cap_exceeded` or `diff_budget_exceeded`. A file with line hunks:
 ///    `special_file`, `blob_oid`, `blob_unreadable`, `blob_too_large`, the
 ///    hunk problems of `validate_hunks` (`hunk_empty`, `hunk_range`,
 ///    `hunk_overlap`, `hunk_shift`, `hunk_tail`), and `reconstruct` (applying
@@ -276,14 +276,19 @@ fn is_special(f: &ModelFile) -> bool {
 /// Step 3. The hunks are in file order and every file has hunks (step 1), so a
 /// file's hunks are one run.
 fn check_files(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> {
-    // The files the model says lost their line hunks to the hunk cap. This one
-    // reason cannot be derived from a single file (it depends on the files
-    // before it), so it is read from the model here, and the recompute checks
-    // the claim.
+    // The files the model says lost their line hunks to the hunk cap or to the
+    // diff budget. These two reasons cannot be derived from a single file (they
+    // depend on the files before it), so they are read from the model here, and
+    // the recompute checks the claim.
     let capped: HashSet<&str> = model
         .not_analyzed
         .iter()
-        .filter(|n| n.reason == Reason::HunkCapExceeded)
+        .filter(|n| {
+            matches!(
+                n.reason,
+                Reason::HunkCapExceeded | Reason::DiffBudgetExceeded
+            )
+        })
         .map(|n| n.path.as_str())
         .collect();
     let mut start = 0;
@@ -316,8 +321,9 @@ fn check_files(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> 
 /// submodule, a blob over `max_blob_bytes`, a binary file or an LFS pointer.
 /// Each of those is derived here from the modes and the blobs, with the
 /// engine's own rules and order, and not taken from `not_analyzed`. The one
-/// reason that cannot be derived is `hunk_cap_exceeded`, which is read from the
-/// model and checked by the recompute.
+/// reasons that cannot be derived are `hunk_cap_exceeded` and
+/// `diff_budget_exceeded`, which are read from the model and checked by the
+/// recompute.
 fn check_no_line_changes(
     repo: &Repo,
     f: &ModelFile,
