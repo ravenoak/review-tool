@@ -1,8 +1,135 @@
 //! The review model: what `build_model` returns and the CLI prints.
 
+use std::path::Path;
+
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::Options;
+use crate::{Error, Options};
+
+/// The schema version of the model JSON. 0 means unstable until M2 (ADR 0012).
+pub const SCHEMA_VERSION: u32 = 0;
+
+/// The revisions the model is a function of, as full lowercase hex ids.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Revisions {
+    pub base: String,
+    pub head: String,
+    /// The left side of the diff: the merge base of `base` and `head`.
+    pub merge_base: String,
+}
+
+/// Where the rules came from (ADR 0010).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Rules {
+    /// True if the caller named the rules commit, false if it defaulted to `base`.
+    pub explicit: bool,
+    /// The rule-source commit ids. In M0b exactly one.
+    pub oids: Vec<String>,
+}
+
+/// The config file in the rules commit. M0b records its blob id and does not
+/// parse it (M1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Config {
+    /// `"base"` if the rules commit has the file, else `"builtin"`.
+    pub source: String,
+    pub path: String,
+    pub oid: Option<String>,
+}
+
+/// One changed file. Paths are `escape_text` of the raw bytes, so the JSON is
+/// valid text whatever the name holds. The `_bytes_hex` fields carry the exact
+/// bytes (lowercase hex), for tools that must open the file or compare raw
+/// names: the escaped form is for people.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModelFile {
+    /// `added`, `deleted`, `modified`, `renamed`, `copied` or `type_change`.
+    pub status: String,
+    pub old_path: Option<String>,
+    pub new_path: Option<String>,
+    pub old_path_bytes_hex: Option<String>,
+    pub new_path_bytes_hex: Option<String>,
+    /// Git file modes in octal, such as `"100644"`.
+    pub old_mode: Option<String>,
+    pub new_mode: Option<String>,
+    pub old_oid: Option<String>,
+    pub new_oid: Option<String>,
+    /// 100 for an exact rename, the whole-number similarity for a fuzzy one,
+    /// absent for every other status.
+    pub similarity_percent: Option<u32>,
+}
+
+/// One hunk. Line numbers are 0-based offsets and counts. A hunk with no lines
+/// is all zeros (a pure rename, a mode change, a file that is not analyzed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModelHunk {
+    pub id: String,
+    pub fingerprint: String,
+    /// Index into `files`.
+    pub file: usize,
+    pub old_start: usize,
+    pub old_len: usize,
+    pub new_start: usize,
+    pub new_len: usize,
+    pub change_kind: String,
+    pub content_kind: String,
+}
+
+/// Why a file is not fully analyzed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    Binary,
+    Submodule,
+    Symlink,
+    TooLarge,
+    LfsPointer,
+    NonUtf8,
+    RenameLimitExceeded,
+    HunkCapExceeded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NotAnalyzed {
+    /// `escape_text` of the path.
+    pub path: String,
+    pub reason: Reason,
+}
+
+/// The review model: a pure function of the two commits, the rules commit and
+/// the analyzer version (ADR 0012).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Model {
+    pub schema_version: u32,
+    pub analyzer_version: String,
+    pub revisions: Revisions,
+    pub rules: Rules,
+    pub config: Config,
+    /// Sorted by path bytes.
+    pub files: Vec<ModelFile>,
+    /// Sorted by (file, old_start). Every file has at least one.
+    pub hunks: Vec<ModelHunk>,
+    pub not_analyzed: Vec<NotAnalyzed>,
+}
+
+impl Model {
+    /// Pretty JSON with a trailing newline.
+    pub fn to_json(&self) -> String {
+        String::new()
+    }
+}
+
+/// Builds the model of `base..head` (stub).
+pub fn build_model(
+    _repo_path: &Path,
+    _base: &str,
+    _head: &str,
+    _rules: Option<&str>,
+    _opts: &Options,
+) -> Result<Model, Error> {
+    Err(Error::Git("not implemented".into()))
+}
 
 /// The built-in config, as far as it exists in M0b: a version constant. Config
 /// is not parsed until M1, and this changes when the built-in rules do.

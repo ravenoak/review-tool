@@ -118,7 +118,7 @@ fn class(mode: gix::objs::tree::EntryMode) -> u8 {
 /// Refuses options that gix would read in an unintended way: NaN or a value
 /// outside 0.0..=1.0 makes unrelated files match, and a limit of 0 means
 /// unlimited.
-fn validate(opts: &Options) -> Result<(), Error> {
+pub(crate) fn validate(opts: &Options) -> Result<(), Error> {
     if !(0.0..=1.0).contains(&opts.rename_percentage) {
         return Err(Error::Usage(format!(
             "rename_percentage must be a number from 0.0 to 1.0, got {}",
