@@ -238,6 +238,50 @@ fn non_utf8_still_has_hunks_and_is_listed() {
 }
 
 #[test]
+fn a_blob_of_exactly_the_cap_is_analyzed_and_one_byte_more_is_too_large() {
+    // The cap is inclusive, on each side: `size > max_blob_bytes` is too large.
+    let opts = Options {
+        max_blob_bytes: 20,
+        ..Options::default()
+    };
+    // 20 bytes: five 4-byte lines. 21 bytes: the same with one more byte.
+    let at_cap = |last: &str| format!("aaa\nbbb\nccc\nddd\n{last}").into_bytes();
+    let exact = at_cap("eee\n")[..20].to_vec();
+    assert_eq!(exact.len(), 20);
+    let over = [exact.as_slice(), b"x"].concat();
+    assert_eq!(over.len(), 21);
+    let one = |old: &[u8], new: &[u8]| {
+        let mut repo = RepoBuilder::new();
+        repo.write("f.txt", old);
+        let base = repo.commit("base");
+        repo.write("f.txt", new);
+        let head = repo.commit("head");
+        build_with(&Scenario { repo, base, head }, &opts)
+    };
+    let edited = |bytes: &[u8]| {
+        let mut v = bytes.to_vec();
+        v[0] = b'z';
+        v
+    };
+    // Both sides at the cap: analyzed.
+    let m = one(&exact, &edited(&exact));
+    assert_line_hunks(&m, "f.txt");
+    assert!(m.not_analyzed.is_empty(), "{:#?}", m.not_analyzed);
+    // The new side one byte over: too large.
+    let m = one(&exact, &edited(&over));
+    assert_one_zero_hunk(&m, "f.txt");
+    assert_eq!(reasons_of(&m, "f.txt"), [Reason::TooLarge]);
+    // The old side one byte over: too large.
+    let m = one(&over, &edited(&exact));
+    assert_one_zero_hunk(&m, "f.txt");
+    assert_eq!(reasons_of(&m, "f.txt"), [Reason::TooLarge]);
+    // Both over.
+    let m = one(&over, &edited(&over));
+    assert_one_zero_hunk(&m, "f.txt");
+    assert_eq!(reasons_of(&m, "f.txt"), [Reason::TooLarge]);
+}
+
+#[test]
 fn too_large_with_small_cap() {
     let opts = Options {
         max_blob_bytes: 10,
