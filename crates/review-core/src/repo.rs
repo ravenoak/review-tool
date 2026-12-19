@@ -341,7 +341,21 @@ impl Repo {
     /// `reject_repo_local`.
     #[doc(hidden)]
     pub fn read_blob_capped(&self, oid_hex: &str, max_bytes: u64) -> Result<Vec<u8>, Error> {
-        let id = is_full_oid_hex(oid_hex, self.hex_len())
+        let id = self.parse_full_oid(oid_hex)?;
+        self.read_blob_within(id, max_bytes)
+    }
+
+    /// The size in bytes of the blob named by `oid_hex`, from its header. The
+    /// same id rules, and the same scope warning, as `read_blob_capped`.
+    #[doc(hidden)]
+    pub fn blob_size_by_hex(&self, oid_hex: &str) -> Result<u64, Error> {
+        self.blob_size(self.parse_full_oid(oid_hex)?)
+    }
+
+    /// `oid_hex` as an object id, if it is a full lowercase id for this
+    /// repository's hash. Anything else is `Error::Usage`.
+    fn parse_full_oid(&self, oid_hex: &str) -> Result<gix::ObjectId, Error> {
+        is_full_oid_hex(oid_hex, self.hex_len())
             .then(|| gix::ObjectId::from_hex(oid_hex.as_bytes()).ok())
             .flatten()
             .ok_or_else(|| {
@@ -349,8 +363,7 @@ impl Repo {
                     "{} is not a full lowercase object id",
                     shown(oid_hex, SPEC_CHARS)
                 ))
-            })?;
-        self.read_blob_within(id, max_bytes)
+            })
     }
 
     /// The bytes of blob `id` if its header size is at most `max_bytes`.

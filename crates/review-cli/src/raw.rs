@@ -25,10 +25,12 @@
 //! before it (0 at the top of the file). A file with no line changes gets a
 //! note and no `@@` line.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::rc::Rc;
 
 use review_core::model::{Model, ModelFile, ModelHunk, NotAnalyzed, Reason};
-use review_core::{Error, Options, Repo, split_lines};
+use review_core::{Error, LineHunk, Options, Repo, diff_lines, split_lines};
 
 use crate::Stop;
 use crate::show::show;
@@ -136,19 +138,13 @@ fn file_notes(file: &ModelFile) -> Vec<String> {
     notes
 }
 
-/// What the model says about a file that is not fully analyzed.
-fn reason_lines(reasons: &[Reason]) -> Vec<String> {
+/// The reason that made a file one zero-line unit, if any. `NonUtf8` and
+/// `RenameLimitExceeded` are notes: those files keep their line hunks (R27).
+fn degraded(reasons: &[Reason]) -> Option<Reason> {
     reasons
         .iter()
-        .map(|reason| match reason {
-            Reason::Binary => "Binary files differ".to_owned(),
-            // These two keep their line hunks, so they are notes.
-            Reason::NonUtf8 | Reason::RenameLimitExceeded => {
-                format!("# note: {}", reason_name(*reason))
-            }
-            other => format!("# not analyzed: {}", reason_name(*other)),
-        })
-        .collect()
+        .copied()
+        .find(|r| !matches!(r, Reason::NonUtf8 | Reason::RenameLimitExceeded))
 }
 
 /// The lines `start..start+len` of `lines`, or an error if the hunk does not
@@ -160,6 +156,168 @@ fn slice<'a, 'b>(lines: &'b [&'a [u8]], start: usize, len: usize) -> Result<&'b 
         .ok_or_else(|| model_error("a hunk lies outside its blob"))
 }
 
+/// One `@@` block of a range pair, then its removed and added lines.
+fn push_hunk(
+    buf: &mut String,
+    old_lines: &[&[u8]],
+    new_lines: &[&[u8]],
+    h: &LineHunk,
+) -> Result<(), Error> {
+    push(
+        buf,
+        &format!(
+            "@@ -{} +{} @@",
+            range(h.old_start, h.old_len),
+            range(h.new_start, h.new_len)
+        ),
+    );
+    push_lines(buf, '-', slice(old_lines, h.old_start, h.old_len)?);
+    push_lines(buf, '+', slice(new_lines, h.new_start, h.new_len)?);
+    Ok(())
+}
+
+/// What the plain diffs of one `raw` run have used. They are the fallback for
+/// files the model did not analyze (R28), and they have their own bound: the
+/// bytes diffed stay under `Options::max_total_diff_bytes`, and a pair of
+/// blobs seen at several paths is diffed once.
+/// The two blob ids of a file, as the model writes them.
+type PairKey = (Option<String>, Option<String>);
+
+#[derive(Default)]
+struct Plain {
+    used: u64,
+    pairs: HashMap<PairKey, Rc<Vec<LineHunk>>>,
+}
+
+/// The oid of one side for a `#` line, escaped.
+fn oid_text(oid: Option<&str>) -> String {
+    oid.map_or_else(|| "none".to_owned(), |o| show(o.as_bytes()))
+}
+
+/// `# old <oid> <size> bytes` and `# new ...` for the sides a file has, with
+/// the size from the object header. A side whose header cannot be read gets
+/// the error in place of the size, and counts as not shown.
+fn push_sizes(buf: &mut String, repo: &Repo, file: &ModelFile) -> usize {
+    let mut unreadable = 0;
+    for (name, oid) in [("old", &file.old_oid), ("new", &file.new_oid)] {
+        let Some(oid) = oid else { continue };
+        match repo.blob_size_by_hex(oid) {
+            Ok(size) => push(
+                buf,
+                &format!("# {name} {} {size} bytes", show(oid.as_bytes())),
+            ),
+            Err(e) => {
+                unreadable = 1;
+                push(
+                    buf,
+                    &format!(
+                        "# {name} {} size unavailable: {}",
+                        show(oid.as_bytes()),
+                        show(e.to_string().as_bytes())
+                    ),
+                );
+            }
+        }
+    }
+    unreadable
+}
+
+/// The fallback for a file that is one zero-line unit because of `reason`
+/// (I6: when the analysis cannot be trusted or did not run, show a plain
+/// diff). Returns 1 if the file could not be shown in full, else 0.
+///
+/// * `submodule`: the two commit ids, never looked up.
+/// * `too_large`: the ids and the sizes from the headers, nothing read.
+/// * `binary`: `Binary files differ`.
+/// * `symlink`, `lfs_pointer`, `hunk_cap_exceeded`, `diff_budget_exceeded`:
+///   both blobs through the capped reader and a line diff, marked with
+///   `# not analyzed: <reason>, plain diff`. A symlink's blob is its target,
+///   shown as a text line. A blob over the cap or unreadable is a marked
+///   line, never silence.
+fn push_degraded(
+    buf: &mut String,
+    repo: &Repo,
+    file: &ModelFile,
+    reason: Reason,
+    opts: &Options,
+    plain: &mut Plain,
+) -> Result<usize, Error> {
+    let name = reason_name(reason);
+    match reason {
+        Reason::Binary => {
+            push(buf, "Binary files differ");
+            return Ok(0);
+        }
+        Reason::Submodule => {
+            push(buf, &format!("# not analyzed: {name}"));
+            push(
+                buf,
+                &format!(
+                    "# submodule {} -> {}",
+                    oid_text(file.old_oid.as_deref()),
+                    oid_text(file.new_oid.as_deref())
+                ),
+            );
+            return Ok(0);
+        }
+        Reason::TooLarge => {
+            push(buf, &format!("# not analyzed: {name}"));
+            return Ok(push_sizes(buf, repo, file));
+        }
+        Reason::NonUtf8 | Reason::RenameLimitExceeded => return Ok(0),
+        Reason::Symlink
+        | Reason::LfsPointer
+        | Reason::HunkCapExceeded
+        | Reason::DiffBudgetExceeded => {}
+    }
+    let read = |hex: Option<&str>| -> Result<Vec<u8>, Error> {
+        match hex {
+            Some(hex) => repo.read_blob_capped(hex, opts.max_blob_bytes),
+            None => Ok(Vec::new()),
+        }
+    };
+    let (old, new) = match (read(file.old_oid.as_deref()), read(file.new_oid.as_deref())) {
+        (Ok(old), Ok(new)) => (old, new),
+        (Err(e), _) | (_, Err(e)) => {
+            push(
+                buf,
+                &format!(
+                    "# not analyzed: {name}, plain diff unavailable: {}",
+                    show(e.to_string().as_bytes())
+                ),
+            );
+            return Ok(1);
+        }
+    };
+    let key = (file.old_oid.clone(), file.new_oid.clone());
+    let hunks = match plain.pairs.get(&key) {
+        Some(done) => Rc::clone(done),
+        None => {
+            let bytes = (old.len() as u64).saturating_add(new.len() as u64);
+            if plain.used.saturating_add(bytes) > opts.max_total_diff_bytes {
+                push(
+                    buf,
+                    &format!(
+                        "# not analyzed: {name}, plain diff skipped: the raw diff budget is spent"
+                    ),
+                );
+                push_sizes(buf, repo, file);
+                return Ok(0);
+            }
+            plain.used += bytes;
+            let done = Rc::new(diff_lines(&old, &new));
+            plain.pairs.insert(key, Rc::clone(&done));
+            done
+        }
+    };
+    push(buf, &format!("# not analyzed: {name}, plain diff"));
+    let (old_lines, new_lines) = (split_lines(&old), split_lines(&new));
+    for h in hunks.iter() {
+        push_hunk(buf, &old_lines, &new_lines, h)?;
+    }
+    Ok(0)
+}
+
 /// The raw diff of `model`, read from the repository at `repo_path`, written
 /// to `out`. Returns how many files could not be shown (their blobs could not
 /// be read after output started); they are marked in the output.
@@ -169,13 +327,13 @@ pub fn render(
     opts: &Options,
     out: &mut dyn std::io::Write,
 ) -> Result<usize, Stop> {
-    let text = build(repo_path, model, opts)?;
+    let (text, missing) = build(repo_path, model, opts)?;
     out.write_all(text.as_bytes()).map_err(Stop::write)?;
-    Ok(0)
+    Ok(missing)
 }
 
-/// The whole diff as one string.
-fn build(repo_path: &Path, model: &Model, opts: &Options) -> Result<String, Error> {
+/// The whole diff as one string, and the number of files not shown.
+fn build(repo_path: &Path, model: &Model, opts: &Options) -> Result<(String, usize), Error> {
     let repo = Repo::open(repo_path)?;
     let mut by_file: Vec<Vec<&ModelHunk>> = vec![Vec::new(); model.files.len()];
     for hunk in &model.hunks {
@@ -191,6 +349,8 @@ fn build(repo_path: &Path, model: &Model, opts: &Options) -> Result<String, Erro
         }
     };
 
+    let mut plain = Plain::default();
+    let mut missing = 0;
     let mut buf = String::new();
     for (file, hunks) in model.files.iter().zip(&by_file) {
         let old = path_text(file.old_path_bytes_hex.as_deref())?;
@@ -215,21 +375,28 @@ fn build(repo_path: &Path, model: &Model, opts: &Options) -> Result<String, Erro
             .filter(|n: &&NotAnalyzed| Some(&n.path) == display)
             .map(|n| n.reason)
             .collect();
-        for line in reason_lines(&reasons) {
-            push(&mut buf, &line);
+        for reason in &reasons {
+            if matches!(reason, Reason::NonUtf8 | Reason::RenameLimitExceeded) {
+                push(&mut buf, &format!("# note: {}", reason_name(*reason)));
+            }
         }
 
         if hunks.iter().all(|h| is_zero(h)) {
-            if reasons.is_empty() {
-                let empty = matches!(file.status.as_str(), "added" | "deleted");
-                push(
-                    &mut buf,
-                    if empty {
-                        "# empty file"
-                    } else {
-                        "# no line changes"
-                    },
-                );
+            match degraded(&reasons) {
+                Some(reason) => {
+                    missing += push_degraded(&mut buf, &repo, file, reason, opts, &mut plain)?;
+                }
+                None => {
+                    let empty = matches!(file.status.as_str(), "added" | "deleted");
+                    push(
+                        &mut buf,
+                        if empty {
+                            "# empty file"
+                        } else {
+                            "# no line changes"
+                        },
+                    );
+                }
             }
             continue;
         }
@@ -237,19 +404,16 @@ fn build(repo_path: &Path, model: &Model, opts: &Options) -> Result<String, Erro
         let new_bytes = read(file.new_oid.as_deref())?;
         let (old_lines, new_lines) = (split_lines(&old_bytes), split_lines(&new_bytes));
         for h in hunks {
-            push(
-                &mut buf,
-                &format!(
-                    "@@ -{} +{} @@",
-                    range(h.old_start, h.old_len),
-                    range(h.new_start, h.new_len)
-                ),
-            );
-            push_lines(&mut buf, '-', slice(&old_lines, h.old_start, h.old_len)?);
-            push_lines(&mut buf, '+', slice(&new_lines, h.new_start, h.new_len)?);
+            let line_hunk = LineHunk {
+                old_start: h.old_start,
+                old_len: h.old_len,
+                new_start: h.new_start,
+                new_len: h.new_len,
+            };
+            push_hunk(&mut buf, &old_lines, &new_lines, &line_hunk)?;
         }
     }
-    Ok(buf)
+    Ok((buf, missing))
 }
 
 #[cfg(test)]
@@ -304,11 +468,13 @@ mod tests {
         );
         let a = "a".repeat(64);
         let b = "b".repeat(64);
+        // The two changed lines are one hunk: removed lines, then added ones.
         assert!(
-            text.contains(&format!("-oid sha256:{a}\n+oid sha256:{b}\n")),
+            text.contains(&format!(
+                "@@ -2,2 +2,2 @@\n-oid sha256:{a}\n-size 1234\n+oid sha256:{b}\n+size 5678\n"
+            )),
             "{text}"
         );
-        assert!(text.contains("-size 1234\n+size 5678\n"), "{text}");
     }
 
     /// Four files with their own text, one changed line each, `f1.txt` first.
