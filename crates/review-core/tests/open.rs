@@ -9,8 +9,8 @@ use review_core::repo::{hardened_options, reject_repo_local};
 use review_core::{Error, Repo};
 use review_testkit::{
     BASIC_HEAD_BYTES, BASIC_PATH, REPLACE_ORIGINAL, REPLACE_PATH, RepoBuilder, TRAP_SENTINEL,
-    annotated_tag, config_trap, diverged, reftable, replace_ref, sha256, shallow, unrelated,
-    with_alternates,
+    annotated_tag, config_trap, diverged, lying_commit_graph, reftable, replace_ref, sha256,
+    shallow, unrelated, with_alternates, with_grafts,
 };
 
 fn oid(hex: &str) -> ObjectId {
@@ -175,6 +175,84 @@ fn sha256_and_reftable_never_misread() {
     }
 }
 
+#[test]
+fn grafts_refused() {
+    let scenario = with_grafts();
+    match Repo::open(scenario.repo.path()) {
+        Err(Error::Usage(msg)) => assert!(msg.contains("grafts"), "{msg}"),
+        other => panic!("expected a usage error naming grafts, got {other:?}"),
+    }
+}
+
+#[test]
+fn reftable_refused() {
+    let scenario = reftable();
+    match Repo::open(scenario.repo.path()) {
+        Err(Error::Usage(msg)) => assert!(msg.contains("reftable"), "{msg}"),
+        other => panic!("expected a usage error naming reftable, got {other:?}"),
+    }
+}
+
+/// A linked worktree has a `.git` file, so the checks on `path/.git` do not
+/// see its common dir. The check after the open does.
+#[test]
+fn linked_worktree_common_dir_is_checked() {
+    let mut repo = RepoBuilder::new();
+    repo.write("a.txt", b"one\n");
+    let commit = repo.commit("first");
+    repo.git(&["worktree", "add", "--quiet", "-b", "wtb", "wt", &commit]);
+    let linked = repo.path().join("wt");
+    assert!(linked.join(".git").is_file(), "not a linked worktree");
+    open(&linked);
+
+    let common = repo.path().join(".git");
+    for (file, content, word) in [
+        ("shallow", format!("{commit}\n"), "shallow"),
+        (
+            "objects/info/alternates",
+            format!("{}\n", repo.path().join("donor").display()),
+            "alternates",
+        ),
+        ("info/grafts", format!("{commit}\n"), "grafts"),
+    ] {
+        std::fs::create_dir_all(repo.path().join("donor")).unwrap();
+        let path = common.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, content).unwrap();
+        match Repo::open(&linked) {
+            Err(Error::Usage(msg)) => assert!(msg.contains(word), "{msg}"),
+            other => panic!("{word}: expected a usage error, got {other:?}"),
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+    open(&linked);
+}
+
+/// Cached ancestry in the repository must not decide results: a commit-graph
+/// file that lies about the parents would otherwise move the merge base.
+#[test]
+fn commit_graph_is_ignored() {
+    let scenario = lying_commit_graph();
+    let path = scenario.repo.path();
+    let repo = open(path);
+    let main_tip = repo.resolve_commit(&scenario.base).unwrap();
+    let feature_tip = repo.resolve_commit(&scenario.head).unwrap();
+    let fork = repo.resolve_commit("fork").unwrap();
+    assert_eq!(repo.merge_base(main_tip, feature_tip).unwrap(), fork);
+
+    // The control: `isolated()` alone trusts the cache and gets it wrong.
+    let plain = gix::open_opts(path, gix::open::Options::isolated()).expect("plain open");
+    let trusting = plain
+        .merge_base(main_tip, feature_tip)
+        .expect("merge base")
+        .expect("some base")
+        .detach();
+    assert_ne!(
+        trusting, fork,
+        "the commit-graph does not lie, so the test proves nothing"
+    );
+}
+
 // ---- revisions ----
 
 #[test]
@@ -317,4 +395,57 @@ fn read_at_non_files_are_usage_errors() {
     }
     let (_, bytes) = opened.read_at(head, "plain.txt").unwrap().unwrap();
     assert_eq!(bytes, b"plain\n");
+}
+
+// ---- error text ----
+
+/// An escape sequence, a bidi override and a newline.
+const HOSTILE: &str = "x\u{1b}[31m\u{202e}y\nz";
+
+fn assert_clean(what: &str, msg: &str) {
+    assert!(
+        !msg.chars()
+            .any(|c| c < ' ' || c == '\u{7f}' || c == '\u{202e}'),
+        "{what}: raw control or bidi character in {msg:?}"
+    );
+}
+
+fn message(e: Error) -> String {
+    match e {
+        Error::Usage(m) | Error::Git(m) | Error::Conservation(m) => m,
+    }
+}
+
+#[test]
+fn error_messages_carry_no_raw_repository_bytes() {
+    let scenario = annotated_tag();
+    let repo = open(scenario.repo.path());
+
+    // A hostile revision.
+    let msg = message(repo.resolve_commit(HOSTILE).unwrap_err());
+    assert_clean("revision", &msg);
+
+    // A hostile path that does not open (the open path and `Error::Git`).
+    let msg = message(Repo::open(&scenario.repo.path().join(HOSTILE)).unwrap_err());
+    assert_clean("open", &msg);
+
+    // A hostile directory name that read_at reports.
+    let mut hostile = RepoBuilder::new();
+    let name = format!("dir{HOSTILE}");
+    hostile.write(format!("{name}/inner.txt"), b"x\n");
+    let head = oid(&hostile.commit("hostile"));
+    let opened = open(hostile.path());
+    let msg = message(opened.read_at(head, &name).unwrap_err());
+    assert_clean("read_at", &msg);
+}
+
+#[test]
+fn long_revision_is_not_echoed_in_full() {
+    let scenario = annotated_tag();
+    let repo = open(scenario.repo.path());
+    let spec = "a".repeat(200_000);
+    let msg = message(repo.resolve_commit(&spec).unwrap_err());
+    assert!(msg.len() < 2_000, "{} bytes", msg.len());
+    let msg = message(repo.resolve_commit(&format!("-{spec}")).unwrap_err());
+    assert!(msg.len() < 2_000, "{} bytes", msg.len());
 }
