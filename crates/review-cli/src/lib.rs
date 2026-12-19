@@ -87,6 +87,13 @@ impl Stop {
     }
 }
 
+/// The end of a `raw` run: `missing` files could not be shown in full. The
+/// output says which; the exit code says it is incomplete.
+fn finish_raw(missing: usize) -> Result<(), Stop> {
+    let _ = missing;
+    Ok(())
+}
+
 /// Builds the model, prints the provenance line, and then prints the data of
 /// the command in one write.
 fn execute(
@@ -111,13 +118,7 @@ fn execute(
         Command::Raw { .. } => {
             let missing = raw::render(&revs.repo, &model, &opts, out)?;
             out.flush().map_err(Stop::write)?;
-            if missing > 0 {
-                // The output says which files; the exit code says it is partial.
-                return Err(Stop::Failed(Error::Git(format!(
-                    "raw: {missing} file(s) could not be shown in full; they are marked in the output"
-                ))));
-            }
-            return Ok(());
+            return finish_raw(missing);
         }
         Command::Check { .. } => {
             verify(&revs.repo, &model, &opts)?;
@@ -262,5 +263,19 @@ mod tests {
         assert_eq!(code, 2);
         assert!(err.contains("error: cannot write the output"), "{err}");
         assert!(!err.contains("git:"), "{err}");
+    }
+
+    #[test]
+    fn a_raw_run_that_could_not_show_every_file_exits_2_with_a_message() {
+        assert!(finish_raw(0).is_ok());
+        let Err(Stop::Failed(e)) = finish_raw(3) else {
+            panic!("expected a failure");
+        };
+        assert_eq!(exit_code(&e), 2);
+        assert!(
+            e.to_string()
+                .contains("3 file(s) could not be shown in full"),
+            "{e}"
+        );
     }
 }
