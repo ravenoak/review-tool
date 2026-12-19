@@ -29,8 +29,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
-use review_core::model::{Model, ModelFile, ModelHunk, NotAnalyzed, Reason};
-use review_core::{Error, LineHunk, Options, Repo, diff_lines, split_lines};
+use review_core::model::{Model, ModelFile, ModelHunk, Reason};
+use review_core::{Error, LineHunk, Options, Repo, diff_lines, split_lines, validate_hunks};
 
 use crate::Stop;
 use crate::show::show;
@@ -240,6 +240,7 @@ fn push_degraded(
     file: &ModelFile,
     reason: Reason,
     opts: &Options,
+    read: ReadSide,
     plain: &mut Plain,
 ) -> Result<usize, Error> {
     let name = reason_name(reason);
@@ -270,12 +271,6 @@ fn push_degraded(
         | Reason::HunkCapExceeded
         | Reason::DiffBudgetExceeded => {}
     }
-    let read = |hex: Option<&str>| -> Result<Vec<u8>, Error> {
-        match hex {
-            Some(hex) => repo.read_blob_capped(hex, opts.max_blob_bytes),
-            None => Ok(Vec::new()),
-        }
-    };
     let (old, new) = match (read(file.old_oid.as_deref()), read(file.new_oid.as_deref())) {
         (Ok(old), Ok(new)) => (old, new),
         (Err(e), _) | (_, Err(e)) => {
@@ -334,6 +329,10 @@ pub fn render(
 
 /// How `render` reads a blob: by id, under a cap. A seam, so that a test can
 /// make a read fail after output started.
+/// Reads one side of a file: the blob a model oid names, or nothing for an
+/// absent side.
+type ReadSide<'a> = &'a dyn Fn(Option<&str>) -> Result<Vec<u8>, Error>;
+
 type ReadBlob<'a> = &'a dyn Fn(&Repo, &str, u64) -> Result<Vec<u8>, Error>;
 
 fn render_with(
@@ -341,15 +340,8 @@ fn render_with(
     model: &Model,
     opts: &Options,
     out: &mut dyn std::io::Write,
-    _read: ReadBlob,
+    read_blob: ReadBlob,
 ) -> Result<usize, Stop> {
-    let (text, missing) = build(repo_path, model, opts)?;
-    out.write_all(text.as_bytes()).map_err(Stop::write)?;
-    Ok(missing)
-}
-
-/// The whole diff as one string, and the number of files not shown.
-fn build(repo_path: &Path, model: &Model, opts: &Options) -> Result<(String, usize), Error> {
     let repo = Repo::open(repo_path)?;
     let mut by_file: Vec<Vec<&ModelHunk>> = vec![Vec::new(); model.files.len()];
     for hunk in &model.hunks {
@@ -360,76 +352,141 @@ fn build(repo_path: &Path, model: &Model, opts: &Options) -> Result<(String, usi
     }
     let read = |hex: Option<&str>| -> Result<Vec<u8>, Error> {
         match hex {
-            Some(hex) => repo.read_blob_capped(hex, opts.max_blob_bytes),
+            Some(hex) => read_blob(&repo, hex, opts.max_blob_bytes),
             None => Ok(Vec::new()),
         }
     };
 
-    let mut plain = Plain::default();
-    let mut missing = 0;
-    let mut buf = String::new();
+    // First pass, before the first byte is written: everything that can be
+    // wrong with the model or the blobs it names, so that stdout stays empty
+    // on these failures. A blob is read, its line count taken and the bytes
+    // dropped, so memory is one file at a time.
     for (file, hunks) in model.files.iter().zip(&by_file) {
-        let old = path_text(file.old_path_bytes_hex.as_deref())?;
-        let new = path_text(file.new_path_bytes_hex.as_deref())?;
-        let side = |prefix: &str, path: &Option<String>| match path {
-            Some(path) => format!(
-                "{prefix} {}/{path}",
-                if prefix == "---" { 'a' } else { 'b' }
-            ),
-            None => format!("{prefix} /dev/null"),
-        };
-        push(&mut buf, &side("---", &old));
-        push(&mut buf, &side("+++", &new));
-        for note in file_notes(file) {
-            push(&mut buf, &note);
-        }
-        // `not_analyzed` names a file by the same escaped text as the model.
-        let display = file.new_path.as_ref().or(file.old_path.as_ref());
-        let reasons: Vec<Reason> = model
-            .not_analyzed
-            .iter()
-            .filter(|n: &&NotAnalyzed| Some(&n.path) == display)
-            .map(|n| n.reason)
-            .collect();
-        for reason in &reasons {
-            if matches!(reason, Reason::NonUtf8 | Reason::RenameLimitExceeded) {
-                push(&mut buf, &format!("# note: {}", reason_name(*reason)));
-            }
-        }
-
+        path_text(file.old_path_bytes_hex.as_deref())?;
+        path_text(file.new_path_bytes_hex.as_deref())?;
         if hunks.iter().all(|h| is_zero(h)) {
-            match degraded(&reasons) {
-                Some(reason) => {
-                    missing += push_degraded(&mut buf, &repo, file, reason, opts, &mut plain)?;
-                }
-                None => {
-                    let empty = matches!(file.status.as_str(), "added" | "deleted");
-                    push(
-                        &mut buf,
-                        if empty {
-                            "# empty file"
-                        } else {
-                            "# no line changes"
-                        },
-                    );
-                }
-            }
             continue;
         }
-        let old_bytes = read(file.old_oid.as_deref())?;
-        let new_bytes = read(file.new_oid.as_deref())?;
-        let (old_lines, new_lines) = (split_lines(&old_bytes), split_lines(&new_bytes));
-        for h in hunks {
-            let line_hunk = LineHunk {
-                old_start: h.old_start,
-                old_len: h.old_len,
-                new_start: h.new_start,
-                new_len: h.new_len,
-            };
-            push_hunk(&mut buf, &old_lines, &new_lines, &line_hunk)?;
+        let line_hunks: Vec<LineHunk> = hunks.iter().map(|h| line_hunk(h)).collect();
+        let old_lines = split_lines(&read(file.old_oid.as_deref())?).len();
+        let new_lines = split_lines(&read(file.new_oid.as_deref())?).len();
+        validate_hunks(old_lines, new_lines, &line_hunks).map_err(|e| {
+            model_error(&format!(
+                "a hunk lies outside its blob ({})",
+                e.problem.code()
+            ))
+        })?;
+    }
+
+    // Second pass: one file at a time through the writer. Once output has
+    // started, a read that fails now (the blob went away between the passes)
+    // cannot be reported as a failure of the whole run with empty stdout: the
+    // file prints `# not shown: <error>`, the later files still print, and the
+    // count comes back so that the command exits 2. Nothing is cut short
+    // without a mark.
+    let reasons = reasons_by_path(model);
+    let mut plain = Plain::default();
+    let mut missing = 0;
+    for (file, hunks) in model.files.iter().zip(&by_file) {
+        let mut chunk = String::new();
+        match file_chunk(
+            &mut chunk, &repo, file, hunks, &reasons, opts, &read, &mut plain,
+        ) {
+            Ok(unshown) => missing += unshown,
+            Err(e) => {
+                push(
+                    &mut chunk,
+                    &format!("# not shown: {}", show(e.to_string().as_bytes())),
+                );
+                missing += 1;
+            }
+        }
+        out.write_all(chunk.as_bytes()).map_err(Stop::write)?;
+    }
+    Ok(missing)
+}
+
+fn line_hunk(h: &ModelHunk) -> LineHunk {
+    LineHunk {
+        old_start: h.old_start,
+        old_len: h.old_len,
+        new_start: h.new_start,
+        new_len: h.new_len,
+    }
+}
+
+/// The reasons of `not_analyzed`, by the escaped path the model names a file
+/// with, built once for the whole run.
+fn reasons_by_path(model: &Model) -> HashMap<&str, Vec<Reason>> {
+    let mut map: HashMap<&str, Vec<Reason>> = HashMap::new();
+    for n in &model.not_analyzed {
+        map.entry(n.path.as_str()).or_default().push(n.reason);
+    }
+    map
+}
+
+/// The text of one file of the raw diff. Returns how many files it could not
+/// show in full (0 or 1).
+#[allow(clippy::too_many_arguments)]
+fn file_chunk(
+    buf: &mut String,
+    repo: &Repo,
+    file: &ModelFile,
+    hunks: &[&ModelHunk],
+    reasons: &HashMap<&str, Vec<Reason>>,
+    opts: &Options,
+    read: ReadSide,
+    plain: &mut Plain,
+) -> Result<usize, Error> {
+    let old = path_text(file.old_path_bytes_hex.as_deref())?;
+    let new = path_text(file.new_path_bytes_hex.as_deref())?;
+    let side = |prefix: &str, path: &Option<String>| match path {
+        Some(path) => format!(
+            "{prefix} {}/{path}",
+            if prefix == "---" { 'a' } else { 'b' }
+        ),
+        None => format!("{prefix} /dev/null"),
+    };
+    push(buf, &side("---", &old));
+    push(buf, &side("+++", &new));
+    for note in file_notes(file) {
+        push(buf, &note);
+    }
+    // `not_analyzed` names a file by the same escaped text as the model.
+    let display = file.new_path.as_ref().or(file.old_path.as_ref());
+    let reasons: &[Reason] = display
+        .and_then(|d| reasons.get(d.as_str()))
+        .map_or(&[], Vec::as_slice);
+    for reason in reasons {
+        if matches!(reason, Reason::NonUtf8 | Reason::RenameLimitExceeded) {
+            push(buf, &format!("# note: {}", reason_name(*reason)));
         }
     }
-    Ok((buf, missing))
+
+    if hunks.iter().all(|h| is_zero(h)) {
+        return match degraded(reasons) {
+            Some(reason) => push_degraded(buf, repo, file, reason, opts, read, plain),
+            None => {
+                let empty = matches!(file.status.as_str(), "added" | "deleted");
+                push(
+                    buf,
+                    if empty {
+                        "# empty file"
+                    } else {
+                        "# no line changes"
+                    },
+                );
+                Ok(0)
+            }
+        };
+    }
+    let old_bytes = read(file.old_oid.as_deref())?;
+    let new_bytes = read(file.new_oid.as_deref())?;
+    let (old_lines, new_lines) = (split_lines(&old_bytes), split_lines(&new_bytes));
+    for h in hunks {
+        push_hunk(buf, &old_lines, &new_lines, &line_hunk(h))?;
+    }
+    Ok(0)
 }
 
 #[cfg(test)]
