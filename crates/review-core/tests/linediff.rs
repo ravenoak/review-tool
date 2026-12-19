@@ -451,8 +451,9 @@ fn ordinal_separates_equal_hunks() {
     let ids = assign_ids(&fps);
     assert_eq!(ids.len(), 2);
     assert_ne!(ids[0], ids[1]);
-    assert_eq!(ids[0], hunk_id(&fps[0], 0));
-    assert_eq!(ids[1], hunk_id(&fps[0], 1));
+    // Two hunks share the fingerprint, so the group size is 2.
+    assert_eq!(ids[0], hunk_id(&fps[0], 0, 2));
+    assert_eq!(ids[1], hunk_id(&fps[0], 1, 2));
 }
 
 #[test]
@@ -462,14 +463,52 @@ fn assign_ids_counts_per_fingerprint() {
     assert_eq!(
         assign_ids(&fps),
         vec![
-            hunk_id("a", 0),
-            hunk_id("b", 0),
-            hunk_id("a", 1),
-            hunk_id("a", 2),
-            hunk_id("b", 1)
+            hunk_id("a", 0, 3),
+            hunk_id("b", 0, 2),
+            hunk_id("a", 1, 3),
+            hunk_id("a", 2, 3),
+            hunk_id("b", 1, 2)
         ]
     );
     assert_eq!(assign_ids(&[]), Vec::<String>::new());
+}
+
+fn fps(names: &str) -> Vec<String> {
+    names.chars().map(|c| c.to_string()).collect()
+}
+
+#[test]
+fn ids_are_distinct_within_a_group() {
+    let ids = assign_ids(&fps("AAAAA"));
+    let distinct: std::collections::BTreeSet<&String> = ids.iter().collect();
+    assert_eq!(distinct.len(), 5);
+}
+
+#[test]
+fn adding_an_identical_hunk_changes_all_ids_in_the_group() {
+    // An id-keyed mark made for two identical hunks must not land on one of
+    // three: every id in the group has to change when the count does.
+    let two = assign_ids(&fps("AA"));
+    let three = assign_ids(&fps("AAA"));
+    for old in &two {
+        assert!(
+            !three.contains(old),
+            "id {old} survived a new identical hunk"
+        );
+    }
+}
+
+#[test]
+fn ids_of_other_fingerprints_do_not_change() {
+    let before = assign_ids(&fps("BAA"));
+    let after = assign_ids(&fps("BAAA"));
+    assert_eq!(before[0], after[0], "B before the group");
+    let before = assign_ids(&fps("AAB"));
+    let after = assign_ids(&fps("AAAB"));
+    assert_eq!(before[2], after[3], "B after the group");
+    let before = assign_ids(&fps("ABA"));
+    let after = assign_ids(&fps("ABAA"));
+    assert_eq!(before[1], after[1], "B between the group");
 }
 
 #[test]
@@ -616,11 +655,11 @@ fn known_answer_zero_line_hunk() {
 #[test]
 fn known_answer_hunk_id() {
     assert_eq!(
-        hunk_id(KAT_FP, 0),
-        "8c189586ad2a601a35c812be07113023746b9f13935d2fc1c63f8d3959ff0573"
+        hunk_id(KAT_FP, 0, 1),
+        "f86fbd6355722c68195fcc16ade24422e7b30c3b8ae15aeaea06ce9a4842117a"
     );
     assert_eq!(
-        hunk_id(KAT_FP, 2),
-        "62268a1e7609605454c886e84d0cc5046276a396e32a9f62dd0361f8450eac5c"
+        hunk_id(KAT_FP, 2, 3),
+        "3e63495fb0ae6ba169c3f9a3ad9f0d743870e61ede8205c2e85689c54cd37e38"
     );
 }
