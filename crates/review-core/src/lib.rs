@@ -4,6 +4,7 @@ pub mod changes;
 pub mod error;
 pub mod id;
 pub mod linediff;
+pub mod model;
 pub mod options;
 pub mod repo;
 pub mod text;
@@ -15,6 +16,7 @@ pub use id::{
     line_file_identity,
 };
 pub use linediff::{LineHunk, apply_hunks, diff_lines, split_lines};
+pub use model::analyzer_version;
 pub use options::Options;
 pub use repo::Repo;
 pub use text::escape_text;
