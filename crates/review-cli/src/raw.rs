@@ -663,7 +663,9 @@ mod tests {
         // Two files fit (about 880 bytes each): g3 to g6 degrade.
         assert_eq!(model.not_analyzed.len(), 4, "{:#?}", model.not_analyzed);
         let (out, missing) = render_text(&s, &model, &opts);
-        assert_eq!(missing, 0);
+        // R32: a file skipped for the budget is not shown, so it is counted
+        // like a read failure and the command exits nonzero.
+        assert_eq!(missing, 2, "{out}");
         assert_eq!(
             out.matches("diff_budget_exceeded, plain diff\n").count(),
             2,
@@ -907,5 +909,103 @@ mod tests {
                 .collect();
             assert_eq!(map.get(path.as_str()).cloned().unwrap_or_default(), scanned);
         }
+    }
+
+    /// `n` symlinks, `l0` to `l{n-1}`, all retargeted from `../old` to `../new`:
+    /// n paths, one blob pair.
+    fn shared_pair(n: usize) -> Scenario {
+        let mut repo = RepoBuilder::new();
+        for i in 0..n {
+            repo.symlink(format!("l{i}"), "../old");
+        }
+        let base = repo.commit("base");
+        for i in 0..n {
+            repo.remove(format!("l{i}"));
+            repo.symlink(format!("l{i}"), "../new");
+        }
+        let head = repo.commit("head");
+        Scenario { repo, base, head }
+    }
+
+    /// Bytes one path's plain diff adds to the output, from the marker on.
+    fn one_rendering() -> u64 {
+        let s = shared_pair(1);
+        let text = raw_of(&s, &Options::default());
+        (text.len() - text.find("# not analyzed").expect("marker")) as u64
+    }
+
+    #[test]
+    fn paths_that_share_a_pair_are_charged_for_every_rendering() {
+        // R32: five paths, one blob pair. A budget for one and a half
+        // renderings shows one in full; the others are skipped, marked, and
+        // counted as not shown. A cache hit costs what it prints.
+        let one = one_rendering();
+        let s = shared_pair(5);
+        let opts = Options {
+            max_total_diff_bytes: one + one / 2,
+            ..Options::default()
+        };
+        let model = model_of(&s, &opts);
+        assert_eq!(model.not_analyzed.len(), 5);
+        let (text, missing) = render_text(&s, &model, &opts);
+        assert_eq!(missing, 4, "{text}");
+        assert_eq!(text.matches("symlink, plain diff\n").count(), 1, "{text}");
+        assert_eq!(
+            text.matches("symlink, plain diff skipped: the raw diff budget is spent\n")
+                .count(),
+            4,
+            "{text}"
+        );
+        assert_eq!(text.matches("-../old\n").count(), 1, "{text}");
+        // A skipped file still names its blobs and sizes.
+        assert_eq!(text.matches("\n# old ").count(), 4, "{text}");
+        assert_eq!(text.matches("\n# new ").count(), 4, "{text}");
+    }
+
+    #[test]
+    fn a_budget_that_fits_every_rendering_shows_them_all() {
+        let one = one_rendering();
+        let s = shared_pair(5);
+        let opts = Options {
+            max_total_diff_bytes: one * 5,
+            ..Options::default()
+        };
+        let model = model_of(&s, &opts);
+        let (text, missing) = render_text(&s, &model, &opts);
+        assert_eq!(missing, 0, "{text}");
+        assert_eq!(text.matches("-../old\n").count(), 5, "{text}");
+    }
+
+    #[test]
+    fn a_file_skipped_for_the_budget_reads_no_blob() {
+        // The budget is decided from the header sizes, before the read: the
+        // blobs of a skipped file are never read.
+        let s = four_files();
+        let opts = Options {
+            max_hunks: 0,
+            // About 840 bytes of old and new text a file: room for one.
+            max_total_diff_bytes: 1200,
+            ..Options::default()
+        };
+        let model = model_of(&s, &opts);
+        assert_eq!(model.not_analyzed.len(), 4);
+        let reads = std::cell::RefCell::new(Vec::<String>::new());
+        let read = |repo: &Repo, hex: &str, cap: u64| {
+            reads.borrow_mut().push(hex.to_owned());
+            repo.read_blob_capped(hex, cap)
+        };
+        let mut out = Chunks::default();
+        let missing = render_with(s.repo.path(), &model, &opts, &mut out, &read)
+            .unwrap_or_else(|_| panic!("render failed"));
+        assert_eq!(missing, 3);
+        let first = &model.files[0];
+        let mut want = vec![
+            first.old_oid.clone().unwrap(),
+            first.new_oid.clone().unwrap(),
+        ];
+        want.sort();
+        let mut got = reads.borrow().clone();
+        got.sort();
+        assert_eq!(got, want, "only the one shown file is read");
     }
 }
