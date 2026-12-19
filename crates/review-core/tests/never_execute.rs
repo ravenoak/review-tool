@@ -9,8 +9,6 @@
 //! crate where system git runs on `poisoned` (R17b). It uses a scrubbed
 //! environment and only our own synthetic repository.
 
-use std::fs;
-
 use review_core::model::{Model, ModelHunk, Reason};
 use review_core::{Options, Repo, build_model, check_conservation};
 use review_testkit::{Scenario, attributes_in_head, poisoned, poisoned_in, poisoned_paths};
@@ -157,22 +155,23 @@ fn head_attributes_cannot_hide_a_file() {
 }
 
 #[test]
-fn poisoned_in_a_chosen_root_gives_the_same_history() {
-    // The fixture bin builds in a directory it is given. The commit ids do not
-    // depend on where it is built (the config is not part of any commit).
+fn poisoned_in_a_chosen_root_builds_a_readable_repo() {
+    // The fixture bin builds in a directory it is given. The base commit has
+    // no path in it, so it is the same everywhere. The head holds the payload
+    // path in `.gitmodules`, so it follows the directory.
     let dir = tempfile::tempdir().unwrap();
     let a = poisoned_in(&dir.path().join("one")).expect("build one");
     let b = poisoned();
-    assert_eq!(
-        (a.base.as_str(), a.head.as_str()),
-        (b.base.as_str(), b.head.as_str())
-    );
+    assert_eq!(a.base, b.base);
+    assert_ne!(a.head, b.head);
     let repo = Repo::open(a.repo.path()).expect("open");
     for rev in [&a.base, &a.head] {
         let id = repo.resolve_commit(rev).expect("resolve");
         assert_eq!(&id.to_string(), rev);
     }
-    assert!(!fs::exists(poisoned_paths(&a).sentinel).unwrap());
+    let m = build(&a);
+    check_conservation(a.repo.path(), &m, &Options::default()).expect("conserves");
+    assert!(!poisoned_paths(&a).sentinel.exists());
 }
 
 // ---- positive control: the trap fires under real git ----
@@ -324,20 +323,41 @@ mod positive_control {
 
     /// The deliberate positive control. Real `git diff --textconv -M` on the
     /// poisoned repository itself, as built, with its full config. The
-    /// sentinel must appear.
-    ///
-    /// `--no-ext-diff` keeps `diff.external` and `diff.<n>.command` out of it,
-    /// so the only way to the sentinel is the `diff.conv.textconv` driver that
-    /// `info/attributes` assigns to `*.txt`. Remove that driver from the
-    /// fixture and this test fails.
+    /// sentinel must appear. Then the same diff narrowed to the textconv
+    /// driver, so that a missing driver cannot hide behind another vector.
     #[test]
     fn trap_is_armed() {
         let s = poisoned();
         let p = poisoned_paths(&s);
         assert!(!p.sentinel.exists());
+
+        // As written: git reads the index (so `core.fsmonitor` runs) and the
+        // textconv driver runs. Anything at all firing is the first answer.
+        let out = git(
+            &p.repo,
+            &["diff", "--textconv", "-M", &s.base, &s.head],
+            b"",
+        );
+        assert!(
+            out.status.success(),
+            "git diff failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            p.sentinel.exists(),
+            "git read the poisoned config and ran nothing: the trap is inert"
+        );
+        fs::remove_file(&p.sentinel).unwrap();
+
+        // Narrowed: no external diff, and no fsmonitor. The only way to the
+        // sentinel left is the `diff.conv.textconv` driver that
+        // `info/attributes` assigns to `*.txt`. Remove that driver from the
+        // fixture and this half fails.
         let out = git(
             &p.repo,
             &[
+                "-c",
+                "core.fsmonitor=false",
                 "diff",
                 "--no-ext-diff",
                 "--textconv",
@@ -354,7 +374,7 @@ mod positive_control {
         );
         assert!(
             p.sentinel.exists(),
-            "git read the poisoned config and ran nothing: the trap is inert"
+            "the textconv driver did not fire: the trap is not armed for it"
         );
         fs::remove_file(&p.sentinel).unwrap();
     }
@@ -530,9 +550,31 @@ mod positive_control {
         assert!(p.sentinel.exists(), "a hook in .git/hooks did not fire");
         fs::remove_file(&p.sentinel).unwrap();
     }
+    // git starts a pager only when stdout is a terminal, so this one command
+    // runs under a pseudo-terminal (python3's `pty`, on macOS and Linux alike).
     vector!(pager_is_live, arm(&["\tpager ="]), true, |s, p, work| {
-        // `--paginate` forces the pager even when stdout is not a terminal.
-        git(work, &["--paginate", "log", "-1"], b"");
+        let mut cmd = Command::new("python3");
+        cmd.env_clear();
+        if let Some(path) = std::env::var_os("PATH") {
+            cmd.env("PATH", path);
+        }
+        // `core.pager` beats `PAGER`. The negative control, with no `core.pager`,
+        // falls back to `cat` and not to an interactive `less`.
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("PAGER", "cat")
+            .args([
+                "-I",
+                "-c",
+                "import pty, sys; sys.exit(pty.spawn(sys.argv[1:]) >> 8)",
+                "git",
+                "log",
+                "-1",
+            ])
+            .current_dir(work)
+            .stdin(Stdio::null())
+            .output()
+            .expect("cannot run python3");
     });
     vector!(
         ssh_command_is_live,
