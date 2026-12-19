@@ -238,7 +238,9 @@ impl Repo {
         &self,
         commit: gix::ObjectId,
         path: &str,
+        max_bytes: u64,
     ) -> Result<Option<(gix::ObjectId, Vec<u8>)>, Error> {
+        let _ = max_bytes;
         match self.find_file(commit, path)? {
             Found::Missing => Ok(None),
             Found::NotAFile(what) => Err(Error::Usage(format!(
