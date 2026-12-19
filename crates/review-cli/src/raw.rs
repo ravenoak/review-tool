@@ -327,6 +327,22 @@ pub fn render(
     opts: &Options,
     out: &mut dyn std::io::Write,
 ) -> Result<usize, Stop> {
+    render_with(repo_path, model, opts, out, &|repo, hex, cap| {
+        repo.read_blob_capped(hex, cap)
+    })
+}
+
+/// How `render` reads a blob: by id, under a cap. A seam, so that a test can
+/// make a read fail after output started.
+type ReadBlob<'a> = &'a dyn Fn(&Repo, &str, u64) -> Result<Vec<u8>, Error>;
+
+fn render_with(
+    repo_path: &Path,
+    model: &Model,
+    opts: &Options,
+    out: &mut dyn std::io::Write,
+    _read: ReadBlob,
+) -> Result<usize, Stop> {
     let (text, missing) = build(repo_path, model, opts)?;
     out.write_all(text.as_bytes()).map_err(Stop::write)?;
     Ok(missing)
@@ -661,5 +677,92 @@ mod tests {
             text.contains("# not analyzed: symlink, plain diff unavailable: "),
             "{text}"
         );
+    }
+
+    /// A writer that keeps each `write` call apart.
+    #[derive(Default)]
+    struct Chunks(Vec<Vec<u8>>);
+
+    impl std::io::Write for Chunks {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.push(buf.to_vec());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn raw_is_written_file_by_file() {
+        // I1: the output is never one buffer for the whole diff. Each file is
+        // written on its own, so memory follows one file, not the diff.
+        let s = four_files();
+        let opts = Options::default();
+        let model = model_of(&s, &opts);
+        let mut out = Chunks::default();
+        render(s.repo.path(), &model, &opts, &mut out).unwrap();
+        let headers = |c: &Vec<u8>| String::from_utf8_lossy(c).matches("--- ").count();
+        assert!(out.0.len() >= 4, "{} writes", out.0.len());
+        assert!(
+            out.0.iter().all(|c| headers(c) <= 1),
+            "a write holds two files"
+        );
+        assert_eq!(out.0.iter().map(headers).sum::<usize>(), 4);
+    }
+
+    #[test]
+    fn a_bad_hunk_in_the_last_file_leaves_stdout_empty() {
+        // Every hunk range is checked before the first byte is written.
+        let s = four_files();
+        let opts = Options::default();
+        let mut model = model_of(&s, &opts);
+        let last = model.hunks.len() - 1;
+        model.hunks[last].new_len += 1000;
+        let mut out = Chunks::default();
+        let result = render(s.repo.path(), &model, &opts, &mut out);
+        assert!(matches!(result, Err(Stop::Failed(Error::Conservation(_)))));
+        assert!(
+            out.0.is_empty(),
+            "{} writes before the failure",
+            out.0.len()
+        );
+    }
+
+    #[test]
+    fn a_blob_that_cannot_be_read_mid_stream_is_marked_and_the_run_goes_on() {
+        // The up-front check read every blob once. A blob that vanishes after
+        // that (a concurrent gc) fails the second read: the file says so, the
+        // later files are still printed, and the count is returned so that the
+        // command exits 2. It is never cut short without a mark.
+        let s = four_files();
+        let opts = Options::default();
+        let model = model_of(&s, &opts);
+        let victim = model.files[1].new_oid.clone().unwrap();
+        let seen = std::cell::Cell::new(0);
+        let read = |repo: &Repo, hex: &str, cap: u64| {
+            if hex == victim {
+                seen.set(seen.get() + 1);
+                if seen.get() > 1 {
+                    return Err(Error::Git("object vanished".into()));
+                }
+            }
+            repo.read_blob_capped(hex, cap)
+        };
+        let mut out = Chunks::default();
+        let missing = render_with(s.repo.path(), &model, &opts, &mut out, &read)
+            .unwrap_or_else(|_| panic!("render failed"));
+        let text: String = out
+            .0
+            .iter()
+            .map(|c| String::from_utf8_lossy(c).into_owned())
+            .collect();
+        assert_eq!(missing, 1, "{text}");
+        assert!(
+            text.contains("# not shown: git: object vanished\n"),
+            "{text}"
+        );
+        assert!(text.contains("--- a/f4.txt\n"), "{text}");
+        assert!(text.contains("+file4 EDITED 25\n"), "{text}");
     }
 }

@@ -60,6 +60,7 @@ fn provenance(model: &Model) -> String {
 }
 
 /// Why a command stopped.
+#[derive(Debug)]
 pub(crate) enum Stop {
     /// An error to print on stderr, with its exit code.
     Failed(Error),
@@ -211,5 +212,55 @@ mod tests {
             err.ends_with("error: conservation: reconstruct (file 0)\n"),
             "{err}"
         );
+    }
+
+    /// A writer that always fails with this kind of error.
+    struct Broken(std::io::ErrorKind);
+
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(self.0, "the reader is gone"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn run_raw_into(out: &mut dyn Write) -> (u8, String) {
+        let s = rename_edit();
+        let args: Vec<OsString> = [
+            "review-tool".as_ref(),
+            "raw".as_ref(),
+            "--repo".as_ref(),
+            s.repo.path().as_os_str(),
+            "--base".as_ref(),
+            s.base.as_ref(),
+            "--head".as_ref(),
+            s.head.as_ref(),
+        ]
+        .iter()
+        .map(|a: &&std::ffi::OsStr| (*a).to_owned())
+        .collect();
+        let ok = |_: &Path, _: &Model, _: &Options| -> Result<(), Error> { Ok(()) };
+        let mut err = Vec::new();
+        let code = run_with(args, out, &mut err, &ok);
+        (code, String::from_utf8(err).expect("stderr is UTF-8"))
+    }
+
+    #[test]
+    fn a_closed_pipe_exits_2_and_says_nothing_more() {
+        let (code, err) = run_raw_into(&mut Broken(std::io::ErrorKind::BrokenPipe));
+        assert_eq!(code, 2);
+        // Only the provenance line, printed before the data: no error line.
+        assert!(err.starts_with("base="), "{err}");
+        assert!(!err.contains("error:"), "{err}");
+    }
+
+    #[test]
+    fn another_write_error_is_an_error_that_does_not_blame_git() {
+        let (code, err) = run_raw_into(&mut Broken(std::io::ErrorKind::PermissionDenied));
+        assert_eq!(code, 2);
+        assert!(err.contains("error: cannot write the output"), "{err}");
+        assert!(!err.contains("git:"), "{err}");
     }
 }
