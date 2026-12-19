@@ -186,12 +186,12 @@ fn the_untampered_fixture_passes() {
 // ---- every scenario ----
 
 /// Every scenario `Repo::open` accepts, except `unrelated` (no merge base, so
-/// no model) and `poisoned` (built by a later task, a trap). Building and
-/// checking use gix only: no git runs, so the traps may be opened (R17b).
+/// no model). The traps are included, `poisoned` too: building and checking
+/// use gix only, no git runs, so they may be opened (R17b).
 fn each_scenario(mut f: impl FnMut(&str, &Scenario)) -> usize {
     let mut seen = 0;
     for (name, s) in openable_scenarios() {
-        if name == "unrelated" || name == "poisoned" {
+        if name == "unrelated" {
             continue;
         }
         f(name, &s);
