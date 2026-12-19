@@ -141,12 +141,64 @@ impl HunkProblem {
     }
 }
 
-/// STUB: accepts everything.
+/// Checks hunks that came from outside (a model that may be tampered) against
+/// the line counts of the two texts, with checked arithmetic. Never allocates
+/// and never panics, whatever the values.
+///
+/// The hunks are well formed when each one
+/// * has lines (`old_len` or `new_len` above 0; the zero-line hunk of the model
+///   is not a line hunk),
+/// * lies inside its text (`start + len <= lines`, no overflow),
+/// * starts at or after the end of the previous hunk, on both sides, so the
+///   list is sorted and no hunk repeats or overlaps, and
+/// * is followed by the same number of unchanged lines on both sides, up to
+///   the next hunk and after the last one. That is the same as
+///   `new_start == old_start + (the sum of earlier new_len - old_len)`, so
+///   hunks cannot be reordered or moved on one side only.
+///
+/// Every list that [`diff_lines`] returns for two texts passes with their line
+/// counts (`split_lines(..).len()`). The check is symmetric: the hunks with
+/// the two sides swapped pass against the swapped counts.
+///
+/// [`apply_hunks`] must never be the validator: it clamps what is out of range,
+/// and a repeated hunk makes it emit that many copies of the new lines.
 pub fn validate_hunks(
-    _old_lines: usize,
-    _new_lines: usize,
-    _hunks: &[LineHunk],
+    old_lines: usize,
+    new_lines: usize,
+    hunks: &[LineHunk],
 ) -> Result<(), HunkError> {
+    // Where the previous hunk ended, on each side.
+    let (mut old_pos, mut new_pos) = (0usize, 0usize);
+    for (index, h) in hunks.iter().enumerate() {
+        let bad = |problem| HunkError { index, problem };
+        if h.old_len == 0 && h.new_len == 0 {
+            return Err(bad(HunkProblem::Empty));
+        }
+        let end = |start: usize, len: usize, lines: usize| {
+            start.checked_add(len).filter(|end| *end <= lines)
+        };
+        let (Some(old_end), Some(new_end)) = (
+            end(h.old_start, h.old_len, old_lines),
+            end(h.new_start, h.new_len, new_lines),
+        ) else {
+            return Err(bad(HunkProblem::Range));
+        };
+        if h.old_start < old_pos || h.new_start < new_pos {
+            return Err(bad(HunkProblem::Overlap));
+        }
+        // Neither subtraction can underflow: the test above passed.
+        if h.old_start - old_pos != h.new_start - new_pos {
+            return Err(bad(HunkProblem::Shift));
+        }
+        (old_pos, new_pos) = (old_end, new_end);
+    }
+    // `old_pos <= old_lines` and `new_pos <= new_lines` hold by the range test.
+    if old_lines - old_pos != new_lines - new_pos {
+        return Err(HunkError {
+            index: hunks.len(),
+            problem: HunkProblem::Tail,
+        });
+    }
     Ok(())
 }
 

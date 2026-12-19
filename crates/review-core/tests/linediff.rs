@@ -938,7 +938,7 @@ fn validate_no_hunks_means_equal_line_counts() {
 
 #[test]
 fn validate_range_boundaries() {
-    use review_core::HunkProblem::Range;
+    use review_core::HunkProblem::{Range, Shift};
     // A hunk may end exactly at the last line, and not one line later.
     assert_eq!(problem(5, 5, &[lh(4, 1, 4, 1)]), None);
     assert_eq!(problem(5, 5, &[lh(5, 1, 5, 1)]), Some((0, Range)));
@@ -949,7 +949,8 @@ fn validate_range_boundaries() {
     assert_eq!(problem(3, 4, &[lh(4, 0, 4, 1)]), Some((0, Range)));
     // The new side has its own bound.
     assert_eq!(problem(4, 3, &[lh(0, 1, 3, 1)]), Some((0, Range)));
-    assert_eq!(problem(3, 4, &[lh(0, 0, 3, 1)]), Some((0, Range)));
+    assert_eq!(problem(3, 3, &[lh(0, 0, 3, 1)]), Some((0, Range)));
+    assert_eq!(problem(3, 4, &[lh(0, 0, 3, 1)]), Some((0, Shift)));
     assert_eq!(problem(3, 3, &[lh(0, 1, 0, 4)]), Some((0, Range)));
 }
 
