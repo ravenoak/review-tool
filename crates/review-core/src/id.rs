@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use sha2::{Digest, Sha256};
 
-use crate::linediff::{LineHunk, line_block};
+use crate::linediff::{LineHunk, split_lines};
 
 /// Lines of unchanged context read on each side of a hunk.
 const CONTEXT_LINES: usize = 3;
@@ -37,10 +37,48 @@ fn put_path(sha: &mut Sha256, path: Option<&[u8]>) {
 }
 
 /// A block of lines: the number of lines, the number of bytes, the bytes.
-fn put_block(sha: &mut Sha256, (bytes, count): (&[u8], usize)) {
-    put_u64(sha, count);
-    put_u64(sha, bytes.len());
-    sha.update(bytes);
+fn put_block(sha: &mut Sha256, block: &[&[u8]]) {
+    put_u64(sha, block.len());
+    put_u64(sha, block.iter().map(|l| l.len()).sum());
+    for line in block {
+        sha.update(line);
+    }
+}
+
+/// `count` lines from `start`, fewer if the text ends first, and none if it
+/// starts past the end.
+fn range<'a, 'b>(lines: &'b [&'a [u8]], start: usize, count: usize) -> &'b [&'a [u8]] {
+    let start = start.min(lines.len());
+    &lines[start..start.saturating_add(count).min(lines.len())]
+}
+
+/// The one implementation, over text that is already split into lines.
+fn fingerprint(
+    old: &[&[u8]],
+    new: &[&[u8]],
+    h: &LineHunk,
+    old_path: Option<&[u8]>,
+    new_path: Option<&[u8]>,
+    file_identity: &[u8],
+) -> String {
+    let mut sha = Sha256::new();
+    let context_start = h.old_start.saturating_sub(CONTEXT_LINES);
+
+    put_path(&mut sha, old_path);
+    put_path(&mut sha, new_path);
+    put_block(&mut sha, range(old, h.old_start, h.old_len));
+    put_block(&mut sha, range(new, h.new_start, h.new_len));
+    put_block(
+        &mut sha,
+        range(old, context_start, h.old_start - context_start),
+    );
+    put_block(
+        &mut sha,
+        range(old, h.old_start.saturating_add(h.old_len), CONTEXT_LINES),
+    );
+    put_u64(&mut sha, file_identity.len());
+    sha.update(file_identity);
+    hex(&sha.finalize())
 }
 
 /// Fingerprint of one hunk: lowercase hex SHA-256 over the fields below, in
@@ -62,17 +100,19 @@ fn put_block(sha: &mut Sha256, (bytes, count): (&[u8], usize)) {
 /// Lines are raw bytes with their terminators, as [`crate::split_lines`] gives
 /// them. Nothing is normalized and no line number is hashed.
 ///
-/// A line hunk passes `&[]` as `file_identity`. A hunk with no lines (a pure
-/// rename, a mode change, a file that is not analyzed) is `0, 0, 0, 0`, and its
-/// caller passes `"{old_mode:o}:{new_mode:o}:{old_oid}:{new_oid}"` with empty
-/// strings for an absent value. Without that, a binary file changed to other
-/// content would keep the same paths, the same empty hunk and so the same
-/// fingerprint, and a reviewed mark would carry over to content nobody looked
-/// at. With it, any change to the content, the mode or the object changes the
-/// fingerprint.
+/// `file_identity` is part of every fingerprint, so a reviewed mark never
+/// carries over to a file whose identity changed. Build it with
+/// [`line_file_identity`] for a line hunk (the modes) and with
+/// [`empty_hunk_file_identity`] for a hunk with no lines (the modes and the
+/// oids). A hunk with no lines (a pure rename, a mode change, a file that is
+/// not analyzed) is `0, 0, 0, 0`. Without the oids, a binary file changed to
+/// other content would keep the same paths, modes and empty hunk, and so the
+/// same fingerprint. Oids stay out of line hunks: an oid changes when any hunk
+/// of the file changes, which would end hunk-level carry-over.
 ///
 /// A hunk that lies outside `old` or `new` hashes whatever lines exist and
-/// never panics.
+/// never panics. This splits both texts on every call. For all the hunks of one
+/// file use [`file_fingerprints`], which splits once.
 pub fn hunk_fingerprint(
     old: &[u8],
     new: &[u8],
@@ -81,22 +121,64 @@ pub fn hunk_fingerprint(
     new_path: Option<&[u8]>,
     file_identity: &[u8],
 ) -> String {
-    let mut sha = Sha256::new();
-    let removed_end = h.old_start.saturating_add(h.old_len);
-    let context_start = h.old_start.saturating_sub(CONTEXT_LINES);
+    fingerprint(
+        &split_lines(old),
+        &split_lines(new),
+        h,
+        old_path,
+        new_path,
+        file_identity,
+    )
+}
 
-    put_path(&mut sha, old_path);
-    put_path(&mut sha, new_path);
-    put_block(&mut sha, line_block(old, h.old_start, h.old_len));
-    put_block(&mut sha, line_block(new, h.new_start, h.new_len));
-    put_block(
-        &mut sha,
-        line_block(old, context_start, h.old_start - context_start),
-    );
-    put_block(&mut sha, line_block(old, removed_end, CONTEXT_LINES));
-    put_u64(&mut sha, file_identity.len());
-    sha.update(file_identity);
-    hex(&sha.finalize())
+/// The fingerprint of every hunk of one file, in the order of `hunks`. Each
+/// equals [`hunk_fingerprint`] for that hunk. The texts are split once, so the
+/// work per hunk does not depend on the size of the file.
+pub fn file_fingerprints(
+    old: &[u8],
+    new: &[u8],
+    hunks: &[LineHunk],
+    old_path: Option<&[u8]>,
+    new_path: Option<&[u8]>,
+    file_identity: &[u8],
+) -> Vec<String> {
+    let (old, new) = (split_lines(old), split_lines(new));
+    hunks
+        .iter()
+        .map(|h| fingerprint(&old, &new, h, old_path, new_path, file_identity))
+        .collect()
+}
+
+/// Modes as octal, empty for an absent mode.
+fn modes(old_mode: Option<u32>, new_mode: Option<u32>) -> String {
+    let octal = |m: Option<u32>| m.map(|m| format!("{m:o}")).unwrap_or_default();
+    format!("{}:{}", octal(old_mode), octal(new_mode))
+}
+
+/// `file_identity` for a line hunk: `"{old_mode:o}:{new_mode:o}"`, with an empty
+/// string for an absent mode, for example `100644:100755`. The modes are in
+/// every hunk, so a chmod makes all the hunks of the file stale. There is
+/// deliberately no oid: it changes when any other hunk of the file changes.
+pub fn line_file_identity(old_mode: Option<u32>, new_mode: Option<u32>) -> Vec<u8> {
+    modes(old_mode, new_mode).into_bytes()
+}
+
+/// `file_identity` for a hunk with no lines:
+/// `"{old_mode:o}:{new_mode:o}:{old_oid}:{new_oid}"`, with an empty string for
+/// an absent value. With no line content to tell versions apart, the oids do it.
+pub fn empty_hunk_file_identity(
+    old_mode: Option<u32>,
+    new_mode: Option<u32>,
+    old_oid: Option<&str>,
+    new_oid: Option<&str>,
+) -> Vec<u8> {
+    format!(
+        "{}:{}:{}",
+        modes(old_mode, new_mode),
+        old_oid.unwrap_or_default(),
+        new_oid.unwrap_or_default()
+    )
+    .into_bytes()
 }
 
 /// Id of one hunk: lowercase hex SHA-256 over these fields, in this order.
@@ -140,31 +222,4 @@ pub fn assign_ids(fingerprints: &[String]) -> Vec<String> {
             id
         })
         .collect()
-}
-
-/// File identity for a line hunk. Stub.
-pub fn line_file_identity(_old_mode: Option<u32>, _new_mode: Option<u32>) -> Vec<u8> {
-    Vec::new()
-}
-
-/// File identity for a hunk with no lines. Stub.
-pub fn empty_hunk_file_identity(
-    _old_mode: Option<u32>,
-    _new_mode: Option<u32>,
-    _old_oid: Option<&str>,
-    _new_oid: Option<&str>,
-) -> Vec<u8> {
-    Vec::new()
-}
-
-/// Fingerprints of all the hunks of one file. Stub.
-pub fn file_fingerprints(
-    _old: &[u8],
-    _new: &[u8],
-    _hunks: &[LineHunk],
-    _old_path: Option<&[u8]>,
-    _new_path: Option<&[u8]>,
-    _file_identity: &[u8],
-) -> Vec<String> {
-    Vec::new()
 }

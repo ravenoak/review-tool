@@ -36,21 +36,6 @@ pub(crate) fn lines(data: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
-/// The bytes of `take` lines of `data` after skipping `skip` lines, and how
-/// many lines that is (fewer than `take` at the end of the data). The lines are
-/// next to each other in `data`, so this is one slice.
-pub(crate) fn line_block(data: &[u8], skip: usize, take: usize) -> (&[u8], usize) {
-    let mut it = lines(data);
-    let start: usize = it.by_ref().take(skip).map(<[u8]>::len).sum();
-    let (len, count) = it
-        .take(take)
-        .fold((0, 0), |(len, n), l| (len + l.len(), n + 1));
-    (
-        &data[start.min(data.len())..(start + len).min(data.len())],
-        count,
-    )
-}
-
 /// Splits bytes into lines that keep their terminator.
 pub fn split_lines(data: &[u8]) -> Vec<&[u8]> {
     lines(data).collect()
