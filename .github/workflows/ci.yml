@@ -23,7 +23,7 @@ jobs:
           persist-credentials: false
       - uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2.2.0
       - name: Install reuse
-        run: pipx install reuse==6.3.0
+        run: pipx install "reuse[charset-normalizer]==6.3.0"
       - name: Install gitleaks (Linux)
         if: runner.os == 'Linux'
         run: |
