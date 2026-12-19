@@ -1,0 +1,48 @@
+version: "3"
+
+# `task ci` is the merge gate. Hosted CI (a follow-up PR) runs the same task.
+# Rust tasks (fmt, clippy, test, deny, feature assertions) arrive with the
+# Cargo workspace in M0b, and are added to `ci` there.
+
+tasks:
+  ci:
+    desc: Merge gate
+    cmds:
+      - task: compliance
+
+  compliance:
+    desc: License headers and secret scan
+    cmds:
+      - git rev-parse --is-inside-work-tree >/dev/null
+      - reuse lint
+      - gitleaks dir . --no-banner --redact
+      - gitleaks git . --no-banner --redact
+
+  privacy:
+    desc: Local only. Scan tracked file names and contents and branch commit messages for private names
+    cmds:
+      - |
+        set -eu
+        DL="${REVIEW_TOOL_DENYLIST:-$HOME/.config/review-tool/privacy-denylist.txt}"
+        [ -f "$DL" ] || { echo "denylist not found: $DL"; exit 2; }
+        T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+        rg -v '^\s*(#|$)' "$DL" > "$T/pat" || true
+        [ -s "$T/pat" ] || { echo "denylist has no patterns: $DL"; exit 2; }
+        hits=0
+        # rg exit codes: 0 = match, 1 = no match, anything else = error.
+        scan() {
+          rc=0; rg -n -i -f "$T/pat" "$1" || rc=$?
+          case "$rc" in 0) hits=1 ;; 1) ;; *) echo "privacy: scan error ($rc) on $1"; exit 2 ;; esac
+        }
+        git ls-files > "$T/names"
+        scan "$T/names"
+        rc=0; rg -n -i --hidden -g '!.git/' -f "$T/pat" . || rc=$?
+        case "$rc" in 0) hits=1 ;; 1) ;; *) echo "privacy: scan error ($rc) on contents"; exit 2 ;; esac
+        if git rev-parse --verify -q main >/dev/null && [ "$(git rev-parse HEAD)" != "$(git rev-parse main)" ]; then
+          range="main..HEAD"
+        else
+          range="HEAD"
+        fi
+        git log "$range" --format='%H%n%B%n%an <%ae>%n%cn <%ce>' > "$T/log"
+        scan "$T/log"
+        [ "$hits" -eq 0 ] && echo "privacy: clean" || { echo "privacy: MATCHES FOUND"; exit 1; }
