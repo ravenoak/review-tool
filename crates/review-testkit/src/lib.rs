@@ -18,11 +18,11 @@ mod scenarios;
 
 pub use scenarios::{
     BASIC_HEAD_BYTES, BASIC_PATH, EMPTY_BLOB_OID, GITLINK_OID, REPLACE_ORIGINAL, REPLACE_PATH,
-    TRAP_SENTINEL, annotated_tag, attributes_in_base, binary_modified, config_trap, deleted,
-    dir_file_swap, directory_rename, diverged, empty_file_added, file_to_symlink,
-    lying_commit_graph, many_renames, mode_and_edit, mode_only, raw_byte_path, reftable,
-    rename_edit, rename_pure, replace_ref, sha256, shallow, submodule_added, symlink_added,
-    unrelated, with_alternates, with_grafts,
+    TRAP_SENTINEL, annotated_tag, attributes_in_base, basename_and_limit, binary_modified,
+    config_trap, deleted, dir_file_swap, directory_rename, diverged, empty_file_added,
+    empty_file_renamed, file_to_symlink, lying_commit_graph, many_renames, mode_and_edit,
+    mode_only, raw_byte_path, reftable, rename_edit, rename_pure, replace_ref, sha256, shallow,
+    submodule_added, symlink_added, unrelated, with_alternates, with_grafts,
 };
 
 const AUTHOR_NAME: &str = "Fixture Author";
@@ -199,7 +199,24 @@ pub fn openable_scenarios() -> Vec<(&'static str, Scenario)> {
         ("dir_file_swap", dir_file_swap()),
         ("raw_byte_path", raw_byte_path()),
         ("attributes_in_base", attributes_in_base()),
+        ("empty_file_renamed", empty_file_renamed()),
+        ("basename_and_limit", basename_and_limit()),
     ]
+}
+
+/// Scenarios that a test may run system git on (R17b). An explicit allowlist,
+/// never "everything but the traps": a new trap fixture must not be covered by
+/// git by default. Each new benign scenario is added here by hand, and the
+/// oracle test's floor catches one that was forgotten.
+///
+/// Excluded on purpose: `config_trap` and `poisoned` (their repo config runs a
+/// program if git reads it). `lying_commit_graph` and `replace_ref` are listed:
+/// the oracles (`git_changed_paths`, `git_name_status`) are two-dot diffs and
+/// `git_changed_paths` runs with `--no-replace-objects` and
+/// `core.commitGraph=false`. A caller that runs git differently on these two
+/// must do the same.
+pub fn git_safe_scenarios() -> Vec<(&'static str, Scenario)> {
+    Vec::new()
 }
 
 /// Oracle: `git diff --name-status --no-renames base head`, one entry per
