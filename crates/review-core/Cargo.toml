@@ -16,6 +16,7 @@ gix-diff = { version = "=0.71.0", default-features = false, features = ["blob", 
 # Named only to build the attribute-free blob platform by hand (see changes.rs).
 gix-filter = { version = "=0.37.0", default-features = false }
 gix-worktree = { version = "=0.60.0", default-features = false, features = ["attributes"] }
+sha2 = { version = "0.11.3", default-features = false }
 thiserror = "2.0.21"
 
 [dev-dependencies]
