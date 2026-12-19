@@ -142,6 +142,19 @@ fn guess_git_dir(path: &Path) -> Option<std::path::PathBuf> {
     bare.then(|| path.to_path_buf())
 }
 
+/// What a path names in a commit's tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Found {
+    /// Nothing is there, or the path runs through something that is not a
+    /// directory (a file, a symlink or a submodule in the middle of it).
+    Missing,
+    /// An entry is there and it is not a regular file: a directory, a symlink
+    /// or a submodule. The text says which.
+    NotAFile(&'static str),
+    /// A regular file, by blob id.
+    File(gix::ObjectId),
+}
+
 /// A repository opened for reading only.
 #[derive(Debug)]
 pub struct Repo {
@@ -238,5 +251,22 @@ impl Repo {
         let id = entry.object_id();
         let object = entry.object().map_err(git_error)?;
         Ok(Some((id, object.detach().data)))
+    }
+
+    /// What `path` names in `commit`'s tree, without reading the blob.
+    pub fn find_file(&self, _commit: gix::ObjectId, _path: &str) -> Result<Found, Error> {
+        Ok(Found::Missing)
+    }
+
+    /// The size of blob `id` in bytes, from its header: the blob is not read.
+    /// Never pass a gitlink's id: it is not in the object store.
+    pub fn blob_size(&self, _id: gix::ObjectId) -> Result<u64, Error> {
+        Ok(0)
+    }
+
+    /// The bytes of blob `id`. Check `blob_size` first when the size is not
+    /// known to be small. Never pass a gitlink's id.
+    pub fn read_blob(&self, _id: gix::ObjectId) -> Result<Vec<u8>, Error> {
+        Ok(Vec::new())
     }
 }

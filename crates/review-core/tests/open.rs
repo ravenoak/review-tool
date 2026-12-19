@@ -6,7 +6,7 @@
 
 use gix::ObjectId;
 use review_core::repo::{hardened_options, reject_repo_local};
-use review_core::{Error, Repo};
+use review_core::{Error, Found, Repo};
 use review_testkit::{
     BASIC_HEAD_BYTES, BASIC_PATH, REPLACE_ORIGINAL, REPLACE_PATH, RepoBuilder, TRAP_SENTINEL,
     annotated_tag, config_trap, diverged, lying_commit_graph, reftable, replace_ref, sha256,
@@ -395,6 +395,70 @@ fn read_at_non_files_are_usage_errors() {
     }
     let (_, bytes) = opened.read_at(head, "plain.txt").unwrap().unwrap();
     assert_eq!(bytes, b"plain\n");
+}
+
+/// `find_file` tells a file, a missing path and a non-file apart, and a path
+/// through a symlink or a gitlink is missing, never an error and never followed.
+#[test]
+fn find_file_tells_the_kinds_apart() {
+    let mut repo = RepoBuilder::new();
+    repo.write("dir/inner.txt", b"x\n");
+    repo.symlink("link", "dir");
+    repo.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        "160000,1111111111111111111111111111111111111111,sub",
+    ]);
+    repo.write("plain.txt", b"plain\n");
+    repo.git(&["add", "dir", "link", "plain.txt"]);
+    repo.git(&["commit", "--quiet", "-m", "special entries"]);
+    let head = oid(repo.git(&["rev-parse", "HEAD"]).trim());
+    let plain = oid(repo.git(&["rev-parse", "HEAD:plain.txt"]).trim());
+
+    let opened = open(repo.path());
+    assert_eq!(
+        opened.find_file(head, "plain.txt").unwrap(),
+        Found::File(plain)
+    );
+    assert!(matches!(
+        opened.find_file(head, "dir/inner.txt").unwrap(),
+        Found::File(_)
+    ));
+    assert_eq!(opened.find_file(head, "nope").unwrap(), Found::Missing);
+    assert_eq!(
+        opened.find_file(head, "dir").unwrap(),
+        Found::NotAFile("a directory")
+    );
+    assert_eq!(
+        opened.find_file(head, "link").unwrap(),
+        Found::NotAFile("a symlink")
+    );
+    assert_eq!(
+        opened.find_file(head, "sub").unwrap(),
+        Found::NotAFile("a submodule")
+    );
+    // Through a symlink, a submodule or a file: nothing is followed or looked up.
+    for path in ["link/inner.txt", "sub/anything", "plain.txt/inside"] {
+        assert_eq!(
+            opened.find_file(head, path).unwrap(),
+            Found::Missing,
+            "{path:?}"
+        );
+    }
+}
+
+#[test]
+fn blob_size_and_read_blob_agree_with_the_bytes() {
+    let mut scenario = annotated_tag();
+    let blob = oid(scenario.repo.git(&["rev-parse", "HEAD:dir/b.txt"]).trim());
+    let repo = open(scenario.repo.path());
+    assert_eq!(repo.blob_size(blob).unwrap(), 4);
+    assert_eq!(repo.read_blob(blob).unwrap(), b"two\n");
+    // An id that is not in the store is a git error, not a panic.
+    let absent = oid("2222222222222222222222222222222222222222");
+    assert!(matches!(repo.blob_size(absent), Err(Error::Git(_))));
+    assert!(matches!(repo.read_blob(absent), Err(Error::Git(_))));
 }
 
 // ---- error text ----
