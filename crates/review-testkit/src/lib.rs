@@ -216,7 +216,30 @@ pub fn openable_scenarios() -> Vec<(&'static str, Scenario)> {
 /// `core.commitGraph=false`. A caller that runs git differently on these two
 /// must do the same.
 pub fn git_safe_scenarios() -> Vec<(&'static str, Scenario)> {
-    Vec::new()
+    vec![
+        ("replace_ref", replace_ref()),
+        ("annotated_tag", annotated_tag()),
+        ("diverged", diverged()),
+        ("lying_commit_graph", lying_commit_graph()),
+        ("unrelated", unrelated()),
+        ("rename_pure", rename_pure()),
+        ("rename_edit", rename_edit()),
+        ("mode_only", mode_only()),
+        ("mode_and_edit", mode_and_edit()),
+        ("empty_file_added", empty_file_added()),
+        ("symlink_added", symlink_added()),
+        ("file_to_symlink", file_to_symlink()),
+        ("submodule_added", submodule_added()),
+        ("deleted", deleted()),
+        ("binary_modified", binary_modified()),
+        ("many_renames", many_renames()),
+        ("directory_rename", directory_rename()),
+        ("dir_file_swap", dir_file_swap()),
+        ("raw_byte_path", raw_byte_path()),
+        ("attributes_in_base", attributes_in_base()),
+        ("empty_file_renamed", empty_file_renamed()),
+        ("basename_and_limit", basename_and_limit()),
+    ]
 }
 
 /// Oracle: `git diff --name-status --no-renames base head`, one entry per

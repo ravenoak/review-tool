@@ -55,8 +55,10 @@ pub struct FileChange {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DiffStats {
     /// Rename detection skipped at least one similarity check because there
-    /// were more candidates than `Options::rename_limit` allows, so some
-    /// renames may be reported as a deletion plus an addition.
+    /// were more candidates than `Options::rename_limit` allows. Exact renames
+    /// and fuzzy renames between files that keep their basename are paired
+    /// before the limit applies, so they are still found. Other fuzzy renames
+    /// may be reported as a deletion plus an addition.
     pub rename_limit_exceeded: bool,
 }
 
@@ -113,6 +115,24 @@ fn class(mode: gix::objs::tree::EntryMode) -> u8 {
     }
 }
 
+/// Refuses options that gix would read in an unintended way: NaN or a value
+/// outside 0.0..=1.0 makes unrelated files match, and a limit of 0 means
+/// unlimited.
+fn validate(opts: &Options) -> Result<(), Error> {
+    if !(0.0..=1.0).contains(&opts.rename_percentage) {
+        return Err(Error::Usage(format!(
+            "rename_percentage must be a number from 0.0 to 1.0, got {}",
+            opts.rename_percentage
+        )));
+    }
+    if opts.rename_limit == 0 {
+        return Err(Error::Usage(
+            "rename_limit must be above 0: gix reads 0 as no limit".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The path to sort by, and to show.
 fn sort_key(c: &FileChange) -> &[u8] {
     c.new_path
@@ -132,6 +152,10 @@ fn sort_key(c: &FileChange) -> &[u8] {
 ///
 /// Copy detection is off: a copied file is an addition.
 ///
+/// `opts.rename_percentage` must be a number from 0.0 to 1.0 and
+/// `opts.rename_limit` must be above 0 (gix reads 0 as no limit): otherwise
+/// `Error::Usage`.
+///
 /// Never calls `diff_resource_cache`, `diff_tree_to_tree` or `Tree::changes()`,
 /// which read the index and `.gitattributes`.
 pub fn file_changes(
@@ -140,6 +164,7 @@ pub fn file_changes(
     head: gix::ObjectId,
     opts: &Options,
 ) -> Result<(Vec<FileChange>, DiffStats), Error> {
+    validate(opts)?;
     let repo = repo.gix();
     let lhs = base
         .attach(repo)
