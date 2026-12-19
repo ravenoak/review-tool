@@ -335,6 +335,42 @@ mod tests {
         }
     }
 
+    /// Every Unicode space separator (Zs) except the plain space is escaped, so
+    /// a name cannot pass for another with a look-alike gap (m3).
+    const SPACE_SEPARATORS: [u32; 17] = [
+        0x00a0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008,
+        0x2009, 0x200a, 0x202f, 0x205f, 0x3000, 0x2028,
+    ];
+
+    #[test]
+    fn escapes_every_space_separator_but_the_plain_space() {
+        for cp in SPACE_SEPARATORS {
+            let c = char::from_u32(cp).unwrap();
+            let out = escape_text(c.to_string().as_bytes());
+            assert_eq!(out, format!("\\u{{{cp:x}}}"), "U+{cp:04X}");
+            // The way back.
+            assert_eq!(unescape(&out), c.to_string().as_bytes(), "U+{cp:04X}");
+        }
+        assert_eq!(escape_text(b" "), " ");
+        // Neighbours stay: U+200B is already an escape (Cf), U+2010 is a dash.
+        for cp in [0xa1_u32, 0x167f, 0x1681, 0x2030, 0x205e, 0x3001, 0x2010] {
+            let c = char::from_u32(cp).unwrap();
+            assert_eq!(
+                escape_text(c.to_string().as_bytes()),
+                c.to_string(),
+                "U+{cp:04X}"
+            );
+        }
+    }
+
+    #[test]
+    fn space_separators_in_a_name_are_visible_in_the_escape() {
+        assert_eq!(
+            escape_text("a\u{a0}b\u{3000}c".as_bytes()),
+            "a\\u{a0}b\\u{3000}c"
+        );
+    }
+
     #[test]
     fn trojan_source_line_has_no_bidi_control() {
         let out = escape_text("if x { // \u{202e} } \u{2066}".as_bytes());
