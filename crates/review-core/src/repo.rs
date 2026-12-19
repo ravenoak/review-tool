@@ -307,10 +307,23 @@ impl Repo {
     }
 
     /// The bytes of the blob named by `oid_hex` (full lowercase hex), if its
-    /// size is at most `max_bytes`. For a caller that holds ids as text, such
-    /// as the model, and must not read without a cap: the size comes from the
-    /// object header before the blob is read. A malformed id is a usage error;
-    /// a blob that is absent, is not a blob, or is over the cap is `Error::Git`.
+    /// size is at most `max_bytes`.
+    ///
+    /// This is an UNSCOPED read by object id: it reads any blob in the object
+    /// store, not only blobs that belong to a diff. It is size-capped (the size
+    /// comes from the object header before the blob is read), never runs
+    /// anything and never follows a ref. The string is parsed as an object id
+    /// and nothing else: it is never given to the revision parser, so a ref
+    /// name, `HEAD:path` or an option-like string is a usage error. Callers
+    /// must pass only ids that a model from `build_model` just produced, never
+    /// text from user arguments. A malformed id (not 40 lowercase hex digits,
+    /// or any other length) is `Error::Usage`; a blob that is absent, is not a
+    /// blob (a tree, a commit) or is over the cap is `Error::Git`. Messages
+    /// are escaped.
+    ///
+    /// Public (and hidden from docs) only for the CLI's `raw` view, like
+    /// `reject_repo_local`.
+    #[doc(hidden)]
     pub fn read_blob_capped(&self, oid_hex: &str, max_bytes: u64) -> Result<Vec<u8>, Error> {
         let full = matches!(oid_hex.len(), 40 | 64)
             && oid_hex
