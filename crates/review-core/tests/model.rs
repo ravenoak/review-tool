@@ -357,7 +357,7 @@ fn a_renamed_file_over_the_cap_is_an_addition_and_a_deletion_that_are_too_large(
     };
     let m = build_with(&s, &opts);
     let statuses: Vec<&str> = m.files.iter().map(|f| f.status.as_str()).collect();
-    assert_eq!(statuses, ["added", "deleted"], "{:#?}", m.files);
+    assert_eq!(statuses, ["deleted", "added"], "{:#?}", m.files);
     assert_one_zero_hunk(&m, "dir2/new_name.txt");
     assert_one_zero_hunk(&m, "dir1/old_name.txt");
     assert_eq!(reasons_of(&m, "dir2/new_name.txt"), [Reason::TooLarge]);
