@@ -14,8 +14,8 @@ use review_testkit::{
     binary_modified, config_gitlink_parent, config_in_base, config_moved_after_fork,
     config_only_in_head, config_symlinked_parent, diverged, empty_file_added, empty_file_renamed,
     file_to_symlink, git_changed_paths, hostile_tree, identical, large_blob, lfs_pointer,
-    many_renames, mode_and_edit, mode_only, non_utf8, odd_paths, openable_scenarios, rename_pure,
-    stack, submodule_added, symlink_added, unrelated,
+    many_renames, mode_and_edit, mode_only, non_utf8, odd_modes, odd_paths, openable_scenarios,
+    rename_pure, stack, submodule_added, symlink_added, unrelated,
 };
 
 // ---- helpers ----
@@ -212,6 +212,18 @@ fn submodule_symlink_lfs_are_not_analyzed() {
     let m = build(&lfs_pointer());
     assert_one_zero_hunk(&m, "asset.dat");
     assert_eq!(reasons_of(&m, "asset.dat"), [Reason::LfsPointer]);
+}
+
+#[test]
+fn modes_with_extra_bits_are_read_by_kind() {
+    // m2: 120755 is a symlink and 160001 a submodule, as the tree diff already
+    // classes them. The engine must not look up the gitlink's id (it is not in
+    // the object store) and must not diff the symlink as text.
+    let m = build(&odd_modes());
+    assert_one_zero_hunk(&m, "lnk");
+    assert_eq!(reasons_of(&m, "lnk"), [Reason::Symlink]);
+    assert_one_zero_hunk(&m, "sub");
+    assert_eq!(reasons_of(&m, "sub"), [Reason::Submodule]);
 }
 
 #[test]

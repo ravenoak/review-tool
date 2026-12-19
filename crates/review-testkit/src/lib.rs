@@ -26,7 +26,7 @@ pub use scenarios::{
     config_moved_after_fork, config_only_in_head, config_symlinked_parent, config_trap, deleted,
     dir_file_swap, directory_rename, diverged, empty_file_added, empty_file_renamed,
     file_to_symlink, hostile_tree, identical, large_blob, lfs_pointer, lying_commit_graph,
-    many_renames, mode_and_edit, mode_only, non_utf8, odd_paths, poisoned, poisoned_in,
+    many_renames, mode_and_edit, mode_only, non_utf8, odd_modes, odd_paths, poisoned, poisoned_in,
     poisoned_paths, raw_byte_path, reftable, rename_edit, rename_pure, replace_ref, sha256,
     shallow, stack, submodule_added, symlink_added, unrelated, with_alternates, with_grafts,
 };
@@ -243,6 +243,7 @@ pub fn openable_scenarios() -> Vec<(&'static str, Scenario)> {
         ("config_gitlink_parent", config_gitlink_parent()),
         ("config_moved_after_fork", config_moved_after_fork()),
         ("hostile_tree", hostile_tree()),
+        ("odd_modes", odd_modes()),
         ("poisoned", poisoned()),
         ("attributes_in_head", attributes_in_head()),
     ]
