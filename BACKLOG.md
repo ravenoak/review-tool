@@ -14,6 +14,7 @@ Ideas parked on purpose (P2). Nothing here is scheduled. Move an item into scope
 ## Parked during planning
 
 - Windows support.
+- Repos that use `objects/info/alternates` (for example `git clone --shared`). v0 refuses them (ADR 0008).
 - GitHub Enterprise hosts.
 - Review order choices beyond dependency order: largest first, tests first.
 - Typed analysis of agent-config JSON (for example permission allowlists). In v0 it gets a line diff and a top-tier badge only.
