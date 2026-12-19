@@ -104,6 +104,52 @@ pub fn apply_hunks(old: &[u8], new: &[u8], hunks: &[LineHunk]) -> Vec<u8> {
     out
 }
 
+/// What is wrong with a hunk list, and where. See [`validate_hunks`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HunkError {
+    /// The position of the first bad hunk. `hunks.len()` for a problem with
+    /// the lines after the last hunk.
+    pub index: usize,
+    pub problem: HunkProblem,
+}
+
+/// The ways a hunk list can be wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HunkProblem {
+    /// A line hunk with no old lines and no new lines, but not all zeros.
+    Empty,
+    /// A range that ends past the lines of its side, or overflows.
+    Range,
+    /// A hunk that starts before the previous one ends, on either side.
+    Overlap,
+    /// The unchanged lines between two hunks differ in count on the two sides.
+    Shift,
+    /// The unchanged lines after the last hunk differ in count on the two sides.
+    Tail,
+}
+
+impl HunkProblem {
+    /// A stable short code, for error messages.
+    pub fn code(self) -> &'static str {
+        match self {
+            HunkProblem::Empty => "hunk_empty",
+            HunkProblem::Range => "hunk_range",
+            HunkProblem::Overlap => "hunk_overlap",
+            HunkProblem::Shift => "hunk_shift",
+            HunkProblem::Tail => "hunk_tail",
+        }
+    }
+}
+
+/// STUB: accepts everything.
+pub fn validate_hunks(
+    _old_lines: usize,
+    _new_lines: usize,
+    _hunks: &[LineHunk],
+) -> Result<(), HunkError> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

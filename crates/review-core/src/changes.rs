@@ -133,6 +133,15 @@ pub(crate) fn validate(opts: &Options) -> Result<(), Error> {
     Ok(())
 }
 
+/// STUB: returns no paths.
+pub fn changed_paths(
+    _repo: &Repo,
+    _base: gix::ObjectId,
+    _head: gix::ObjectId,
+) -> Result<std::collections::BTreeSet<Vec<u8>>, Error> {
+    Ok(Default::default())
+}
+
 /// The path to sort by, and to show.
 fn sort_key(c: &FileChange) -> &[u8] {
     c.new_path
