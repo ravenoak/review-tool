@@ -1,0 +1,13 @@
+[package]
+name = "review-testkit"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+tempfile = { version = "3.27.0", default-features = false }
