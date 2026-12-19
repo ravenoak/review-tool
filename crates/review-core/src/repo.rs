@@ -142,6 +142,15 @@ fn guess_git_dir(path: &Path) -> Option<std::path::PathBuf> {
     bare.then(|| path.to_path_buf())
 }
 
+/// True if `s` is a full lowercase object id of exactly `hex_len` hex digits,
+/// where `hex_len` is `repo.object_hash().len_in_hex()` (40 for SHA-1, 64 for
+/// SHA-256). Tying the length to the repository's hash keeps the answer the
+/// same whichever hash kinds gix is built with (final review, f5).
+pub(crate) fn is_full_oid_hex(s: &str, hex_len: usize) -> bool {
+    let _ = (s, hex_len);
+    false
+}
+
 /// What a path names in a commit's tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Found {
@@ -354,5 +363,32 @@ impl Repo {
     pub fn read_blob(&self, id: gix::ObjectId) -> Result<Vec<u8>, Error> {
         self.blob_size(id)?;
         Ok(self.repo.find_object(id).map_err(git_error)?.detach().data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_full_oid_hex;
+
+    #[test]
+    fn the_length_must_equal_the_hash_length_of_the_repository() {
+        let sha1 = "ab".repeat(20);
+        let sha256 = "cd".repeat(32);
+        assert!(is_full_oid_hex(&sha1, 40));
+        assert!(is_full_oid_hex(&sha256, 64));
+        // A SHA-256 id in a SHA-1 repository, and the reverse, is not an id.
+        assert!(!is_full_oid_hex(&sha256, 40));
+        assert!(!is_full_oid_hex(&sha1, 64));
+        for len in [0, 39, 41, 63, 65] {
+            assert!(!is_full_oid_hex(&"a".repeat(len), 40), "{len}");
+        }
+    }
+
+    #[test]
+    fn only_lowercase_hex_digits_count() {
+        assert!(!is_full_oid_hex(&"AB".repeat(20), 40));
+        assert!(!is_full_oid_hex(&format!("{}g", "a".repeat(39)), 40));
+        assert!(!is_full_oid_hex(&format!("{} ", "a".repeat(39)), 40));
+        assert!(!is_full_oid_hex(&format!("\n{}", "a".repeat(39)), 40));
     }
 }
