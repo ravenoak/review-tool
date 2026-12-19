@@ -10,7 +10,10 @@ Exit codes:
   1  conservation failure: the model does not account for the whole diff
   2  usage or environment error: bad arguments, a revision that does not
      resolve to one commit, no merge base, a repository that is refused
-     (alternates, grafts, shallow, reftable) or cannot be opened or read";
+     (alternates, grafts, shallow, reftable) or cannot be opened or read.
+     Also `raw` when it could not show a file in full (a blob it could not
+     read, or a plain diff left out for its size bound): the output marks
+     which, and the run exits 2 after printing the rest";
 
 /// The exit code for an error. Every variant is named, with no catch-all arm,
 /// so a variant added to `Error` stops the build here until it is mapped.

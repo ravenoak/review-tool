@@ -90,8 +90,12 @@ impl Stop {
 /// The end of a `raw` run: `missing` files could not be shown in full. The
 /// output says which; the exit code says it is incomplete.
 fn finish_raw(missing: usize) -> Result<(), Stop> {
-    let _ = missing;
-    Ok(())
+    if missing == 0 {
+        return Ok(());
+    }
+    Err(Stop::Failed(Error::Git(format!(
+        "raw: {missing} file(s) could not be shown in full; they are marked in the output"
+    ))))
 }
 
 /// Builds the model, prints the provenance line, and then prints the data of
