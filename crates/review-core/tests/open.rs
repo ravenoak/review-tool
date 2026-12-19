@@ -8,9 +8,10 @@ use gix::ObjectId;
 use review_core::repo::{hardened_options, reject_repo_local};
 use review_core::{Error, Found, Repo};
 use review_testkit::{
-    BASIC_HEAD_BYTES, BASIC_PATH, REPLACE_ORIGINAL, REPLACE_PATH, RepoBuilder, TRAP_SENTINEL,
-    annotated_tag, config_trap, diverged, lying_commit_graph, reftable, replace_ref, sha256,
-    shallow, unrelated, with_alternates, with_grafts,
+    BASIC_HEAD_BYTES, BASIC_PATH, HOSTILE_DIR_ENTRY, HOSTILE_FILE_ENTRY, REPLACE_ORIGINAL,
+    REPLACE_PATH, RepoBuilder, TRAP_SENTINEL, annotated_tag, config_trap, diverged, hostile_tree,
+    lying_commit_graph, reftable, replace_ref, sha256, shallow, unrelated, with_alternates,
+    with_grafts,
 };
 
 fn oid(hex: &str) -> ObjectId {
@@ -459,6 +460,49 @@ fn blob_size_and_read_blob_agree_with_the_bytes() {
     let absent = oid("2222222222222222222222222222222222222222");
     assert!(matches!(repo.blob_size(absent), Err(Error::Git(_))));
     assert!(matches!(repo.read_blob(absent), Err(Error::Git(_))));
+}
+
+/// A tree entry with a directory mode that names a blob is not a directory.
+/// gix's `into_tree` panics on it, so the walk must check the kind and treat
+/// the path as missing: no panic and no error (a path through a non-directory
+/// means no file).
+#[test]
+fn a_directory_entry_that_names_a_blob_is_not_entered() {
+    let s = hostile_tree();
+    let repo = open(s.repo.path());
+    let base = oid(&s.base);
+    let through = format!("{HOSTILE_DIR_ENTRY}/config.toml");
+    assert_eq!(repo.find_file(base, &through).unwrap(), Found::Missing);
+    assert!(matches!(repo.read_at(base, &through), Ok(None)));
+    // The entry itself is a directory by its mode, and is not read.
+    assert_eq!(
+        repo.find_file(base, HOSTILE_DIR_ENTRY).unwrap(),
+        Found::NotAFile("a directory")
+    );
+}
+
+/// An entry with a file mode that names a tree: `find_file` goes by mode, and
+/// the byte reads check the object kind, so a tree or a commit is never read
+/// as file text.
+#[test]
+fn blob_reads_check_the_object_kind() {
+    let s = hostile_tree();
+    let repo = open(s.repo.path());
+    let base = oid(&s.base);
+    let Found::File(tree_id) = repo.find_file(base, HOSTILE_FILE_ENTRY).unwrap() else {
+        panic!("a file-mode entry is a file by its mode");
+    };
+    for id in [tree_id, base] {
+        for msg in [
+            message(repo.blob_size(id).unwrap_err()),
+            message(repo.read_blob(id).unwrap_err()),
+        ] {
+            assert_clean("kind check", &msg);
+            assert!(msg.contains("blob"), "{msg}");
+        }
+        assert!(matches!(repo.blob_size(id), Err(Error::Git(_))));
+        assert!(matches!(repo.read_blob(id), Err(Error::Git(_))));
+    }
 }
 
 // ---- error text ----

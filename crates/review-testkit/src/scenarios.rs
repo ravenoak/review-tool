@@ -737,3 +737,68 @@ pub fn config_gitlink_parent() -> Scenario {
     let head = commit_index(&mut repo, "edit");
     Scenario { repo, base, head }
 }
+
+// ---- hostile tree (Task 6 fix round) ----
+
+/// Name of the entry in `hostile_tree` that has a directory mode and names a
+/// blob. It is `.review-tool`, so the config path runs through it.
+pub const HOSTILE_DIR_ENTRY: &str = ".review-tool";
+/// Name of the entry in `hostile_tree` that has a file mode and names a tree.
+pub const HOSTILE_FILE_ENTRY: &str = "fake_blob";
+
+/// A tree no git client writes, made with `hash-object --literally`:
+/// `.review-tool` has mode 040000 and names a blob, and `fake_blob` has mode
+/// 100644 and names a tree. `base` and `head` are two commits with this tree.
+/// Reading the tree with an unchecked conversion (a gix `into_tree`) panics.
+///
+/// Not git-safe: git may refuse or misread such a tree, and a test must not
+/// run system git on it (R17b). It runs no program. Every oid is resolved
+/// here, and git is not called after the last write.
+pub fn hostile_tree() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("code.txt", b"one\n");
+    repo.write("payload", b"not a tree\n");
+    repo.commit("seed");
+    let blob = repo.git(&["rev-parse", "HEAD:payload"]).trim().to_owned();
+    let code = repo.git(&["rev-parse", "HEAD:code.txt"]).trim().to_owned();
+    let a_tree = repo.git(&["rev-parse", "HEAD^{tree}"]).trim().to_owned();
+
+    let unhex = |h: &str| -> Vec<u8> {
+        (0..h.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&h[i..i + 2], 16).expect("hex"))
+            .collect()
+    };
+    // Entries in git's order: mode, space, name, NUL, raw id.
+    let mut raw = Vec::new();
+    for (mode, name, id) in [
+        ("40000", HOSTILE_DIR_ENTRY, &blob),
+        ("100644", "code.txt", &code),
+        ("100644", HOSTILE_FILE_ENTRY, &a_tree),
+    ] {
+        raw.extend_from_slice(format!("{mode} {name}\0").as_bytes());
+        raw.extend(unhex(id));
+    }
+    repo.write("scratch.tree", &raw);
+    let tree = repo
+        .git(&[
+            "hash-object",
+            "-t",
+            "tree",
+            "--literally",
+            "-w",
+            "scratch.tree",
+        ])
+        .trim()
+        .to_owned();
+    repo.remove("scratch.tree");
+    let base = repo
+        .git(&["commit-tree", &tree, "-m", "hostile"])
+        .trim()
+        .to_owned();
+    let head = repo
+        .git(&["commit-tree", &tree, "-p", &base, "-m", "same tree"])
+        .trim()
+        .to_owned();
+    Scenario { repo, base, head }
+}

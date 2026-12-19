@@ -211,7 +211,12 @@ fn git_safe_list_is_a_checked_allowlist() {
     // No git calls here (R17): names only. Every entry is openable and none is
     // a trap. Every openable scenario that is not a trap is listed, so a new
     // benign scenario is not silently skipped by the oracle tests.
-    let is_trap = |name: &str| name.starts_with("config_trap") || name.starts_with("poisoned");
+    let is_trap = |name: &str| {
+        name.starts_with("config_trap")
+            || name.starts_with("poisoned")
+            // A tree no git client writes: git may refuse it, so no git on it.
+            || name.starts_with("hostile")
+    };
     let openable: HashSet<&str> = openable_scenarios().iter().map(|(n, _)| *n).collect();
     let safe: Vec<&str> = git_safe_scenarios().iter().map(|(n, _)| *n).collect();
     let safe_set: HashSet<&str> = safe.iter().copied().collect();

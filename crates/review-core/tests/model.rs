@@ -13,9 +13,9 @@ use review_testkit::{
     BIDI_PATH, CONFIG_PATH, RepoBuilder, Scenario, TRAP_SENTINEL, bidi, bidi_variant,
     binary_modified, config_gitlink_parent, config_in_base, config_only_in_head,
     config_symlinked_parent, diverged, empty_file_added, empty_file_renamed, file_to_symlink,
-    git_changed_paths, identical, large_blob, lfs_pointer, many_renames, mode_and_edit, mode_only,
-    non_utf8, odd_paths, openable_scenarios, rename_pure, stack, submodule_added, symlink_added,
-    unrelated,
+    git_changed_paths, hostile_tree, identical, large_blob, lfs_pointer, many_renames,
+    mode_and_edit, mode_only, non_utf8, odd_paths, openable_scenarios, rename_pure, stack,
+    submodule_added, symlink_added, unrelated,
 };
 
 // ---- helpers ----
@@ -591,6 +591,16 @@ fn config_through_symlinked_parent_is_builtin() {
         assert!(m.not_analyzed.is_empty(), "{:#?}", m.not_analyzed);
         assert_line_hunks(&m, "code.txt");
     }
+}
+
+/// The config's parent has a directory mode but names a blob (a tree no git
+/// client writes). That must be "no config", not a panic.
+#[test]
+fn a_hostile_tree_gives_a_builtin_config() {
+    let m = build(&hostile_tree());
+    assert_eq!(m.config.source, "builtin");
+    assert_eq!(m.config.oid, None);
+    assert!(m.files.is_empty());
 }
 
 #[test]
