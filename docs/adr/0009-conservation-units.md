@@ -14,9 +14,10 @@ Option 2.
 - One file-level unit per tree change: status, old and new path, old and new mode, old and new oid.
 - One line unit per diff line: file pair, side, line number, hash of the raw bytes including the line terminator.
 - One line-diff engine: gix's imara-diff with Histogram.
-- Invariants: every unit sits in exactly one hunk. Every hunk has exactly one change kind and one content kind, and sits in exactly one cohort. Applying the model's hunks to the old blob yields the new blob byte for byte. On our own fixtures the file-level list matches `git diff --name-status -M` run with a scrubbed environment (the poisoned fixture is excluded).
-- Capped files, binary files, submodules, symlinks, LFS pointers and rename-limit skips are file-level units and appear in `not_analyzed`.
-- On every load the model is recomputed and checked. The view also checks visible + collapsed + grouped = model hunk count. On failure the raw diff opens with a banner.
+- Invariants: every unit sits in exactly one hunk. Every hunk has exactly one change kind and one content kind, and sits in exactly one cohort. Applying the model's hunks to the old blob yields the new blob byte for byte. On our own fixtures the changed-path set matches `git diff --name-status --no-renames` run with a scrubbed environment (the poisoned fixture is excluded). Renames are asserted by hand-written fixture expectations, because rename scoring may differ from git's.
+- Capped files, binary files, submodules, symlinks, LFS pointers and rename-limit skips are file-level units and appear in `not_analyzed`. Past the 5,000-hunk cap, the remaining files in path order become file-level units with reason `hunk_cap_exceeded`. Nothing is dropped.
+- A file-level unit with no line changes (pure rename, mode change, empty file) becomes one hunk with no lines.
+- On every load the model is recomputed and three checks run. (a) Per-file reconstruction, as above. (b) Tree completeness: a second tree diff with rename tracking off lists the changed paths, and the old and new paths named by file-level units must equal that set. (c) The hunk IDs across the shown, collapsed and grouped buckets must equal the model's ID set, each exactly once. On failure the raw diff opens with a banner.
 - Hunks carry zero context lines in the model. The UI adds context.
 
 ## Consequences

@@ -21,12 +21,15 @@ A spike on 2026-12-19 (25 tests, synthetic repos) added three findings:
 ## Decision
 Option 3.
 - Open with `gix::open::Options::isolated()` plus `filter_config_section` rejecting every repo-local section, and `config_overrides(["core.useReplaceRefs=false"])`. Test the filter on its own.
-- Refuse to open a repo that has `objects/info/alternates` (a usage error, exit 2). gix cannot ignore it, and an outside object store would break determinism. Parked in `BACKLOG.md`.
+- Refuse to open a repo that has `objects/info/alternates`, or that is shallow (a usage error, exit 2). gix cannot ignore alternates, and an outside object store would break determinism. A shallow boundary makes the merge-base depend on clone depth. Parked in `BACKLOG.md`.
+- Rejecting repo-local config sections may hide `extensions.objectFormat` and `extensions.refStorage`. Fixtures with a sha256 repo and a reftable repo must either read correctly or exit 2, never misread.
 - Never read repo-local config values in our code. The filter test uses `snap.plumbing().string_filter(key, &mut reject_repo_local)`.
 - Never use gix's diff or merge resource caches (`diff_resource_cache`, `diff_tree_to_tree`, `Tree::changes()`). They read the index and `.gitattributes`. Call `gix_diff::tree_with_rewrites` with our own `gix_diff::blob::Platform`: empty attribute stack, no drivers, `Mode::ToGit`. Detect binary files with our own NUL-byte rule.
 - Read blob size from the object header before reading the blob.
-- Use `gix` with `default-features = false` and features `sha1` and `revision` only. `cargo-deny` bans reqwest, curl, hyper, openssl, rustls, native-tls, tokio, ssh2, `gix-credentials`, `gix-prompt`, `gix-merge`, and the `blocking-client` feature of `gix-transport`.
-- No `std::process::Command` in our crates (clippy `disallowed-methods`; test-support is exempt). Because dependencies can spawn too, CI on Linux also runs the engine on a poisoned fixture under `strace -f -e trace=execve` and requires exactly one exec: the engine itself.
+- Use `gix` with `default-features = false` and features `sha1` and `revision` only, plus `gix-diff` with its `blob` feature. For `review-core`'s dependency graph, `cargo-deny` bans reqwest, curl, hyper, openssl, rustls, native-tls, tokio, ssh2, `gix-credentials`, `gix-prompt`, `gix-merge`, and the `blocking-client` feature of `gix-transport`.
+- The bans apply to `review-core` only. `review-mirror` and `review-github` (M4, M5) get their own lists and may use an HTTP or ssh client, with URLs taken from tool-held state.
+- No `std::process::Command` in our crates (clippy `disallowed-methods`; test-support is exempt). The one exception is M5: `review-github` may run `gh auth token`, with a working directory outside any reviewed repo, behind a single commented `allow`.
+- Because dependencies can spawn too, CI on Linux also runs the engine on a poisoned fixture under `strace -f -e trace=execve,execveat` and requires exactly one exec: the engine itself.
 
 ## Consequences
 gix is pre-1.0 and releases monthly, so pin it and read release notes. Rename detection may differ slightly from git's, which is why tests check reconstruction rather than line-for-line agreement.

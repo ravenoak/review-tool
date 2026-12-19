@@ -13,8 +13,10 @@ One class list with governance on top hides structure: a large governance rename
 Option 2. Each hunk has exactly one value on each axis.
 - Change kind: moved, renamed, whitespace-only, mechanical (same-edit group), or edit. A group member that deviates is an edit with a deviates-from edge.
 - Content kind: governance, test, config, generated or lockfile, or code.
-- Only deterministic proofs collapse: an exact move, a 100 percent rename, and whitespace-only changes in languages where whitespace has no meaning. Python, YAML, Makefile and Markdown never count as whitespace-only. Every candidate class (approximate moves, mechanical groups) stays expanded and shows a confidence.
-- "Generated" comes only from paths in the base config. A head marker adds a "claims generated" flag and collapses nothing.
+- Only deterministic proofs collapse: a 100 percent rename with an unchanged mode; an exact move of a whole top-level item (function, class or section) in a parsed language; and a whitespace-only change in Rust, meaning an identical token sequence with literal bytes compared exactly. No other language counts as whitespace-only. A top-tier or flagged hunk never collapses, and neither does any mode change. Every candidate class (approximate moves, mechanical groups) stays expanded and shows a confidence.
+- "Generated" comes only from paths in the base config. It is a label and a sort position, not a collapse. A head marker adds a "claims generated" flag and collapses nothing.
+- Tier (ADR 0005) is a third attribute, set by path and independent of the two axes: `conftest.py` is top tier and content kind test.
+- A hunk with no lines (pure rename or mode change, ADR 0009) has change kind renamed when only the path changed, otherwise edit.
 - Flags only add attention: bidi, zero-width, control or confusable characters (these force the hunk expanded in any class), rules changed, claims generated, lockfile adds a new source, marked without opening.
 
 ## Consequences

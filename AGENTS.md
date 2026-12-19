@@ -4,14 +4,14 @@ Operational rules for agents and humans working in this repo. The design lives i
 
 ## Commands
 
-- `task ci`: the merge gate. Run it before every PR. Hosted CI runs the same task.
+- `task ci`: the merge gate. Run it before every PR. Hosted CI (a follow-up PR) runs the same task.
 - `task privacy`: local only. Scans tracked files and branch commit messages against a denylist kept outside the repo. Run it before every PR.
-- Do not add a hosted-CI step that the local gate lacks.
+- Do not add a hosted-CI step that the local gate lacks, except the Linux `strace` exec check (ADR 0015).
 
 ## Hard rules
 
-- **Public repo.** Never name a private repository, path, PR or file from the user's other work. Corpus changes are labeled C1 to C6 only. Fixtures are synthetic, with invented names.
-- **Never execute reviewed code** (I2). No `std::process::Command` in our crates, except test-support code that builds fixtures. Open repositories with the isolated gix options from ADR 0008, and never shell out to `git` on a reviewed repo.
+- **Public repo.** Never name a private repository, path, PR or file from the user's other work. Corpus changes are labeled C1, C2 and so on. Never state how many there are. Fixtures are synthetic, with invented names.
+- **Never execute reviewed code** (I2). No `std::process::Command` in our crates, except test-support code that builds fixtures and, in M5, the one `gh auth token` call in `review-github` (ADR 0008). Open repositories with the isolated gix options from ADR 0008, and never shell out to `git` on a reviewed repo.
 - **No network** in `review-core` (I7).
 - **Rules from the base** (I4). Never read tier or governance config from head or the worktree.
 - **Attention is only added** (P4). A classifier may add a flag. It may not hide a hunk.
@@ -23,7 +23,7 @@ Operational rules for agents and humans working in this repo. The design lives i
 - Small commits, signed off (`git commit -s`). Commit email is the repo-local noreply address. Do not change global git config.
 - Explain every new dependency in the PR that adds it: what it is for, license, maintenance status, build-time code it runs.
 - Record each design decision as a short ADR in `docs/adr/`. Park ideas in `BACKLOG.md`.
-- Never ask for a token in chat. Read credentials from the environment or the OS keychain.
+- Never ask for a token in chat. Read credentials from the environment, or from `gh auth token` in M5.
 - Report evidence with each milestone: what was tested, what was not, known gaps, deviations. Say "works" only for what you ran.
 
 ## Layout

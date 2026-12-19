@@ -3,7 +3,7 @@
 Status: Accepted, 2026-12-19
 
 ## Context
-The reviewed repos are mostly Python and Markdown, with some Rust. Each language adds tree-sitter queries and test-naming rules. Grammar crates compile C at build time, which is supply-chain surface.
+The first targets are agent-era repos: Python and Markdown, with some Rust. Each language adds tree-sitter queries and test-naming rules. Grammar crates compile C at build time, which is supply-chain surface.
 
 ## Options
 1. Python and Markdown.

@@ -12,7 +12,7 @@ Candidates (versions checked 2026-12-18): Tauri 2.13 (system webview, strict CSP
 ## Decision
 Option 2. The spike renders the same 5,000-line annotated diff with keyboard navigation in both. It measures scroll, input latency and VoiceOver behavior. Pass criteria are fixed before the spike: VoiceOver reads a hunk line together with its class label, and a key reaches every hunk. Spike code lives on a throwaway branch and is never merged.
 
-UI requirements: encode status with a glyph or label as well as color, with a palette checked for deuteranopia and protanopia. Support VoiceOver. Follow OS light and dark, plus a high-contrast variant. Keys are arrows and Tab.
+UI requirements: encode status with a glyph or label as well as color, with a palette checked for deuteranopia and protanopia. Support VoiceOver on macOS. Linux screen-reader support is best effort and reported in the M2 evidence. Follow OS light and dark, plus a high-contrast variant. Keys are arrows and Tab.
 
 ## Consequences
 M2 starts two days later. A webview stack needs a strict CSP, a minimal capability set and HTML sanitizing (I3).

@@ -18,7 +18,7 @@ Clause IDs are stable. Do not renumber. Retire an ID by marking it `(retired)`.
 
 ## Invariants
 
-Each invariant has a test from the first commit. A test that guards an invariant MUST NOT be weakened, skipped or deleted to make a change pass. If a test looks wrong, stop and ask.
+Each invariant has a test from the first code commit (M0b). A test that guards an invariant MUST NOT be weakened, skipped or deleted to make a change pass. If a test looks wrong, stop and ask.
 
 - **I1 Conservation.** Everything shown, collapsed or grouped MUST add up to exactly the raw diff. This is checked on every load and by property tests. The raw diff is always one keystroke away.
 - **I2 Never execute.** The tool MUST NOT run code from the repository under review: no builds, tests, scripts, hooks, filters, external diff or textconv programs, or language servers. Evidence about execution comes only from CI artifacts.

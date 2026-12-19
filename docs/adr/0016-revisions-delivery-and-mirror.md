@@ -12,7 +12,7 @@ Agents deliver work as one large PR, as stacked PRs, and by frequent force-pushe
 ## Decision
 Option 2, from M4. The mirror gets the commit objects and the base and head trees and blobs of each reviewed revision, copied in process from the local repo. M5 adds fetching `refs/pull/N/head` into the mirror over https or ssh. Remote URLs come from tool-held state. Local sources are copied, never fetched over `file://`. The tool never writes to a reviewed repo.
 
-Interdiff (M4): for files the old-base to new-base change did not touch, diff the old-head blob against the new-head blob. For files it did touch, mark "base also changed: not carried forward" and show the full diff. Add a three-way merge only if the real multi-round change needs it.
+Interdiff (M4): for files the old-base to new-base change did not touch, diff the old-head blob against the new-head blob. For files it did touch, mark "base also changed: not carried forward" and show the full diff. Add a three-way merge only if a multi-round change from the local corpus needs it.
 
 ## Consequences
 Until M5, the reviewer fetches PR heads by hand. Until a revision is pinned, it cannot be compared later.

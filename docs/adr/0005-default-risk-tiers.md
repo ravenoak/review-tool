@@ -11,11 +11,14 @@ In agent-era repos, files that steer agents or gates change behavior as much as 
 
 ## Decision
 Option 2. The built-in defaults put these in the top tier:
-- governance: constitution, charter, `AGENTS.md`, `CLAUDE.md`, ADR and design-doc directories, the tier config itself;
+- governance: `CONSTITUTION.md`, `CHARTER.md`, `AGENTS.md`, `CLAUDE.md` (any directory), `docs/adr/**`, `docs/**/specs/**`, and the tier config `.review-tool/**`;
 - agent config: `.claude/**`, nested agent instruction files, skills, hook scripts, `.cursor/**`;
-- CI and gate files: `.github/workflows/**`, `Taskfile.yml`, `Makefile`, pre-commit config, test config such as `pytest.ini` and `conftest.py`;
-- dependency manifests (not lockfiles): `Cargo.toml`, `pyproject.toml`, `package.json`;
-- security and policy files: `.gitleaks.toml`, `policy/**`, `LICENSE`, `REUSE.toml`, `CODEOWNERS`.
+- CI and gate files: `.github/workflows/**`, `Taskfile.yml`, `Makefile`, pre-commit config, test config such as `pytest.ini` and `conftest.py`, and the files that enforce I2 and I7: `deny.toml`, `clippy.toml`;
+- build and toolchain files: `.cargo/config.toml`, `build.rs`, `rust-toolchain.toml`, `.gitattributes`, `.gitmodules`;
+- dependency manifests (not lockfiles): `Cargo.toml`, `pyproject.toml`, `requirements*.txt`, `package.json`;
+- security and policy files: `SECURITY.md`, `.gitleaks.toml`, `policy/**`, `LICENSE`, `REUSE.toml`, `CODEOWNERS`.
+
+A base config extends these defaults and never removes a built-in top-tier path. On a parse error or an unknown version the built-ins apply and a `config_error` flag is raised. Tiers below the top are defined in the M1 ADR.
 
 On a rename, a hunk takes the higher tier of its old and new path. A lockfile change that adds a new source or registry gets an attention flag, though lockfiles are not top tier.
 

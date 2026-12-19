@@ -25,3 +25,4 @@ Ideas parked on purpose (P2). Nothing here is scheduled. Move an item into scope
 - Team use: shared review state and merge. Store IDs are already globally unique (ADR 0013).
 - Measuring whether cohort ordering improves what reviewers find. The research shows position bias, but outcome gains are unproven.
 - Measuring static test-link precision on a labeled sample.
+- Co-change history as a third test-link tier. It needs a defined history window, because the result would otherwise depend on clone depth.

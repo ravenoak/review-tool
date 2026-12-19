@@ -3,7 +3,7 @@
 Status: Accepted, 2026-12-19
 
 ## Context
-The owner's other projects use AGPL-3.0. The brief allows a later team or server deployment. Public copyleft keeps a hosted fork's changes open.
+The brief allows a later team or server deployment. Public copyleft keeps a hosted fork's changes open.
 
 ## Options
 1. AGPL-3.0-or-later.
