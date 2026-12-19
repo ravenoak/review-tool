@@ -478,16 +478,21 @@ pub fn raw_byte_path() -> Scenario {
     Scenario { repo, base, head }
 }
 
-/// `.gitattributes` at `base` marks every file `-diff -text` and names a clean
-/// filter. `b.txt` is renamed to `b2.txt` with line 7 edited, as in
-/// `rename_edit`. The tool must not read the attributes.
+/// `.gitattributes` at `base` marks every file `-diff -text filter=evil`.
+/// `crlf.txt` (20 lines, CRLF endings) becomes `lf.txt` with the same lines and
+/// LF endings. Read as text, the two are about 93 percent alike, because
+/// rename scoring ignores a CR before an LF. Read as binary (what `-diff` asks for),
+/// every line differs. The tool must not read the attributes, so it scores
+/// them as text.
 pub fn attributes_in_base() -> Scenario {
     let mut repo = RepoBuilder::new();
     repo.write(".gitattributes", b"* -diff -text filter=evil\n");
-    repo.write("b.txt", &numbered("beta", 20, None));
+    let lf = numbered("gamma", 20, None);
+    let crlf = String::from_utf8(lf.clone()).unwrap().replace('\n', "\r\n");
+    repo.write("crlf.txt", crlf.as_bytes());
     let base = repo.commit("base");
-    repo.remove("b.txt");
-    repo.write("b2.txt", &numbered("beta", 20, Some(7)));
-    let head = repo.commit("rename and edit");
+    repo.remove("crlf.txt");
+    repo.write("lf.txt", &lf);
+    let head = repo.commit("change line endings and rename");
     Scenario { repo, base, head }
 }
