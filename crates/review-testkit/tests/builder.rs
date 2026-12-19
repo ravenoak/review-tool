@@ -4,11 +4,14 @@
 // This test file runs git to inspect fixtures.
 #![allow(clippy::disallowed_methods)]
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
-use review_testkit::{RepoBuilder, git_name_status, openable_scenarios};
+use review_testkit::{RepoBuilder, git_changed_paths, git_name_status, openable_scenarios};
 
 const MARKER: &str = "LEAK_PROBE_";
 
@@ -23,7 +26,7 @@ fn two_commit_repo() -> (RepoBuilder, String, String) {
 }
 
 fn is_oid(s: &str) -> bool {
-    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Plain `git` on a fixture, only to read it back. Reads no config that matters.
@@ -75,7 +78,8 @@ fn leak_probe() {
     );
     let mut repo = RepoBuilder::new();
     repo.write("f.txt", b"x\n");
-    repo.commit("probe");
+    let oid = repo.commit("probe");
+    println!("{MARKER}OID={oid}");
     let author = repo.git(&["log", "-1", "--format=%an <%ae> %cn <%ce>"]);
     println!("{MARKER}AUTHOR={}", author.trim());
 }
@@ -83,21 +87,47 @@ fn leak_probe() {
 #[test]
 fn global_config_does_not_leak() {
     let dir = tempfile::tempdir().unwrap();
+    // A failing pre-commit hook, reachable only through the poisoned config.
+    let hooks = dir.path().join("hooks");
+    std::fs::create_dir(&hooks).unwrap();
+    let hook = hooks.join("pre-commit");
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     let poisoned = dir.path().join("gitconfig");
     std::fs::write(
         &poisoned,
-        "[user]\n\tname = Leak\n\temail = leak@example.invalid\n",
+        format!(
+            "[user]\n\tname = Leak\n\temail = leak@example.invalid\n\
+             [core]\n\thooksPath = {}\n\tautocrlf = true\n\
+             [commit]\n\tgpgsign = true\n",
+            hooks.display()
+        ),
     )
     .unwrap();
+    // The same commit built in this process, with a clean environment.
+    let mut expected = RepoBuilder::new();
+    expected.write("f.txt", b"x\n");
+    let expected_oid = expected.commit("probe");
+
+    // Variables that only `env_clear` removes: GIT_DIR points nowhere, and
+    // GIT_CONFIG_COUNT injects a setting that changes the commit object.
     let out = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "leak_probe", "--ignored", "--nocapture"])
         .env("GIT_CONFIG_GLOBAL", &poisoned)
         .env("GIT_AUTHOR_NAME", "Leak")
         .env("GIT_COMMITTER_NAME", "Leak")
+        .env("GIT_DIR", "/nonexistent")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "i18n.commitEncoding")
+        .env("GIT_CONFIG_VALUE_0", "ISO-8859-1")
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "probe failed: {out:?}");
+    assert!(
+        out.status.success(),
+        "probe failed: {out:?}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let marker = |key: &str| {
         stdout
             .lines()
@@ -114,6 +144,9 @@ fn global_config_does_not_leak() {
         marker("AUTHOR"),
         "Fixture Author <fixture@example.invalid> Fixture Author <fixture@example.invalid>"
     );
+    let oid = marker("OID");
+    assert!(is_oid(&oid), "not an oid: {oid:?}");
+    assert_eq!(oid, expected_oid, "the host environment changed the commit");
 }
 
 #[test]
@@ -158,14 +191,74 @@ fn branch_and_checkout_move_head() {
 
 #[test]
 fn registry_is_well_formed() {
+    // No git calls here (R17): trap fixtures must not be touched after their
+    // config write.
     let mut names = HashSet::new();
-    for (name, mut scenario) in openable_scenarios() {
+    for (name, scenario) in openable_scenarios() {
+        assert!(!name.is_empty(), "empty scenario name");
         assert!(names.insert(name), "duplicate scenario name {name}");
-        for rev in [scenario.base.clone(), scenario.head.clone()] {
-            // Resolves to a commit in the scenario's repo.
-            let spec = format!("{rev}^{{commit}}");
-            let oid = scenario.repo.git(&["rev-parse", &spec]);
-            assert!(is_oid(oid.trim()), "{name}: {rev} does not resolve");
-        }
+        assert!(is_oid(&scenario.base), "{name}: base {:?}", scenario.base);
+        assert!(is_oid(&scenario.head), "{name}: head {:?}", scenario.head);
     }
+}
+
+#[test]
+fn sha256_init_gives_64_hex_oids() {
+    let mut repo = RepoBuilder::new_with_init(&["--object-format=sha256"]);
+    repo.write("a", b"1\n");
+    let oid = repo.commit("sha256");
+    assert_eq!(oid.len(), 64, "{oid:?}");
+    assert!(is_oid(&oid));
+}
+
+#[test]
+fn changed_paths_are_raw_bytes() {
+    let mut repo = RepoBuilder::new();
+    repo.write("plain", b"1\n");
+    let base = repo.commit("base");
+    repo.write("a\nb", b"2\n");
+    repo.write("esc\x1bn", b"3\n");
+    repo.git(&["add", "--all"]);
+    // A name that is not UTF-8 cannot be created on macOS, so add it to the
+    // index directly, then commit the tree without `git add --all`.
+    repo.write("seed", b"4\n");
+    let blob = repo.git(&["hash-object", "-w", "seed"]).trim().to_owned();
+    repo.remove("seed");
+    let bad = OsStr::from_bytes(b"bad\xffn");
+    let cacheinfo = format!("100644,{blob},");
+    let mut spec = cacheinfo.into_bytes();
+    spec.extend_from_slice(bad.as_bytes());
+    repo.git(&[
+        OsStr::new("update-index"),
+        OsStr::new("--add"),
+        OsStr::new("--cacheinfo"),
+        OsStr::from_bytes(&spec),
+    ]);
+    let tree = repo.git(&["write-tree"]).trim().to_owned();
+    let head = repo
+        .git(&["commit-tree", &tree, "-p", &base, "-m", "head"])
+        .trim()
+        .to_owned();
+    let paths = git_changed_paths(repo.path(), &base, &head);
+    let expected: BTreeSet<Vec<u8>> =
+        [b"a\nb".to_vec(), b"esc\x1bn".to_vec(), b"bad\xffn".to_vec()].into();
+    assert_eq!(paths, expected);
+}
+
+#[test]
+fn init_uses_no_host_template() {
+    let repo = RepoBuilder::new();
+    assert!(!repo.path().join(".git/hooks").exists());
+    assert!(!repo.path().join(".git/info/exclude").exists());
+}
+
+#[test]
+fn unicode_names_are_not_normalized() {
+    // macOS git precomposes names (NFD to NFC) unless told not to.
+    let nfd = "e\u{301}.txt";
+    let mut repo = RepoBuilder::new();
+    repo.write(nfd, b"1\n");
+    repo.commit("nfd");
+    let out = repo.git(&["ls-tree", "-z", "--name-only", "HEAD"]);
+    assert_eq!(out.trim_end_matches('\0'), nfd);
 }
