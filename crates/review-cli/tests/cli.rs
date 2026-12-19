@@ -830,6 +830,48 @@ fn check_counts_the_files_not_analyzed() {
     );
 }
 
+/// R32: `raw` that could not show a file in full exits nonzero, after it has
+/// printed everything and marked the file. The blob of a symlink is not read
+/// to build the model, so a loose object whose zlib data is damaged at its end (the
+/// header still decodes) fails only when `raw` reads it for the plain diff.
+#[test]
+fn raw_exits_2_when_a_file_could_not_be_shown() {
+    let mut s = symlink_added();
+    let oid = s.repo.git(&["rev-parse", "HEAD:link"]).trim().to_owned();
+    let object = s
+        .repo
+        .path()
+        .join(".git/objects")
+        .join(&oid[..2])
+        .join(&oid[2..]);
+    let bytes = std::fs::read(&object).expect("a loose object");
+    let mut perms = std::fs::metadata(&object).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o644);
+    std::fs::set_permissions(&object, perms).unwrap();
+    let mut damaged = bytes.clone();
+    let n = damaged.len();
+    damaged[n - 8..].fill(0xff);
+    std::fs::write(&object, damaged).unwrap();
+
+    let out = run(&cmd_args("raw", &s, &[]));
+    assert_eq!(out.code, Some(2), "{}", out.stderr_text());
+    assert!(
+        out.stdout_text()
+            .contains("# not analyzed: symlink, plain diff unavailable: "),
+        "{}",
+        out.stdout_text()
+    );
+    assert!(
+        out.stderr_text()
+            .contains("error: git: raw: 1 file(s) could not be shown in full"),
+        "{}",
+        out.stderr_text()
+    );
+    // The other commands that do not print the file still pass.
+    let control = run(&cmd_args("raw", &symlink_added(), &[]));
+    assert_eq!(control.code, Some(0), "{}", control.stderr_text());
+}
+
 /// A run that cannot do its job never reports success: a path that is not
 /// readable, a path that is a file, a revision that is not there, and a
 /// command line that means nothing each give a nonzero code and no stdout.

@@ -176,17 +176,27 @@ fn push_hunk(
     Ok(())
 }
 
-/// What the plain diffs of one `raw` run have used. They are the fallback for
-/// files the model did not analyze (R28), and they have their own bound: the
-/// bytes diffed stay under `Options::max_total_diff_bytes`, and a pair of
-/// blobs seen at several paths is diffed once.
 /// The two blob ids of a file, as the model writes them.
 type PairKey = (Option<String>, Option<String>);
 
+/// What the plain diffs of one `raw` run have used. They are the fallback for
+/// files the model did not analyze (R28), and they have their own bound
+/// (R32): the bytes they write stay near `Options::max_total_diff_bytes`.
+///
+/// * Every degraded file is charged what it prints, a pair of blobs seen at
+///   several paths included, so many paths on one pair cannot multiply the
+///   output past the budget.
+/// * The decision is made before a blob is read: from the header sizes (old
+///   plus new bytes) for a pair not seen yet, from the length of its earlier
+///   rendering for one that was. After the file is printed, the real length
+///   is charged, so a rendering that is longer than its estimate (escapes
+///   grow a line) can overshoot by at most one file.
+/// * A pair is diffed once.
 #[derive(Default)]
 struct Plain {
     used: u64,
-    pairs: HashMap<PairKey, Rc<Vec<LineHunk>>>,
+    /// For each pair shown: its hunks and the bytes its rendering took.
+    pairs: HashMap<PairKey, (Rc<Vec<LineHunk>>, u64)>,
 }
 
 /// The oid of one side for a `#` line, escaped.
@@ -271,46 +281,61 @@ fn push_degraded(
         | Reason::HunkCapExceeded
         | Reason::DiffBudgetExceeded => {}
     }
+    let key = (file.old_oid.clone(), file.new_oid.clone());
+    // Decide before any read. A header that cannot be read is a read failure.
+    let cost = match plain.pairs.get(&key) {
+        Some((_, rendered)) => *rendered,
+        None => {
+            let mut total: u64 = 0;
+            for oid in [&file.old_oid, &file.new_oid].into_iter().flatten() {
+                match repo.blob_size_by_hex(oid) {
+                    Ok(size) => total = total.saturating_add(size),
+                    Err(e) => return Ok(unavailable(buf, name, &e)),
+                }
+            }
+            total
+        }
+    };
+    if plain.used.saturating_add(cost) > opts.max_total_diff_bytes {
+        push(
+            buf,
+            &format!("# not analyzed: {name}, plain diff skipped: the raw diff budget is spent"),
+        );
+        push_sizes(buf, repo, file);
+        // Not shown, like a read failure: the run says so and exits nonzero.
+        return Ok(1);
+    }
     let (old, new) = match (read(file.old_oid.as_deref()), read(file.new_oid.as_deref())) {
         (Ok(old), Ok(new)) => (old, new),
-        (Err(e), _) | (_, Err(e)) => {
-            push(
-                buf,
-                &format!(
-                    "# not analyzed: {name}, plain diff unavailable: {}",
-                    show(e.to_string().as_bytes())
-                ),
-            );
-            return Ok(1);
-        }
+        (Err(e), _) | (_, Err(e)) => return Ok(unavailable(buf, name, &e)),
     };
-    let key = (file.old_oid.clone(), file.new_oid.clone());
     let hunks = match plain.pairs.get(&key) {
-        Some(done) => Rc::clone(done),
-        None => {
-            let bytes = (old.len() as u64).saturating_add(new.len() as u64);
-            if plain.used.saturating_add(bytes) > opts.max_total_diff_bytes {
-                push(
-                    buf,
-                    &format!(
-                        "# not analyzed: {name}, plain diff skipped: the raw diff budget is spent"
-                    ),
-                );
-                push_sizes(buf, repo, file);
-                return Ok(0);
-            }
-            plain.used += bytes;
-            let done = Rc::new(diff_lines(&old, &new));
-            plain.pairs.insert(key, Rc::clone(&done));
-            done
-        }
+        Some((done, _)) => Rc::clone(done),
+        None => Rc::new(diff_lines(&old, &new)),
     };
+    let before = buf.len();
     push(buf, &format!("# not analyzed: {name}, plain diff"));
     let (old_lines, new_lines) = (split_lines(&old), split_lines(&new));
     for h in hunks.iter() {
         push_hunk(buf, &old_lines, &new_lines, h)?;
     }
+    let rendered = (buf.len() - before) as u64;
+    plain.used = plain.used.saturating_add(rendered);
+    plain.pairs.entry(key).or_insert((hunks, rendered));
     Ok(0)
+}
+
+/// The line for a file whose plain diff could not be read. It counts as not
+/// shown.
+fn unavailable(buf: &mut String, name: &str, e: &Error) -> usize {
+    push(
+        buf,
+        &format!(
+            "# not analyzed: {name}, plain diff unavailable: {}",
+            show(e.to_string().as_bytes())
+        ),
+    );
+    1
 }
 
 /// The raw diff of `model`, read from the repository at `repo_path`, written
@@ -662,7 +687,14 @@ mod tests {
         let model = model_of(&s, &opts);
         // Two files fit (about 880 bytes each): g3 to g6 degrade.
         assert_eq!(model.not_analyzed.len(), 4, "{:#?}", model.not_analyzed);
-        let (out, missing) = render_text(&s, &model, &opts);
+        // The plain diffs get their own budget, smaller here: a file is
+        // decided from its header sizes (about 880 bytes), and what it
+        // printed (about 100) is charged after it. Two fit in 1000.
+        let raw_opts = Options {
+            max_total_diff_bytes: 1000,
+            ..Options::default()
+        };
+        let (out, missing) = render_text(&s, &model, &raw_opts);
         // R32: a file skipped for the budget is not shown, so it is counted
         // like a read failure and the command exits nonzero.
         assert_eq!(missing, 2, "{out}");
@@ -983,8 +1015,8 @@ mod tests {
         let s = four_files();
         let opts = Options {
             max_hunks: 0,
-            // About 840 bytes of old and new text a file: room for one.
-            max_total_diff_bytes: 1200,
+            // About 780 bytes of old and new text a file: room for one.
+            max_total_diff_bytes: 900,
             ..Options::default()
         };
         let model = model_of(&s, &opts);
