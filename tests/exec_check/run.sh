@@ -2,9 +2,10 @@
 # exec-check (I2): the tool must exec nothing but itself.
 #
 # Linux only. Builds `review-tool` and the `fixture` bin, builds the poisoned
-# fixture in a temp dir, then runs `review-tool model`, `raw` and `check` on it
-# under `strace -f -e trace=execve,execveat` and requires exactly one exec call
-# per run (the tool's own), failed attempts included. On other systems it
+# fixture in a temp dir, then runs `review-tool model`, `raw`, `check` and
+# `check --rules <head>` on it, and `rvt model` (the short alias, the other
+# binary), under `strace -f -e trace=execve,execveat` and requires exactly one
+# exec call per run (the tool's own), failed attempts included. On other systems it
 # prints a "NOT VERIFIED" message and succeeds. On Linux a missing `strace` is
 # a failure.
 set -eu
@@ -25,9 +26,10 @@ fi
 
 root=$(cd "$here/../.." && pwd)
 cd "$root"
-cargo build --quiet -p review-cli -p review-testkit --bin review-tool --bin fixture
+cargo build --quiet -p review-cli -p review-testkit --bin review-tool --bin rvt --bin fixture
 target="${CARGO_TARGET_DIR:-$root/target}/debug"
 tool="$target/review-tool"
+alias_tool="$target/rvt"
 fixture="$target/fixture"
 
 tmp=$(mktemp -d)
@@ -44,19 +46,30 @@ fi
 repo="$tmp/fx/repo"
 
 fail=0
-for cmd in model raw check; do
-  log="$tmp/$cmd.strace"
+# One run: a label for the log, the program, then its arguments.
+run_one() {
+  label=$1
+  prog=$2
+  shift 2
+  log="$tmp/$label.strace"
   # The tool's exit status is strace's. Its output is not the point.
-  if ! strace -f -e trace=execve,execveat -o "$log" \
-      "$tool" "$cmd" --repo "$repo" --base "$base" --head "$head" >/dev/null; then
-    echo "exec-check: $cmd: the tool failed under strace" >&2
+  if ! strace -f -e trace=execve,execveat -o "$log" "$prog" "$@" >/dev/null; then
+    echo "exec-check: $label: the tool failed under strace" >&2
     fail=1
-    continue
+    return
   fi
-  if ! require_one_exec "$log" "$cmd"; then
+  if ! require_one_exec "$log" "$label"; then
     fail=1
   fi
+}
+
+for cmd in model raw check; do
+  run_one "$cmd" "$tool" "$cmd" --repo "$repo" --base "$base" --head "$head"
 done
+# Naming the rules revision reads another commit's config.
+run_one check-rules "$tool" check --repo "$repo" --base "$base" --head "$head" --rules "$head"
+# The short alias is a second binary with its own main.
+run_one rvt-model "$alias_tool" model --repo "$repo" --base "$base" --head "$head"
 
 if [ -e "$tmp/fx/SENTINEL" ]; then
   echo "exec-check: the payload ran: $tmp/fx/SENTINEL exists" >&2
@@ -66,4 +79,4 @@ fi
 if [ "$fail" -ne 0 ]; then
   exit 1
 fi
-echo "exec-check: ok (model, raw, check: one exec each, no sentinel)"
+echo "exec-check: ok (model, raw, check, check --rules, rvt model: one exec each, no sentinel)"
