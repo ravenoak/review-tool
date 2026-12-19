@@ -11,7 +11,7 @@ use std::path::Path;
 
 use crate::changes::validate;
 use crate::linediff::{LineHunk, lines};
-use crate::model::{ModelFile, ModelHunk};
+use crate::model::{ModelFile, ModelHunk, Reason, is_binary, is_lfs_pointer};
 use crate::{Error, Model, Options, Repo, apply_hunks, build_model, changed_paths, validate_hunks};
 
 #[cfg(test)]
@@ -76,7 +76,10 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 ///    `files_unsorted`, `path_duplicate`, and `path_set` (the old and new
 ///    paths of the file units differ from the paths a plain two-tree diff
 ///    without rename tracking lists).
-/// 3. Per file with line hunks, from the blobs named by the model:
+/// 3. Per file, from the blobs named by the model. A file with one zero-line
+///    hunk must have no line changes (`zero_line_changed`): equal bytes, or a
+///    symlink, submodule, over-cap, binary or LFS-pointer file, or a claimed
+///    `hunk_cap_exceeded`. A file with line hunks:
 ///    `special_file`, `blob_oid`, `blob_unreadable`, `blob_too_large`, the
 ///    hunk problems of `validate_hunks` (`hunk_empty`, `hunk_range`,
 ///    `hunk_overlap`, `hunk_shift`, `hunk_tail`), and `reconstruct` (applying
@@ -219,6 +222,27 @@ fn check_paths(repo: &Repo, model: &Model) -> Result<(), Error> {
     Ok(())
 }
 
+/// The blob a model names, if it names one: its id and its size from the
+/// object header. A missing object, or one that is not a blob, is an
+/// `Error::Git` there: the model named it, so the model is what is wrong.
+fn side_size(
+    repo: &Repo,
+    oid: &Option<String>,
+    file: usize,
+) -> Result<Option<(gix::ObjectId, u64)>, Error> {
+    let Some(hex) = oid else {
+        return Ok(None);
+    };
+    let id = is_oid_hex(hex)
+        .then(|| gix::ObjectId::from_hex(hex.as_bytes()).ok())
+        .flatten()
+        .ok_or_else(|| fail("blob_oid", format!("file {file}")))?;
+    let size = repo
+        .blob_size(id)
+        .map_err(|_| fail("blob_unreadable", format!("file {file}")))?;
+    Ok(Some((id, size)))
+}
+
 /// The bytes of one side of a file: nothing if the side is absent. The blob is
 /// read only after its size, from the object header, passed the cap.
 fn read_side(
@@ -227,18 +251,9 @@ fn read_side(
     opts: &Options,
     file: usize,
 ) -> Result<Vec<u8>, Error> {
-    let Some(hex) = oid else {
+    let Some((id, size)) = side_size(repo, oid, file)? else {
         return Ok(Vec::new());
     };
-    let id = is_oid_hex(hex)
-        .then(|| gix::ObjectId::from_hex(hex.as_bytes()).ok())
-        .flatten()
-        .ok_or_else(|| fail("blob_oid", format!("file {file}")))?;
-    // A missing object, or one that is not a blob, is an `Error::Git` here:
-    // the model named it, so the model is what is wrong.
-    let size = repo
-        .blob_size(id)
-        .map_err(|_| fail("blob_unreadable", format!("file {file}")))?;
     if size > opts.max_blob_bytes {
         return Err(fail("blob_too_large", format!("file {file}")));
     }
@@ -246,9 +261,27 @@ fn read_side(
         .map_err(|_| fail("blob_unreadable", format!("file {file}")))
 }
 
+/// A symlink or a submodule on either side. These are never analyzed, so they
+/// never have line hunks, and nothing is read for them: a gitlink's id is not
+/// in the object store, and a symlink is never followed.
+fn is_special(f: &ModelFile) -> bool {
+    let special = |mode: &Option<String>| matches!(mode.as_deref(), Some("160000" | "120000"));
+    special(&f.old_mode) || special(&f.new_mode)
+}
+
 /// Step 3. The hunks are in file order and every file has hunks (step 1), so a
 /// file's hunks are one run.
 fn check_files(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> {
+    // The files the model says lost their line hunks to the hunk cap. This one
+    // reason cannot be derived from a single file (it depends on the files
+    // before it), so it is read from the model here, and the recompute checks
+    // the claim.
+    let capped: HashSet<&str> = model
+        .not_analyzed
+        .iter()
+        .filter(|n| n.reason == Reason::HunkCapExceeded)
+        .map(|n| n.path.as_str())
+        .collect();
     let mut start = 0;
     while let Some(first) = model.hunks.get(start) {
         let file = first.file;
@@ -258,18 +291,67 @@ fn check_files(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> 
             .count();
         let group = &model.hunks[start..start + run];
         start += run;
-        // A file with no line hunks has nothing to rebuild: its one zero-line
-        // hunk (step 1), and the recompute vouches for the rest.
-        if group.iter().all(is_zero) {
-            continue;
-        }
         let f = model
             .files
             .get(file)
             .ok_or_else(|| fail("hunk_file_range", format!("file {file}")))?;
-        check_file(repo, f, group, file, opts)?;
+        // A file with no line hunks has its one zero-line hunk (step 1) and
+        // nothing to rebuild, but it must really have no line changes.
+        if group.iter().all(is_zero) {
+            check_no_line_changes(repo, f, file, opts, &capped)?;
+        } else {
+            check_file(repo, f, group, file, opts)?;
+        }
     }
     Ok(())
+}
+
+/// A file whose one hunk has no lines must not hide a change. It passes if the
+/// two sides hold the same bytes (a pure rename, a mode change, an added empty
+/// file), or if the engine would not have line-diffed it: a symlink or a
+/// submodule, a blob over `max_blob_bytes`, a binary file or an LFS pointer.
+/// Each of those is derived here from the modes and the blobs, with the
+/// engine's own rules and order, and not taken from `not_analyzed`. The one
+/// reason that cannot be derived is `hunk_cap_exceeded`, which is read from the
+/// model and checked by the recompute.
+fn check_no_line_changes(
+    repo: &Repo,
+    f: &ModelFile,
+    file: usize,
+    opts: &Options,
+    capped: &HashSet<&str>,
+) -> Result<(), Error> {
+    if is_special(f) {
+        return Ok(());
+    }
+    let (old_size, new_size) = (
+        side_size(repo, &f.old_oid, file)?,
+        side_size(repo, &f.new_oid, file)?,
+    );
+    if [old_size, new_size]
+        .into_iter()
+        .flatten()
+        .any(|(_, size)| size > opts.max_blob_bytes)
+    {
+        return Ok(());
+    }
+    let old = read_side(repo, &f.old_oid, opts, file)?;
+    let new = read_side(repo, &f.new_oid, opts, file)?;
+    if old == new
+        || is_binary(&old)
+        || is_binary(&new)
+        || is_lfs_pointer(&old)
+        || is_lfs_pointer(&new)
+    {
+        return Ok(());
+    }
+    // Text that differs, with no line hunk: only a spent hunk cap allows it.
+    let (old_path, new_path) = file_paths(f, file)?;
+    let shown = new_path.or(old_path).unwrap_or_default();
+    if capped.contains(crate::escape_text(&shown).as_str()) {
+        return Ok(());
+    }
+    Err(fail("zero_line_changed", format!("file {file}")))
 }
 
 fn check_file(
@@ -279,10 +361,7 @@ fn check_file(
     file: usize,
     opts: &Options,
 ) -> Result<(), Error> {
-    // These are never analyzed, so they never have line hunks. Their ids are
-    // not read: a gitlink's id is not in the object store.
-    let special = |mode: &Option<String>| matches!(mode.as_deref(), Some("160000" | "120000"));
-    if special(&f.old_mode) || special(&f.new_mode) {
+    if is_special(f) {
         return Err(fail("special_file", format!("file {file}")));
     }
     let old = read_side(repo, &f.old_oid, opts, file)?;
