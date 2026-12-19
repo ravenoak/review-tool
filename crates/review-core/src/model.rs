@@ -236,16 +236,12 @@ fn model_file(c: &FileChange) -> ModelFile {
 /// "No config" (`builtin`, no oid) is a path that holds nothing, a path that
 /// runs through a symlink or a gitlink, and an entry that is not a regular file
 /// (a directory, a symlink, a submodule). Nothing is followed and nothing is
-/// executed. A config over `max_blob_bytes` is also "no config", and the model
-/// lists it as `too_large`, so that M1 can read the file with the same cap and
-/// the model does not change meaning. Config in `head` or in the work tree is
+/// executed. A config over `max_blob_bytes` is also "no config", and `config`
+/// says `reason: too_large` (R26), so that M1 can read the file with the same
+/// cap and the model does not change meaning. It is not a file of the diff, so
+/// it never goes in `not_analyzed`. Config in `head` or in the work tree is
 /// never consulted: only the rules commit's tree is.
-fn read_config(
-    repo: &Repo,
-    rules_commit: gix::ObjectId,
-    opts: &Options,
-    not_analyzed: &mut Vec<(Vec<u8>, Reason)>,
-) -> Result<Config, Error> {
+fn read_config(repo: &Repo, rules_commit: gix::ObjectId, opts: &Options) -> Result<Config, Error> {
     let mut config = Config {
         source: "builtin".to_owned(),
         path: CONFIG_PATH.to_owned(),
@@ -254,7 +250,7 @@ fn read_config(
     };
     if let Found::File(oid) = repo.find_file(rules_commit, CONFIG_PATH)? {
         if repo.blob_size(oid)? > opts.max_blob_bytes {
-            not_analyzed.push((CONFIG_PATH.as_bytes().to_vec(), Reason::TooLarge));
+            config.reason = Some(Reason::TooLarge);
         } else {
             config.source = "base".to_owned();
             config.oid = Some(oid.to_string());
@@ -395,7 +391,7 @@ pub fn build_model(
     let merge_base = repo.merge_base(base_id, head_id)?;
 
     let mut not_analyzed: Vec<(Vec<u8>, Reason)> = Vec::new();
-    let config = read_config(&repo, rules_id, opts, &mut not_analyzed)?;
+    let config = read_config(&repo, rules_id, opts)?;
 
     let (changes, stats) = file_changes(&repo, merge_base, head_id, opts)?;
     let mut files = Vec::with_capacity(changes.len());
