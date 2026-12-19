@@ -1,0 +1,309 @@
+//! Tests for the hardened open, revision resolution, merge-base and file reads.
+//!
+//! The first group proves the security properties of `Repo::open` (I2): repo
+//! config is ignored, nothing runs, replace refs and alternates do not change
+//! what is read. The second group covers revisions and reads.
+
+use gix::ObjectId;
+use review_core::repo::{hardened_options, reject_repo_local};
+use review_core::{Error, Repo};
+use review_testkit::{
+    BASIC_HEAD_BYTES, BASIC_PATH, REPLACE_ORIGINAL, REPLACE_PATH, RepoBuilder, TRAP_SENTINEL,
+    annotated_tag, config_trap, diverged, reftable, replace_ref, sha256, shallow, unrelated,
+    with_alternates,
+};
+
+fn oid(hex: &str) -> ObjectId {
+    ObjectId::from_hex(hex.as_bytes()).expect("not a hex oid")
+}
+
+fn open(path: &std::path::Path) -> Repo {
+    Repo::open(path).unwrap_or_else(|e| panic!("open {path:?}: {e}"))
+}
+
+// ---- security properties ----
+
+/// Every key that could name a program, plus `include.path` and an identity.
+const TRAP_KEYS: &[&str] = &[
+    "core.fsmonitor",
+    "core.hooksPath",
+    "core.editor",
+    "diff.x.textconv",
+    "filter.y.smudge",
+    "user.name",
+    "include.path",
+];
+
+#[test]
+fn repo_local_config_is_filtered() {
+    let scenario = config_trap();
+    let path = scenario.repo.path();
+
+    // Our options, with our filter: no repo-local value is eligible.
+    let hardened = gix::open_opts(path, hardened_options()).expect("hardened open");
+    let snap = hardened.config_snapshot();
+    for key in TRAP_KEYS {
+        let mut reject = reject_repo_local;
+        let value = snap.plumbing().string_filter(*key, &mut reject);
+        assert!(
+            value.is_none(),
+            "{key} leaked through the filter: {value:?}"
+        );
+    }
+
+    // The control: `isolated()` alone sees every key. Without this, the
+    // filter test above would pass on a fixture that holds no traps.
+    let plain = gix::open_opts(path, gix::open::Options::isolated()).expect("plain open");
+    let snap = plain.config_snapshot();
+    for key in TRAP_KEYS {
+        assert!(
+            snap.string(*key).is_some(),
+            "{key} is not in the trap config, so the filter test proves nothing"
+        );
+    }
+}
+
+#[test]
+fn nothing_is_executed() {
+    let scenario = config_trap();
+    let path = scenario.repo.path();
+
+    let repo = open(path);
+    let base = repo.resolve_commit(&scenario.base).expect("resolve base");
+    let head = repo.resolve_commit("HEAD").expect("resolve HEAD");
+    assert_eq!(head, oid(&scenario.head));
+    repo.merge_base(base, head).expect("merge base");
+    let (_, bytes) = repo
+        .read_at(head, BASIC_PATH)
+        .expect("read")
+        .expect("present");
+    assert_eq!(bytes, BASIC_HEAD_BYTES);
+
+    assert!(
+        !path.join(TRAP_SENTINEL).exists(),
+        "the trap script ran: something executed repo-controlled code"
+    );
+}
+
+#[test]
+fn replace_refs_are_off() {
+    let mut scenario = replace_ref();
+    let path = scenario.repo.path().to_path_buf();
+    let original = scenario
+        .repo
+        .git(&["rev-parse", &format!("HEAD:{REPLACE_PATH}")]);
+
+    let repo = open(&path);
+    let (id, bytes) = repo
+        .read_at(oid(&scenario.head), REPLACE_PATH)
+        .expect("read")
+        .expect("present");
+    assert_eq!(bytes, REPLACE_ORIGINAL);
+    assert_eq!(id, oid(original.trim()));
+
+    // The control: `isolated()` alone follows the replace ref.
+    let plain = gix::open_opts(&path, gix::open::Options::isolated()).expect("plain open");
+    let replaced = plain.find_object(id).expect("find");
+    assert_ne!(
+        replaced.data, REPLACE_ORIGINAL,
+        "the fixture has no effective replace ref, so the test proves nothing"
+    );
+}
+
+#[test]
+fn alternates_refused() {
+    let scenario = with_alternates();
+    match Repo::open(scenario.repo.path()) {
+        Err(Error::Usage(msg)) => assert!(msg.contains("alternates"), "{msg}"),
+        other => panic!("expected a usage error naming alternates, got {other:?}"),
+    }
+}
+
+#[test]
+fn shallow_refused() {
+    let scenario = shallow();
+    match Repo::open(scenario.repo.path()) {
+        Err(Error::Usage(msg)) => assert!(msg.contains("shallow"), "{msg}"),
+        other => panic!("expected a usage error naming shallow, got {other:?}"),
+    }
+}
+
+/// The repo-local filter may hide `extensions.objectFormat` and
+/// `extensions.refStorage`. Either the right answer or an error is fine.
+/// A wrong answer or a missing file is not.
+#[test]
+fn sha256_and_reftable_never_misread() {
+    for (name, scenario) in [("sha256", sha256()), ("reftable", reftable())] {
+        let repo = match Repo::open(scenario.repo.path()) {
+            Ok(repo) => repo,
+            Err(e) => {
+                eprintln!("{name}: open refused: {e}");
+                continue;
+            }
+        };
+        let head = match repo.resolve_commit("HEAD") {
+            Ok(head) => head,
+            Err(e) => {
+                eprintln!("{name}: HEAD refused: {e}");
+                continue;
+            }
+        };
+        assert_eq!(
+            head,
+            oid(&scenario.head),
+            "{name}: HEAD is the wrong commit"
+        );
+        match repo.read_at(head, BASIC_PATH) {
+            Ok(Some((_, bytes))) => {
+                assert_eq!(bytes, BASIC_HEAD_BYTES, "{name}: wrong bytes");
+                eprintln!("{name}: read correctly");
+            }
+            Ok(None) => panic!("{name}: a file that exists was reported missing"),
+            Err(e) => eprintln!("{name}: read refused: {e}"),
+        }
+    }
+}
+
+// ---- revisions ----
+
+#[test]
+fn option_like_revisions_rejected() {
+    let scenario = annotated_tag();
+    let repo = open(scenario.repo.path());
+    for spec in ["-h", "--upload-pack=x", "-", "--", "-1"] {
+        match repo.resolve_commit(spec) {
+            Err(Error::Usage(_)) => {}
+            other => panic!("{spec:?}: expected a usage error, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn unresolvable_and_non_commit_specs_are_usage_errors() {
+    let scenario = annotated_tag();
+    let repo = open(scenario.repo.path());
+    for spec in ["", "no-such-ref", "HEAD:a.txt", "HEAD^{tree}", "HEAD..v1"] {
+        match repo.resolve_commit(spec) {
+            Err(Error::Usage(_)) => {}
+            other => panic!("{spec:?}: expected a usage error, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn annotated_tag_peels_to_commit() {
+    let mut scenario = annotated_tag();
+    // The tag is a tag object, not the commit.
+    let tag_object = scenario.repo.git(&["rev-parse", "v1"]);
+    assert_ne!(tag_object.trim(), scenario.head, "v1 is not annotated");
+
+    let repo = open(scenario.repo.path());
+    let id = repo.resolve_commit("v1").expect("resolve v1");
+    assert_eq!(id, oid(&scenario.head));
+    assert_eq!(
+        repo.resolve_commit(&scenario.base).unwrap(),
+        oid(&scenario.base)
+    );
+    assert_eq!(repo.resolve_commit("HEAD").unwrap(), oid(&scenario.head));
+}
+
+#[test]
+fn merge_base_uses_fork_point() {
+    let scenario = diverged();
+    let repo = open(scenario.repo.path());
+    let main_tip = repo.resolve_commit(&scenario.base).unwrap();
+    let feature_tip = repo.resolve_commit(&scenario.head).unwrap();
+    let fork = repo.resolve_commit("fork").unwrap();
+    assert_ne!(fork, main_tip);
+    assert_ne!(fork, feature_tip);
+    assert_eq!(repo.merge_base(main_tip, feature_tip).unwrap(), fork);
+    assert_eq!(repo.merge_base(feature_tip, main_tip).unwrap(), fork);
+}
+
+#[test]
+fn unrelated_histories_error() {
+    let scenario = unrelated();
+    let repo = open(scenario.repo.path());
+    let a = repo.resolve_commit(&scenario.base).unwrap();
+    let b = repo.resolve_commit(&scenario.head).unwrap();
+    match repo.merge_base(a, b) {
+        Err(Error::Usage(msg)) => assert!(msg.contains("merge base"), "{msg}"),
+        other => panic!("expected a usage error naming the merge base, got {other:?}"),
+    }
+}
+
+// ---- reads ----
+
+#[test]
+fn read_at_returns_oid_and_bytes() {
+    let mut scenario = annotated_tag();
+    let blob = scenario.repo.git(&["rev-parse", "HEAD:dir/b.txt"]);
+    let repo = open(scenario.repo.path());
+    let head = oid(&scenario.head);
+    let (id, bytes) = repo.read_at(head, "dir/b.txt").unwrap().unwrap();
+    assert_eq!(bytes, b"two\n");
+    assert_eq!(id, oid(blob.trim()));
+    // The same path at the base commit does not exist yet.
+    assert!(
+        repo.read_at(oid(&scenario.base), "dir/b.txt")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn read_at_missing_is_none() {
+    let scenario = annotated_tag();
+    let repo = open(scenario.repo.path());
+    let head = oid(&scenario.head);
+    for path in [
+        "nope.txt",
+        "dir/nope.txt",
+        "nope/b.txt",
+        "a.txt/inside",
+        "a.txt/",
+        "dir/b.txt/",
+        "",
+        ".",
+        "..",
+        "../a.txt",
+        "dir//b.txt",
+        "/a.txt",
+    ] {
+        assert!(
+            matches!(repo.read_at(head, path), Ok(None)),
+            "{path:?} should read as missing"
+        );
+    }
+}
+
+/// A directory, a symlink and a submodule at a path are present but are not
+/// files. They must not read as missing (a config path would be skipped
+/// silently) and must not be followed or looked up in the object store.
+#[test]
+fn read_at_non_files_are_usage_errors() {
+    let mut repo = RepoBuilder::new();
+    repo.write("dir/inner.txt", b"x\n");
+    repo.symlink("link", "dir/inner.txt");
+    repo.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        "160000,1111111111111111111111111111111111111111,sub",
+    ]);
+    repo.write("plain.txt", b"plain\n");
+    // Not `add --all`: it would drop the gitlink, which has no directory.
+    repo.git(&["add", "dir", "link", "plain.txt"]);
+    repo.git(&["commit", "--quiet", "-m", "special entries"]);
+    let head = oid(repo.git(&["rev-parse", "HEAD"]).trim());
+
+    let opened = open(repo.path());
+    for path in ["dir", "link", "sub"] {
+        match opened.read_at(head, path) {
+            Err(Error::Usage(_)) => {}
+            other => panic!("{path:?}: expected a usage error, got {other:?}"),
+        }
+    }
+    let (_, bytes) = opened.read_at(head, "plain.txt").unwrap().unwrap();
+    assert_eq!(bytes, b"plain\n");
+}
