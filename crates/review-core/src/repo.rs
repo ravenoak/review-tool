@@ -261,7 +261,22 @@ impl Repo {
                 if !mode.is_tree() {
                     return Ok(Found::Missing);
                 }
-                let next = entry.object().map_err(git_error)?.into_tree();
+                // The mode is data from the repository and can lie: a
+                // directory entry may name a blob. Check the kind from the
+                // header (no read), then convert with a fallible call. gix's
+                // `into_tree` panics on a wrong kind, so it is never used.
+                let header = self
+                    .repo
+                    .find_header(entry.object_id())
+                    .map_err(git_error)?;
+                if header.kind() != gix::object::Kind::Tree {
+                    return Ok(Found::Missing);
+                }
+                let next = entry
+                    .object()
+                    .map_err(git_error)?
+                    .try_into_tree()
+                    .map_err(git_error)?;
                 tree = next;
             } else if mode.is_tree() {
                 return Ok(Found::NotAFile("a directory"));
@@ -278,14 +293,25 @@ impl Repo {
     }
 
     /// The size of blob `id` in bytes, from its header: the blob is not read.
-    /// Never pass a gitlink's id: it is not in the object store.
+    /// An object that is not a blob (a tree or a commit named by a lying
+    /// entry) is an `Error::Git`. Never pass a gitlink's id.
     pub fn blob_size(&self, id: gix::ObjectId) -> Result<u64, Error> {
-        Ok(self.repo.find_header(id).map_err(git_error)?.size())
+        let header = self.repo.find_header(id).map_err(git_error)?;
+        if header.kind() != gix::object::Kind::Blob {
+            return Err(Error::Git(shown(
+                &format!("object {id} is a {}, not a blob", header.kind()),
+                CAUSE_CHARS,
+            )));
+        }
+        Ok(header.size())
     }
 
-    /// The bytes of blob `id`. Check `blob_size` first when the size is not
-    /// known to be small. Never pass a gitlink's id.
+    /// The bytes of blob `id`. Check `blob_size` against a cap first when the
+    /// size is not known to be small. The kind is checked before the object is
+    /// read: a tree or a commit is an `Error::Git`, never file text. Never pass
+    /// a gitlink's id.
     pub fn read_blob(&self, id: gix::ObjectId) -> Result<Vec<u8>, Error> {
+        self.blob_size(id)?;
         Ok(self.repo.find_object(id).map_err(git_error)?.detach().data)
     }
 }
