@@ -3,9 +3,10 @@
 #
 # Linux only. Builds `review-tool` and the `fixture` bin, builds the poisoned
 # fixture in a temp dir, then runs `review-tool model`, `raw` and `check` on it
-# under `strace -f -e trace=execve,execveat` and requires exactly one
-# successful exec per run (the tool's own). On other systems it prints a skip
-# message and succeeds. On Linux a missing `strace` is a failure.
+# under `strace -f -e trace=execve,execveat` and requires exactly one exec call
+# per run (the tool's own), failed attempts included. On other systems it
+# prints a "NOT VERIFIED" message and succeeds. On Linux a missing `strace` is
+# a failure.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -14,7 +15,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 
 os=$(uname -s)
 if [ "$os" != Linux ]; then
-  echo "exec-check: skipped on $os (it needs Linux and strace)"
+  echo "exec-check: NOT VERIFIED on $os: the strace layer of the I2 proof runs only on Linux CI (needs Linux and strace); the positive-control and engine tests still ran"
   exit 0
 fi
 if ! command -v strace >/dev/null 2>&1; then
