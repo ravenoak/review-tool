@@ -985,6 +985,28 @@ fn validate_rejects_overlap_unsorted_and_repeated_hunks() {
 }
 
 #[test]
+fn validate_gap_check_has_the_right_sign() {
+    use review_core::HunkProblem::Shift;
+    // A deletion moves the new side back, an insertion moves it forward, and
+    // the next hunk's starts must say so. These lists are valid: the gap
+    // between the hunks is 2 lines on both sides. (A check that adds the
+    // earlier shift where it should subtract it rejects them.)
+    assert_eq!(problem(5, 5, &[lh(0, 2, 0, 0), lh(4, 0, 2, 2)]), None);
+    assert_eq!(problem(5, 5, &[lh(0, 0, 0, 2), lh(2, 2, 4, 0)]), None);
+    // The second hunk's new start moved the other way: the gap is 2 lines on
+    // the old side and 4 on the new side (a Shift), or the new side starts
+    // inside the first hunk (an Overlap).
+    assert_eq!(
+        problem(7, 7, &[lh(0, 2, 0, 0), lh(4, 0, 4, 2)]),
+        Some((1, Shift))
+    );
+    assert_eq!(
+        problem(7, 7, &[lh(0, 0, 0, 2), lh(2, 2, 0, 0)]),
+        Some((1, review_core::HunkProblem::Overlap))
+    );
+}
+
+#[test]
 fn validate_rejects_an_inconsistent_gap_and_tail() {
     use review_core::HunkProblem::{Shift, Tail};
     // Two unchanged lines between the hunks on the old side, three on the new.
