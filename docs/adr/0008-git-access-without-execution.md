@@ -36,3 +36,11 @@ gix is pre-1.0 and releases monthly, so pin it and read release notes. Rename de
 
 ## Undo
 Swap to `git2` behind the same internal module. libgit2 ignores textconv and filter drivers, but cannot filter repo-local config.
+
+## Update
+Updated: 2026-12-19, M0b. Where the shipped code differs from the text above:
+- **More refusals.** `Repo::open` also refuses a repo with `info/grafts` and a repo that uses the reftable ref format, both as usage errors (exit 2). gix ignores grafts today, and the refusal pins that against a gix upgrade. A sha256 repo cannot be opened: the gix build has only `sha1`, so the open fails with `Error::Git` (exit 2) and nothing is misread. The linked-worktree layout is checked on gix's own common dir after the open.
+- **Commit graph off.** The open also sets `core.commitGraph=false`. A commit-graph file is data the reviewed repo controls, and a forged one moved the merge base with no error. A test plants one.
+- **Escaped errors.** Every error text that can carry repository bytes goes through `escape_text`, clipped to a fixed length.
+- **Direct gix crates.** `gix-filter` and `gix-worktree` are named dependencies of `review-core`, only to build the attribute-free blob platform by hand.
+- **exec-check as shipped.** `task exec-check` runs `tests/exec_check/run.sh`. It counts every line that starts an `execve` or `execveat` call, whatever the result, and requires exactly one per run, so a failed attempt (for example `git` not found) fails the check. It runs `model`, `raw` and `check` on the poisoned fixture. On a system that is not Linux it prints `NOT VERIFIED` and exits 0, so the strace layer of the I2 proof is untested there. On Linux without `strace` it fails. It is not `platforms: [linux]`, because Task then skips without a message. Only synthetic strace logs have exercised the parser so far.

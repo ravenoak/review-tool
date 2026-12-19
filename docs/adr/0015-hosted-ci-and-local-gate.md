@@ -17,3 +17,6 @@ Cross-platform determinism is tested in CI. The pins need periodic updates.
 
 ## Undo
 Delete the workflow. The local gate stays.
+
+## Update
+Updated: 2026-12-19, M0b. `task exec-check` is part of `task ci`. On a system that is not Linux it prints `NOT VERIFIED` and exits 0, so only Linux runs the `strace` layer. The hosted Linux job must install `strace` and run it, and it must fail if `strace` is missing. Until that workflow edit lands, no run of the `strace` layer exists.
