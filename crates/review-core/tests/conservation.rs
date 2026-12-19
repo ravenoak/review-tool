@@ -55,6 +55,8 @@ fn fixture() -> Scenario {
     repo.write("old_name.txt", &numbered("old", 20, &[]));
     repo.write("blob.bin", b"\x00\x01\x02");
     repo.write("gone.txt", b"gone one\ngone two\n");
+    // Never changes: a path the diff does not list.
+    repo.write("bb.txt", b"unchanged\n");
     let base = repo.commit("base");
     repo.write("a.txt", &numbered("a", 40, &[5, 15, 30]));
     repo.write("b.txt", b"one\n2\nthree\n");
@@ -412,6 +414,29 @@ fn missing_path_is_caught() {
         });
         assert_caught(&m, "path_set");
     }
+}
+
+#[test]
+fn path_set_swap_at_equal_count_is_caught() {
+    // One changed path is swapped for a path that did not change, so the model
+    // names as many paths as the diff lists, and not the same ones. The unit
+    // keeps its place in the sort order (`bb.txt` sorts where `b.txt` did), so
+    // the structure checks pass: only comparing the sets can tell.
+    let m = tampered(|m| {
+        let i = file_idx(m, "b.txt");
+        let f = &mut m.files[i];
+        f.old_path = Some("bb.txt".into());
+        f.new_path = Some("bb.txt".into());
+        // "bb.txt", as exact bytes.
+        f.old_path_bytes_hex = Some("62622e747874".into());
+        f.new_path_bytes_hex = Some("62622e747874".into());
+    });
+    assert_eq!(
+        model_paths(&m).len(),
+        model_paths(&shared().1).len(),
+        "the swap keeps the count"
+    );
+    assert_caught(&m, "path_set");
 }
 
 #[test]
