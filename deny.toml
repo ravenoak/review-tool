@@ -1,0 +1,50 @@
+# Dependency policy. Each task that adds a dependency extends `allow` below
+# with the licenses that dependency needs, and justifies them in its commit.
+
+[advisories]
+unmaintained = "all"
+unsound = "all"
+
+[licenses]
+# Only licenses that are AGPL-3.0-or-later compatible and that the tree needs.
+# A dual-licensed crate is accepted when one of its options is listed.
+allow = [
+    "MIT",
+    "Apache-2.0",
+]
+confidence-threshold = 0.93
+# Check dev-only crates too (proptest and later insta, tempfile).
+include-dev = true
+
+[licenses.private]
+# Our own crates are `publish = false`.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Workspace crates depend on each other by path.
+allow-wildcard-paths = true
+# No network or process-spawning stacks (I2, I7). gix talks to no remote:
+# review-core opens local repositories only.
+deny = [
+    { crate = "reqwest", reason = "no network (I7)" },
+    { crate = "curl", reason = "no network (I7)" },
+    { crate = "hyper", reason = "no network (I7)" },
+    { crate = "openssl", reason = "no network (I7)" },
+    { crate = "rustls", reason = "no network (I7)" },
+    { crate = "native-tls", reason = "no network (I7)" },
+    { crate = "tokio", reason = "no network or async runtime (I7)" },
+    { crate = "ssh2", reason = "no network (I7)" },
+    { crate = "gix-credentials", reason = "runs credential helpers (I2)" },
+    { crate = "gix-prompt", reason = "prompts and runs programs (I2)" },
+    { crate = "gix-merge", reason = "runs merge drivers (I2)" },
+]
+
+[[bans.features]]
+crate = "gix-transport"
+deny = ["blocking-client"]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -1,14 +1,36 @@
 version: "3"
 
 # `task ci` is the merge gate. Hosted CI (a follow-up PR) runs the same task.
-# Rust tasks (fmt, clippy, test, deny, feature assertions) arrive with the
-# Cargo workspace in M0b, and are added to `ci` there.
 
 tasks:
   ci:
     desc: Merge gate
     cmds:
+      - task: fmt
+      - task: clippy
+      - task: test
+      - task: deny
       - task: compliance
+
+  fmt:
+    desc: Check formatting
+    cmds:
+      - cargo fmt --all --check
+
+  clippy:
+    desc: Lint, warnings are errors
+    cmds:
+      - cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    desc: Run all tests
+    cmds:
+      - cargo test --workspace
+
+  deny:
+    desc: Licenses, bans, advisories and sources
+    cmds:
+      - cargo deny check
 
   compliance:
     desc: License headers and secret scan
