@@ -14,6 +14,13 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::process::Command;
 
+mod scenarios;
+
+pub use scenarios::{
+    BASIC_HEAD_BYTES, BASIC_PATH, REPLACE_ORIGINAL, REPLACE_PATH, TRAP_SENTINEL, annotated_tag,
+    config_trap, diverged, reftable, replace_ref, sha256, shallow, unrelated, with_alternates,
+};
+
 const AUTHOR_NAME: &str = "Fixture Author";
 const AUTHOR_EMAIL: &str = "fixture@example.invalid";
 /// 2026-01-01T00:00:00Z as Unix seconds. Commit n gets this plus 60 n.
@@ -166,7 +173,13 @@ pub struct Scenario {
 /// Every scenario that `Repo::open` accepts, by name. Each task that adds an
 /// openable scenario appends it here. Oracle tests skip the name "poisoned".
 pub fn openable_scenarios() -> Vec<(&'static str, Scenario)> {
-    Vec::new()
+    vec![
+        ("config_trap", config_trap()),
+        ("replace_ref", replace_ref()),
+        ("annotated_tag", annotated_tag()),
+        ("diverged", diverged()),
+        ("unrelated", unrelated()),
+    ]
 }
 
 /// Oracle: `git diff --name-status --no-renames base head`, one entry per
