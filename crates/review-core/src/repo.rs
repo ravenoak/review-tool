@@ -311,8 +311,27 @@ impl Repo {
     /// as the model, and must not read without a cap: the size comes from the
     /// object header before the blob is read. A malformed id is a usage error;
     /// a blob that is absent, is not a blob, or is over the cap is `Error::Git`.
-    pub fn read_blob_capped(&self, _oid_hex: &str, _max_bytes: u64) -> Result<Vec<u8>, Error> {
-        Ok(Vec::new())
+    pub fn read_blob_capped(&self, oid_hex: &str, max_bytes: u64) -> Result<Vec<u8>, Error> {
+        let full = matches!(oid_hex.len(), 40 | 64)
+            && oid_hex
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let id = full
+            .then(|| gix::ObjectId::from_hex(oid_hex.as_bytes()).ok())
+            .flatten()
+            .ok_or_else(|| {
+                Error::Usage(format!(
+                    "{} is not a full lowercase object id",
+                    shown(oid_hex, SPEC_CHARS)
+                ))
+            })?;
+        let size = self.blob_size(id)?;
+        if size > max_bytes {
+            return Err(Error::Git(format!(
+                "blob {id} is {size} bytes, over the cap of {max_bytes}"
+            )));
+        }
+        self.read_blob(id)
     }
 
     /// The bytes of blob `id`. Check `blob_size` against a cap first when the
