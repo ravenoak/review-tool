@@ -21,7 +21,7 @@ use proptest::test_runner::{Config, TestRunner};
 use review_core::model::{Model, ModelHunk};
 use review_core::{
     Error, Options, Repo, assign_ids, build_model, changed_paths, check_conservation,
-    file_fingerprints, line_file_identity,
+    empty_hunk_file_identity, file_fingerprints, line_file_identity,
 };
 use review_testkit::{
     RepoBuilder, Scenario, git_changed_paths, git_safe_scenarios, many_renames, openable_scenarios,
@@ -780,8 +780,9 @@ fn duplicate_hunk_id_is_caught() {
 
 #[test]
 fn edited_oid_is_caught() {
-    // A renamed file has one zero-line hunk, so the reads and the
-    // reconstruction have nothing to look at: only the recompute can tell that
+    // A renamed file has one zero-line hunk. Its two sides must hold the same
+    // bytes, so one edited oid is caught by that read. Both sides edited to the
+    // same other blob keep the bytes equal: only the recompute can tell that
     // the oids are not the real ones.
     let other = shared().1.files[file_idx(&shared().1, "b.txt")]
         .new_oid
@@ -794,8 +795,137 @@ fn edited_oid_is_caught() {
                 _ => m.files[i].new_oid = other.clone(),
             }
         });
-        assert_caught(&m, "recompute");
+        assert_caught(&m, "zero_line_changed");
     }
+    let m = tampered(|m| {
+        let i = file_idx(m, "new_name.txt");
+        m.files[i].old_oid = other.clone();
+        m.files[i].new_oid = other.clone();
+    });
+    assert_caught(&m, "recompute");
+}
+
+/// Replaces the hunks of a file with the one zero-line hunk the engine writes
+/// for a file with no line changes, with its fingerprint and id computed the
+/// way `build_model` computes them. The result is what an engine that wrongly
+/// found no line changes would build, so the recompute agrees with it.
+fn make_zero_line(m: &mut Model, path: &str) {
+    let i = file_idx(m, path);
+    let f = m.files[i].clone();
+    let mode = |s: &Option<String>| s.as_ref().map(|s| u32::from_str_radix(s, 8).unwrap());
+    let identity = empty_hunk_file_identity(
+        mode(&f.old_mode),
+        mode(&f.new_mode),
+        f.old_oid.as_deref(),
+        f.new_oid.as_deref(),
+    );
+    let zero = review_core::LineHunk {
+        old_start: 0,
+        old_len: 0,
+        new_start: 0,
+        new_len: 0,
+    };
+    let old_path = f.old_path_bytes_hex.as_deref().map(unhex);
+    let new_path = f.new_path_bytes_hex.as_deref().map(unhex);
+    let fingerprint = file_fingerprints(
+        &[],
+        &[],
+        &[zero],
+        old_path.as_deref(),
+        new_path.as_deref(),
+        &identity,
+    )
+    .remove(0);
+    let id = assign_ids(std::slice::from_ref(&fingerprint)).remove(0);
+    let at = hunk_positions(m, i)[0];
+    m.hunks.retain(|h| h.file != i);
+    m.hunks.insert(
+        at,
+        ModelHunk {
+            id,
+            fingerprint,
+            file: i,
+            old_start: 0,
+            old_len: 0,
+            new_start: 0,
+            new_len: 0,
+            change_kind: "edit".into(),
+            content_kind: "code".into(),
+        },
+    );
+}
+
+#[test]
+fn a_changed_text_file_with_a_zero_line_hunk_is_caught() {
+    // A deleted file, an added file and a modified one, each given the zero-line
+    // hunk of a file with no changes, and no reason in `not_analyzed`. This is
+    // what an engine that dropped the line diff for such a file would build
+    // (the model is self-consistent), so only a read of the two sides can tell.
+    for path in ["gone.txt", "added.txt", "b.txt"] {
+        let m = tampered(|m| make_zero_line(m, path));
+        assert_caught(&m, "zero_line_changed");
+    }
+}
+
+#[test]
+fn a_degrading_reason_that_the_file_does_not_have_does_not_excuse_it() {
+    use review_core::model::{NotAnalyzed, Reason};
+    // The reasons are derived from the blobs and the modes, not taken from the
+    // model: a claimed `binary` on a text file changes nothing.
+    for reason in [
+        Reason::Binary,
+        Reason::TooLarge,
+        Reason::LfsPointer,
+        Reason::Symlink,
+    ] {
+        let m = tampered(|m| {
+            make_zero_line(m, "gone.txt");
+            m.not_analyzed.push(NotAnalyzed {
+                path: "gone.txt".into(),
+                reason,
+            });
+        });
+        assert_caught(&m, "zero_line_changed");
+    }
+    // A claimed hunk-cap reason cannot be derived from the file, so it passes
+    // this check, and the recompute refuses the claim.
+    let m = tampered(|m| {
+        make_zero_line(m, "gone.txt");
+        m.not_analyzed.push(NotAnalyzed {
+            path: "gone.txt".into(),
+            reason: Reason::HunkCapExceeded,
+        });
+    });
+    assert_caught(&m, "recompute");
+}
+
+#[test]
+fn files_with_no_line_changes_still_conserve() {
+    // Controls for the check above: equal bytes on both sides, or a file that is
+    // not analyzed, with one zero-line hunk.
+    for (name, s) in [
+        ("rename_pure", review_testkit::rename_pure()),
+        ("mode_only", review_testkit::mode_only()),
+        ("empty_file_added", review_testkit::empty_file_added()),
+        ("empty_file_renamed", review_testkit::empty_file_renamed()),
+        ("binary_modified", review_testkit::binary_modified()),
+        ("symlink_added", symlink_added()),
+        ("submodule_added", submodule_added()),
+        ("lfs_pointer", review_testkit::lfs_pointer()),
+    ] {
+        let m = build(&s);
+        assert!(m.hunks.iter().any(is_zero), "{name}");
+        check(&s, &m).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+    // A file over the cap is skipped, whatever its bytes.
+    let s = review_testkit::large_blob();
+    let opts = Options {
+        max_blob_bytes: 10,
+        ..Options::default()
+    };
+    let m = build_with(&s, &opts);
+    assert!(m.hunks.iter().any(is_zero));
+    check_with(&s, &m, &opts).expect("too_large conserves");
 }
 
 #[test]
