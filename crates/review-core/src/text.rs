@@ -88,16 +88,67 @@ mod tests {
         assert_eq!(escape_text("é".as_bytes()), "é");
     }
 
-    /// Bytes drawn mostly from the characters the escapes are built from, so
-    /// that near-collisions (`\x1b` typed by hand vs. an ESC byte) get tested.
-    fn tricky_byte() -> impl Strategy<Value = u8> {
+    /// Test-only inverse of `escape_text`: `\\` is a backslash, `\xNN` is one
+    /// byte, `\u{N}` is one code point, anything else stands for its own bytes.
+    fn unescape(s: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut it = s.chars();
+        while let Some(c) = it.next() {
+            if c != '\\' {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                continue;
+            }
+            match it.next().expect("a backslash starts an escape") {
+                '\\' => out.push(b'\\'),
+                'x' => {
+                    let hex: String = it.by_ref().take(2).collect();
+                    out.push(u8::from_str_radix(&hex, 16).expect("two hex digits"));
+                }
+                'u' => {
+                    assert_eq!(it.next(), Some('{'));
+                    let hex: String = it.by_ref().take_while(|&h| h != '}').collect();
+                    let cp = u32::from_str_radix(&hex, 16).expect("hex digits");
+                    let ch = char::from_u32(cp).expect("a scalar value");
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                }
+                other => panic!("unknown escape \\{other}"),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn unescape_inverts_known_cases() {
+        assert_eq!(
+            unescape("a\\\\b\\x1b\\u{202e}\\xff é"),
+            b"a\\b\x1b\xe2\x80\xae\xff \xc3\xa9"
+        );
+    }
+
+    /// A chunk of bytes for the strategies below. Mostly the characters the
+    /// escapes are built from, so near-collisions (`\x1b` typed by hand vs. an
+    /// ESC byte) get tested, plus whole UTF-8 sequences that reach the C1 and
+    /// invisible-character branches, truncated sequences and any single byte.
+    fn tricky_chunk() -> impl Strategy<Value = Vec<u8>> {
         prop_oneof![
-            3 => proptest::sample::select(
-                b"\\xu{}0189abf\x1b\x7f\n[".to_vec()
-            ),
-            2 => proptest::sample::select(vec![0xc2u8, 0x85, 0xe9, 0xff, 0x80]),
-            1 => any::<u8>(),
+            3 => proptest::sample::select(b"\\xu{}0189abf\x1b\x7f\n[".to_vec()).prop_map(|b| vec![b]),
+            2 => proptest::sample::select(vec![0xc2u8, 0x85, 0xe9, 0xff, 0x80]).prop_map(|b| vec![b]),
+            2 => proptest::sample::select(vec![
+                vec![0xe2u8, 0x80, 0xae],       // U+202E
+                vec![0xef, 0xbb, 0xbf],         // U+FEFF
+                vec![0xf3, 0xa0, 0x80, 0x81],   // U+E0001
+                vec![0xc2, 0x85],               // U+0085
+                vec![0xc2, 0xad],               // U+00AD
+                vec![0xe2, 0x82],               // truncated U+20AC
+            ]),
+            1 => any::<u8>().prop_map(|b| vec![b]),
         ]
+    }
+
+    fn tricky_bytes() -> impl Strategy<Value = Vec<u8>> {
+        proptest::collection::vec(tricky_chunk(), 0..8).prop_map(|chunks| chunks.concat())
     }
 
     #[test]
@@ -108,7 +159,7 @@ mod tests {
             failure_persistence: None,
             ..Config::default()
         });
-        let bytes = || proptest::collection::vec(tricky_byte(), 0..12);
+        let bytes = tricky_bytes;
         let run = std::cell::Cell::new(0u32);
         runner
             .run(&(bytes(), bytes()), |(a, b)| {
@@ -120,5 +171,114 @@ mod tests {
             .unwrap();
         println!("escaping_is_injective: {} cases run", run.get());
         assert_eq!(run.get(), CASES);
+    }
+
+    #[test]
+    fn escaping_has_a_left_inverse() {
+        const CASES: u32 = 512;
+        let mut runner = TestRunner::new(Config {
+            cases: CASES,
+            failure_persistence: None,
+            ..Config::default()
+        });
+        let run = std::cell::Cell::new(0u32);
+        runner
+            .run(&tricky_bytes(), |a| {
+                run.set(run.get() + 1);
+                let out = escape_text(&a);
+                prop_assert_eq!(unescape(&out), a);
+                Ok(())
+            })
+            .unwrap();
+        println!("escaping_has_a_left_inverse: {} cases run", run.get());
+        assert_eq!(run.get(), CASES);
+    }
+
+    #[test]
+    fn escapes_never_collide_with_literal_text() {
+        assert_ne!(escape_text(b"\x1b"), escape_text(b"\\x1b"));
+        assert_ne!(escape_text("\u{85}".as_bytes()), escape_text(b"\\u{85}"));
+        assert_ne!(escape_text(&[0xff]), escape_text(b"\\xff"));
+    }
+
+    #[test]
+    fn c1_boundaries() {
+        assert_eq!(escape_text("\u{80}".as_bytes()), "\\u{80}");
+        assert_eq!(escape_text("\u{9f}".as_bytes()), "\\u{9f}");
+        assert_eq!(escape_text("\u{a0}".as_bytes()), "\u{a0}");
+    }
+
+    #[test]
+    fn truncated_tail_is_escaped_bytewise() {
+        assert_eq!(escape_text(&[0xe2, 0x82]), "\\xe2\\x82");
+        assert_eq!(escape_text(&[b'a', 0xe2, 0x82]), "a\\xe2\\x82");
+    }
+
+    #[test]
+    fn invalid_byte_then_valid_text() {
+        assert_eq!(escape_text(&[0xff, b'a', b'b']), "\\xffab");
+        assert_eq!(escape_text(&[0xe2, 0x82, b'x']), "\\xe2\\x82x");
+        assert_eq!(escape_text(b"a\xffb\xc3\xa9"), "a\\xffbé");
+    }
+
+    /// Every listed code point (both ends of each range) must be escaped.
+    #[test]
+    fn escapes_invisible_and_format_characters() {
+        for (lo, hi) in [
+            (0xad, 0xad),
+            (0x34f, 0x34f),
+            (0x600, 0x605),
+            (0x61c, 0x61c),
+            (0x6dd, 0x6dd),
+            (0x70f, 0x70f),
+            (0x890, 0x891),
+            (0x8e2, 0x8e2),
+            (0x115f, 0x1160),
+            (0x17b4, 0x17b5),
+            (0x180b, 0x180f),
+            (0x200b, 0x200f),
+            (0x2028, 0x202e),
+            (0x2060, 0x206f),
+            (0x3164, 0x3164),
+            (0xfe00, 0xfe0f),
+            (0xfeff, 0xfeff),
+            (0xffa0, 0xffa0),
+            (0xfff0, 0xfffb),
+            (0x110bd, 0x110bd),
+            (0x110cd, 0x110cd),
+            (0x13430, 0x1343f),
+            (0x1bca0, 0x1bca3),
+            (0x1d173, 0x1d17a),
+            (0xe0000, 0xe0fff),
+        ] {
+            for cp in [lo, hi] {
+                let c = char::from_u32(cp).unwrap();
+                assert_eq!(
+                    escape_text(c.to_string().as_bytes()),
+                    format!("\\u{{{cp:x}}}"),
+                    "U+{cp:04X}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn neighbours_of_the_invisible_ranges_are_kept() {
+        for cp in [
+            0xa0, 0x200a, 0x2010, 0x2027, 0x202f, 0x205f, 0x2070, 0xfffc, 0xfffd,
+        ] {
+            let c = char::from_u32(cp).unwrap();
+            assert_eq!(
+                escape_text(c.to_string().as_bytes()),
+                c.to_string(),
+                "U+{cp:04X}"
+            );
+        }
+    }
+
+    #[test]
+    fn trojan_source_line_has_no_bidi_control() {
+        let out = escape_text("if x { // \u{202e} } \u{2066}".as_bytes());
+        assert_eq!(out, "if x { // \\u{202e} } \\u{2066}");
     }
 }
