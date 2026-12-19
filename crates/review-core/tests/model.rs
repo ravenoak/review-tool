@@ -328,6 +328,43 @@ fn four_edited_files() -> Scenario {
 }
 
 #[test]
+fn a_renamed_file_over_the_cap_is_an_addition_and_a_deletion_that_are_too_large() {
+    // R29: the rename search does not read over-cap blobs, so a fuzzy rename of
+    // two big files is a deletion and an addition, each listed as too_large.
+    let text = |edit: bool| -> Vec<u8> {
+        (0..40)
+            .map(|i| {
+                if edit && i == 20 {
+                    format!("big EDITED line {i}\n")
+                } else {
+                    format!("big line {i}\n")
+                }
+            })
+            .collect::<String>()
+            .into_bytes()
+    };
+    let mut repo = RepoBuilder::new();
+    repo.write("dir1/old_name.txt", &text(false));
+    repo.write("keep.txt", b"keep\n");
+    let base = repo.commit("base");
+    repo.remove("dir1/old_name.txt");
+    repo.write("dir2/new_name.txt", &text(true));
+    let head = repo.commit("head");
+    let s = Scenario { repo, base, head };
+    let opts = Options {
+        max_blob_bytes: 300,
+        ..Options::default()
+    };
+    let m = build_with(&s, &opts);
+    let statuses: Vec<&str> = m.files.iter().map(|f| f.status.as_str()).collect();
+    assert_eq!(statuses, ["added", "deleted"], "{:#?}", m.files);
+    assert_one_zero_hunk(&m, "dir2/new_name.txt");
+    assert_one_zero_hunk(&m, "dir1/old_name.txt");
+    assert_eq!(reasons_of(&m, "dir2/new_name.txt"), [Reason::TooLarge]);
+    assert_eq!(reasons_of(&m, "dir1/old_name.txt"), [Reason::TooLarge]);
+}
+
+#[test]
 fn the_diff_budget_degrades_later_files_in_path_order() {
     let s = four_edited_files();
     // Each file is about 2 * 30 * 14 = 840 bytes: room for two, not three.
