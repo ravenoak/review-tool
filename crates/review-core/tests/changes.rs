@@ -1,0 +1,367 @@
+//! Tests for file-level changes: statuses, modes, similarity, oids, ordering,
+//! and agreement with git on which paths changed.
+//!
+//! Renames are asserted by the per-scenario tests. Git is only the oracle for
+//! the set of paths, run with `--no-renames`.
+
+use std::collections::BTreeSet;
+
+use gix::ObjectId;
+use review_core::{DiffStats, Error, FileChange, Options, Repo, Status, file_changes};
+use review_testkit::{
+    EMPTY_BLOB_OID, GITLINK_OID, Scenario, TRAP_SENTINEL, attributes_in_base, binary_modified,
+    config_trap, deleted, dir_file_swap, directory_rename, empty_file_added, file_to_symlink,
+    git_changed_paths, many_renames, mode_and_edit, mode_only, openable_scenarios, raw_byte_path,
+    rename_edit, rename_pure, submodule_added, symlink_added,
+};
+
+const REG: u16 = 0o100644;
+const EXE: u16 = 0o100755;
+const LINK: u16 = 0o120000;
+const GITLINK: u16 = 0o160000;
+const TREE: u16 = 0o040000;
+
+fn oid(hex: &str) -> ObjectId {
+    ObjectId::from_hex(hex.as_bytes()).expect("not a hex oid")
+}
+
+/// Runs `file_changes` on a scenario's two commits.
+fn run_with(s: &Scenario, opts: &Options) -> (Vec<FileChange>, DiffStats) {
+    let repo = Repo::open(s.repo.path()).expect("open");
+    let base = repo.resolve_commit(&s.base).expect("base");
+    let head = repo.resolve_commit(&s.head).expect("head");
+    file_changes(&repo, base, head, opts).expect("file_changes")
+}
+
+fn run(s: &Scenario) -> (Vec<FileChange>, DiffStats) {
+    run_with(s, &Options::default())
+}
+
+/// The id of `path` at the scenario's base or head commit.
+fn blob_at(s: &mut Scenario, head: bool, path: &str) -> ObjectId {
+    let rev = if head { s.head.clone() } else { s.base.clone() };
+    oid(s.repo.git(&["rev-parse", &format!("{rev}:{path}")]).trim())
+}
+
+fn the_only(changes: Vec<FileChange>) -> FileChange {
+    assert_eq!(changes.len(), 1, "{changes:#?}");
+    changes.into_iter().next().unwrap()
+}
+
+#[test]
+fn rename_pure_is_an_exact_rename() {
+    let mut s = rename_pure();
+    let id = blob_at(&mut s, false, "a.txt");
+    let (changes, stats) = run(&s);
+    let c = the_only(changes);
+    assert_eq!(c.status, Status::Renamed);
+    assert_eq!(c.old_path.as_deref(), Some(b"a.txt".as_slice()));
+    assert_eq!(c.new_path.as_deref(), Some(b"renamed_a.txt".as_slice()));
+    assert_eq!((c.old_mode, c.new_mode), (Some(REG), Some(REG)));
+    assert_eq!(c.similarity, None, "an exact rename has no score");
+    assert_eq!((c.old_oid, c.new_oid), (Some(id), Some(id)));
+    assert!(!stats.rename_limit_exceeded);
+}
+
+#[test]
+fn rename_edit_has_a_similarity() {
+    let mut s = rename_edit();
+    let (old, new) = (
+        blob_at(&mut s, false, "b.txt"),
+        blob_at(&mut s, true, "b2.txt"),
+    );
+    let c = the_only(run(&s).0);
+    assert_eq!(c.status, Status::Renamed);
+    assert_eq!(c.old_path.as_deref(), Some(b"b.txt".as_slice()));
+    assert_eq!(c.new_path.as_deref(), Some(b"b2.txt".as_slice()));
+    assert_eq!((c.old_mode, c.new_mode), (Some(REG), Some(REG)));
+    let score = c.similarity.expect("a fuzzy rename has a score");
+    // One line of twenty differs: about 95 percent of 60000.
+    assert!((50_000..60_000).contains(&score), "score {score}");
+    assert_eq!((c.old_oid, c.new_oid), (Some(old), Some(new)));
+    assert_ne!(old, new);
+}
+
+#[test]
+fn mode_only_is_modified_with_equal_oids() {
+    let mut s = mode_only();
+    let id = blob_at(&mut s, false, "mode.sh");
+    let c = the_only(run(&s).0);
+    assert_eq!(c.status, Status::Modified);
+    assert_eq!(c.old_path, c.new_path);
+    assert_eq!(c.new_path.as_deref(), Some(b"mode.sh".as_slice()));
+    assert_eq!((c.old_mode, c.new_mode), (Some(REG), Some(EXE)));
+    assert_eq!((c.old_oid, c.new_oid), (Some(id), Some(id)));
+    assert_eq!(c.similarity, None);
+}
+
+#[test]
+fn mode_and_edit_changes_mode_and_oid() {
+    let mut s = mode_and_edit();
+    let (old, new) = (
+        blob_at(&mut s, false, "modeedit.sh"),
+        blob_at(&mut s, true, "modeedit.sh"),
+    );
+    let c = the_only(run(&s).0);
+    assert_eq!(c.status, Status::Modified);
+    assert_eq!((c.old_mode, c.new_mode), (Some(REG), Some(EXE)));
+    assert_eq!((c.old_oid, c.new_oid), (Some(old), Some(new)));
+    assert_ne!(old, new);
+}
+
+#[test]
+fn empty_file_added_is_added_with_the_empty_blob() {
+    let c = the_only(run(&empty_file_added()).0);
+    assert_eq!(c.status, Status::Added);
+    assert_eq!(c.new_path.as_deref(), Some(b"empty.txt".as_slice()));
+    assert_eq!(c.old_path, None);
+    assert_eq!((c.old_mode, c.new_mode), (None, Some(REG)));
+    assert_eq!((c.old_oid, c.new_oid), (None, Some(oid(EMPTY_BLOB_OID))));
+}
+
+#[test]
+fn symlink_added_has_the_link_mode() {
+    let mut s = symlink_added();
+    let id = blob_at(&mut s, true, "link");
+    let c = the_only(run(&s).0);
+    assert_eq!(c.status, Status::Added);
+    assert_eq!(c.new_path.as_deref(), Some(b"link".as_slice()));
+    assert_eq!((c.old_mode, c.new_mode), (None, Some(LINK)));
+    assert_eq!(c.new_oid, Some(id));
+}
+
+#[test]
+fn file_to_symlink_is_a_type_change() {
+    let mut s = file_to_symlink();
+    let (old, new) = (
+        blob_at(&mut s, false, "swap"),
+        blob_at(&mut s, true, "swap"),
+    );
+    let c = the_only(run(&s).0);
+    assert_eq!(c.status, Status::TypeChange);
+    assert_eq!(c.old_path, c.new_path);
+    assert_eq!((c.old_mode, c.new_mode), (Some(REG), Some(LINK)));
+    assert_eq!((c.old_oid, c.new_oid), (Some(old), Some(new)));
+}
+
+#[test]
+fn submodule_added_is_listed_without_reading_its_object() {
+    // The gitlink's oid is not in the object store: `file_changes` returning
+    // at all proves it did not try to read it.
+    let c = the_only(run(&submodule_added()).0);
+    assert_eq!(c.status, Status::Added);
+    assert_eq!(c.new_path.as_deref(), Some(b"sub".as_slice()));
+    assert_eq!((c.old_mode, c.new_mode), (None, Some(GITLINK)));
+    assert_eq!(c.new_oid, Some(oid(GITLINK_OID)));
+}
+
+#[test]
+fn deleted_has_only_the_old_side() {
+    let mut s = deleted();
+    let id = blob_at(&mut s, false, "gone.txt");
+    let c = the_only(run(&s).0);
+    assert_eq!(c.status, Status::Deleted);
+    assert_eq!(c.old_path.as_deref(), Some(b"gone.txt".as_slice()));
+    assert_eq!(c.new_path, None);
+    assert_eq!((c.old_mode, c.new_mode), (Some(REG), None));
+    assert_eq!((c.old_oid, c.new_oid), (Some(id), None));
+}
+
+#[test]
+fn binary_modified_is_modified() {
+    let mut s = binary_modified();
+    let (old, new) = (
+        blob_at(&mut s, false, "blob.bin"),
+        blob_at(&mut s, true, "blob.bin"),
+    );
+    let c = the_only(run(&s).0);
+    assert_eq!(c.status, Status::Modified);
+    assert_eq!((c.old_mode, c.new_mode), (Some(REG), Some(REG)));
+    assert_eq!((c.old_oid, c.new_oid), (Some(old), Some(new)));
+}
+
+#[test]
+fn many_renames_are_all_found_by_default() {
+    let (changes, stats) = run(&many_renames());
+    assert!(!stats.rename_limit_exceeded);
+    assert_eq!(changes.len(), 6, "{changes:#?}");
+    for (i, c) in changes.iter().enumerate() {
+        assert_eq!(c.status, Status::Renamed, "{c:?}");
+        assert_eq!(c.old_path, Some(format!("src{i}.txt").into_bytes()));
+        assert_eq!(c.new_path, Some(format!("dst{i}.txt").into_bytes()));
+        assert!(c.similarity.is_some(), "{c:?}");
+    }
+}
+
+#[test]
+fn rename_limit_flag() {
+    let opts = Options {
+        rename_limit: 2,
+        ..Options::default()
+    };
+    let (changes, stats) = run_with(&many_renames(), &opts);
+    assert!(stats.rename_limit_exceeded, "the limit was not reported");
+    // No rename is guessed past the limit: every file is added or deleted.
+    assert_eq!(changes.len(), 12, "{changes:#?}");
+    assert!(
+        changes
+            .iter()
+            .all(|c| matches!(c.status, Status::Added | Status::Deleted)),
+        "{changes:#?}"
+    );
+}
+
+#[test]
+fn a_low_limit_is_not_reported_when_nothing_was_skipped() {
+    // One exact rename needs no similarity check, so a limit of 2 is not hit.
+    let opts = Options {
+        rename_limit: 2,
+        ..Options::default()
+    };
+    let (changes, stats) = run_with(&rename_pure(), &opts);
+    assert_eq!(the_only(changes).status, Status::Renamed);
+    assert!(!stats.rename_limit_exceeded);
+}
+
+#[test]
+fn rename_percentage_is_honored() {
+    // The edit leaves about 95 percent, so a threshold of 99 percent finds no rename.
+    let opts = Options {
+        rename_percentage: 0.99,
+        ..Options::default()
+    };
+    let (changes, _) = run_with(&rename_edit(), &opts);
+    assert_eq!(changes.len(), 2, "{changes:#?}");
+    assert!(changes.iter().all(|c| c.status != Status::Renamed));
+}
+
+#[test]
+fn directory_rename_entries_are_dropped() {
+    let (changes, _) = run(&directory_rename());
+    assert_eq!(changes.len(), 2, "{changes:#?}");
+    for (c, name) in changes.iter().zip(["one.txt", "two.txt"]) {
+        assert_eq!(c.status, Status::Renamed);
+        assert_eq!(c.old_path, Some(format!("olddir/{name}").into_bytes()));
+        assert_eq!(c.new_path, Some(format!("newdir/{name}").into_bytes()));
+    }
+    assert!(no_tree_modes(&changes), "{changes:#?}");
+}
+
+fn no_tree_modes(changes: &[FileChange]) -> bool {
+    changes
+        .iter()
+        .all(|c| c.old_mode != Some(TREE) && c.new_mode != Some(TREE))
+}
+
+#[test]
+fn files_and_directories_that_swap_places_are_all_listed() {
+    // `x` file to directory, `y` directory to file. Nothing may be hidden (I1).
+    let (changes, _) = run(&dir_file_swap());
+    assert!(no_tree_modes(&changes), "{changes:#?}");
+    assert_eq!(touched(&changes), paths(&["x", "x/q", "y", "y/z"]));
+}
+
+#[test]
+fn names_are_raw_bytes() {
+    let (changes, _) = run(&raw_byte_path());
+    let names: Vec<Vec<u8>> = changes
+        .iter()
+        .map(|c| c.new_path.clone().unwrap())
+        .collect();
+    // Sorted by bytes: 'a' < 'b' < 'e'.
+    let expected: Vec<Vec<u8>> = vec![b"a\nb".to_vec(), b"bad\xffn".to_vec(), b"esc\x1bn".to_vec()];
+    assert_eq!(names, expected);
+    assert!(changes.iter().all(|c| c.status == Status::Added));
+}
+
+#[test]
+fn attributes_in_the_repository_do_not_change_the_result() {
+    // `.gitattributes` says `-diff -text filter=...` for every file. The tool
+    // ignores attributes, so the rename and its score equal the plain case.
+    let plain = the_only(run(&rename_edit()).0);
+    let with_attrs = the_only(run(&attributes_in_base()).0);
+    assert_eq!(with_attrs.status, Status::Renamed);
+    assert_eq!(with_attrs.similarity, plain.similarity);
+    assert!(with_attrs.similarity.is_some());
+}
+
+#[test]
+fn nothing_runs_in_the_config_trap() {
+    let s = config_trap();
+    let (changes, _) = run(&s);
+    assert_eq!(touched(&changes), paths(&["a.txt", "dir/b.txt"]));
+    assert!(
+        !s.repo.path().join(TRAP_SENTINEL).exists(),
+        "file_changes ran a program named by the repository"
+    );
+}
+
+#[test]
+fn the_same_commit_has_no_changes() {
+    let s = rename_pure();
+    let repo = Repo::open(s.repo.path()).unwrap();
+    let head = repo.resolve_commit(&s.head).unwrap();
+    let (changes, stats) = file_changes(&repo, head, head, &Options::default()).unwrap();
+    assert!(changes.is_empty());
+    assert!(!stats.rename_limit_exceeded);
+}
+
+#[test]
+fn a_missing_object_is_a_git_error() {
+    let s = rename_pure();
+    let repo = Repo::open(s.repo.path()).unwrap();
+    let head = repo.resolve_commit(&s.head).unwrap();
+    let missing = oid("2222222222222222222222222222222222222222");
+    let err = file_changes(&repo, missing, head, &Options::default()).unwrap_err();
+    assert!(matches!(err, Error::Git(_)), "{err:?}");
+}
+
+#[test]
+fn changes_are_sorted_by_path_bytes() {
+    for (name, s) in openable_scenarios() {
+        let (changes, _) = run(&s);
+        let keys: Vec<&[u8]> = changes
+            .iter()
+            .map(|c| {
+                c.new_path
+                    .as_deref()
+                    .or(c.old_path.as_deref())
+                    .expect("a change with no path")
+            })
+            .collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted, "{name}");
+    }
+}
+
+/// Every path a set of changes touches, old and new.
+fn touched(changes: &[FileChange]) -> BTreeSet<Vec<u8>> {
+    changes
+        .iter()
+        .flat_map(|c| [c.old_path.clone(), c.new_path.clone()])
+        .flatten()
+        .collect()
+}
+
+fn paths(names: &[&str]) -> BTreeSet<Vec<u8>> {
+    names.iter().map(|n| n.as_bytes().to_vec()).collect()
+}
+
+#[test]
+fn agrees_with_git_name_status() {
+    let mut checked = 0;
+    for (name, s) in openable_scenarios() {
+        // Never run git on a trap: its config is poison (R11). `poisoned` is
+        // not built yet.
+        if name == "config_trap" || name == "poisoned" {
+            continue;
+        }
+        let (changes, _) = run(&s);
+        let ours = touched(&changes);
+        let git = git_changed_paths(s.repo.path(), &s.base, &s.head);
+        assert_eq!(ours, git, "{name}");
+        checked += 1;
+    }
+    assert!(checked >= 15, "only {checked} scenarios were compared");
+}
