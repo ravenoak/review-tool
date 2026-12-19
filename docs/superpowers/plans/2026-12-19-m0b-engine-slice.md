@@ -27,12 +27,14 @@
 
 Inputs the spec implies but no invariant names. Each has a test in the task that owns it.
 
-1. A repo with `objects/info/alternates`: refuse with exit 2 (Task 3).
+1. A repo with `objects/info/alternates`, or a shallow repo (`shallow` file in the common dir): refuse with exit 2 (Task 3).
 2. `--base`/`--head` that look like options (`-h`, `--upload-pack=x`): rejected, nothing runs (Task 3).
 3. An annotated tag as `--base` or `--head`: peel to the commit (Task 3).
 4. Unrelated histories, so no merge-base: clear error, exit 2 (Task 3).
 5. File names with newline, ESC or invalid UTF-8 bytes: JSON stays valid, `raw` output has no raw control bytes (Tasks 1, 8).
 6. `base == head`: empty model that passes the check (Task 6).
+7. A sha256 or reftable repo: the repo-local config filter may hide `extensions.*`. The tool reads it correctly or exits 2, never misreads (Task 3). The spike did not cover these.
+8. `--base` is a stack parent holding a weakened config: `--rules` names the trunk and wins. Without `--rules`, the model says the rules came from `--base` (Tasks 6, 8).
 
 ## Verified gix facts the tasks rely on
 
@@ -91,17 +93,17 @@ pub fn file_changes(repo: &Repo, base: gix::ObjectId, head: gix::ObjectId, opts:
 pub struct LineHunk { pub old_start: usize, pub old_len: usize, pub new_start: usize, pub new_len: usize }
 pub fn diff_lines(old: &[u8], new: &[u8]) -> Vec<LineHunk>;
 pub fn apply_hunks(old: &[u8], new: &[u8], hunks: &[LineHunk]) -> Vec<u8>;
-pub fn fingerprint(old_path: Option<&[u8]>, new_path: Option<&[u8]>, removed: &[u8], added: &[u8]) -> String; // sha256 hex
-pub fn build_model(repo_path: &Path, base: &str, head: &str, opts: &Options) -> Result<Model, Error>;
+pub fn hunk_fingerprint(old: &[u8], new: &[u8], h: &LineHunk, old_path: Option<&[u8]>, new_path: Option<&[u8]>) -> String; // sha256 hex; reads up to 3 unchanged lines each side from `old`
+pub fn build_model(repo_path: &Path, base: &str, head: &str, rules: Option<&str>, opts: &Options) -> Result<Model, Error>; // rules None = read rules from `base`, recorded as not explicit
 pub fn check_conservation(repo_path: &Path, model: &Model, opts: &Options) -> Result<(), Error>;
 impl Model { pub fn to_json(&self) -> String; }   // serde_json::to_string_pretty + trailing newline
 // review-testkit
 pub struct RepoBuilder;  // new(), path(), write(rel, bytes), symlink(rel, target), remove(rel), chmod_x(rel), git(args)->String, commit(msg)->String (oid hex), branch(name), checkout(name)
 pub struct Scenario { pub repo: RepoBuilder, pub base: String, pub head: String }
-pub fn git_name_status(repo: &Path, base: &str, head: &str) -> Vec<String>;   // oracle: `git diff --name-status -M`, scrubbed env, sorted
+pub fn git_name_status(repo: &Path, base: &str, head: &str) -> Vec<String>;   // oracle: `git diff --name-status --no-renames`, scrubbed env, sorted
 ```
 
-Model JSON shape: `{schema_version, analyzer_version, revisions{base,head,merge_base}, config{source:"base"|"builtin", path, oid}, files[{status, old_path, new_path, old_mode, new_mode, old_oid, new_oid, similarity_percent}], hunks[{id, fingerprint, file, old_start, old_len, new_start, new_len, change_kind:"edit", content_kind:"code"}], not_analyzed[{path, reason}]}`. `files` are sorted by path bytes, `hunks` by (file, old_start), `file` is an index into `files`. Reasons: binary, submodule, symlink, too_large, lfs_pointer, non_utf8, rename_limit_exceeded. Hunk fingerprint = sha256 over `old_path NUL new_path NUL removed bytes NUL added bytes` (raw, with line terminators). Hunk id = sha256(fingerprint ‖ ordinal), where ordinal counts earlier hunks in the same file with the same fingerprint. Neither contains a line number.
+Model JSON shape: `{schema_version, analyzer_version, revisions{base,head,merge_base}, rules{explicit, oids[]}, config{source:"base"|"builtin", path, oid}, files[{status, old_path, new_path, old_mode, new_mode, old_oid, new_oid, similarity_percent}], hunks[{id, fingerprint, file, old_start, old_len, new_start, new_len, change_kind:"edit", content_kind:"code"}], not_analyzed[{path, reason}]}`. `files` are sorted by path bytes, `hunks` by (file, old_start), `file` is an index into `files`. Reasons: binary, submodule, symlink, too_large, lfs_pointer, non_utf8, rename_limit_exceeded, hunk_cap_exceeded. Hunk fingerprint = sha256 over `old_path NUL new_path NUL removed bytes NUL added bytes NUL up to 3 unchanged lines before NUL up to 3 unchanged lines after` (raw bytes with line terminators, no normalization, from the old blob). Hunk id = sha256(fingerprint ‖ ordinal), where ordinal counts earlier hunks in the same file with the same fingerprint. Neither contains a line number (ADR 0013). A file-level unit with no line changes becomes one hunk with no lines (ADR 0009).
 
 ---
 
@@ -123,32 +125,33 @@ Model JSON shape: `{schema_version, analyzer_version, revisions{base,head,merge_
 
 **Interfaces:** Produces `RepoBuilder`, `Scenario`, `git_name_status` as listed above.
 
-- [ ] **Step 1: Failing tests** in `builder.rs`: `commits_are_deterministic` (build the same two-commit repo in two temp dirs: equal oids), `global_config_does_not_leak` (set `GIT_CONFIG_GLOBAL` of the test process to a file with `user.name = Leak`, then commit: author is `Fixture Author`), `name_status_oracle_lists_rename` (a pure rename gives `["R100\told\tnew"]`).
+- [ ] **Step 1: Failing tests** in `builder.rs`: `commits_are_deterministic` (build the same two-commit repo in two temp dirs: equal oids), `global_config_does_not_leak` (set `GIT_CONFIG_GLOBAL` of the test process to a file with `user.name = Leak`, then commit: author is `Fixture Author`), `name_status_oracle_has_no_renames` (a pure rename gives `["A\tnew", "D\told"]`).
 - [ ] **Step 2:** Run `cargo test -p review-testkit`. Expected: FAIL.
 - [ ] **Step 3:** Implement `RepoBuilder`. Every git call uses `Command::env_clear()`, `PATH` kept, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, fixed `GIT_AUTHOR_*`/`GIT_COMMITTER_*` (`Fixture Author <fixture@example.invalid>`), a date that advances 60 s per commit from `2026-01-01T00:00:00+0000`, and `-c core.hooksPath=/dev/null -c commit.gpgsign=false -c core.autocrlf=false -c init.defaultBranch=main`. Temp dirs come from `tempfile`. The crate has `#![allow(clippy::disallowed_methods)]` and `publish = false`.
 - [ ] **Step 4:** Run the tests. Expected: PASS. **Step 5: Commit** in two commits.
 
 ### Task 3: Hardened open, revisions and merge-base
 
-**Files:** Create `crates/review-core/src/{error,repo}.rs`, `tests/open.rs`; add scenarios `config_trap`, `replace_ref`, `with_alternates`, `annotated_tag`, `diverged`, `unrelated` to `scenarios.rs`.
+**Files:** Create `crates/review-core/src/{error,repo}.rs`, `tests/open.rs`; add scenarios `config_trap`, `replace_ref`, `with_alternates`, `shallow`, `sha256`, `reftable`, `annotated_tag`, `diverged`, `unrelated` to `scenarios.rs`. `shallow` is built with `git clone --depth 1 file://...` from a local fixture (fixture tooling only). `reftable` needs `git init --ref-format=reftable` (installed git is 2.56).
 
 **Interfaces:** Produces `Error`, `Repo` (see above). Consumes `RepoBuilder`.
 
 - [ ] **Step 1: Failing tests** in `open.rs`:
   - `repo_local_config_is_filtered`: in `config_trap` (the repo config, written by plain file write after the last commit, sets `core.fsmonitor`, `core.hooksPath`, `core.editor`, `diff.x.textconv`, `filter.y.smudge`, `user.name`, and an `[include] path`), each key gives `None` through `string_filter` with the reject function, and `Some` when the same repo is opened with `Options::isolated()` alone. This proves the filter is load-bearing.
   - `replace_refs_are_off`: after `git replace`, `read_at` returns the original bytes.
-  - `alternates_refused`: `Repo::open` on `with_alternates` returns `Error::Usage` that names `alternates`.
+  - `alternates_refused`: `Repo::open` on `with_alternates` returns `Error::Usage` that names `alternates`. `shallow_refused`: the same for `shallow`, naming `shallow`.
+  - `sha256_and_reftable_never_misread`: on each, `Repo::open` followed by `resolve_commit("HEAD")` and `read_at` either returns the correct bytes or an `Error`. It never returns wrong content or a missing file. State which outcome you observed in the commit message.
   - `option_like_revisions_rejected`: `resolve_commit("-h")` and `("--upload-pack=x")` return `Err(Error::Usage(_))`.
   - `annotated_tag_peels_to_commit`; `merge_base_uses_fork_point` (on `diverged`, `merge_base(main_tip, feature_tip)` is the fork commit); `unrelated_histories_error` (`Error::Usage` containing `merge base`); `read_at_missing_is_none`.
 - [ ] **Step 2:** Run `cargo test -p review-core --test open`. Expected: FAIL.
-- [ ] **Step 3:** Implement `Repo::open` (check the alternates file first; open with the verified options, exposing `pub(crate) fn reject_repo_local`), `resolve_commit` (reject specs starting with `-` before calling `rev_parse_single`, then peel), `merge_base` (`None` becomes `Usage`), `read_at` (`lookup_entry_by_path`, check mode, return oid and bytes). Add `gix` with the pinned features and `thiserror`.
+- [ ] **Step 3:** Implement `Repo::open` (check the alternates file and the common dir's `shallow` file first (plain file-existence checks); open with the verified options, exposing `pub(crate) fn reject_repo_local`), `resolve_commit` (reject specs starting with `-` before calling `rev_parse_single`, then peel), `merge_base` (`None` becomes `Usage`), `read_at` (`lookup_entry_by_path`, check mode, return oid and bytes). Add `gix` with the pinned features and `thiserror`.
 - [ ] **Step 4:** Run the tests. Expected: PASS. **Step 5: Commit** (tests, then code).
 
 ### Task 4: File-level changes
 
 **Files:** Create `crates/review-core/src/changes.rs`, `tests/changes.rs`; add scenarios `rename_pure`, `rename_edit`, `mode_only`, `mode_and_edit`, `empty_file_added`, `symlink_added`, `file_to_symlink`, `submodule_added`, `deleted`, `binary_modified`, `many_renames` to `scenarios.rs`.
 
-- [ ] **Step 1: Failing tests:** one test per scenario asserting the status, modes, `similarity` (`None` for the pure rename, `Some(_)` for rename plus edit) and oids from the spike's matrix. Also `agrees_with_git_name_status` (loop over every non-poisoned scenario: statuses and paths match `git_name_status`, mapping git `R100`/`R094` to Renamed), `directory_rename_entries_are_dropped` (only per-file renames come back), and `rename_limit_flag` (`many_renames` with `rename_limit = 2` sets `rename_limit_exceeded`).
+- [ ] **Step 1: Failing tests:** one test per scenario asserting the status, modes, `similarity` (`None` for the pure rename, `Some(_)` for rename plus edit) and oids from the spike's matrix. Also `agrees_with_git_name_status` (loop over every non-poisoned scenario: the set of paths our changes touch, old and new, equals the path set of `git_name_status`, which runs with `--no-renames`. Renames are asserted by the per-scenario tests above, not by git), `directory_rename_entries_are_dropped` (only per-file renames come back), and `rename_limit_flag` (`many_renames` with `rename_limit = 2` sets `rename_limit_exceeded`).
 - [ ] **Step 2:** Run. Expected: FAIL.
 - [ ] **Step 3:** Implement `file_changes` with the verified platform snippet and `tree_with_rewrites`. Peel commit ids to trees. Sort by path bytes.
 - [ ] **Step 4:** Run. Expected: PASS. **Step 5: Commit** (tests, then code). Add `gix-diff`, `gix-filter` and `gix-worktree` with the spike's feature flags and justify them in the commit.
@@ -157,24 +160,25 @@ Model JSON shape: `{schema_version, analyzer_version, revisions{base,head,merge_
 
 **Files:** Create `crates/review-core/src/{linediff,id}.rs`, `tests/linediff.rs`.
 
-- [ ] **Step 1: Failing tests:** the spike's ten cases by name (`simple_edit`, `crlf_to_lf`, `final_newline_added`, `final_newline_removed`, `empty_to_content`, `content_to_empty`, `identical_has_no_hunks`, `non_utf8_bytes`, `ten_thousand_lines`) each asserting that `apply_hunks(old, new, &diff_lines(old, new)) == new`. Add a proptest `reconstruction` (512 cases, alphabet `a b x 0xff \r \0 \n`) that also asserts hunks are sorted, non-overlapping and in range. Add `fingerprint_has_no_line_numbers` (the same edit at line 3 and line 90 of one file gives equal fingerprints), `fingerprint_depends_on_path` and `ordinal_separates_equal_hunks` (two identical hunks in one file get different ids and equal fingerprints).
+- [ ] **Step 1: Failing tests:** the spike's ten cases by name (`simple_edit`, `crlf_to_lf`, `final_newline_added`, `final_newline_removed`, `empty_to_content`, `content_to_empty`, `identical_has_no_hunks`, `non_utf8_bytes`, `ten_thousand_lines`) each asserting that `apply_hunks(old, new, &diff_lines(old, new)) == new`. Add a proptest `reconstruction` (512 cases, alphabet `a b x 0xff \r \0 \n`) that also asserts hunks are sorted, non-overlapping and in range. Add fingerprint tests: `fingerprint_has_no_line_numbers` (the same edit with identical neighbors at line 3 and line 90 gives equal fingerprints), `moved_hunk_changes_fingerprint` (the same added line placed between different neighbors gives different fingerprints), `context_is_three_lines` (changing the 4th unchanged line away leaves the fingerprint equal, changing the 3rd changes it), `no_normalization` (a trailing space, a CR, or U+200B in the added line each change the fingerprint), `fingerprint_depends_on_path`, and `ordinal_separates_equal_hunks` (two identical hunks with identical neighbors in one file get different ids and equal fingerprints).
 - [ ] **Step 2:** Run. Expected: FAIL.
-- [ ] **Step 3:** Implement `diff_lines` (Histogram plus `postprocess_lines`; guard `len >= i32::MAX` by returning one whole-file hunk), `apply_hunks`, and `fingerprint` with `sha2`. Explain `sha2` (RustCrypto, MIT/Apache-2.0, pure Rust) in the commit.
+- [ ] **Step 3:** Implement `diff_lines` (Histogram plus `postprocess_lines`; guard `len >= i32::MAX` by returning one whole-file hunk), `apply_hunks`, and `hunk_fingerprint` with `sha2` (split lines keeping terminators). Explain `sha2` (RustCrypto, MIT/Apache-2.0, pure Rust) in the commit.
 - [ ] **Step 4:** Run. Expected: PASS. **Step 5: Commit.**
 
 ### Task 6: `build_model`, degradation, config from base
 
-**Files:** Create `crates/review-core/src/model.rs`, `tests/model.rs`; add scenarios `non_utf8`, `lfs_pointer`, `large_blob`, `config_in_base`, `config_only_in_head`, `bidi`, `odd_paths`, `identical` to `scenarios.rs`.
+**Files:** Create `crates/review-core/src/model.rs`, `tests/model.rs`; add scenarios `non_utf8`, `lfs_pointer`, `large_blob`, `config_in_base`, `config_only_in_head`, `stack` (trunk with config A, a parent branch whose config is weakened, a head on the parent), `bidi`, `odd_paths`, `identical` to `scenarios.rs`.
 
 - [ ] **Step 1: Failing tests:**
   - `binary_is_file_level_only`, `submodule_symlink_lfs_are_not_analyzed` (reason strings as in the model shape), `non_utf8_still_has_hunks_and_is_listed`, and `too_large_with_small_cap` (`max_blob_bytes = 10`).
-  - `hunk_cap_degrades_later_files` (`max_hunks = 1`: files after the cap become file-level with reason `too_large`, in path order).
+  - `hunk_cap_degrades_later_files` (`max_hunks = 1`: files after the cap become file-level with reason `hunk_cap_exceeded`, in path order, and nothing is dropped).
   - `config_read_from_base`, `config_only_in_head_is_ignored` (`config.source == "builtin"`), and `config_oid_is_recorded`.
+  - `rules_default_to_base_and_say_so` (`rules: None` gives `rules.explicit == false` and the base commit in `rules.oids`). `explicit_rules_win_over_stack_parent` (on `stack`, `base` = parent and `rules` = trunk: `config.oid` is trunk's config, not the parent's, and `rules.explicit == true`).
   - `diff_range_starts_at_merge_base` (on `diverged`, `revisions.merge_base` is the fork commit and files from the base-only branch do not appear).
   - `every_hunk_is_edit_code`, `base_equals_head_is_empty` (no files, no hunks).
   - `two_builds_are_equal` and `json_is_valid_for_odd_paths` (newline, ESC and `0xff` in names parse with `serde_json` and round-trip through `escape_text`).
 - [ ] **Step 2:** Run. Expected: FAIL.
-- [ ] **Step 3:** Implement `Options` (Default), `Model` with `Serialize`, `build_model`, `analyzer_version` (hex sha256 of `include_bytes!("../../../Cargo.lock")`, the serialized options and the constant `"builtin-0"`), and `Model::to_json`. Binary rule: NUL within the first 8,192 bytes. LFS rule: starts with `version https://git-lfs.github.com/spec/v1\n` and is under 1 KiB. Read sizes with `find_header` first.
+- [ ] **Step 3:** Implement `Options` (Default), `Model` with `Serialize`, `build_model`, `analyzer_version` (hex sha256 of `include_bytes!("../../../Cargo.lock")`, `include_bytes!("../../../rust-toolchain.toml")`, the serialized options, the constant `"builtin-0"`, and `env!("REVIEW_CORE_SRC_HASH")`). Add `crates/review-core/build.rs`, which hashes every file under `src/` in path order with `sha2` (a build-dependency) and prints `cargo:rustc-env=REVIEW_CORE_SRC_HASH=<hex>` plus `cargo:rerun-if-changed=src`. Explain the build script in the commit. Tests: `analyzer_version_changes_with_options` and `analyzer_version_has_source_hash` (the env value is 64 hex characters), and `Model::to_json`. Binary rule: NUL within the first 8,192 bytes. LFS rule: starts with `version https://git-lfs.github.com/spec/v1\n` and is under 1 KiB. Read sizes with `find_header` first.
 - [ ] **Step 4:** Run. Expected: PASS. **Step 5: Commit.**
 
 ### Task 7: `check_conservation`
@@ -183,11 +187,11 @@ Model JSON shape: `{schema_version, analyzer_version, revisions{base,head,merge_
 
 - [ ] **Step 1: Failing tests:**
   - `every_scenario_conserves` (build and check every non-poisoned scenario).
-  - Tamper tests, each expecting `Error::Conservation`: `dropped_hunk_is_caught`, `shifted_range_is_caught`, `overlapping_hunks_are_caught`, `dropped_file_unit_is_caught`, `edited_oid_is_caught`.
-  - `file_list_matches_git` (model files against `git_name_status`).
+  - Tamper tests, each expecting `Error::Conservation`: `dropped_hunk_is_caught`, `shifted_range_is_caught`, `overlapping_hunks_are_caught`, `dropped_file_unit_is_caught`, `edited_oid_is_caught`, `duplicate_hunk_id_is_caught` (one hunk duplicated and another dropped keeps the count but fails), `missing_path_is_caught` (a model that omits a changed path fails tree completeness even if each listed file reconstructs).
+  - `path_set_matches_git` (model paths, old and new, against `git_name_status`, which runs with `--no-renames`).
   - A proptest `random_blob_pairs_conserve` (512 cases): write random byte vectors as two commits of one file, then `build_model` and `check_conservation` pass. Print the case count in the test output.
 - [ ] **Step 2:** Run. Expected: FAIL.
-- [ ] **Step 3:** Implement `check_conservation`: recompute the model with `build_model` and require equality with the given one, so any tampering is caught. Independently, for each text file unit read both blobs, check hunks are sorted, non-overlapping and in range, and `apply_hunks(old, new, hunks) == new` byte for byte. File-level units must cover every tree change from `file_changes`.
+- [ ] **Step 3:** Implement `check_conservation`: recompute the model with `build_model` and require equality with the given one, so any tampering is caught. Independently, for each text file unit read both blobs, check hunks are sorted, non-overlapping and in range, and `apply_hunks(old, new, hunks) == new` byte for byte. Tree completeness: run a second tree diff with rename tracking off (still our own platform) and require that the old and new paths named by the model's file units equal its changed-path set. The hunk IDs must be unique and equal the set recomputed from the blobs.
 - [ ] **Step 4:** Run. Expected: PASS. **Step 5: Commit.**
 
 ### Task 8: CLI
@@ -197,12 +201,13 @@ Model JSON shape: `{schema_version, analyzer_version, revisions{base,head,merge_
 - [ ] **Step 1: Failing tests** (run the built binary via `env!("CARGO_BIN_EXE_review-tool")`):
   - `model_is_byte_identical_across_processes` (two runs, equal stdout).
   - `model_snapshots` (insta, JSON of three scenarios, with `analyzer_version` redacted).
-  - `check_passes_with_exit_0`, `usage_errors_exit_2` (missing `--base`, bad rev, alternates repo).
+  - `check_passes_with_exit_0`, `usage_errors_exit_2` (missing `--base`, bad rev, alternates repo, shallow repo).
+  - `rules_line_on_stderr` (the `stack` scenario with and without `--rules`: stderr says `explicit` or `from --base`, and the oids match the model).
   - `raw_escapes_control_bytes` (`odd_paths` and `bidi`: stdout has no byte below 0x20 other than `\n` and no ESC).
   - `rvt_alias_matches` (`rvt model` equals `review-tool model`).
   - I7 has no test of its own: the `cargo-deny` bans in `task deny` guard it.
 - [ ] **Step 2:** Run. Expected: FAIL.
-- [ ] **Step 3:** Implement `pub fn run() -> std::process::ExitCode` with `clap` derive (subcommands `model`, `raw`, `check`; flags `--repo`, `--base`, `--head`). `raw` prints per file `--- old` / `+++ new` headers with escaped paths, then `@@ -a,b +c,d @@` and each removed or added line escaped and prefixed. Binary and non-text files print `Binary files differ`. `check` prints `conservation: ok (N files, M hunks)`. Map errors to exit codes. Both `main.rs` and `rvt.rs` call `run()`. Explain `clap` (MIT/Apache-2.0, build-time proc macros) in the commit.
+- [ ] **Step 3:** Implement `pub fn run() -> std::process::ExitCode` with `clap` derive (subcommands `model`, `raw`, `check`; flags `--repo`, `--base`, `--head`, and `--rules` on `model` and `check`). Every run prints `base=<oid> head=<oid> merge_base=<oid> rules=<oids> (explicit|from --base)` to stderr (ADR 0010). `raw` prints per file `--- old` / `+++ new` headers with escaped paths, then `@@ -a,b +c,d @@` and each removed or added line escaped and prefixed. Binary and non-text files print `Binary files differ`. `check` prints `conservation: ok (N files, M hunks)`. Map errors to exit codes. Both `main.rs` and `rvt.rs` call `run()`. Explain `clap` (MIT/Apache-2.0, build-time proc macros) in the commit.
 - [ ] **Step 4:** Run `cargo insta test --check` or `cargo test`. Review snapshots by eye before accepting. Expected: PASS. **Step 5: Commit.**
 
 ### Task 9: Never-execute
@@ -210,12 +215,13 @@ Model JSON shape: `{schema_version, analyzer_version, revisions{base,head,merge_
 **Files:** Create `crates/review-testkit/src/bin/fixture.rs`, `crates/review-core/tests/never_execute.rs`; add scenario `poisoned`; modify `Taskfile.yml`.
 
 - [ ] **Step 1: Failing tests:**
+  - `poisoned_config_has_every_listed_key`: the fixture's config text contains each key named in the spec's poisoned-fixture paragraph (including `core.askPass`, `diff.external`, `gpg.program`, `uploadpack.packObjectsHook`, `url.*.insteadOf`), so the list cannot silently shrink.
   - `trap_is_armed`: run real `git diff --textconv -M` against `poisoned` (our own synthetic repo, scrubbed env). The sentinel appears. Delete it. A trap that cannot fire proves nothing.
   - `engine_never_executes_payloads`: `build_model` and `check_conservation` on `poisoned`, then assert the sentinel does not exist.
   - `poisoned_repo_still_models_correctly`: the model has the expected files and hunks, so a poisoned `.gitattributes` (`* diff=evil filter=evil -diff`) does not hide logic as binary.
   - `head_attributes_cannot_hide_a_file`: a head `.gitattributes` with `*.py -diff` leaves the Python hunks in the model.
 - [ ] **Step 2:** Run. Expected: FAIL (scenario missing).
-- [ ] **Step 3:** Build `poisoned` in a temp root with `repo/` and an executable `payload.sh` that does `touch <root>/SENTINEL`. The scenario commits `.gitattributes`, sets the config keys listed in the spec's poisoned-fixture paragraph by plain file write as the very last step, adds `info/attributes`, a replace ref, a `.gitmodules` with an `ext::` URL, and the include file. Add the `fixture` bin: `fixture poisoned DIR` prints `base head`. Add Taskfile `exec-check` (Linux only: build, create the fixture, run `strace -f -e trace=execve -o LOG target/debug/review-tool model ...`, require `grep -c 'execve(' LOG` equals 1). The hosted workflow gains `strace` in the follow-up CI PR.
+- [ ] **Step 3:** Build `poisoned` in a temp root with `repo/` and an executable `payload.sh` that does `touch <root>/SENTINEL`. The scenario commits `.gitattributes`, sets the config keys listed in the spec's poisoned-fixture paragraph by plain file write as the very last step, adds `info/attributes`, a replace ref, a `.gitmodules` with an `ext::` URL, and the include file. Add the `fixture` bin: `fixture poisoned DIR` prints `base head`. Add Taskfile `exec-check` (Linux only: build, create the fixture, run `strace -f -e trace=execve,execveat -o LOG target/debug/review-tool model ...`, require `grep -cE '^[0-9]* *execve(at)?\(' LOG` equals 1). The hosted workflow gains `strace` in the follow-up CI PR.
 - [ ] **Step 4:** Run the tests. Expected: PASS. On macOS, `exec-check` is skipped with a message. **Step 5: Commit.**
 
 ### Task 10: Docs, review and PR
@@ -234,5 +240,5 @@ Model JSON shape: `{schema_version, analyzer_version, revisions{base,head,merge_
 
 - **Coverage:** every spec section for M0b has a task: invariants I1 (Tasks 5, 7), I2 (3, 4, 9), I3 (1, 8), I4 (6), I5 (6, 8), I6 (6), I7 (1 gate, 8). Fixtures are listed per task. Governance docs, CI and ADRs came with M0a.
 - **Types:** `Repo`, `Options`, `Error`, `FileChange`, `LineHunk`, `Model` and the testkit API are defined once above. Tasks call them by those names.
-- **Gaps stated:** hosted CI cannot run yet (token scope). `exec-check` runs only on Linux. Cross-platform snapshot equality is checked by hosted CI after the workflow lands. The merge-base config union (ADR 0010) and config parsing are M1.
+- **Gaps stated:** hosted CI cannot run yet (token scope). `exec-check` runs only on Linux. Cross-platform snapshot equality is checked by hosted CI after the workflow lands. The merge-base config union (ADR 0010) and config parsing are M1. The view-level hunk-ID check (ADR 0009 c) has no view until M2: M0b tests its model-side twin (unique IDs). sha256 and reftable repos are untested by the spike, so Task 3 decides by observation.
 - **Proportion:** the plan is longer than the spec's M0 section, because it fixes names and test lists that the spec leaves open. Bodies are not written out.
