@@ -1,0 +1,37 @@
+version: "3"
+
+# `task ci` is the merge gate. Hosted CI runs the same task.
+# Rust tasks (fmt, clippy, test, deny, feature assertions) arrive with the
+# Cargo workspace in M0b, and are added to `ci` there.
+
+tasks:
+  ci:
+    desc: Merge gate
+    cmds:
+      - task: compliance
+
+  compliance:
+    desc: License headers and secret scan
+    cmds:
+      - reuse lint
+      - gitleaks dir . --no-banner --redact
+      - gitleaks git . --no-banner --redact
+
+  privacy:
+    desc: Local only. Scan tracked files and branch commit messages for private names
+    cmds:
+      - |
+        set -eu
+        DL="${REVIEW_TOOL_DENYLIST:-$HOME/.config/review-tool/privacy-denylist.txt}"
+        [ -f "$DL" ] || { echo "denylist not found: $DL"; exit 2; }
+        PAT="$(mktemp)"; trap 'rm -f "$PAT"' EXIT
+        rg -v '^\s*(#|$)' "$DL" > "$PAT"
+        hits=0
+        if git ls-files -z | xargs -0 rg -n -i -f "$PAT" --; then hits=1; fi
+        if git rev-parse --verify -q main >/dev/null && [ "$(git rev-parse HEAD)" != "$(git rev-parse main)" ]; then
+          range="main..HEAD"
+        else
+          range="HEAD"
+        fi
+        if git log "$range" --format='%H%n%B%n%an <%ae>' | rg -n -i -f "$PAT"; then hits=1; fi
+        [ "$hits" -eq 0 ] && echo "privacy: clean" || { echo "privacy: MATCHES FOUND"; exit 1; }
