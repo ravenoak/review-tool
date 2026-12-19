@@ -557,6 +557,8 @@ fn a_rules_spec_that_does_not_resolve_is_a_usage_error() {
     }
 }
 
+/// R26: an oversized config is recorded on `config`, and `not_analyzed` lists
+/// only files of the diff.
 #[test]
 fn oversized_config_is_not_read() {
     let s = stack();
@@ -568,16 +570,43 @@ fn oversized_config_is_not_read() {
     let m = build_with(&s, &opts);
     assert_eq!(m.config.source, "builtin");
     assert_eq!(m.config.oid, None);
-    let listed: Vec<(&str, Reason)> = m
-        .not_analyzed
-        .iter()
-        .map(|n| (n.path.as_str(), n.reason))
-        .collect();
-    assert_eq!(listed, [(CONFIG_PATH, Reason::TooLarge)]);
-    // With the default cap the same config is read.
+    assert_eq!(m.config.reason, Some(Reason::TooLarge));
+    assert!(m.not_analyzed.is_empty(), "{:#?}", m.not_analyzed);
+    let json: serde_json::Value = serde_json::from_str(&m.to_json()).unwrap();
+    assert_eq!(json["config"]["reason"], "too_large");
+    // With the default cap the same config is read, and `reason` is not in the JSON.
     let m = build(&s);
     assert_eq!(m.config.source, "base");
+    assert_eq!(m.config.reason, None);
     assert!(m.not_analyzed.is_empty());
+    let json: serde_json::Value = serde_json::from_str(&m.to_json()).unwrap();
+    assert!(json["config"].get("reason").is_none(), "{json}");
+}
+
+/// The rules commit's config is oversized, and the diff edits the config with
+/// small blobs. The file is a changed file with line hunks. The oversized
+/// rules config is not a file of the diff, so `not_analyzed` has no entry.
+#[test]
+fn an_oversized_rules_config_is_not_a_file_of_the_diff() {
+    let mut repo = RepoBuilder::new();
+    repo.write(CONFIG_PATH, &[b'#'; 200]);
+    let trunk = repo.commit("trunk with a large config");
+    repo.git(&["tag", "trunk", &trunk]);
+    repo.write(CONFIG_PATH, b"a = 1\n");
+    let base = repo.commit("small config");
+    repo.write(CONFIG_PATH, b"a = 2\n");
+    let head = repo.commit("edit the small config");
+    let opts = Options {
+        max_blob_bytes: 20,
+        ..Options::default()
+    };
+    let m = build_model(repo.path(), &base, &head, Some("trunk"), &opts).expect("model");
+    assert_eq!(m.config.source, "builtin");
+    assert_eq!(m.config.oid, None);
+    assert_eq!(m.config.reason, Some(Reason::TooLarge));
+    assert!(m.not_analyzed.is_empty(), "{:#?}", m.not_analyzed);
+    assert_eq!(m.files.len(), 1);
+    assert_line_hunks(&m, CONFIG_PATH);
 }
 
 /// A config path that goes through a symlink or a gitlink means "no config":
