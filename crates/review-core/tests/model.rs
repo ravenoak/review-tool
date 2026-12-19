@@ -10,7 +10,7 @@ fn is_hex64(s: &str) -> bool {
 #[test]
 fn analyzer_version_has_source_hash() {
     // The build script hashes src/ and exports the result at compile time.
-    let hash = option_env!("REVIEW_CORE_SRC_HASH").expect("build.rs did not set the hash");
+    let hash = env!("REVIEW_CORE_SRC_HASH");
     assert!(is_hex64(hash), "not 64 lowercase hex characters: {hash:?}");
     let version = analyzer_version(&Options::default());
     assert!(is_hex64(&version), "{version:?}");
