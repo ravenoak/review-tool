@@ -10,7 +10,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::{RepoBuilder, Scenario};
 
@@ -826,4 +826,41 @@ pub fn config_moved_after_fork() -> Scenario {
     let head = repo.commit("feature edits code");
     repo.checkout("main");
     Scenario { repo, base, head }
+}
+
+// ---- poisoned (the never-execute fixture, I2) ----
+
+/// Names inside the poisoned fixture's root directory.
+pub const POISONED_REPO_DIR: &str = "repo";
+pub const POISONED_PAYLOAD: &str = "payload.sh";
+pub const POISONED_SENTINEL: &str = "SENTINEL";
+/// The `.gitattributes` that `poisoned` commits at both revisions.
+pub const POISONED_COMMITTED_ATTRIBUTES: &str = "* diff=evil filter=evil -diff\n";
+
+/// Where the pieces of a `poisoned` scenario are.
+pub struct PoisonedPaths {
+    pub root: PathBuf,
+    pub repo: PathBuf,
+    pub payload: PathBuf,
+    pub sentinel: PathBuf,
+}
+
+/// Stub: not built yet. It fails closed.
+pub fn poisoned_in(_root: &Path) -> Result<Scenario, String> {
+    Err("poisoned: not built yet".into())
+}
+
+/// Stub: not built yet. It fails closed.
+pub fn poisoned() -> Scenario {
+    panic!("poisoned: not built yet")
+}
+
+/// Stub: not built yet. It fails closed.
+pub fn poisoned_paths(_s: &Scenario) -> PoisonedPaths {
+    panic!("poisoned: not built yet")
+}
+
+/// Stub: not built yet. It fails closed.
+pub fn attributes_in_head() -> Scenario {
+    panic!("attributes_in_head: not built yet")
 }
