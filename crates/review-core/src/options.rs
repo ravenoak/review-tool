@@ -13,6 +13,12 @@ pub struct Options {
     /// Rename detection compares at most this many deleted files with this many
     /// added files. Past that it stops, and the model says so.
     pub rename_limit: usize,
+    /// Most bytes the line diff may read in one model, old and new sides
+    /// together, counted when a pair is diffed (a pair seen again in the same
+    /// build is reused and not counted twice). Files after the one that would
+    /// pass it degrade as `diff_budget_exceeded`, like the hunk cap. Must be
+    /// above 0.
+    pub max_total_diff_bytes: u64,
 }
 
 impl Default for Options {
@@ -22,6 +28,7 @@ impl Default for Options {
             max_hunks: 5_000,
             rename_percentage: 0.5,
             rename_limit: 1_000,
+            max_total_diff_bytes: 64 * 1024 * 1024,
         }
     }
 }
