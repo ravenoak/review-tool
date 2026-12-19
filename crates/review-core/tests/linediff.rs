@@ -1,0 +1,626 @@
+//! Tests for the line diff and for hunk identity.
+//!
+//! The reconstruction tests are the engine of I1: applying the hunks to the old
+//! bytes must give the new bytes exactly. The fingerprint tests pin what a
+//! reviewed mark is allowed to survive (ADR 0013).
+
+use proptest::prelude::*;
+use proptest::test_runner::{Config, TestRunner};
+use review_core::{
+    LineHunk, apply_hunks, assign_ids, diff_lines, hunk_fingerprint, hunk_id, split_lines,
+};
+
+// --- Reconstruction -------------------------------------------------------
+
+fn check_valid(old: &[u8], new: &[u8], hunks: &[LineHunk]) {
+    let (old_lines, new_lines) = (split_lines(old).len(), split_lines(new).len());
+    let (mut old_end, mut new_end) = (0, 0);
+    for h in hunks {
+        assert!(h.old_len + h.new_len > 0, "empty hunk {h:?}");
+        assert!(
+            h.old_start >= old_end,
+            "unsorted or overlapping in old: {hunks:?}"
+        );
+        assert!(
+            h.new_start >= new_end,
+            "unsorted or overlapping in new: {hunks:?}"
+        );
+        old_end = h.old_start + h.old_len;
+        new_end = h.new_start + h.new_len;
+        assert!(old_end <= old_lines, "out of range in old: {hunks:?}");
+        assert!(new_end <= new_lines, "out of range in new: {hunks:?}");
+    }
+}
+
+fn assert_reconstructs(old: &[u8], new: &[u8]) -> Vec<LineHunk> {
+    let hunks = diff_lines(old, new);
+    check_valid(old, new, &hunks);
+    assert_eq!(apply_hunks(old, new, &hunks), new, "hunks: {hunks:?}");
+    hunks
+}
+
+#[test]
+fn simple_edit() {
+    let hunks = assert_reconstructs(b"a\nb\nc\n", b"a\nB\nc\n");
+    assert_eq!(
+        hunks,
+        vec![LineHunk {
+            old_start: 1,
+            old_len: 1,
+            new_start: 1,
+            new_len: 1
+        }]
+    );
+}
+
+#[test]
+fn crlf_to_lf() {
+    let hunks = assert_reconstructs(b"a\r\nb\r\n", b"a\nb\n");
+    assert_eq!(
+        hunks,
+        vec![LineHunk {
+            old_start: 0,
+            old_len: 2,
+            new_start: 0,
+            new_len: 2
+        }]
+    );
+}
+
+#[test]
+fn final_newline_added() {
+    let hunks = assert_reconstructs(b"a\nb", b"a\nb\n");
+    assert_eq!(
+        hunks,
+        vec![LineHunk {
+            old_start: 1,
+            old_len: 1,
+            new_start: 1,
+            new_len: 1
+        }]
+    );
+}
+
+#[test]
+fn final_newline_removed() {
+    let hunks = assert_reconstructs(b"a\nb\n", b"a\nb");
+    assert_eq!(
+        hunks,
+        vec![LineHunk {
+            old_start: 1,
+            old_len: 1,
+            new_start: 1,
+            new_len: 1
+        }]
+    );
+}
+
+#[test]
+fn empty_to_content() {
+    let hunks = assert_reconstructs(b"", b"a\nb\n");
+    assert_eq!(
+        hunks,
+        vec![LineHunk {
+            old_start: 0,
+            old_len: 0,
+            new_start: 0,
+            new_len: 2
+        }]
+    );
+}
+
+#[test]
+fn content_to_empty() {
+    let hunks = assert_reconstructs(b"a\nb\n", b"");
+    assert_eq!(
+        hunks,
+        vec![LineHunk {
+            old_start: 0,
+            old_len: 2,
+            new_start: 0,
+            new_len: 0
+        }]
+    );
+}
+
+#[test]
+fn identical_has_no_hunks() {
+    assert_eq!(assert_reconstructs(b"a\nb\nc", b"a\nb\nc"), vec![]);
+    assert_eq!(assert_reconstructs(b"", b""), vec![]);
+}
+
+#[test]
+fn non_utf8_bytes() {
+    let old = b"ok\n\xff\xfe\x00\nend\n";
+    let new = b"ok\n\xff\xfe\x01\nend\n";
+    let hunks = assert_reconstructs(old, new);
+    assert_eq!(
+        hunks,
+        vec![LineHunk {
+            old_start: 1,
+            old_len: 1,
+            new_start: 1,
+            new_len: 1
+        }]
+    );
+}
+
+#[test]
+fn ten_thousand_lines() {
+    let old: String = (0..10_000).map(|i| format!("line {i}\n")).collect();
+    let new: String = (0..10_000)
+        .map(|i| {
+            if i % 997 == 0 {
+                format!("edited {i}\n")
+            } else {
+                format!("line {i}\n")
+            }
+        })
+        .collect();
+    let hunks = assert_reconstructs(old.as_bytes(), new.as_bytes());
+    // Edits at lines 0, 997, ..., 9970: eleven of them.
+    assert_eq!(hunks.len(), 11);
+}
+
+const POOL: &[&[u8]] = &[
+    b"a\n", b"b\n", b"x\n", b"\xff\n", b"\r\n", b"\0\n", b"ab\n", b"a\r\n", b"\n",
+];
+
+/// Text made of lines from a small pool, so lines repeat and the diff has real
+/// choices to make, plus an optional last line without a terminator.
+fn text(lines: &[usize], tail: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = lines
+        .iter()
+        .flat_map(|&i| POOL[i % POOL.len()].to_vec())
+        .collect();
+    out.extend_from_slice(tail);
+    out
+}
+
+fn tail() -> impl Strategy<Value = Vec<u8>> {
+    prop::collection::vec(proptest::sample::select(b"ab x\xff\r\0".to_vec()), 0..3)
+}
+
+/// An old text and a new text. Half the time the new one is an edit of the old
+/// one (insert, delete or replace lines), half the time it is unrelated.
+fn pair() -> impl Strategy<Value = (Vec<u8>, Vec<u8>)> {
+    (
+        prop::collection::vec(0usize..POOL.len(), 0..40),
+        prop::collection::vec(
+            (any::<proptest::sample::Index>(), 0u8..3, 0usize..POOL.len()),
+            0..12,
+        ),
+        prop::collection::vec(0usize..POOL.len(), 0..40),
+        any::<bool>(),
+        tail(),
+        tail(),
+    )
+        .prop_map(|(old_lines, edits, other, unrelated, tail_old, tail_new)| {
+            let mut new_lines = if unrelated { other } else { old_lines.clone() };
+            if !unrelated {
+                for (at, op, line) in edits {
+                    let len = new_lines.len();
+                    match op {
+                        0 if len > 0 => {
+                            new_lines.remove(at.index(len));
+                        }
+                        1 => new_lines.insert(at.index(len + 1), line),
+                        _ if len > 0 => new_lines[at.index(len)] = line,
+                        _ => {}
+                    }
+                }
+            }
+            (text(&old_lines, &tail_old), text(&new_lines, &tail_new))
+        })
+}
+
+#[test]
+fn reconstruction() {
+    const CASES: u32 = 512;
+    let mut runner = TestRunner::new(Config {
+        cases: CASES,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    let run = std::cell::Cell::new(0u32);
+    let with_hunks = std::cell::Cell::new(0u32);
+    runner
+        .run(&pair(), |(old, new)| {
+            run.set(run.get() + 1);
+            let hunks = diff_lines(&old, &new);
+            check_valid(&old, &new, &hunks);
+            if !hunks.is_empty() {
+                with_hunks.set(with_hunks.get() + 1);
+            }
+            prop_assert_eq!(apply_hunks(&old, &new, &hunks), new);
+            Ok(())
+        })
+        .unwrap();
+    println!(
+        "reconstruction: {} cases run, {} with hunks",
+        run.get(),
+        with_hunks.get()
+    );
+    assert_eq!(run.get(), CASES);
+    // The generator must produce real diffs, not only identical inputs.
+    assert!(
+        with_hunks.get() > CASES / 2,
+        "too few cases with hunks: {}",
+        with_hunks.get()
+    );
+}
+
+#[test]
+fn apply_hunks_never_panics_on_bad_hunks() {
+    let (old, new) = (b"a\nb\nc\n", b"a\nB\nc\n");
+    let bad = [
+        vec![LineHunk {
+            old_start: 99,
+            old_len: 5,
+            new_start: 99,
+            new_len: 5,
+        }],
+        vec![LineHunk {
+            old_start: usize::MAX,
+            old_len: usize::MAX,
+            new_start: usize::MAX,
+            new_len: usize::MAX,
+        }],
+        vec![
+            LineHunk {
+                old_start: 2,
+                old_len: 1,
+                new_start: 2,
+                new_len: 1,
+            },
+            LineHunk {
+                old_start: 0,
+                old_len: 1,
+                new_start: 0,
+                new_len: 1,
+            },
+        ],
+        vec![
+            LineHunk {
+                old_start: 0,
+                old_len: 3,
+                new_start: 0,
+                new_len: 3,
+            },
+            LineHunk {
+                old_start: 1,
+                old_len: 1,
+                new_start: 1,
+                new_len: 1,
+            },
+        ],
+    ];
+    for hunks in &bad {
+        let _ = apply_hunks(old, new, hunks);
+    }
+}
+
+// --- Fingerprints ---------------------------------------------------------
+
+const P: Option<&[u8]> = Some(b"src/f.txt");
+
+fn lines(items: &[&str]) -> Vec<u8> {
+    items
+        .iter()
+        .map(|l| format!("{l}\n"))
+        .collect::<String>()
+        .into_bytes()
+}
+
+/// The fingerprint of the only hunk between two texts.
+fn fp_of(old: &[u8], new: &[u8]) -> String {
+    fp_with(old, new, P, P)
+}
+
+fn fp_with(old: &[u8], new: &[u8], op: Option<&[u8]>, np: Option<&[u8]>) -> String {
+    let hunks = diff_lines(old, new);
+    assert_eq!(hunks.len(), 1, "expected one hunk, got {hunks:?}");
+    hunk_fingerprint(old, new, &hunks[0], op, np, &[])
+}
+
+/// Ten numbered lines `l1..l10`. `a` replaces line 5 in the new text only.
+/// `touch` changes one line in both texts, leaving the hunk where it is.
+fn ten(touch: Option<usize>, a: &str) -> (Vec<u8>, Vec<u8>) {
+    let mut old: Vec<String> = (1..=10).map(|i| format!("l{i}")).collect();
+    if let Some(i) = touch {
+        old[i - 1] = "changed".into();
+    }
+    let mut new = old.clone();
+    old[4] = "old5".into();
+    new[4] = a.into();
+    let join = |v: &[String]| {
+        v.iter()
+            .map(|l| format!("{l}\n"))
+            .collect::<String>()
+            .into_bytes()
+    };
+    (join(&old), join(&new))
+}
+
+#[test]
+fn fingerprint_has_no_line_numbers() {
+    let build = |filler: usize| {
+        let mut before: Vec<String> = (0..filler).map(|i| format!("filler{i}")).collect();
+        before.extend(["c1", "c2", "c3", "old", "d1", "d2", "d3", "tail"].map(String::from));
+        let old = lines(&before.iter().map(String::as_str).collect::<Vec<_>>());
+        before[filler + 3] = "new".into();
+        let new = lines(&before.iter().map(String::as_str).collect::<Vec<_>>());
+        (old, new)
+    };
+    let ((old_a, new_a), (old_b, new_b)) = (build(0), build(87));
+    let (ha, hb) = (diff_lines(&old_a, &new_a), diff_lines(&old_b, &new_b));
+    assert_eq!((ha[0].old_start, hb[0].old_start), (3, 90));
+    assert_eq!(fp_of(&old_a, &new_a), fp_of(&old_b, &new_b));
+}
+
+#[test]
+fn moved_hunk_changes_fingerprint() {
+    let old = lines(&["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]);
+    let after_c = lines(&["a", "b", "c", "ADDED", "d", "e", "f", "g", "h", "i", "j"]);
+    let after_h = lines(&["a", "b", "c", "d", "e", "f", "g", "h", "ADDED", "i", "j"]);
+    assert_ne!(fp_of(&old, &after_c), fp_of(&old, &after_h));
+}
+
+#[test]
+fn context_is_three_lines() {
+    let base = fp_of(&ten(None, "new5").0, &ten(None, "new5").1);
+    let fp = |touch: usize| {
+        let (old, new) = ten(Some(touch), "new5");
+        fp_of(&old, &new)
+    };
+    // Line 5 is the hunk. Before it, l4, l3, l2 are context and l1 is the 4th.
+    assert_eq!(fp(1), base, "4th line before must not matter");
+    assert_ne!(fp(2), base, "3rd line before must matter");
+    // After it, l6, l7, l8 are context and l9 is the 4th.
+    assert_eq!(fp(9), base, "4th line after must not matter");
+    assert_ne!(fp(8), base, "3rd line after must matter");
+    assert_ne!(fp(4), base);
+    assert_ne!(fp(6), base);
+}
+
+#[test]
+fn context_is_shorter_at_file_edges() {
+    // The hunk is the first line: no lines before it, three after.
+    let old = lines(&["x", "c1", "c2", "c3", "c4"]);
+    let new = lines(&["y", "c1", "c2", "c3", "c4"]);
+    let hunks = diff_lines(&old, &new);
+    assert_eq!(hunks.len(), 1);
+    let base = hunk_fingerprint(&old, &new, &hunks[0], P, P, &[]);
+    let old2 = lines(&["x", "c1", "c2", "c3", "other"]);
+    let new2 = lines(&["y", "c1", "c2", "c3", "other"]);
+    assert_eq!(
+        base,
+        hunk_fingerprint(&old2, &new2, &diff_lines(&old2, &new2)[0], P, P, &[])
+    );
+}
+
+#[test]
+fn no_normalization() {
+    let old = lines(&["a", "b", "c", "old", "d", "e", "f"]);
+    let with = |added: &str| {
+        let mut new = lines(&["a", "b", "c"]);
+        new.extend_from_slice(added.as_bytes());
+        new.extend_from_slice(&lines(&["d", "e", "f"]));
+        new
+    };
+    let base = fp_of(&old, &with("new\n"));
+    let space = fp_of(&old, &with("new \n"));
+    let cr = fp_of(&old, &with("new\r\n"));
+    let zwsp = fp_of(&old, &with("new\u{200B}\n"));
+    let all = [&base, &space, &cr, &zwsp];
+    for (i, a) in all.iter().enumerate() {
+        for b in &all[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
+}
+
+#[test]
+fn fingerprint_depends_on_path() {
+    let (old, new) = ten(None, "new5");
+    let base = fp_with(&old, &new, P, P);
+    let other_new = fp_with(&old, &new, P, Some(b"src/g.txt"));
+    let other_old = fp_with(&old, &new, Some(b"src/g.txt"), P);
+    let absent_old = fp_with(&old, &new, None, P);
+    let absent_new = fp_with(&old, &new, P, None);
+    let all = [&base, &other_new, &other_old, &absent_old, &absent_new];
+    for (i, a) in all.iter().enumerate() {
+        for b in &all[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
+}
+
+#[test]
+fn ordinal_separates_equal_hunks() {
+    let block = |mid: &'static str| ["p1", "p2", "p3", mid, "s1", "s2", "s3"];
+    let old = lines(&[block("X"), block("X")].concat());
+    let new = lines(&[block("Y"), block("Y")].concat());
+    let hunks = diff_lines(&old, &new);
+    assert_eq!(hunks.len(), 2);
+    let fps: Vec<String> = hunks
+        .iter()
+        .map(|h| hunk_fingerprint(&old, &new, h, P, P, &[]))
+        .collect();
+    assert_eq!(fps[0], fps[1]);
+    let ids = assign_ids(&fps);
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(ids[0], hunk_id(&fps[0], 0));
+    assert_eq!(ids[1], hunk_id(&fps[0], 1));
+}
+
+#[test]
+fn assign_ids_counts_per_fingerprint() {
+    let f = |s: &str| s.to_string();
+    let fps = [f("a"), f("b"), f("a"), f("a"), f("b")];
+    assert_eq!(
+        assign_ids(&fps),
+        vec![
+            hunk_id("a", 0),
+            hunk_id("b", 0),
+            hunk_id("a", 1),
+            hunk_id("a", 2),
+            hunk_id("b", 1)
+        ]
+    );
+    assert_eq!(assign_ids(&[]), Vec::<String>::new());
+}
+
+#[test]
+fn file_identity_changes_fingerprint() {
+    let (old, new) = ten(None, "new5");
+    let h = diff_lines(&old, &new)[0];
+    let none = hunk_fingerprint(&old, &new, &h, P, P, &[]);
+    let one = hunk_fingerprint(&old, &new, &h, P, P, b"100644:100644:aa:bb");
+    let two = hunk_fingerprint(&old, &new, &h, P, P, b"100644:100755:aa:bb");
+    assert_ne!(none, one);
+    assert_ne!(one, two);
+}
+
+#[test]
+fn zero_line_hunk_fingerprints_differ_by_identity() {
+    // A binary file changed to different content: no line hunk, same paths and
+    // modes, different oids. The fingerprints must differ, so that a reviewed
+    // mark never carries over to different content.
+    let zero = LineHunk {
+        old_start: 0,
+        old_len: 0,
+        new_start: 0,
+        new_len: 0,
+    };
+    let (old, new) = (b"\0\x01\x02", b"\0\x01\x03");
+    let a = hunk_fingerprint(old, new, &zero, P, P, b"100644:100644:aaaa:bbbb");
+    let b = hunk_fingerprint(old, new, &zero, P, P, b"100644:100644:aaaa:cccc");
+    assert_ne!(a, b);
+    assert_eq!(
+        a,
+        hunk_fingerprint(old, new, &zero, P, P, b"100644:100644:aaaa:bbbb")
+    );
+}
+
+#[test]
+fn fingerprint_never_panics_on_bad_hunks() {
+    let max = usize::MAX;
+    let bad = LineHunk {
+        old_start: max,
+        old_len: max,
+        new_start: max,
+        new_len: max,
+    };
+    let _ = hunk_fingerprint(b"a\n", b"b\n", &bad, P, P, &[]);
+    let far = LineHunk {
+        old_start: 50,
+        old_len: 1,
+        new_start: 50,
+        new_len: 1,
+    };
+    let _ = hunk_fingerprint(b"a\n", b"b\n", &far, None, None, &[]);
+}
+
+// --- Known answers --------------------------------------------------------
+//
+// Hex values come from an independent implementation of the documented layout
+// (Python hashlib), not from this crate, so the byte layout cannot drift
+// without these tests failing.
+
+const KAT_OLD: &[u8] = b"l1\nl2\nl3\nl4\nl5\nl6\nl7\n";
+const KAT_NEW: &[u8] = b"l1\nl2\nl3\nXX\nl5\nl6\nl7\n";
+const KAT_FP: &str = "1be440967d142c08b9da360ea402d731a7dda0442ccd77a6e89bf0546ee8cfc5";
+
+#[test]
+fn known_answer_fingerprint() {
+    let h = LineHunk {
+        old_start: 3,
+        old_len: 1,
+        new_start: 3,
+        new_len: 1,
+    };
+    assert_eq!(diff_lines(KAT_OLD, KAT_NEW), vec![h]);
+    let fp = hunk_fingerprint(
+        KAT_OLD,
+        KAT_NEW,
+        &h,
+        Some(b"src/a.txt"),
+        Some(b"src/b.txt"),
+        b"",
+    );
+    assert_eq!(fp, KAT_FP);
+}
+
+#[test]
+fn known_answer_fingerprint_with_identity() {
+    let h = LineHunk {
+        old_start: 3,
+        old_len: 1,
+        new_start: 3,
+        new_len: 1,
+    };
+    let fp = hunk_fingerprint(
+        KAT_OLD,
+        KAT_NEW,
+        &h,
+        Some(b"src/a.txt"),
+        Some(b"src/b.txt"),
+        b"100644:100755:aa:bb",
+    );
+    assert_eq!(
+        fp,
+        "e50feea3f6151e5a99e7139d3ba47c95244472dba427204e04a51417dcc22ea5"
+    );
+}
+
+#[test]
+fn known_answer_fingerprint_at_file_start_without_paths() {
+    // One line of context before, an unterminated last line after.
+    let h = LineHunk {
+        old_start: 1,
+        old_len: 1,
+        new_start: 1,
+        new_len: 1,
+    };
+    let fp = hunk_fingerprint(b"p\nq\nr", b"p\nZ\nr", &h, None, None, b"");
+    assert_eq!(
+        fp,
+        "3cc515f7f30dfefced14fa576c5ee324681a9be413b880c94a65af886b7753e1"
+    );
+}
+
+#[test]
+fn known_answer_zero_line_hunk() {
+    let zero = LineHunk {
+        old_start: 0,
+        old_len: 0,
+        new_start: 0,
+        new_len: 0,
+    };
+    let fp = hunk_fingerprint(
+        b"\0\x01",
+        b"\0\x02",
+        &zero,
+        Some(b"bin"),
+        Some(b"bin"),
+        b"100644:100644:aa:bb",
+    );
+    assert_eq!(
+        fp,
+        "db3e2546ee396b24c84e117028dad8c2908db7dbbd84d10ef56406ff7c74e099"
+    );
+}
+
+#[test]
+fn known_answer_hunk_id() {
+    assert_eq!(
+        hunk_id(KAT_FP, 0),
+        "8c189586ad2a601a35c812be07113023746b9f13935d2fc1c63f8d3959ff0573"
+    );
+    assert_eq!(
+        hunk_id(KAT_FP, 2),
+        "62268a1e7609605454c886e84d0cc5046276a396e32a9f62dd0361f8450eac5c"
+    );
+}
