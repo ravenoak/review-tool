@@ -1,0 +1,26 @@
+# Backlog
+
+Ideas parked on purpose (P2). Nothing here is scheduled. Move an item into scope only through an ADR.
+
+## Not in v0 (named in the brief)
+
+- CI artifact ingestion (JUnit, lcov, SARIF).
+- Mutation testing.
+- Guard-change detection beyond the M3 flag.
+- Any language model. If one is ever added, embeddings come first, then small local models, never for verdicts. The model interface stays absent until then.
+- Write-back to GitHub (posting comments).
+- Multi-user features, a server deployment, plugin systems, dashboards.
+
+## Parked during planning
+
+- Windows support.
+- GitHub Enterprise hosts.
+- Review order choices beyond dependency order: largest first, tests first.
+- Typed analysis of agent-config JSON (for example permission allowlists). In v0 it gets a line diff and a top-tier badge only.
+- Clause-level analysis for non-Markdown specs.
+- Fuzzing the tree-sitter parsers. Parsing in a child process of the tool's own binary.
+- A third token source (OS keychain) for GitHub.
+- cargo-nextest, cargo-vet.
+- Team use: shared review state and merge. Store IDs are already globally unique (ADR 0013).
+- Measuring whether cohort ordering improves what reviewers find. The research shows position bias, but outcome gains are unproven.
+- Measuring static test-link precision on a labeled sample.
