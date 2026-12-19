@@ -579,3 +579,184 @@ fn changed_paths_has_no_paths_for_equal_trees() {
     };
     assert!(paths_of(&s).is_empty());
 }
+
+// ---- the rename search never reads a blob over the cap (R29) ----
+
+/// `lines` lines that start with `tag`, one per line.
+fn text(tag: &str, lines: usize, edit: Option<usize>) -> Vec<u8> {
+    (0..lines)
+        .map(|i| {
+            if edit == Some(i) {
+                format!("{tag} EDITED line {i}\n")
+            } else {
+                format!("{tag} line {i}\n")
+            }
+        })
+        .collect::<String>()
+        .into_bytes()
+}
+
+/// `from` holds `old` at base and is gone at head, `to` holds `new` at head:
+/// a rename, if the search looks.
+fn move_with(from: &str, old: &[u8], to: &str, new: &[u8]) -> Scenario {
+    let mut repo = review_testkit::RepoBuilder::new();
+    repo.write(from, old);
+    repo.write("keep.txt", b"keep\n");
+    let base = repo.commit("base");
+    repo.remove(from);
+    repo.write(to, new);
+    let head = repo.commit("head");
+    Scenario { repo, base, head }
+}
+
+fn cap(bytes: u64) -> Options {
+    Options {
+        max_blob_bytes: bytes,
+        ..Options::default()
+    }
+}
+
+#[test]
+fn a_fuzzy_rename_of_blobs_over_the_cap_is_not_searched_for() {
+    // 40 lines of about 15 bytes: 600 bytes, over a cap of 300.
+    let s = move_with(
+        "dir1/old_name.txt",
+        &text("big", 40, None),
+        "dir2/new_name.txt",
+        &text("big", 40, Some(20)),
+    );
+    // Control: under the cap it is one rename (a similar file, a new name).
+    let (changes, stats) = run_with(&s, &cap(100_000));
+    assert_eq!(the_only(changes).status, Status::Renamed);
+    assert!(!stats.rename_search_skipped_over_cap);
+    assert!(stats.largest_rename_read > 300, "{stats:?}");
+
+    let (changes, stats) = run_with(&s, &cap(300));
+    assert_eq!(changes.len(), 2, "{changes:#?}");
+    assert_eq!(changes[0].status, Status::Added, "{changes:#?}");
+    assert_eq!(changes[1].status, Status::Deleted, "{changes:#?}");
+    assert!(stats.rename_search_skipped_over_cap, "{stats:?}");
+    assert_eq!(stats.largest_rename_read, 0, "a blob over the cap was read");
+}
+
+#[test]
+fn the_rename_search_never_reads_more_than_the_cap() {
+    // Blobs of 600 bytes on both sides, and a small pair that does rename.
+    let mut repo = review_testkit::RepoBuilder::new();
+    repo.write("a/big_old.txt", &text("big", 40, None));
+    repo.write("a/small_old.txt", &text("small", 6, None));
+    repo.write("keep.txt", b"keep\n");
+    let base = repo.commit("base");
+    repo.remove("a/big_old.txt");
+    repo.remove("a/small_old.txt");
+    repo.write("b/big_new.txt", &text("big", 40, Some(3)));
+    repo.write("b/small_new.txt", &text("small", 6, Some(3)));
+    let head = repo.commit("head");
+    let s = Scenario { repo, base, head };
+    let (changes, stats) = run_with(&s, &cap(300));
+    // The small pair is still a rename.
+    let renamed: Vec<_> = changes
+        .iter()
+        .filter(|c| c.status == Status::Renamed)
+        .collect();
+    assert_eq!(renamed.len(), 1, "{changes:#?}");
+    assert_eq!(
+        renamed[0].new_path.as_deref(),
+        Some(b"b/small_new.txt".as_slice())
+    );
+    // The big pair is an addition and a deletion.
+    assert_eq!(changes.len(), 3, "{changes:#?}");
+    assert!(stats.rename_search_skipped_over_cap, "{stats:?}");
+    assert!(stats.largest_rename_read <= 300, "{stats:?}");
+    assert!(stats.largest_rename_read > 0, "{stats:?}");
+}
+
+#[test]
+fn an_exact_rename_of_a_blob_over_the_cap_is_found_without_a_read() {
+    let s = move_with(
+        "dir1/old_name.txt",
+        &text("big", 40, None),
+        "dir2/new_name.txt",
+        &text("big", 40, None),
+    );
+    let (changes, stats) = run_with(&s, &cap(300));
+    let c = the_only(changes);
+    assert_eq!(c.status, Status::Renamed);
+    assert_eq!(c.similarity, None, "an exact rename has no score");
+    assert_eq!(c.old_path.as_deref(), Some(b"dir1/old_name.txt".as_slice()));
+    assert_eq!(c.new_path.as_deref(), Some(b"dir2/new_name.txt".as_slice()));
+    assert_eq!(stats.largest_rename_read, 0, "{stats:?}");
+    assert!(!stats.rename_search_skipped_over_cap, "{stats:?}");
+}
+
+#[test]
+fn exact_renames_of_big_blobs_pair_one_to_one_and_prefer_the_same_name() {
+    // Two copies of one big blob, two destinations. Git pairs a source once,
+    // and prefers the destination with the same file name.
+    let big = text("big", 40, None);
+    let mut repo = review_testkit::RepoBuilder::new();
+    repo.write("x/same.txt", &big);
+    repo.write("x/other.txt", &big);
+    let base = repo.commit("base");
+    repo.remove("x/same.txt");
+    repo.remove("x/other.txt");
+    repo.write("y/same.txt", &big);
+    repo.write("y/different.txt", &big);
+    let head = repo.commit("head");
+    let s = Scenario { repo, base, head };
+    let (changes, _) = run_with(&s, &cap(300));
+    let pairs: Vec<(Option<&[u8]>, Option<&[u8]>, Status)> = changes
+        .iter()
+        .map(|c| (c.old_path.as_deref(), c.new_path.as_deref(), c.status))
+        .collect();
+    assert!(
+        pairs.contains(&(
+            Some(b"x/same.txt".as_slice()),
+            Some(b"y/same.txt".as_slice()),
+            Status::Renamed
+        )),
+        "{pairs:#?}"
+    );
+    assert!(
+        pairs.contains(&(
+            Some(b"x/other.txt".as_slice()),
+            Some(b"y/different.txt".as_slice()),
+            Status::Renamed
+        )),
+        "{pairs:#?}"
+    );
+    assert_eq!(changes.len(), 2, "{pairs:#?}");
+}
+
+#[test]
+fn two_different_big_files_do_not_match_each_other() {
+    // The failure a store that returns empty data for big blobs would cause:
+    // two unrelated big files looking 100 percent alike.
+    let s = move_with(
+        "gone.txt",
+        &text("alpha", 40, None),
+        "arrived.txt",
+        &text("omega", 40, None),
+    );
+    let (changes, stats) = run_with(&s, &cap(300));
+    assert_eq!(changes.len(), 2, "{changes:#?}");
+    assert!(
+        changes.iter().all(|c| c.status != Status::Renamed),
+        "{changes:#?}"
+    );
+    assert!(stats.rename_search_skipped_over_cap);
+}
+
+#[test]
+fn a_big_file_added_with_nothing_deleted_does_not_flag_the_search() {
+    let mut repo = review_testkit::RepoBuilder::new();
+    repo.write("keep.txt", b"keep\n");
+    let base = repo.commit("base");
+    repo.write("big_new.txt", &text("big", 40, None));
+    let head = repo.commit("head");
+    let s = Scenario { repo, base, head };
+    let (changes, stats) = run_with(&s, &cap(300));
+    assert_eq!(the_only(changes).status, Status::Added);
+    assert!(!stats.rename_search_skipped_over_cap, "{stats:?}");
+    assert_eq!(stats.largest_rename_read, 0);
+}

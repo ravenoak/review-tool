@@ -60,6 +60,16 @@ pub struct DiffStats {
     /// before the limit applies, so they are still found. Other fuzzy renames
     /// may be reported as a deletion plus an addition.
     pub rename_limit_exceeded: bool,
+    /// The rename search left out at least one blob that is over
+    /// `Options::max_blob_bytes` (R29): a big added file and a deleted file, or
+    /// the reverse, that may be one rename that was not looked for. Such a
+    /// file is a plain addition or deletion, and `too_large` in the model. An
+    /// exact rename of a big blob (same id on both sides) is still found, with
+    /// no read, and does not set this.
+    pub rename_search_skipped_over_cap: bool,
+    /// The size in bytes of the biggest blob the rename search read. Never
+    /// above `Options::max_blob_bytes` (R29); 0 when it read none.
+    pub largest_rename_read: u64,
 }
 
 /// A blob platform that cannot see any attribute and has no driver.
@@ -270,6 +280,9 @@ fn tree_changes(
         out,
         DiffStats {
             rename_limit_exceeded: skipped > 0,
+            // A stub that fails closed until the search is bounded (R29).
+            rename_search_skipped_over_cap: false,
+            largest_rename_read: u64::MAX,
         },
     ))
 }
