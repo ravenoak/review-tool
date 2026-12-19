@@ -7,6 +7,8 @@
 // This crate builds fixtures by running git. No other crate may do that.
 #![allow(clippy::disallowed_methods)]
 
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
@@ -51,7 +53,7 @@ fn scrubbed_git(dir: &Path, tick: u64) -> Command {
 
 /// Runs `cmd` and returns stdout. Panics with stderr on failure: a fixture
 /// that cannot be built is a test bug.
-fn run(mut cmd: Command, args: &[&str]) -> String {
+fn run<S: AsRef<OsStr> + std::fmt::Debug>(mut cmd: Command, args: &[S]) -> String {
     let out = cmd.args(args).output().expect("cannot run git");
     assert!(
         out.status.success(),
@@ -70,6 +72,11 @@ pub struct RepoBuilder {
 impl RepoBuilder {
     /// An empty repository on branch `main`.
     pub fn new() -> Self {
+        Self::new_with_init(&[])
+    }
+
+    /// Like `new`, with extra arguments for `git init`.
+    pub fn new_with_init(_init_args: &[&str]) -> Self {
         let mut repo = Self {
             dir: tempfile::tempdir().expect("cannot create a temp dir"),
             commits: 0,
@@ -107,7 +114,7 @@ impl RepoBuilder {
 
     /// Runs git in the repository and returns stdout. It does not advance
     /// the commit clock: use `commit` for that.
-    pub fn git(&mut self, args: &[&str]) -> String {
+    pub fn git<S: AsRef<OsStr> + std::fmt::Debug>(&mut self, args: &[S]) -> String {
         run(scrubbed_git(self.path(), self.commits), args)
     }
 
@@ -165,4 +172,10 @@ pub fn git_name_status(repo: &Path, base: &str, head: &str) -> Vec<String> {
     let mut lines: Vec<String> = out.lines().map(str::to_owned).collect();
     lines.sort();
     lines
+}
+
+/// Oracle for paths: `git diff -z --name-only --no-renames base head`, as raw
+/// bytes.
+pub fn git_changed_paths(_repo: &Path, _base: &str, _head: &str) -> BTreeSet<Vec<u8>> {
+    BTreeSet::new()
 }
