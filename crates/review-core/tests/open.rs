@@ -7,6 +7,9 @@
 use gix::ObjectId;
 use review_core::repo::{hardened_options, reject_repo_local};
 use review_core::{Error, Found, Repo};
+
+/// A cap for reads of small fixture files.
+const READ_CAP: u64 = 1 << 20;
 use review_testkit::{
     BASIC_HEAD_BYTES, BASIC_PATH, HOSTILE_DIR_ENTRY, HOSTILE_FILE_ENTRY, REPLACE_ORIGINAL,
     REPLACE_PATH, RepoBuilder, TRAP_SENTINEL, annotated_tag, config_trap, diverged, hostile_tree,
@@ -86,7 +89,7 @@ fn nothing_is_executed() {
     assert_eq!(head, oid(&scenario.head));
     repo.merge_base(base, head).expect("merge base");
     let (_, bytes) = repo
-        .read_at(head, BASIC_PATH)
+        .read_at(head, BASIC_PATH, READ_CAP)
         .expect("read")
         .expect("present");
     assert_eq!(bytes, BASIC_HEAD_BYTES);
@@ -107,7 +110,7 @@ fn replace_refs_are_off() {
 
     let repo = open(&path);
     let (id, bytes) = repo
-        .read_at(oid(&scenario.head), REPLACE_PATH)
+        .read_at(oid(&scenario.head), REPLACE_PATH, READ_CAP)
         .expect("read")
         .expect("present");
     assert_eq!(bytes, REPLACE_ORIGINAL);
@@ -165,7 +168,7 @@ fn sha256_and_reftable_never_misread() {
             oid(&scenario.head),
             "{name}: HEAD is the wrong commit"
         );
-        match repo.read_at(head, BASIC_PATH) {
+        match repo.read_at(head, BASIC_PATH, READ_CAP) {
             Ok(Some((_, bytes))) => {
                 assert_eq!(bytes, BASIC_HEAD_BYTES, "{name}: wrong bytes");
                 eprintln!("{name}: read correctly");
@@ -330,15 +333,27 @@ fn read_at_returns_oid_and_bytes() {
     let blob = scenario.repo.git(&["rev-parse", "HEAD:dir/b.txt"]);
     let repo = open(scenario.repo.path());
     let head = oid(&scenario.head);
-    let (id, bytes) = repo.read_at(head, "dir/b.txt").unwrap().unwrap();
+    let (id, bytes) = repo.read_at(head, "dir/b.txt", READ_CAP).unwrap().unwrap();
     assert_eq!(bytes, b"two\n");
     assert_eq!(id, oid(blob.trim()));
     // The same path at the base commit does not exist yet.
     assert!(
-        repo.read_at(oid(&scenario.base), "dir/b.txt")
+        repo.read_at(oid(&scenario.base), "dir/b.txt", READ_CAP)
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn read_at_refuses_a_blob_over_the_cap() {
+    let scenario = annotated_tag();
+    let repo = open(scenario.repo.path());
+    let head = oid(&scenario.head);
+    // dir/b.txt is "two\n", 4 bytes: at the cap it reads, one under it does not.
+    assert!(repo.read_at(head, "dir/b.txt", 4).unwrap().is_some());
+    let err = repo.read_at(head, "dir/b.txt", 3).unwrap_err();
+    assert!(matches!(err, Error::Git(_)), "{err:?}");
+    assert!(err.to_string().contains("over the cap of 3"), "{err}");
 }
 
 #[test]
@@ -361,7 +376,7 @@ fn read_at_missing_is_none() {
         "/a.txt",
     ] {
         assert!(
-            matches!(repo.read_at(head, path), Ok(None)),
+            matches!(repo.read_at(head, path, READ_CAP), Ok(None)),
             "{path:?} should read as missing"
         );
     }
@@ -389,12 +404,15 @@ fn read_at_non_files_are_usage_errors() {
 
     let opened = open(repo.path());
     for path in ["dir", "link", "sub"] {
-        match opened.read_at(head, path) {
+        match opened.read_at(head, path, READ_CAP) {
             Err(Error::Usage(_)) => {}
             other => panic!("{path:?}: expected a usage error, got {other:?}"),
         }
     }
-    let (_, bytes) = opened.read_at(head, "plain.txt").unwrap().unwrap();
+    let (_, bytes) = opened
+        .read_at(head, "plain.txt", READ_CAP)
+        .unwrap()
+        .unwrap();
     assert_eq!(bytes, b"plain\n");
 }
 
@@ -523,7 +541,7 @@ fn a_directory_entry_that_names_a_blob_is_not_entered() {
     let base = oid(&s.base);
     let through = format!("{HOSTILE_DIR_ENTRY}/config.toml");
     assert_eq!(repo.find_file(base, &through).unwrap(), Found::Missing);
-    assert!(matches!(repo.read_at(base, &through), Ok(None)));
+    assert!(matches!(repo.read_at(base, &through, READ_CAP), Ok(None)));
     // The entry itself is a directory by its mode, and is not read.
     assert_eq!(
         repo.find_file(base, HOSTILE_DIR_ENTRY).unwrap(),
@@ -593,7 +611,7 @@ fn error_messages_carry_no_raw_repository_bytes() {
     hostile.write(format!("{name}/inner.txt"), b"x\n");
     let head = oid(&hostile.commit("hostile"));
     let opened = open(hostile.path());
-    let msg = message(opened.read_at(head, &name).unwrap_err());
+    let msg = message(opened.read_at(head, &name, READ_CAP).unwrap_err());
     assert_clean("read_at", &msg);
 }
 

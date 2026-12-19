@@ -13,6 +13,9 @@ use review_core::model::{Model, ModelHunk, Reason};
 use review_core::{Options, Repo, build_model, check_conservation};
 use review_testkit::{Scenario, attributes_in_head, poisoned, poisoned_in, poisoned_paths};
 
+/// A cap for reads of small fixture files.
+const READ_CAP: u64 = 1 << 20;
+
 // ---- the engine never executes the payload ----
 
 fn build(s: &Scenario) -> Model {
@@ -47,7 +50,7 @@ fn engine_never_executes_payloads() {
     let head = repo.resolve_commit(&s.head).expect("head");
     let base = repo.resolve_commit("HEAD~1").expect("HEAD~1");
     repo.merge_base(base, head).expect("merge base");
-    repo.read_at(head, "notes.txt")
+    repo.read_at(head, "notes.txt", READ_CAP)
         .expect("read")
         .expect("present");
 
@@ -110,7 +113,7 @@ fn poisoned_repo_still_models_correctly() {
     let repo = Repo::open(s.repo.path()).expect("open");
     let head = repo.resolve_commit(&s.head).expect("head");
     let (oid, bytes) = repo
-        .read_at(head, "notes.txt")
+        .read_at(head, "notes.txt", READ_CAP)
         .expect("read")
         .expect("present");
     assert_eq!(bytes, b"alpha\nbeta\ngamma\n");
@@ -123,7 +126,7 @@ fn poisoned_repo_still_models_correctly() {
 
     // The submodule URL is data: it is committed as written.
     let (_, modules) = repo
-        .read_at(head, ".gitmodules")
+        .read_at(head, ".gitmodules", READ_CAP)
         .expect("read")
         .expect("present");
     let modules = String::from_utf8(modules).unwrap();
