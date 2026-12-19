@@ -1,0 +1,7 @@
+title = "review-tool gitleaks config"
+
+[extend]
+useDefault = true
+
+# Synthetic fixtures may contain fake secrets on purpose. Scope any allowlist
+# here to the fixture builder only, and document each entry.
