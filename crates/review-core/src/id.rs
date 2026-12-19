@@ -83,16 +83,31 @@ pub fn hunk_fingerprint(
     hex(&sha.finalize())
 }
 
-/// Id of one hunk. Stub: ignores `group_size`.
-pub fn hunk_id(fingerprint: &str, ordinal: usize, _group_size: usize) -> String {
+/// Id of one hunk: lowercase hex SHA-256 over the fingerprint text, a NUL byte,
+/// the ordinal in decimal, a NUL byte, and the group size in decimal. The
+/// fingerprint is hex and the numbers are digits, so no field can contain a
+/// NUL and the three fields cannot be confused.
+///
+/// `ordinal` counts the earlier hunks in the same file with the same
+/// fingerprint, and `group_size` is how many hunks in that file have it, this
+/// one included. Equal hunks in one file are told apart by position alone. The
+/// group size makes every id in the group change when a new identical hunk
+/// appears, so a mark made for the old group goes stale. Without it, the ids
+/// of the first hunks would stay and a mark could land on a different
+/// location. A stale mark is the safe outcome (R20).
+pub fn hunk_id(fingerprint: &str, ordinal: usize, group_size: usize) -> String {
     let mut sha = Sha256::new();
     sha.update(fingerprint.as_bytes());
     sha.update([0]);
     sha.update(ordinal.to_string().as_bytes());
+    sha.update([0]);
+    sha.update(group_size.to_string().as_bytes());
     hex(&sha.finalize())
 }
 
-/// Ids for the hunks of one file, given their fingerprints in file order.
+/// Ids for the hunks of one file, given their fingerprints in file order. Each
+/// id uses the hunk's ordinal among earlier equal fingerprints and the number
+/// of hunks in the file with that fingerprint.
 pub fn assign_ids(fingerprints: &[String]) -> Vec<String> {
     let mut sizes: HashMap<&str, usize> = HashMap::new();
     for fp in fingerprints {
