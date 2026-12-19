@@ -30,13 +30,21 @@ brk(NULL)                               = 0x55d0
 +++ exited with 0 +++
 LOG
 
-# One exec with -f: pid prefix, and the PATH search of strace's own child is
-# not in the log. A failed exec (-1 ENOENT) is not an exec.
-expect_count one_with_pid_and_enoent 1 <<'LOG'
+# Every exec call counts, whatever its result: a failed attempt (`= -1 ENOENT`)
+# is already an attempt to run something. Three call lines, so three.
+expect_count one_with_pid_and_enoent 3 <<'LOG'
 4242  execve("/usr/local/bin/review-tool", ["review-tool"], 0x7ffd1 /* 20 vars */) = -1 ENOENT (No such file or directory)
 4242  execve("/usr/bin/review-tool", ["review-tool"], 0x7ffd1 /* 20 vars */) = -1 ENOENT (No such file or directory)
 4242  execve("target/debug/review-tool", ["review-tool", "model"], 0x7ffd1 /* 20 vars */) = 0
 4242  brk(NULL)                         = 0x55d0
+4242  +++ exited with 0 +++
+LOG
+
+# The tool's own exec plus one failed attempt (for example `git` on a host
+# without it, or a relative path named by the repository): two, so it fails.
+expect_count own_exec_and_failed_attempt 2 <<'LOG'
+4242  execve("target/debug/review-tool", ["review-tool", "model"], 0x7ffd1 /* 20 vars */) = 0
+4242  execve("/usr/bin/git", ["git", "diff"], 0x7ffd1 /* 20 vars */) = -1 ENOENT (No such file or directory)
 4242  +++ exited with 0 +++
 LOG
 
@@ -56,11 +64,18 @@ expect_count three_with_execveat 3 <<'LOG'
 3  execve("c", ["c"], 0x1 /* 1 var */) = 0
 LOG
 
-# A call strace split in two lines counts once, on the line that has the result.
+# A call strace split in two lines counts once: the unfinished line starts the
+# call, and the resumed line is not a second call.
 expect_count unfinished_and_resumed 1 <<'LOG'
 4242  execve("target/debug/review-tool", ["review-tool"], 0x7ffd1 /* 20 vars */ <unfinished ...>
 4243  getpid()                          = 4243
 4242  <... execve resumed>)             = 0
+LOG
+
+# A split call that failed is still one attempt.
+expect_count unfinished_and_resumed_failed 1 <<'LOG'
+4242  execve("/usr/bin/git", ["git"], 0x7ffd1 /* 20 vars */ <unfinished ...>
+4242  <... execve resumed>)             = -1 ENOENT (No such file or directory)
 LOG
 
 # `[pid N]` prefix, as printed to the terminal with -f.
@@ -74,10 +89,12 @@ brk(NULL)                               = 0x55d0
 +++ exited with 0 +++
 LOG
 
-# A string that merely contains "execve(" is not an exec.
+# A string that merely contains "execve(" is not an exec: not in the output of
+# another call, and not in an argument of the one real exec.
 expect_count mention_only 1 <<'LOG'
-4242  execve("target/debug/review-tool", ["review-tool"], 0x7ffd1 /* 20 vars */) = 0
+4242  execve("target/debug/review-tool", ["review-tool", "execve(x)"], 0x7ffd1 /* 20 vars */) = 0
 4242  write(2, "tried execve(x) = 0\n", 20) = 20
+4242  write(2, "\n4243  execve(", 15) = 15
 LOG
 
 # require_one_exec: exit status and message.
@@ -100,6 +117,31 @@ if require_one_exec "$tmp/missing.log" model >/dev/null 2>&1; then
   echo "selftest FAIL: a missing log was accepted" >&2
   fail=1
 fi
+
+# require_one_exec refuses a failed attempt next to the tool's own exec.
+printf '1  execve("a", ["a"], 0x1 /* 1 var */) = 0\n1  execve("/usr/bin/git", ["git"], 0x1 /* 1 var */) = -1 ENOENT (No such file or directory)\n' > "$tmp/attempt.log"
+if require_one_exec "$tmp/attempt.log" model >/dev/null 2>&1; then
+  echo "selftest FAIL: a failed exec attempt was accepted" >&2
+  fail=1
+fi
+
+# On a host that is not Linux, run.sh skips and says so: exit 0, and the
+# message says the check was NOT VERIFIED. A fake `uname` makes this hold on
+# every host, so the skip path is tested on Linux CI too.
+mkdir "$tmp/bin"
+printf '#!/bin/sh\necho Darwin\n' > "$tmp/bin/uname"
+chmod +x "$tmp/bin/uname"
+skip_out=$(PATH="$tmp/bin:$PATH" sh "$here/run.sh" 2>&1) || {
+  echo "selftest FAIL: run.sh did not exit 0 on a non-Linux host: $skip_out" >&2
+  fail=1
+}
+case "$skip_out" in
+  *"NOT VERIFIED"*) ;;
+  *)
+    echo "selftest FAIL: the skip message does not say NOT VERIFIED: $skip_out" >&2
+    fail=1
+    ;;
+esac
 
 if [ "$fail" -ne 0 ]; then
   exit 1
