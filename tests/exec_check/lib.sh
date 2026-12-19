@@ -2,18 +2,20 @@
 # Log parser for the exec check (I2). Sourced by run.sh and selftest.sh.
 #
 # `strace -f -e trace=execve,execveat -o LOG tool ...` writes one line per
-# exec call. The tool's own exec is the only successful one. A failed exec
-# (`= -1 ENOENT`, for example while a shell searches PATH) starts no program,
-# so it is not counted. A call that strace splits in two lines is counted once,
-# on the line that carries the result.
+# exec call. Under I2 the tool may exec nothing but itself, and an attempt that
+# fails (`= -1 ENOENT`, for example `git` on a host without it, or a relative
+# path named by a repository) is already a violation. So every call counts,
+# whatever its result. The tool's own start adds no failed line: strace
+# resolves a bare name itself, and `run.sh` passes an absolute path.
+# A call that strace splits in two lines counts once, on the line that starts
+# it (`<unfinished ...>`). The `<... execve resumed>` line is not a new call.
 
-# count_execs LOG: print the number of successful execve and execveat calls.
+# count_execs LOG: print the number of execve and execveat calls.
 count_execs() {
-  # First form: a whole call line ending in `= 0`, with an optional pid
-  # prefix (`1234  ` or `[pid  1234] `). It starts at the call name, so a
-  # string argument that merely mentions "execve(" is not matched.
-  # Second form: the end of a split call, `<... execve resumed>) = 0`.
-  n=$(grep -Ec '^([0-9]+[[:space:]]+|\[pid[[:space:]]+[0-9]+\][[:space:]]+)?(execve|execveat)\(.*\)[[:space:]]+=[[:space:]]+0$|<\.\.\. (execve|execveat) resumed>.*\)[[:space:]]+=[[:space:]]+0$' "$1" || true)
+  # A line that starts a call: an optional pid prefix (`1234  ` or
+  # `[pid  1234] `), then the call name. Anchored at the start, so a string
+  # argument or written output that mentions "execve(" is not matched.
+  n=$(grep -Ec '^([0-9]+[[:space:]]+|\[pid[[:space:]]+[0-9]+\][[:space:]]+)?(execve|execveat)\(' "$1" || true)
   echo "${n:-0}"
 }
 
