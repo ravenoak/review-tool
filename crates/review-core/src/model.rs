@@ -41,6 +41,10 @@ pub struct Config {
     pub source: String,
     pub path: String,
     pub oid: Option<String>,
+    /// Why the config was not used although the rules commit has one. Only
+    /// `too_large` today. Absent from the JSON otherwise (R26).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<Reason>,
 }
 
 /// One changed file. Paths are `escape_text` of the raw bytes, so the JSON is
@@ -246,6 +250,7 @@ fn read_config(
         source: "builtin".to_owned(),
         path: CONFIG_PATH.to_owned(),
         oid: None,
+        reason: None,
     };
     if let Found::File(oid) = repo.find_file(rules_commit, CONFIG_PATH)? {
         if repo.blob_size(oid)? > opts.max_blob_bytes {
