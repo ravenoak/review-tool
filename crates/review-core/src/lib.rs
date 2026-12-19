@@ -2,12 +2,16 @@
 
 pub mod changes;
 pub mod error;
+pub mod id;
+pub mod linediff;
 pub mod options;
 pub mod repo;
 pub mod text;
 
 pub use changes::{DiffStats, FileChange, Status, file_changes};
 pub use error::Error;
+pub use id::{assign_ids, hunk_fingerprint, hunk_id};
+pub use linediff::{LineHunk, apply_hunks, diff_lines, split_lines};
 pub use options::Options;
 pub use repo::Repo;
 pub use text::escape_text;
