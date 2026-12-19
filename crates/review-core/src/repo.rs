@@ -145,10 +145,11 @@ fn guess_git_dir(path: &Path) -> Option<std::path::PathBuf> {
 /// True if `s` is a full lowercase object id of exactly `hex_len` hex digits,
 /// where `hex_len` is `repo.object_hash().len_in_hex()` (40 for SHA-1, 64 for
 /// SHA-256). Tying the length to the repository's hash keeps the answer the
-/// same whichever hash kinds gix is built with (final review, f5).
+/// same whichever hash kinds gix is built with (final review, f5). Nothing
+/// else is passed to the revision parser, so a ref name, an option or
+/// `HEAD~3` in a model is never resolved.
 pub(crate) fn is_full_oid_hex(s: &str, hex_len: usize) -> bool {
-    let _ = (s, hex_len);
-    false
+    s.len() == hex_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// What a path names in a commit's tree.
@@ -183,6 +184,11 @@ impl Repo {
         // The authoritative check, for layouts the guess does not cover.
         refuse_unsupported(repo.common_dir())?;
         Ok(Repo { repo })
+    }
+
+    /// The length of a full object id in hex digits for this repository's hash.
+    pub(crate) fn hex_len(&self) -> usize {
+        self.repo.object_hash().len_in_hex()
     }
 
     /// The opened repository, for the engine's own readers.
@@ -325,8 +331,8 @@ impl Repo {
     /// and nothing else: it is never given to the revision parser, so a ref
     /// name, `HEAD:path` or an option-like string is a usage error. Callers
     /// must pass only ids that a model from `build_model` just produced, never
-    /// text from user arguments. A malformed id (not 40 lowercase hex digits,
-    /// or any other length) is `Error::Usage`; a blob that is absent, is not a
+    /// text from user arguments. A malformed id (not as many lowercase hex digits as
+    /// the repository's hash has, 40 for SHA-1) is `Error::Usage`; a blob that is absent, is not a
     /// blob (a tree, a commit) or is over the cap is `Error::Git`. Messages
     /// are escaped.
     ///
@@ -334,11 +340,7 @@ impl Repo {
     /// `reject_repo_local`.
     #[doc(hidden)]
     pub fn read_blob_capped(&self, oid_hex: &str, max_bytes: u64) -> Result<Vec<u8>, Error> {
-        let full = matches!(oid_hex.len(), 40 | 64)
-            && oid_hex
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-        let id = full
+        let id = is_full_oid_hex(oid_hex, self.hex_len())
             .then(|| gix::ObjectId::from_hex(oid_hex.as_bytes()).ok())
             .flatten()
             .ok_or_else(|| {

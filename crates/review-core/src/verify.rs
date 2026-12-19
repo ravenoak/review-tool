@@ -12,6 +12,7 @@ use std::path::Path;
 use crate::changes::validate;
 use crate::linediff::{LineHunk, lines};
 use crate::model::{ModelFile, ModelHunk, Reason, is_binary, is_lfs_pointer};
+use crate::repo::is_full_oid_hex;
 use crate::{Error, Model, Options, Repo, apply_hunks, build_model, changed_paths, validate_hunks};
 
 #[cfg(test)]
@@ -30,13 +31,6 @@ fn apply(old: &[u8], new: &[u8], hunks: &[LineHunk]) -> Vec<u8> {
 
 fn fail(code: &str, at: impl std::fmt::Display) -> Error {
     Error::Conservation(format!("{code} ({at})"))
-}
-
-/// A full object id as the model writes it: lowercase hex of a SHA-1 or
-/// SHA-256 id. Nothing else is passed to the revision parser, so a ref name,
-/// an option or `HEAD~3` in a model is never resolved.
-fn is_oid_hex(s: &str) -> bool {
-    matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn is_zero(h: &ModelHunk) -> bool {
@@ -65,7 +59,8 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 /// The checks run in this order, cheap ones first. The message starts with the
 /// code, then the position in parentheses.
 ///
-/// 1. Structure, with no repository access:
+/// 1. Structure, which reads nothing from the repository (it is opened first
+///    only to learn how long an object id is for its hash):
 ///    `rules_oids` (not exactly one rules commit in M0b), `revision_format`
 ///    (a revision that is not a full lowercase object id), `hunk_count` (more
 ///    line hunks than `max_hunks`; zero-line hunks are not counted, R27),
@@ -95,15 +90,17 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 /// or revisions it does not hold, are the errors `Repo` gives (exit 2, not 1).
 pub fn check_conservation(repo_path: &Path, model: &Model, opts: &Options) -> Result<(), Error> {
     validate(opts)?;
-    check_structure(model, opts)?;
+    // Opened first only to learn the length of an object id for this
+    // repository's hash. The structure checks read nothing from it.
     let repo = Repo::open(repo_path)?;
+    check_structure(model, opts, repo.hex_len())?;
     check_paths(&repo, model)?;
     check_files(&repo, model, opts)?;
     recompute(repo_path, model, opts)
 }
 
 /// Step 1. Linear in the size of the model, which is in memory already.
-fn check_structure(model: &Model, opts: &Options) -> Result<(), Error> {
+fn check_structure(model: &Model, opts: &Options, hex_len: usize) -> Result<(), Error> {
     if model.rules.oids.len() != 1 {
         return Err(fail("rules_oids", model.rules.oids.len()));
     }
@@ -115,7 +112,7 @@ fn check_structure(model: &Model, opts: &Options) -> Result<(), Error> {
         revisions.push(("rules", &model.rules.oids[0]));
     }
     for (name, rev) in revisions {
-        if !is_oid_hex(rev) {
+        if !is_full_oid_hex(rev, hex_len) {
             return Err(fail("revision_format", name));
         }
     }
@@ -233,7 +230,7 @@ fn side_size(
     let Some(hex) = oid else {
         return Ok(None);
     };
-    let id = is_oid_hex(hex)
+    let id = is_full_oid_hex(hex, repo.hex_len())
         .then(|| gix::ObjectId::from_hex(hex.as_bytes()).ok())
         .flatten()
         .ok_or_else(|| fail("blob_oid", format!("file {file}")))?;
