@@ -17,9 +17,12 @@ use std::process::Command;
 mod scenarios;
 
 pub use scenarios::{
-    BASIC_HEAD_BYTES, BASIC_PATH, REPLACE_ORIGINAL, REPLACE_PATH, TRAP_SENTINEL, annotated_tag,
-    config_trap, diverged, lying_commit_graph, reftable, replace_ref, sha256, shallow, unrelated,
-    with_alternates, with_grafts,
+    BASIC_HEAD_BYTES, BASIC_PATH, EMPTY_BLOB_OID, GITLINK_OID, REPLACE_ORIGINAL, REPLACE_PATH,
+    TRAP_SENTINEL, annotated_tag, attributes_in_base, binary_modified, config_trap, deleted,
+    dir_file_swap, directory_rename, diverged, empty_file_added, file_to_symlink,
+    lying_commit_graph, many_renames, mode_and_edit, mode_only, raw_byte_path, reftable,
+    rename_edit, rename_pure, replace_ref, sha256, shallow, submodule_added, symlink_added,
+    unrelated, with_alternates, with_grafts,
 };
 
 const AUTHOR_NAME: &str = "Fixture Author";
@@ -181,6 +184,21 @@ pub fn openable_scenarios() -> Vec<(&'static str, Scenario)> {
         ("diverged", diverged()),
         ("lying_commit_graph", lying_commit_graph()),
         ("unrelated", unrelated()),
+        ("rename_pure", rename_pure()),
+        ("rename_edit", rename_edit()),
+        ("mode_only", mode_only()),
+        ("mode_and_edit", mode_and_edit()),
+        ("empty_file_added", empty_file_added()),
+        ("symlink_added", symlink_added()),
+        ("file_to_symlink", file_to_symlink()),
+        ("submodule_added", submodule_added()),
+        ("deleted", deleted()),
+        ("binary_modified", binary_modified()),
+        ("many_renames", many_renames()),
+        ("directory_rename", directory_rename()),
+        ("dir_file_swap", dir_file_swap()),
+        ("raw_byte_path", raw_byte_path()),
+        ("attributes_in_base", attributes_in_base()),
     ]
 }
 
@@ -199,8 +217,20 @@ pub fn git_name_status(repo: &Path, base: &str, head: &str) -> Vec<String> {
 /// Oracle for paths: `git diff -z --name-only --no-renames base head`, as raw
 /// bytes, with no quoting.
 pub fn git_changed_paths(repo: &Path, base: &str, head: &str) -> BTreeSet<Vec<u8>> {
+    // Replace refs and the commit-graph are repository data: turn both off so
+    // the answer is the same on every scenario, `lying_commit_graph` included.
     let out = scrubbed_git(repo, 0)
-        .args(["diff", "-z", "--name-only", "--no-renames", base, head])
+        .args([
+            "--no-replace-objects",
+            "-c",
+            "core.commitGraph=false",
+            "diff",
+            "-z",
+            "--name-only",
+            "--no-renames",
+            base,
+            head,
+        ])
         .output()
         .expect("cannot run git");
     assert!(
