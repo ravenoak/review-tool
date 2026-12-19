@@ -256,7 +256,11 @@ fn push_degraded(
     let name = reason_name(reason);
     match reason {
         Reason::Binary => {
-            push(buf, "Binary files differ");
+            // Equal ids are equal bytes: the model's rename or mode note is
+            // all there is to say (m1).
+            if file.old_oid != file.new_oid {
+                push(buf, "Binary files differ");
+            }
             return Ok(0);
         }
         Reason::Submodule => {
