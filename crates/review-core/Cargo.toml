@@ -9,5 +9,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[dependencies]
+gix = { version = "=0.91.0", default-features = false, features = ["sha1", "revision"] }
+thiserror = "2.0.21"
+
 [dev-dependencies]
+review-testkit = { path = "../review-testkit" }
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }

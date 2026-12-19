@@ -11,6 +11,11 @@ unsound = "all"
 allow = [
     "MIT",
     "Apache-2.0",
+    # foldhash (hashbrown), zlib-rs (gix-features): permissive, GPL-compatible.
+    "Zlib",
+    # unicode-ident, unicode-normalization: the data tables carry this license
+    # next to MIT OR Apache-2.0. Permissive, OSI approved.
+    "Unicode-3.0",
 ]
 confidence-threshold = 0.93
 # Check dev-only crates too (proptest and later insta, tempfile).
