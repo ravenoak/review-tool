@@ -462,6 +462,46 @@ fn blob_size_and_read_blob_agree_with_the_bytes() {
     assert!(matches!(repo.read_blob(absent), Err(Error::Git(_))));
 }
 
+#[test]
+fn read_blob_capped_reads_by_hex_within_the_cap() {
+    let mut scenario = annotated_tag();
+    let hex = scenario.repo.git(&["rev-parse", "HEAD:dir/b.txt"]);
+    let hex = hex.trim();
+    let repo = open(scenario.repo.path());
+    // The blob is 4 bytes: exactly the cap is allowed, one less is not.
+    assert_eq!(repo.read_blob_capped(hex, 4).unwrap(), b"two\n");
+    let over = repo.read_blob_capped(hex, 3).unwrap_err();
+    assert!(matches!(over, Error::Git(_)), "{over:?}");
+    assert!(message(over).contains("cap"), "the message names the cap");
+}
+
+#[test]
+fn read_blob_capped_rejects_anything_but_a_full_lowercase_id() {
+    let mut scenario = annotated_tag();
+    let hex = scenario.repo.git(&["rev-parse", "HEAD:dir/b.txt"]);
+    let hex = hex.trim();
+    let repo = open(scenario.repo.path());
+    let upper = hex.to_uppercase();
+    let short = &hex[..12];
+    let spec = "HEAD:dir/b.txt";
+    for bad in [upper.as_str(), short, spec, "", HOSTILE] {
+        let e = repo.read_blob_capped(bad, 1000).unwrap_err();
+        assert!(matches!(e, Error::Usage(_)), "{bad:?} gave {e:?}");
+        assert_clean("malformed id", &message(e));
+    }
+    // A well-formed id that is not in the store, and one that is not a blob.
+    let absent = "2222222222222222222222222222222222222222";
+    assert!(matches!(
+        repo.read_blob_capped(absent, 1000),
+        Err(Error::Git(_))
+    ));
+    let commit = scenario.head.clone();
+    assert!(matches!(
+        repo.read_blob_capped(&commit, 1000),
+        Err(Error::Git(_))
+    ));
+}
+
 /// A tree entry with a directory mode that names a blob is not a directory.
 /// gix's `into_tree` panics on it, so the walk must check the kind and treat
 /// the path as missing: no panic and no error (a path through a non-directory
