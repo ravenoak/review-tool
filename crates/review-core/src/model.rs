@@ -86,6 +86,15 @@ pub struct ModelHunk {
 }
 
 /// Why a file is not fully analyzed.
+///
+/// A file listed in `not_analyzed` has exactly one zero-line hunk, with two
+/// exceptions (R27): `NonUtf8` and `RenameLimitExceeded` are notes, not
+/// degradations. A file with either reason keeps its line hunks (a file that
+/// changed has them, and one that did not has the zero-line hunk). So
+/// "listed" does not mean "one zero-line hunk".
+///
+/// `max_hunks` bounds line hunks only. Zero-line hunks are one per file that
+/// has no line hunks, and are not counted against it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
@@ -94,7 +103,10 @@ pub enum Reason {
     Symlink,
     TooLarge,
     LfsPointer,
+    /// The text has a byte that is not UTF-8. It still gets its line hunks.
     NonUtf8,
+    /// The rename search was cut short, so this added or deleted file may be
+    /// half of a rename that was not found. It keeps its line hunks.
     RenameLimitExceeded,
     HunkCapExceeded,
 }
