@@ -11,7 +11,7 @@ M2 persists reviewed state and M4 carries it across revisions. If the key is bui
 
 ## Decision
 Option 2.
-- Fingerprint: sha256 of the old path, the new path, the removed bytes, the added bytes, and up to 3 unchanged lines on each side. Raw bytes, no normalization, no line numbers. The model hunk carries no context, so these lines are read from the blobs. A moved hunk or a changed neighbor line changes the fingerprint. Both err toward stale, never toward reviewed.
+- Fingerprint: sha256 of the old path, the new path, the removed bytes, the added bytes, and up to 3 unchanged lines on each side. Raw bytes, no normalization, no line numbers. The model hunk carries no context, so these lines are read from the blobs. A change to the hunk, or to one of its up to 3 old-blob context lines on either side, changes the fingerprint. An edit in the new blob at least one unchanged line away does not, and shows as its own new hunk. Both err toward stale, never toward reviewed.
 - Hunk ID: sha256 of the fingerprint and an ordinal that separates identical fingerprints in one file.
 - Both are in the model from M0. M2 stores the fingerprint from day one.
 - A cohort reads "reviewed" when all its hunks are. One key marks a whole cohort. A hunk marked without being opened is recorded as such and counted.
