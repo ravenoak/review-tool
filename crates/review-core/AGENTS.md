@@ -8,6 +8,7 @@ Read the root `AGENTS.md` and `CONSTITUTION.md` first. This file adds the rules 
 - Never read a repo-local config value. `config_snapshot().string(key)` is not filtered, so it would return one.
 - `Repo::open` refuses alternates, shallow, grafts, reftable and sha256 repositories. Do not weaken a refusal to make a fixture open.
 - Never call gix's diff or merge resource caches, `diff_tree_to_tree` or `Tree::changes()`, and call no API that reads attributes. They read the index and `.gitattributes`. Use `file_changes`, which builds its own attribute-free `blob::Platform`.
+- The rename search must never read a blob over `max_blob_bytes` (R29, ADR 0008). Do not call `gix_diff::tree_with_rewrites`: its pipeline skips the size threshold for renames. `changes.rs` drives `gix_diff::rewrites::Tracker` itself and keeps over-cap blobs out of it, by header size. A change to that code needs a test that reads no blob above the cap, using `DiffStats::largest_rename_read`.
 - Read a blob's size from its object header (`Repo::blob_size`) and compare it with the cap before `read_blob`. A gitlink oid is not in the object store: check the mode before any lookup.
 - Treat tree modes as data that can lie. Use the fallible gix conversions, never one that panics on a wrong kind.
 - Never panic on repository or model content: no `unwrap`, `expect`, unchecked indexing or unchecked arithmetic on values that came from either. Use checked or saturating arithmetic.
