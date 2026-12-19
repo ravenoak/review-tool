@@ -893,6 +893,29 @@ fn a_changed_text_file_with_a_zero_line_hunk_is_caught() {
 }
 
 #[test]
+fn an_equal_length_edit_with_a_zero_line_hunk_is_caught() {
+    // The bytes differ and the length does not, so a check that compared sizes
+    // would pass it. Built like the cases above: the model an engine would build
+    // if it dropped the line diff for this file.
+    let mut repo = RepoBuilder::new();
+    repo.write("f.txt", b"abc\n");
+    let base = repo.commit("base");
+    repo.write("f.txt", b"abd\n");
+    let head = repo.commit("head");
+    let s = Scenario { repo, base, head };
+
+    // Control: with its line hunk the file conserves.
+    let m = build(&s);
+    assert_eq!(m.hunks.len(), 1);
+    assert!(!is_zero(&m.hunks[0]));
+    check(&s, &m).expect("an equal-length edit with its line hunk conserves");
+
+    let mut lie = m.clone();
+    make_zero_line(&mut lie, "f.txt");
+    assert_eq!(code_of(check(&s, &lie)), "zero_line_changed");
+}
+
+#[test]
 fn a_degrading_reason_that_the_file_does_not_have_does_not_excuse_it() {
     use review_core::model::{NotAnalyzed, Reason};
     // The reasons are derived from the blobs and the modes, not taken from the
