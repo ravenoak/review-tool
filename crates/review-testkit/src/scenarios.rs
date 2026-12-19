@@ -537,3 +537,203 @@ pub fn basename_and_limit() -> Scenario {
     let head = repo.commit("move and rename");
     Scenario { repo, base, head }
 }
+
+// ---- model scenarios (Task 6) ----
+//
+// Contents are invented. `crates/review-core/tests/model.rs` names the paths.
+
+/// The config file the tool records the oid of (ADR 0007).
+pub const CONFIG_PATH: &str = ".review-tool/config.toml";
+
+/// `config_in_base`: the config bytes at `base`, and the weaker bytes at `head`.
+pub const CONFIG_AT_BASE: &[u8] = b"# invented rules, base\nversion = 1\n";
+pub const CONFIG_AT_HEAD: &[u8] = b"# invented rules, weakened in head\nversion = 1\n";
+
+/// `latin.txt` has a byte (0xe9) that is not UTF-8 in every version, and one
+/// line changes.
+pub fn non_utf8() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("latin.txt", b"caf\xe9 one\ntwo\nthree\n");
+    let base = repo.commit("base");
+    repo.write("latin.txt", b"caf\xe9 one\ntwo\nthree EDITED\n");
+    let head = repo.commit("edit non-utf8");
+    Scenario { repo, base, head }
+}
+
+/// A Git LFS pointer file (the spec's three lines) for `oid_digit` repeated.
+fn lfs_pointer_bytes(oid_digit: char, size: u32) -> Vec<u8> {
+    format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize {size}\n",
+        oid_digit.to_string().repeat(64)
+    )
+    .into_bytes()
+}
+
+/// `asset.dat` is an LFS pointer at both revisions, with another target at `head`.
+pub fn lfs_pointer() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("asset.dat", &lfs_pointer_bytes('a', 1234));
+    let base = repo.commit("base");
+    repo.write("asset.dat", &lfs_pointer_bytes('b', 5678));
+    let head = repo.commit("retarget pointer");
+    Scenario { repo, base, head }
+}
+
+/// `big.txt` (50 lines, line 25 edited) is a few hundred bytes, and `small.txt`
+/// is under 10 bytes in both versions. With `max_blob_bytes = 10` only `big.txt`
+/// is too large.
+pub fn large_blob() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("big.txt", &numbered("big", 50, None));
+    repo.write("small.txt", b"tiny\n");
+    let base = repo.commit("base");
+    repo.write("big.txt", &numbered("big", 50, Some(25)));
+    repo.write("small.txt", b"tiny2\n");
+    let head = repo.commit("edit both");
+    Scenario { repo, base, head }
+}
+
+/// The config exists at `base` (`CONFIG_AT_BASE`) and is weakened at `head`
+/// (`CONFIG_AT_HEAD`). `code.txt` changes too.
+pub fn config_in_base() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write(CONFIG_PATH, CONFIG_AT_BASE);
+    repo.write("code.txt", b"one\n");
+    let base = repo.commit("base");
+    repo.write(CONFIG_PATH, CONFIG_AT_HEAD);
+    repo.write("code.txt", b"one\ntwo\n");
+    let head = repo.commit("weaken config and edit");
+    Scenario { repo, base, head }
+}
+
+/// No config at `base`. `head` adds one (`CONFIG_AT_HEAD`) and edits `code.txt`.
+pub fn config_only_in_head() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("code.txt", b"one\n");
+    let base = repo.commit("base");
+    repo.write(CONFIG_PATH, CONFIG_AT_HEAD);
+    repo.write("code.txt", b"one\ntwo\n");
+    let head = repo.commit("add config and edit");
+    Scenario { repo, base, head }
+}
+
+/// The config bytes on trunk, and in the stack parent that weakens them.
+pub const TRUNK_CONFIG: &[u8] = b"# invented rules, trunk\nversion = 1\n";
+pub const PARENT_CONFIG: &[u8] = b"# invented rules, parent weakened them\nversion = 1\n";
+
+/// A stack: trunk (tag `trunk`, config `TRUNK_CONFIG`), then branch `parent`
+/// with a weakened config (`PARENT_CONFIG`), then branch `child`. `base` is the
+/// parent tip and `head` the child tip. HEAD ends on `main` (the trunk).
+pub fn stack() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write(CONFIG_PATH, TRUNK_CONFIG);
+    repo.write("code.txt", b"one\n");
+    let trunk = repo.commit("trunk");
+    repo.git(&["tag", "trunk", &trunk]);
+    repo.git(&["checkout", "--quiet", "-b", "parent"]);
+    repo.write(CONFIG_PATH, PARENT_CONFIG);
+    repo.write("code.txt", b"one\nparent\n");
+    let base = repo.commit("parent weakens the config");
+    repo.git(&["checkout", "--quiet", "-b", "child"]);
+    repo.write("code.txt", b"one\nparent\nchild\n");
+    let head = repo.commit("child");
+    repo.checkout("main");
+    Scenario { repo, base, head }
+}
+
+/// The path of `bidi`: it holds U+202E (right-to-left override).
+pub const BIDI_PATH: &str = "bidi\u{202e}name.txt";
+
+/// `bidi` with or without U+202E in the edited line. The path always has it.
+pub fn bidi_variant(with_bidi: bool) -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write(BIDI_PATH, b"let who = \"user\";\n// end\n");
+    let base = repo.commit("base");
+    let mark = if with_bidi { "\u{202e}" } else { "" };
+    repo.write(
+        BIDI_PATH,
+        format!("let who = \"admin{mark}\";\n// end\n").as_bytes(),
+    );
+    let head = repo.commit("edit");
+    Scenario { repo, base, head }
+}
+
+/// A line in the content and a name with U+202E (a Trojan Source shape).
+pub fn bidi() -> Scenario {
+    bidi_variant(true)
+}
+
+/// Three files whose names are awkward as text (a newline, an ESC, and a 0xff
+/// byte that is not UTF-8) exist at `base` and have line 2 edited at `head`.
+/// The 0xff name cannot exist on a macOS disk, so every version of it is staged
+/// through the index.
+pub fn odd_paths() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("a\nb", b"one\ntwo\nthree\n");
+    repo.write("esc\x1bn", b"one\ntwo\nthree\n");
+    repo.git(&["add", "--all"]);
+    let blob = hash_blob(&mut repo, b"one\ntwo\nthree\n");
+    stage_entry(&mut repo, "100644", &blob, b"bad\xffn");
+    let base = commit_index(&mut repo, "base");
+
+    repo.write("a\nb", b"one\ntwo EDITED\nthree\n");
+    repo.write("esc\x1bn", b"one\ntwo EDITED\nthree\n");
+    repo.git(&["add", "--", "a\nb", "esc\x1bn"]);
+    let blob = hash_blob(&mut repo, b"one\ntwo EDITED\nthree\n");
+    stage_entry(&mut repo, "100644", &blob, b"bad\xffn");
+    let head = commit_index(&mut repo, "edit odd names");
+    Scenario { repo, base, head }
+}
+
+/// `rep.txt` holds the block `k1 k2 k3 k4 k5 k6` twice, apart. `head` inserts
+/// one line between `k3` and `k4` in both blocks, so the file has two hunks
+/// with the same fingerprint (same edit, same context).
+pub fn identical() -> Scenario {
+    let block = |tag: &str, with_insert: bool| -> String {
+        let mut text = format!("{tag} start\nk1\nk2\nk3\n");
+        if with_insert {
+            text.push_str("inserted\n");
+        }
+        text.push_str(&format!("k4\nk5\nk6\n{tag} end\n"));
+        text
+    };
+    let mut repo = RepoBuilder::new();
+    repo.write(
+        "rep.txt",
+        format!("{}{}", block("first", false), block("second", false)).as_bytes(),
+    );
+    let base = repo.commit("base");
+    repo.write(
+        "rep.txt",
+        format!("{}{}", block("first", true), block("second", true)).as_bytes(),
+    );
+    let head = repo.commit("insert twice");
+    Scenario { repo, base, head }
+}
+
+/// `.review-tool` is a symlink to `elsewhere`, which holds a `config.toml`. The
+/// config path therefore goes through a symlinked directory at `base` and `head`.
+pub fn config_symlinked_parent() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("elsewhere/config.toml", CONFIG_AT_BASE);
+    repo.symlink(".review-tool", "elsewhere");
+    repo.write("code.txt", b"one\n");
+    let base = repo.commit("base");
+    repo.write("code.txt", b"one\ntwo\n");
+    let head = repo.commit("edit");
+    Scenario { repo, base, head }
+}
+
+/// `.review-tool` is a gitlink (mode 160000, an object that no store holds) at
+/// `base` and `head`, so the config path goes through a submodule.
+pub fn config_gitlink_parent() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("code.txt", b"one\n");
+    repo.git(&["add", "--all"]);
+    stage_entry(&mut repo, "160000", GITLINK_OID, b".review-tool");
+    let base = commit_index(&mut repo, "base");
+    repo.write("code.txt", b"one\ntwo\n");
+    repo.git(&["add", "--", "code.txt"]);
+    let head = commit_index(&mut repo, "edit");
+    Scenario { repo, base, head }
+}
