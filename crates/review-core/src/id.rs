@@ -83,11 +83,8 @@ pub fn hunk_fingerprint(
     hex(&sha.finalize())
 }
 
-/// Id of one hunk: lowercase hex SHA-256 of the fingerprint text, a NUL byte,
-/// and the ordinal in decimal. `ordinal` is the number of earlier hunks in the
-/// same file with the same fingerprint, so equal hunks in one file get
-/// different ids.
-pub fn hunk_id(fingerprint: &str, ordinal: usize) -> String {
+/// Id of one hunk. Stub: ignores `group_size`.
+pub fn hunk_id(fingerprint: &str, ordinal: usize, _group_size: usize) -> String {
     let mut sha = Sha256::new();
     sha.update(fingerprint.as_bytes());
     sha.update([0]);
@@ -95,15 +92,18 @@ pub fn hunk_id(fingerprint: &str, ordinal: usize) -> String {
     hex(&sha.finalize())
 }
 
-/// Ids for the hunks of one file, given their fingerprints in file order. Each
-/// id uses the number of earlier equal fingerprints as its ordinal.
+/// Ids for the hunks of one file, given their fingerprints in file order.
 pub fn assign_ids(fingerprints: &[String]) -> Vec<String> {
+    let mut sizes: HashMap<&str, usize> = HashMap::new();
+    for fp in fingerprints {
+        *sizes.entry(fp.as_str()).or_insert(0) += 1;
+    }
     let mut seen: HashMap<&str, usize> = HashMap::new();
     fingerprints
         .iter()
         .map(|fp| {
             let ordinal = seen.entry(fp.as_str()).or_insert(0);
-            let id = hunk_id(fp, *ordinal);
+            let id = hunk_id(fp, *ordinal, sizes[fp.as_str()]);
             *ordinal += 1;
             id
         })
