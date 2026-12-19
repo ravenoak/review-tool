@@ -15,7 +15,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 
 os=$(uname -s)
 if [ "$os" != Linux ]; then
-  echo "exec-check: NOT VERIFIED on $os: the strace layer of the I2 proof runs only on Linux CI (needs Linux and strace); the positive-control and engine tests still ran"
+  echo "exec-check: NOT VERIFIED on $os: the strace layer of the I2 proof runs only on Linux CI (needs Linux and strace)"
   exit 0
 fi
 if ! command -v strace >/dev/null 2>&1; then
