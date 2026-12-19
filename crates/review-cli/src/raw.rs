@@ -822,4 +822,90 @@ mod tests {
         assert!(text.contains("--- a/f4.txt\n"), "{text}");
         assert!(text.contains("+file4 EDITED 25\n"), "{text}");
     }
+
+    /// A model of `n` files with no line changes and one `non_utf8` note each.
+    /// No blob is read for such a file, so only the lookup of notes costs.
+    fn synthetic(n: usize) -> Model {
+        let mut model = model_of(&four_files(), &Options::default());
+        model.files.clear();
+        model.hunks.clear();
+        model.not_analyzed.clear();
+        for i in 0..n {
+            let name = format!("d/{i:06}.txt");
+            let hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+            model.files.push(ModelFile {
+                status: "modified".into(),
+                old_path: Some(name.clone()),
+                new_path: Some(name.clone()),
+                old_path_bytes_hex: Some(hex.clone()),
+                new_path_bytes_hex: Some(hex),
+                old_mode: Some("100644".into()),
+                new_mode: Some("100644".into()),
+                old_oid: None,
+                new_oid: None,
+                similarity_percent: None,
+            });
+            model.hunks.push(ModelHunk {
+                id: format!("{i:064x}"),
+                fingerprint: String::new(),
+                file: i,
+                old_start: 0,
+                old_len: 0,
+                new_start: 0,
+                new_len: 0,
+                change_kind: "edit".into(),
+                content_kind: "code".into(),
+            });
+            model.not_analyzed.push(review_core::model::NotAnalyzed {
+                path: name,
+                reason: Reason::NonUtf8,
+            });
+        }
+        model
+    }
+
+    #[test]
+    fn the_notes_of_a_file_are_looked_up_not_scanned_for() {
+        // I3: with a scan for every file, 40,000 files and 40,000 notes are
+        // 1.6 billion comparisons. The test has a generous bound (10 s on a
+        // thread) so that it fails instead of hanging.
+        let s = four_files();
+        let model = synthetic(40_000);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = s.repo.path().to_path_buf();
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let started = std::time::Instant::now();
+            let missing = render(&path, &model, &Options::default(), &mut out).ok();
+            let _ = tx.send((started.elapsed(), missing, out));
+        });
+        let (took, missing, out) = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("raw took more than 10 s for 40,000 files");
+        eprintln!("40,000 files rendered in {took:?}");
+        assert_eq!(missing, Some(0));
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.matches("# note: non_utf8\n").count(), 40_000);
+        assert_eq!(text.matches("# no line changes\n").count(), 40_000);
+    }
+
+    #[test]
+    fn reasons_by_path_matches_a_scan_of_the_list() {
+        let mut model = synthetic(5);
+        model.not_analyzed.push(review_core::model::NotAnalyzed {
+            path: "d/000002.txt".into(),
+            reason: Reason::RenameLimitExceeded,
+        });
+        let map = reasons_by_path(&model);
+        for f in &model.files {
+            let path = f.new_path.as_ref().unwrap();
+            let scanned: Vec<Reason> = model
+                .not_analyzed
+                .iter()
+                .filter(|n| &n.path == path)
+                .map(|n| n.reason)
+                .collect();
+            assert_eq!(map.get(path.as_str()).cloned().unwrap_or_default(), scanned);
+        }
+    }
 }
