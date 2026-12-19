@@ -85,9 +85,9 @@ fn exists(path: &Path) -> Result<bool, Error> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(Error::Git(format!(
-            "cannot inspect {}: {e}",
-            path.display()
+        Err(e) => Err(Error::Git(shown(
+            &format!("cannot inspect {}: {e}", path.display()),
+            CAUSE_CHARS,
         ))),
     }
 }
