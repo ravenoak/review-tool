@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod scenarios;
@@ -85,7 +85,9 @@ fn run<S: AsRef<OsStr>>(mut cmd: Command, args: &[S]) -> String {
 
 /// A repository in a temporary directory, removed when the builder drops.
 pub struct RepoBuilder {
-    dir: tempfile::TempDir,
+    path: PathBuf,
+    /// The temp directory that holds `path`, if this builder owns one.
+    guard: Option<tempfile::TempDir>,
     commits: u64,
 }
 
@@ -99,8 +101,22 @@ impl RepoBuilder {
     /// `--object-format=sha256`. The template directory is always empty, so a
     /// host template cannot change what is staged.
     pub fn new_with_init(init_args: &[&str]) -> Self {
+        let dir = tempfile::tempdir().expect("cannot create a temp dir");
+        Self::init(dir.path().to_path_buf(), Some(dir), init_args)
+    }
+
+    /// An empty repository at `path`, which is created if it is missing and is
+    /// not removed on drop. For fixtures that must outlive the process, such
+    /// as the `fixture` binary's.
+    pub fn new_at(path: &Path) -> Self {
+        fs::create_dir_all(path).expect("cannot create the repository directory");
+        Self::init(path.to_path_buf(), None, &[])
+    }
+
+    fn init(path: PathBuf, guard: Option<tempfile::TempDir>, init_args: &[&str]) -> Self {
         let mut repo = Self {
-            dir: tempfile::tempdir().expect("cannot create a temp dir"),
+            path,
+            guard,
             commits: 0,
         };
         let mut args = vec!["init", "--quiet", "--template="];
@@ -109,8 +125,15 @@ impl RepoBuilder {
         repo
     }
 
+    /// Removes `dir` when this builder drops. For a fixture whose repository
+    /// sits inside a larger temp root.
+    pub fn keep(&mut self, dir: tempfile::TempDir) {
+        assert!(self.guard.is_none(), "this builder already owns a temp dir");
+        self.guard = Some(dir);
+    }
+
     pub fn path(&self) -> &Path {
-        self.dir.path()
+        &self.path
     }
 
     /// Writes a file, creating parent directories. `rel` is relative to the
@@ -220,6 +243,8 @@ pub fn openable_scenarios() -> Vec<(&'static str, Scenario)> {
         ("config_gitlink_parent", config_gitlink_parent()),
         ("config_moved_after_fork", config_moved_after_fork()),
         ("hostile_tree", hostile_tree()),
+        ("poisoned", poisoned()),
+        ("attributes_in_head", attributes_in_head()),
     ]
 }
 
@@ -270,6 +295,7 @@ pub fn git_safe_scenarios() -> Vec<(&'static str, Scenario)> {
         ("config_symlinked_parent", config_symlinked_parent()),
         ("config_gitlink_parent", config_gitlink_parent()),
         ("config_moved_after_fork", config_moved_after_fork()),
+        ("attributes_in_head", attributes_in_head()),
     ]
 }
 

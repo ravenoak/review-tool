@@ -216,10 +216,14 @@ fn fixture_bin_prints_base_and_head() {
     assert!(!root.join(POISONED_SENTINEL).exists());
     let config = fs::read_to_string(repo.join(".git/config")).unwrap();
     assert!(config.contains("textconv"), "{config}");
-    // The same history again: the same commit ids.
+    // The same history built in another directory: the base commit has no
+    // path in it, so it is the same. The head holds the `.gitmodules` URL,
+    // which names the payload in that directory, so it differs.
     let other = dir.path().join("again");
     let (_, again, _) = fixture(&["poisoned", other.to_str().unwrap()]);
-    assert_eq!(again, stdout);
+    let (again_base, again_head) = again.trim_end().split_once(' ').unwrap();
+    assert_eq!(again_base, base);
+    assert_ne!(again_head, head);
 }
 
 #[test]
