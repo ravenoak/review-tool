@@ -449,3 +449,22 @@ fn long_revision_is_not_echoed_in_full() {
     let msg = message(repo.resolve_commit(&format!("-{spec}")).unwrap_err());
     assert!(msg.len() < 2_000, "{} bytes", msg.len());
 }
+
+/// The file-existence checks name a path in their error. The path here has an
+/// escape sequence, a bidi override and a newline, and `.git/objects/info` is a
+/// plain file, so inspecting `info/alternates` fails with ENOTDIR.
+#[test]
+fn inspect_error_carries_no_raw_repository_bytes() {
+    let scenario = annotated_tag();
+    let dir = scenario.repo.path().join(format!("r{HOSTILE}"));
+    std::fs::create_dir_all(dir.join(".git/objects")).unwrap();
+    std::fs::write(dir.join(".git/objects/info"), b"not a directory\n").unwrap();
+
+    match Repo::open(&dir) {
+        Err(Error::Git(msg)) => {
+            assert!(msg.contains("cannot inspect"), "{msg}");
+            assert_clean("inspect", &msg);
+        }
+        other => panic!("expected a git error from the inspection, got {other:?}"),
+    }
+}
