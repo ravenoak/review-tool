@@ -13,7 +13,8 @@ use std::process::Command;
 
 use review_testkit::{
     RepoBuilder, TRAP_SENTINEL, config_trap, git_changed_paths, git_name_status,
-    openable_scenarios, reftable, sha256, shallow, with_alternates,
+    lying_commit_graph, openable_scenarios, reftable, sha256, shallow, with_alternates,
+    with_grafts,
 };
 
 const MARKER: &str = "LEAK_PROBE_";
@@ -315,4 +316,14 @@ fn refused_and_format_scenarios_are_built() {
     let mut reft = reftable();
     assert!(reft.repo.path().join(".git/reftable").is_dir());
     assert_eq!(reft.repo.git(&["rev-parse", "HEAD"]).trim(), reft.head);
+}
+
+#[test]
+fn grafts_and_commit_graph_scenarios_are_built() {
+    let grafts = with_grafts();
+    assert!(grafts.repo.path().join(".git/info/grafts").is_file());
+
+    let lying = lying_commit_graph();
+    let graph = std::fs::read(lying.repo.path().join(".git/objects/info/commit-graph")).unwrap();
+    assert_eq!(&graph[..4], b"CGPH");
 }
