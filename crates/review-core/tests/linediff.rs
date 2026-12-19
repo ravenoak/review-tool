@@ -8,7 +8,7 @@ use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 use review_core::{
     LineHunk, apply_hunks, assign_ids, diff_lines, empty_hunk_file_identity, file_fingerprints,
-    hunk_fingerprint, hunk_id, line_file_identity, split_lines,
+    hunk_fingerprint, hunk_id, line_file_identity, split_lines, validate_hunks,
 };
 
 // --- Reconstruction -------------------------------------------------------
@@ -874,4 +874,233 @@ fn known_answer_hunk_id() {
         hunk_id(KAT_FP, 2, 3),
         "203ef1ed7a629d64565511aff75ee7b5bb086e65cabece9d5632594d31f2f8dd"
     );
+}
+
+// --- Validation of untrusted hunks (R24) ------------------------------------
+
+fn lh(old_start: usize, old_len: usize, new_start: usize, new_len: usize) -> LineHunk {
+    LineHunk {
+        old_start,
+        old_len,
+        new_start,
+        new_len,
+    }
+}
+
+/// The index and kind of the first problem, if any.
+fn problem(
+    old_lines: usize,
+    new_lines: usize,
+    hunks: &[LineHunk],
+) -> Option<(usize, review_core::HunkProblem)> {
+    validate_hunks(old_lines, new_lines, hunks)
+        .err()
+        .map(|e| (e.index, e.problem))
+}
+
+#[test]
+fn validate_accepts_what_diff_lines_makes() {
+    const CASES: u32 = 512;
+    let mut runner = TestRunner::new(Config {
+        cases: CASES,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    let run = std::cell::Cell::new(0u32);
+    runner
+        .run(&pair(), |(old, new)| {
+            run.set(run.get() + 1);
+            let hunks = diff_lines(&old, &new);
+            let (o, n) = (split_lines(&old).len(), split_lines(&new).len());
+            prop_assert_eq!(validate_hunks(o, n, &hunks), Ok(()));
+            // The swapped hunks describe the way back, and are as valid.
+            let back: Vec<LineHunk> = hunks
+                .iter()
+                .map(|h| lh(h.new_start, h.new_len, h.old_start, h.old_len))
+                .collect();
+            prop_assert_eq!(validate_hunks(n, o, &back), Ok(()));
+            Ok(())
+        })
+        .unwrap();
+    println!("validate_hunks accepts diff_lines: {} cases run", run.get());
+    assert_eq!(run.get(), CASES);
+}
+
+#[test]
+fn validate_no_hunks_means_equal_line_counts() {
+    assert_eq!(validate_hunks(0, 0, &[]), Ok(()));
+    assert_eq!(validate_hunks(7, 7, &[]), Ok(()));
+    assert_eq!(
+        problem(3, 4, &[]),
+        Some((0, review_core::HunkProblem::Tail))
+    );
+}
+
+#[test]
+fn validate_range_boundaries() {
+    use review_core::HunkProblem::Range;
+    // A hunk may end exactly at the last line, and not one line later.
+    assert_eq!(problem(5, 5, &[lh(4, 1, 4, 1)]), None);
+    assert_eq!(problem(5, 5, &[lh(5, 1, 5, 1)]), Some((0, Range)));
+    assert_eq!(problem(5, 5, &[lh(4, 2, 4, 2)]), Some((0, Range)));
+    assert_eq!(problem(5, 5, &[lh(3, 2, 3, 2)]), None);
+    // An insertion may sit at the end of the text, and not past it.
+    assert_eq!(problem(3, 4, &[lh(3, 0, 3, 1)]), None);
+    assert_eq!(problem(3, 4, &[lh(4, 0, 4, 1)]), Some((0, Range)));
+    // The new side has its own bound.
+    assert_eq!(problem(4, 3, &[lh(0, 1, 3, 1)]), Some((0, Range)));
+    assert_eq!(problem(3, 4, &[lh(0, 0, 3, 1)]), Some((0, Range)));
+    assert_eq!(problem(3, 3, &[lh(0, 1, 0, 4)]), Some((0, Range)));
+}
+
+#[test]
+fn validate_rejects_a_hunk_with_no_lines() {
+    use review_core::HunkProblem::Empty;
+    assert_eq!(problem(3, 3, &[lh(1, 0, 1, 0)]), Some((0, Empty)));
+    // The zero-line hunk of the model is not a line hunk (R3).
+    assert_eq!(problem(3, 3, &[lh(0, 0, 0, 0)]), Some((0, Empty)));
+}
+
+#[test]
+fn validate_rejects_overlap_unsorted_and_repeated_hunks() {
+    use review_core::HunkProblem::Overlap;
+    assert_eq!(
+        problem(5, 5, &[lh(1, 2, 1, 2), lh(2, 1, 2, 1)]),
+        Some((1, Overlap))
+    );
+    // Unsorted.
+    assert_eq!(
+        problem(5, 5, &[lh(3, 1, 3, 1), lh(1, 1, 1, 1)]),
+        Some((1, Overlap))
+    );
+    // Overlap on the new side only.
+    assert_eq!(
+        problem(5, 6, &[lh(0, 1, 0, 2), lh(2, 1, 1, 1)]),
+        Some((1, Overlap))
+    );
+    // Repeated, a replacement and an insertion.
+    assert_eq!(problem(5, 5, &[lh(1, 1, 1, 1); 3]), Some((1, Overlap)));
+    assert_eq!(problem(3, 5, &[lh(1, 0, 1, 1); 2]), Some((1, Overlap)));
+}
+
+#[test]
+fn validate_rejects_an_inconsistent_gap_and_tail() {
+    use review_core::HunkProblem::{Shift, Tail};
+    // Two unchanged lines between the hunks on the old side, three on the new.
+    assert_eq!(
+        problem(5, 6, &[lh(0, 1, 0, 1), lh(3, 1, 4, 1)]),
+        Some((1, Shift))
+    );
+    assert_eq!(
+        problem(5, 5, &[lh(0, 1, 0, 1), lh(3, 1, 4, 1)]),
+        Some((1, Shift))
+    );
+    // The shift of an earlier hunk counts: a pure insertion moves the new side by one.
+    assert_eq!(problem(5, 6, &[lh(1, 0, 1, 1), lh(3, 1, 4, 1)]), None);
+    assert_eq!(
+        problem(5, 6, &[lh(1, 0, 1, 1), lh(3, 1, 3, 1)]),
+        Some((1, Shift))
+    );
+    // Lines after the last hunk must match in count.
+    assert_eq!(problem(5, 6, &[lh(0, 1, 0, 1)]), Some((1, Tail)));
+    assert_eq!(problem(5, 6, &[lh(0, 1, 0, 2)]), None);
+}
+
+#[test]
+fn validate_never_overflows_on_extreme_values() {
+    use review_core::HunkProblem::Range;
+    let max = usize::MAX;
+    // Each of these ends past the end of a 10-line text, or overflows.
+    for h in [
+        lh(max, 1, max, 1),
+        lh(max, max, max, max),
+        lh(0, max, 0, max),
+        lh(1, max, 1, 1),
+        lh(0, 1, max, 1),
+        lh(max - 1, 2, max - 1, 2),
+    ] {
+        assert_eq!(problem(10, 10, &[h]), Some((0, Range)), "{h:?}");
+        // Against the largest possible text: no panic, whatever the answer.
+        let _ = validate_hunks(max, max, &[h]);
+    }
+    // The largest legal count is accepted, and the next one is not.
+    assert_eq!(problem(max, max, &[lh(max - 1, 1, max - 1, 1)]), None);
+    assert_eq!(problem(max, max, &[lh(max, 1, max, 1)]), Some((0, Range)));
+    assert_eq!(problem(max, max, &[lh(1, max, 1, max)]), Some((0, Range)));
+    // Lengths that add up past usize::MAX across hunks are caught too.
+    assert!(validate_hunks(max, max, &[lh(0, max, 0, max), lh(max, 1, max, 1)]).is_err());
+    let half = max / 2 + 1;
+    assert!(validate_hunks(max, max, &[lh(0, half, 0, 1), lh(half, half, 1, 1)]).is_err());
+}
+
+fn small_or_extreme() -> impl Strategy<Value = usize> {
+    prop_oneof![
+        8 => 0usize..7,
+        1 => Just(usize::MAX),
+        1 => Just(usize::MAX - 1),
+        1 => Just(usize::MAX / 2),
+    ]
+}
+
+fn any_hunk() -> impl Strategy<Value = LineHunk> {
+    (
+        small_or_extreme(),
+        small_or_extreme(),
+        small_or_extreme(),
+        small_or_extreme(),
+    )
+        .prop_map(|(old_start, old_len, new_start, new_len)| LineHunk {
+            old_start,
+            old_len,
+            new_start,
+            new_len,
+        })
+}
+
+#[test]
+fn validate_never_panics_and_what_it_accepts_is_well_formed() {
+    const CASES: u32 = 4096;
+    let mut runner = TestRunner::new(Config {
+        cases: CASES,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    let run = std::cell::Cell::new(0u32);
+    let accepted = std::cell::Cell::new(0u32);
+    let strategy = (
+        small_or_extreme(),
+        small_or_extreme(),
+        prop::collection::vec(any_hunk(), 0..5),
+    );
+    runner
+        .run(&strategy, |(old_lines, new_lines, hunks)| {
+            run.set(run.get() + 1);
+            if validate_hunks(old_lines, new_lines, &hunks).is_ok() {
+                accepted.set(accepted.get() + 1);
+                let (mut old_end, mut new_end) = (0usize, 0usize);
+                for h in &hunks {
+                    prop_assert!(h.old_len > 0 || h.new_len > 0, "empty {h:?}");
+                    prop_assert!(
+                        h.old_start >= old_end && h.new_start >= new_end,
+                        "{hunks:?}"
+                    );
+                    // The unchanged stretch has the same length on both sides.
+                    prop_assert_eq!(h.old_start - old_end, h.new_start - new_end);
+                    old_end = h.old_start.checked_add(h.old_len).expect("overflow");
+                    new_end = h.new_start.checked_add(h.new_len).expect("overflow");
+                    prop_assert!(old_end <= old_lines && new_end <= new_lines, "{hunks:?}");
+                }
+                prop_assert_eq!(old_lines - old_end, new_lines - new_end);
+            }
+            Ok(())
+        })
+        .unwrap();
+    println!(
+        "validate_hunks property: {} cases run, {} accepted",
+        run.get(),
+        accepted.get()
+    );
+    assert_eq!(run.get(), CASES);
+    // The generator must reach the accepting branch, or the property is empty.
+    assert!(accepted.get() > 50, "only {} accepted", accepted.get());
 }

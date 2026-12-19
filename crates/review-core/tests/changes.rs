@@ -7,7 +7,9 @@
 use std::collections::BTreeSet;
 
 use gix::ObjectId;
-use review_core::{DiffStats, Error, FileChange, Options, Repo, Status, file_changes};
+use review_core::{
+    DiffStats, Error, FileChange, Options, Repo, Status, changed_paths, file_changes,
+};
 use review_testkit::{
     EMPTY_BLOB_OID, GITLINK_OID, Scenario, TRAP_SENTINEL, attributes_in_base, basename_and_limit,
     binary_modified, config_trap, deleted, dir_file_swap, directory_rename, empty_file_added,
@@ -518,4 +520,55 @@ fn agrees_with_git_name_status() {
     assert_eq!(checked, total);
     // The allowlist is not allowed to shrink silently.
     assert!(total >= 22, "only {total} scenarios are git-safe");
+}
+
+// ---- changed_paths: the tree diff with rename tracking off (ADR 0009, b) ----
+
+fn paths_of(s: &Scenario) -> BTreeSet<Vec<u8>> {
+    let repo = Repo::open(s.repo.path()).expect("open");
+    let base = repo.resolve_commit(&s.base).expect("base");
+    let head = repo.resolve_commit(&s.head).expect("head");
+    changed_paths(&repo, base, head).expect("changed_paths")
+}
+
+#[test]
+fn changed_paths_names_both_sides_of_a_rename() {
+    let s = rename_pure();
+    let (changes, _) = run(&s);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].status, Status::Renamed);
+    let paths = paths_of(&s);
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    assert!(paths.contains(changes[0].old_path.as_deref().unwrap()));
+    assert!(paths.contains(changes[0].new_path.as_deref().unwrap()));
+}
+
+#[test]
+fn changed_paths_matches_git_on_the_git_safe_scenarios() {
+    let mut compared = 0;
+    for (name, s) in git_safe_scenarios() {
+        // The plain two-tree diff: no merge base is involved.
+        assert_eq!(
+            paths_of(&s),
+            git_changed_paths(s.repo.path(), &s.base, &s.head),
+            "{name}"
+        );
+        compared += 1;
+    }
+    assert!(compared >= 30, "only {compared} scenarios compared");
+}
+
+#[test]
+fn changed_paths_lists_files_not_directories() {
+    // A directory rename and a file/directory swap: only files are named.
+    for s in [directory_rename(), dir_file_swap()] {
+        let paths = paths_of(&s);
+        assert_eq!(paths, git_changed_paths(s.repo.path(), &s.base, &s.head));
+    }
+}
+
+#[test]
+fn changed_paths_has_no_paths_for_equal_trees() {
+    let s = review_testkit::identical();
+    assert!(paths_of(&s).is_empty());
 }
