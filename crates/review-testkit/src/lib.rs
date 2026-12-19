@@ -18,7 +18,8 @@ mod scenarios;
 
 pub use scenarios::{
     BASIC_HEAD_BYTES, BASIC_PATH, REPLACE_ORIGINAL, REPLACE_PATH, TRAP_SENTINEL, annotated_tag,
-    config_trap, diverged, reftable, replace_ref, sha256, shallow, unrelated, with_alternates,
+    config_trap, diverged, lying_commit_graph, reftable, replace_ref, sha256, shallow, unrelated,
+    with_alternates, with_grafts,
 };
 
 const AUTHOR_NAME: &str = "Fixture Author";
@@ -178,6 +179,7 @@ pub fn openable_scenarios() -> Vec<(&'static str, Scenario)> {
         ("replace_ref", replace_ref()),
         ("annotated_tag", annotated_tag()),
         ("diverged", diverged()),
+        ("lying_commit_graph", lying_commit_graph()),
         ("unrelated", unrelated()),
     ]
 }

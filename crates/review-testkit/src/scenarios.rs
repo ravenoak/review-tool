@@ -7,6 +7,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use crate::{RepoBuilder, Scenario};
@@ -184,5 +185,64 @@ pub fn unrelated() -> Scenario {
     repo.write("z.txt", b"unrelated\n");
     let head = repo.commit("other root");
     repo.checkout("main");
+    Scenario { repo, base, head }
+}
+
+/// Hex of `bytes`, lowercase.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `diverged`, plus a commit-graph file that lies: it says the feature tip's
+/// parent is the main tip, so a reader that trusts the cache finds the main tip
+/// as the merge base instead of the fork commit (tag `fork`). The file is
+/// patched by plain file write as the last step, with no git call after it
+/// (R11). Git itself ignores nothing here: only the cache is wrong.
+pub fn lying_commit_graph() -> Scenario {
+    let mut scenario = diverged();
+    scenario.repo.git(&["commit-graph", "write", "--reachable"]);
+    let file = scenario.repo.path().join(".git/objects/info/commit-graph");
+    let mut data = fs::read(&file).expect("cannot read the commit-graph");
+
+    // Header: 4 bytes signature, version, hash version, chunk count, base
+    // graph count. Then 12-byte chunk entries: 4-byte id, 8-byte offset.
+    let chunks = usize::from(data[6]);
+    let (mut oidl, mut cdat) = (0, 0);
+    for i in 0..=chunks {
+        let entry = 8 + 12 * i;
+        let offset = u64::from_be_bytes(data[entry + 4..entry + 12].try_into().unwrap());
+        match &data[entry..entry + 4] {
+            b"OIDL" => oidl = offset as usize,
+            b"CDAT" => cdat = offset as usize,
+            _ => {}
+        }
+    }
+    // Three commits, SHA-1 (20-byte ids), sorted by id. A CDAT record is the
+    // tree id, two parent indexes, then generation and time words: 36 bytes.
+    let ids: Vec<String> = (0..3)
+        .map(|i| hex(&data[oidl + 20 * i..oidl + 20 * (i + 1)]))
+        .collect();
+    let main_at = ids.iter().position(|id| *id == scenario.base).unwrap();
+    let feature_at = ids.iter().position(|id| *id == scenario.head).unwrap();
+    let feature = cdat + 36 * feature_at;
+    let main = cdat + 36 * main_at;
+    data[feature + 20..feature + 24].copy_from_slice(&(main_at as u32).to_be_bytes());
+    // Keep the generation numbers plausible: feature one above main.
+    let main_gen = u32::from_be_bytes(data[main + 28..main + 32].try_into().unwrap()) >> 2;
+    let low_bits = u32::from_be_bytes(data[feature + 28..feature + 32].try_into().unwrap()) & 3;
+    data[feature + 28..feature + 32]
+        .copy_from_slice(&(((main_gen + 1) << 2) | low_bits).to_be_bytes());
+
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).expect("cannot chmod");
+    fs::write(&file, &data).expect("cannot write the commit-graph");
+    scenario
+}
+
+/// A repository with `info/grafts` in the git directory. The file turns the
+/// head commit into a root, in the old grafts format.
+pub fn with_grafts() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    let (base, head) = two_commits(&mut repo);
+    repo.write(".git/info/grafts", format!("{head}\n").as_bytes());
     Scenario { repo, base, head }
 }
