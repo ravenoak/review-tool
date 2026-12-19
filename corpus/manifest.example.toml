@@ -1,0 +1,27 @@
+# Example corpus manifest. Every name here is invented.
+#
+# The real manifest lives outside this repo, at ~/.config/review-tool/corpus.toml.
+# Never copy it here and never commit a real repository, path, revision or
+# change. Real changes are labeled C1, C2 and so on. Public results from a
+# corpus run say only whether every change passed conservation without a crash.
+# They never name a change and never say how many there are (ADR 0003).
+#
+# Nothing reads this file in M0b. The runner that does arrives in M1, and it
+# fixes the table layout and what `shape` and `late_find` may hold. The
+# values below only show the keys.
+
+[[change]]
+label = "C1"
+repo = "/path/to/example-service"   # a local clone, on the machine that runs the corpus
+base = "main"                       # a revision, as `review-tool --base` takes it
+head = "feature/add-widget"         # as `review-tool --head` takes it
+shape = "single large change"       # a short free-text category
+late_find = false                   # whether review found something late
+
+[[change]]
+label = "C2"
+repo = "/path/to/example-library"
+base = "release/1.x"
+head = "agent/refactor-parser"
+shape = "stacked change"
+late_find = true
