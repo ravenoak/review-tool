@@ -1,8 +1,8 @@
 //! Caps and thresholds for one analysis.
 
-/// Limits that keep an analysis bounded, with their defaults. Task 6 adds
-/// `Serialize`, because the analyzer version hashes the serialized options.
-#[derive(Debug, Clone, PartialEq)]
+/// Limits that keep an analysis bounded, with their defaults. They are
+/// serialized, because the analyzer version hashes them (ADR 0012).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Options {
     /// Largest blob, in bytes, that gets a line diff.
     pub max_blob_bytes: u64,

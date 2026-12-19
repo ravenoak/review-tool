@@ -17,7 +17,15 @@ gix-diff = { version = "=0.71.0", default-features = false, features = ["blob", 
 gix-filter = { version = "=0.37.0", default-features = false }
 gix-worktree = { version = "=0.60.0", default-features = false, features = ["attributes"] }
 sha2 = { version = "0.11.3", default-features = false }
+# The model and the options are serialized to JSON. `derive` pulls in serde_derive,
+# a proc macro that runs at build time and reads only our own source.
+serde = { version = "1.0.230", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
 thiserror = "2.0.21"
+
+[build-dependencies]
+# build.rs hashes src/ for the analyzer version (ADR 0012).
+sha2 = { version = "0.11.3", default-features = false }
 
 [dev-dependencies]
 review-testkit = { path = "../review-testkit" }
