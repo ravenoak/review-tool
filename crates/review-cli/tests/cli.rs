@@ -764,3 +764,49 @@ fn raw_lists_a_file_over_the_cap_without_reading_it() {
     );
     assert!(out.stdout.len() < 1000);
 }
+
+/// A run that cannot do its job never reports success: a path that is not
+/// readable, a path that is a file, a revision that is not there, and a
+/// command line that means nothing each give a nonzero code and no stdout.
+#[test]
+fn an_unknown_or_failed_run_never_exits_0() {
+    let s = rename_edit();
+    let file = s.repo.path().join("b2.txt");
+    let file = file.to_str().expect("UTF-8");
+    let cases: Vec<Vec<OsString>> = vec![
+        os(&[
+            "model",
+            "--repo",
+            "/no/such/dir",
+            "--base",
+            "a",
+            "--head",
+            "b",
+        ]),
+        os(&["raw", "--repo", file, "--base", "a", "--head", "b"]),
+        os(&["check", "--repo", file, "--base", "a", "--head", "b"]),
+        cmd_args("model", &s, &["--rules", "missing"]),
+        os(&[
+            "model",
+            "--repo",
+            &path_of(&s),
+            "--base",
+            "missing",
+            "--head",
+            &s.head,
+        ]),
+        os(&["whatever"]),
+        os(&["model", "--unknown"]),
+        vec![],
+    ];
+    for args in cases {
+        let out = run(&args);
+        assert!(
+            matches!(out.code, Some(c) if c != 0),
+            "{args:?} exited {:?}",
+            out.code
+        );
+        assert!(out.stdout.is_empty(), "{args:?}: stdout {:?}", out.stdout);
+        assert!(!out.stderr.is_empty(), "{args:?}: no message");
+    }
+}
