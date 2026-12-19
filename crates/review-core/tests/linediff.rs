@@ -562,6 +562,84 @@ fn fingerprint_never_panics_on_bad_hunks() {
     let _ = hunk_fingerprint(b"a\n", b"b\n", &far, None, None, &[]);
 }
 
+// --- Injective layout (R21) ----------------------------------------------
+//
+// With bare NUL separators each pair below hashed the same input. Every pair
+// has the same bytes in the same order, cut at different places.
+
+fn fp_hand(
+    old: &[u8],
+    new: &[u8],
+    h: (usize, usize, usize, usize),
+    op: Option<&[u8]>,
+    np: Option<&[u8]>,
+) -> String {
+    let h = LineHunk {
+        old_start: h.0,
+        old_len: h.1,
+        new_start: h.2,
+        new_len: h.3,
+    };
+    hunk_fingerprint(old, new, &h, op, np, &[])
+}
+
+#[test]
+fn a_nul_moved_from_added_to_removed_changes_the_fingerprint() {
+    // removed `a\n`, added `\0b\n`   against   removed `a\n\0`, added `b\n`.
+    let p = fp_hand(b"a\n", b"\0b\n", (0, 1, 0, 1), P, P);
+    let q = fp_hand(b"a\n\0", b"b\n", (0, 2, 0, 1), P, P);
+    assert_ne!(p, q);
+}
+
+#[test]
+fn a_line_moved_between_added_block_and_after_context_changes_the_fingerprint() {
+    // The bytes `x\n`, `\0` and `y\n` follow the removed line in both, cut
+    // differently: added `x\n` with context `\0y\n`, or added `x\n\0` with
+    // context `y\n`.
+    let s = fp_hand(b"r\n\0y\n", b"x\n", (0, 1, 0, 1), P, P);
+    let t = fp_hand(b"r\ny\n", b"x\n\0", (0, 1, 0, 2), P, P);
+    assert_ne!(s, t);
+}
+
+#[test]
+fn a_byte_moved_between_old_path_and_new_path_changes_the_fingerprint() {
+    let (old, new) = (b"a\n", b"b\n");
+    let h = (0, 1, 0, 1);
+    let one = fp_hand(old, new, h, Some(b"a\0b"), Some(b"c"));
+    let two = fp_hand(old, new, h, Some(b"a"), Some(b"b\0c"));
+    assert_ne!(one, two);
+    let three = fp_hand(old, new, h, Some(b"ab"), Some(b"c"));
+    let four = fp_hand(old, new, h, Some(b"a"), Some(b"bc"));
+    assert_ne!(three, four);
+}
+
+#[test]
+fn an_absent_path_differs_from_an_empty_path() {
+    let (old, new) = (b"a\n", b"b\n");
+    let h = (0, 1, 0, 1);
+    let empty: Option<&[u8]> = Some(b"");
+    assert_ne!(
+        fp_hand(old, new, h, None, P),
+        fp_hand(old, new, h, empty, P)
+    );
+    assert_ne!(
+        fp_hand(old, new, h, P, None),
+        fp_hand(old, new, h, P, empty)
+    );
+    assert_ne!(
+        fp_hand(old, new, h, None, None),
+        fp_hand(old, new, h, empty, empty)
+    );
+}
+
+#[test]
+fn hunk_id_fields_do_not_run_together() {
+    let fp = KAT_FP;
+    assert_ne!(hunk_id(fp, 1, 2), hunk_id(fp, 2, 1));
+    assert_ne!(hunk_id(fp, 11, 1), hunk_id(fp, 1, 11));
+    assert_ne!(hunk_id("ab", 1, 1), hunk_id("a", 1, 1));
+}
+
 // --- Known answers --------------------------------------------------------
 //
 // Hex values come from an independent implementation of the documented layout
@@ -570,7 +648,7 @@ fn fingerprint_never_panics_on_bad_hunks() {
 
 const KAT_OLD: &[u8] = b"l1\nl2\nl3\nl4\nl5\nl6\nl7\n";
 const KAT_NEW: &[u8] = b"l1\nl2\nl3\nXX\nl5\nl6\nl7\n";
-const KAT_FP: &str = "1be440967d142c08b9da360ea402d731a7dda0442ccd77a6e89bf0546ee8cfc5";
+const KAT_FP: &str = "285e17d2fd2d0e1a4b2aad38d08d4fa2efd3673aeab6bb443f9f54fe56ade8c6";
 
 #[test]
 fn known_answer_fingerprint() {
@@ -610,7 +688,7 @@ fn known_answer_fingerprint_with_identity() {
     );
     assert_eq!(
         fp,
-        "e50feea3f6151e5a99e7139d3ba47c95244472dba427204e04a51417dcc22ea5"
+        "d502e0736497eea955e8a9f7ec1b9d79c4aaa0fa2b206cab276ea67b3c81e084"
     );
 }
 
@@ -626,7 +704,7 @@ fn known_answer_fingerprint_at_file_start_without_paths() {
     let fp = hunk_fingerprint(b"p\nq\nr", b"p\nZ\nr", &h, None, None, b"");
     assert_eq!(
         fp,
-        "3cc515f7f30dfefced14fa576c5ee324681a9be413b880c94a65af886b7753e1"
+        "410c1fd9c51e09d4581d5543e208b0e115550bceb04beb557827e8c2bcb9ae1c"
     );
 }
 
@@ -648,7 +726,7 @@ fn known_answer_zero_line_hunk() {
     );
     assert_eq!(
         fp,
-        "db3e2546ee396b24c84e117028dad8c2908db7dbbd84d10ef56406ff7c74e099"
+        "c00294613d5ed1fa7048c61f5e62e5fb49e3cf2e834ea9824ba198ca827e0f29"
     );
 }
 
@@ -656,10 +734,10 @@ fn known_answer_zero_line_hunk() {
 fn known_answer_hunk_id() {
     assert_eq!(
         hunk_id(KAT_FP, 0, 1),
-        "f86fbd6355722c68195fcc16ade24422e7b30c3b8ae15aeaea06ce9a4842117a"
+        "da1b104612672e5c53ba5f15932636959f271dfb9523400c00b1fb9090f4c69e"
     );
     assert_eq!(
         hunk_id(KAT_FP, 2, 3),
-        "3e63495fb0ae6ba169c3f9a3ad9f0d743870e61ede8205c2e85689c54cd37e38"
+        "203ef1ed7a629d64565511aff75ee7b5bb086e65cabece9d5632594d31f2f8dd"
     );
 }
