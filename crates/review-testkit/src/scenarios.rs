@@ -1,12 +1,14 @@
-//! Named fixture scenarios for the repository-open tests.
+//! Named fixture scenarios for the repository-open and file-change tests.
 //!
 //! Scenarios that `Repo::open` accepts are listed in `openable_scenarios`.
 //! The ones it must refuse (`with_alternates`, `shallow`) are exported by name
 //! only. `sha256` and `reftable` are exported by name, and listed only if the
 //! engine reads them correctly.
 
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
@@ -244,5 +246,248 @@ pub fn with_grafts() -> Scenario {
     let mut repo = RepoBuilder::new();
     let (base, head) = two_commits(&mut repo);
     repo.write(".git/info/grafts", format!("{head}\n").as_bytes());
+    Scenario { repo, base, head }
+}
+
+// ---- file-level change scenarios (Task 4) ----
+//
+// Each has a seed commit (`base`) and one change commit (`head`). Contents are
+// invented. The test file `crates/review-core/tests/changes.rs` names the paths.
+
+/// The id of a submodule commit that no object store holds.
+pub const GITLINK_OID: &str = "1111111111111111111111111111111111111111";
+
+/// The id of the empty blob.
+pub const EMPTY_BLOB_OID: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+
+/// `n` lines that start with `tag`, so files with different tags share no
+/// line. Line `edit` (1-based), if given, is changed.
+fn numbered(tag: &str, n: usize, edit: Option<usize>) -> Vec<u8> {
+    (1..=n)
+        .map(|i| {
+            if edit == Some(i) {
+                format!("{tag} line {i} EDITED\n")
+            } else {
+                format!("{tag} line {i}\n")
+            }
+        })
+        .collect::<String>()
+        .into_bytes()
+}
+
+/// Stages one index entry with git's plumbing: no work tree file is needed,
+/// and the name may be any bytes except NUL.
+fn stage_entry(repo: &mut RepoBuilder, mode: &str, oid: &str, path: &[u8]) {
+    let mut spec = format!("{mode},{oid},").into_bytes();
+    spec.extend_from_slice(path);
+    repo.git(&[
+        OsStr::new("update-index"),
+        OsStr::new("--add"),
+        OsStr::new("--cacheinfo"),
+        OsStr::from_bytes(&spec),
+    ]);
+}
+
+/// Commits what is in the index, with no `add --all` (which would unstage an
+/// entry that has no work tree file). Advances the commit clock like `commit`.
+fn commit_index(repo: &mut RepoBuilder, msg: &str) -> String {
+    repo.git(&["commit", "--quiet", "--allow-empty", "-m", msg]);
+    let oid = repo.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    repo.commits += 1;
+    oid
+}
+
+/// Writes a blob of `bytes` into the object store and returns its id.
+fn hash_blob(repo: &mut RepoBuilder, bytes: &[u8]) -> String {
+    repo.write("scratch.tmp", bytes);
+    let oid = repo
+        .git(&["hash-object", "-w", "scratch.tmp"])
+        .trim()
+        .to_owned();
+    repo.remove("scratch.tmp");
+    oid
+}
+
+/// `a.txt` (20 lines) becomes `renamed_a.txt` with the same bytes.
+pub fn rename_pure() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("a.txt", &numbered("alpha", 20, None));
+    let base = repo.commit("base");
+    repo.remove("a.txt");
+    repo.write("renamed_a.txt", &numbered("alpha", 20, None));
+    let head = repo.commit("rename");
+    Scenario { repo, base, head }
+}
+
+/// `b.txt` (20 lines) becomes `b2.txt` with line 7 edited.
+pub fn rename_edit() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("b.txt", &numbered("beta", 20, None));
+    let base = repo.commit("base");
+    repo.remove("b.txt");
+    repo.write("b2.txt", &numbered("beta", 20, Some(7)));
+    let head = repo.commit("rename and edit");
+    Scenario { repo, base, head }
+}
+
+/// `mode.sh` becomes executable. Its bytes do not change.
+pub fn mode_only() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("mode.sh", b"#!/bin/sh\necho hi\n");
+    let base = repo.commit("base");
+    repo.chmod_x("mode.sh");
+    let head = repo.commit("chmod");
+    Scenario { repo, base, head }
+}
+
+/// `modeedit.sh` becomes executable and gains a line.
+pub fn mode_and_edit() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("modeedit.sh", b"#!/bin/sh\necho hi\n");
+    let base = repo.commit("base");
+    repo.write("modeedit.sh", b"#!/bin/sh\necho hi\necho more\n");
+    repo.chmod_x("modeedit.sh");
+    let head = repo.commit("chmod and edit");
+    Scenario { repo, base, head }
+}
+
+/// `empty.txt`, zero bytes, is added.
+pub fn empty_file_added() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("seed.txt", b"seed\n");
+    let base = repo.commit("base");
+    repo.write("empty.txt", b"");
+    let head = repo.commit("add empty");
+    Scenario { repo, base, head }
+}
+
+/// `link` is added, a symlink to `seed.txt`.
+pub fn symlink_added() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("seed.txt", b"seed\n");
+    let base = repo.commit("base");
+    repo.symlink("link", "seed.txt");
+    let head = repo.commit("add symlink");
+    Scenario { repo, base, head }
+}
+
+/// `swap` is a regular file at `base` and a symlink at `head`.
+pub fn file_to_symlink() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("swap", b"plain file\n");
+    let base = repo.commit("base");
+    repo.remove("swap");
+    repo.symlink("swap", "elsewhere");
+    let head = repo.commit("file to symlink");
+    Scenario { repo, base, head }
+}
+
+/// `sub` is added as a gitlink (mode 160000) to `GITLINK_OID`, which is not in
+/// the object store.
+pub fn submodule_added() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("seed.txt", b"seed\n");
+    let base = repo.commit("base");
+    stage_entry(&mut repo, "160000", GITLINK_OID, b"sub");
+    let head = commit_index(&mut repo, "add submodule");
+    Scenario { repo, base, head }
+}
+
+/// `gone.txt` is deleted. `keep.txt` stays.
+pub fn deleted() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("keep.txt", b"keep\n");
+    repo.write("gone.txt", b"gone\n");
+    let base = repo.commit("base");
+    repo.remove("gone.txt");
+    let head = repo.commit("delete");
+    Scenario { repo, base, head }
+}
+
+/// `blob.bin` holds NUL bytes at both revisions and changes between them.
+pub fn binary_modified() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("blob.bin", b"\x00\x01\x02\x03binary\x00");
+    let base = repo.commit("base");
+    repo.write("blob.bin", b"\x00\x01\x02\x04binary\x00\xff");
+    let head = repo.commit("edit binary");
+    Scenario { repo, base, head }
+}
+
+/// Six files `src0.txt` to `src5.txt` (20 distinct lines each) become `dst0.txt`
+/// to `dst5.txt`, each with line 3 edited, so every rename is a fuzzy one.
+pub fn many_renames() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    for i in 0..6 {
+        repo.write(format!("src{i}.txt"), &numbered(&format!("m{i}"), 20, None));
+    }
+    let base = repo.commit("base");
+    for i in 0..6 {
+        repo.remove(format!("src{i}.txt"));
+        repo.write(
+            format!("dst{i}.txt"),
+            &numbered(&format!("m{i}"), 20, Some(3)),
+        );
+    }
+    let head = repo.commit("rename six");
+    Scenario { repo, base, head }
+}
+
+/// `olddir/one.txt` and `olddir/two.txt` move to `newdir/`, unchanged. gix
+/// also reports the directory itself as renamed.
+pub fn directory_rename() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("olddir/one.txt", &numbered("one", 10, None));
+    repo.write("olddir/two.txt", &numbered("two", 10, None));
+    let base = repo.commit("base");
+    repo.remove("olddir/one.txt");
+    repo.remove("olddir/two.txt");
+    repo.write("newdir/one.txt", &numbered("one", 10, None));
+    repo.write("newdir/two.txt", &numbered("two", 10, None));
+    let head = repo.commit("move directory");
+    Scenario { repo, base, head }
+}
+
+/// `x` is a file at `base` and a directory (holding `q`) at `head`. `y` is a
+/// directory (holding `z`) at `base` and a file at `head`.
+pub fn dir_file_swap() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("x", b"x was a file\n");
+    repo.write("y/z", b"z was in a directory\n");
+    let base = repo.commit("base");
+    repo.git(&["rm", "--quiet", "-r", "x", "y"]);
+    repo.write("x/q", b"q is in a directory\n");
+    repo.write("y", b"y is a file\n");
+    let head = repo.commit("swap files and directories");
+    Scenario { repo, base, head }
+}
+
+/// Three added names that are awkward as text: a newline, an ESC, and a byte
+/// (0xff) that is not UTF-8. The last cannot exist on a macOS disk, so it is
+/// staged through the index directly.
+pub fn raw_byte_path() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("plain.txt", b"plain\n");
+    let base = repo.commit("base");
+    repo.write("a\nb", b"newline\n");
+    repo.write("esc\x1bn", b"escape\n");
+    repo.git(&["add", "--all"]);
+    let blob = hash_blob(&mut repo, b"not utf-8\n");
+    stage_entry(&mut repo, "100644", &blob, b"bad\xffn");
+    let head = commit_index(&mut repo, "add odd names");
+    Scenario { repo, base, head }
+}
+
+/// `.gitattributes` at `base` marks every file `-diff -text` and names a clean
+/// filter. `b.txt` is renamed to `b2.txt` with line 7 edited, as in
+/// `rename_edit`. The tool must not read the attributes.
+pub fn attributes_in_base() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write(".gitattributes", b"* -diff -text filter=evil\n");
+    repo.write("b.txt", &numbered("beta", 20, None));
+    let base = repo.commit("base");
+    repo.remove("b.txt");
+    repo.write("b2.txt", &numbered("beta", 20, Some(7)));
+    let head = repo.commit("rename and edit");
     Scenario { repo, base, head }
 }
