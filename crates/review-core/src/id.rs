@@ -141,3 +141,30 @@ pub fn assign_ids(fingerprints: &[String]) -> Vec<String> {
         })
         .collect()
 }
+
+/// File identity for a line hunk. Stub.
+pub fn line_file_identity(_old_mode: Option<u32>, _new_mode: Option<u32>) -> Vec<u8> {
+    Vec::new()
+}
+
+/// File identity for a hunk with no lines. Stub.
+pub fn empty_hunk_file_identity(
+    _old_mode: Option<u32>,
+    _new_mode: Option<u32>,
+    _old_oid: Option<&str>,
+    _new_oid: Option<&str>,
+) -> Vec<u8> {
+    Vec::new()
+}
+
+/// Fingerprints of all the hunks of one file. Stub.
+pub fn file_fingerprints(
+    _old: &[u8],
+    _new: &[u8],
+    _hunks: &[LineHunk],
+    _old_path: Option<&[u8]>,
+    _new_path: Option<&[u8]>,
+    _file_identity: &[u8],
+) -> Vec<String> {
+    Vec::new()
+}
