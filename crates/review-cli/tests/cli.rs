@@ -206,7 +206,10 @@ fn model_snapshots() {
 fn check_passes_with_exit_0() {
     let out = run(&cmd_args("check", &rename_edit(), &[]));
     assert_eq!(out.code, Some(0), "{}", out.stderr_text());
-    assert_eq!(out.stdout_text(), "conservation: ok (1 files, 1 hunks)\n");
+    assert_eq!(
+        out.stdout_text(),
+        "conservation: ok (1 files, 1 hunks, 0 not analyzed)\n"
+    );
 
     // Every scenario the repository opens passes, except the one with no merge
     // base, which is a usage error (exit 2), not a failed check.
@@ -740,7 +743,7 @@ fn raw_describes_files_without_line_changes() {
     assert!(t.contains("# new file mode 100644\n# empty file\n"), "{t}");
 
     let t = text_of(&symlink_added());
-    assert!(t.contains("# not analyzed: symlink\n"), "{t}");
+    assert!(t.contains("# not analyzed: symlink, plain diff\n"), "{t}");
 
     // Text that is not UTF-8 keeps its hunks, with a note, and the byte is
     // shown as an escape.

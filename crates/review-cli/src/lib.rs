@@ -108,15 +108,23 @@ fn execute(
         Command::Model { .. } => model.to_json(),
         // The hunks come from `build_model`: `raw` only prints them.
         Command::Raw { .. } => {
-            raw::render(&revs.repo, &model, &opts, out)?;
-            return out.flush().map_err(Stop::write);
+            let missing = raw::render(&revs.repo, &model, &opts, out)?;
+            out.flush().map_err(Stop::write)?;
+            if missing > 0 {
+                // The output says which files; the exit code says it is partial.
+                return Err(Stop::Failed(Error::Git(format!(
+                    "raw: {missing} file(s) could not be shown in full; they are marked in the output"
+                ))));
+            }
+            return Ok(());
         }
         Command::Check { .. } => {
             verify(&revs.repo, &model, &opts)?;
             format!(
-                "conservation: ok ({} files, {} hunks)\n",
+                "conservation: ok ({} files, {} hunks, {} not analyzed)\n",
                 model.files.len(),
-                model.hunks.len()
+                model.hunks.len(),
+                model.not_analyzed.len()
             )
         }
     };
