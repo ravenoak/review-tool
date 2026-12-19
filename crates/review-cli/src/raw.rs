@@ -1040,4 +1040,45 @@ mod tests {
         got.sort();
         assert_eq!(got, want, "only the one shown file is read");
     }
+
+    /// `old.bin` becomes `new.bin` with the same bytes.
+    fn binary_rename() -> Scenario {
+        let mut repo = RepoBuilder::new();
+        repo.write("old.bin", b"\x00\x01\x02 binary payload \x03\n");
+        let base = repo.commit("base");
+        repo.remove("old.bin");
+        repo.write("new.bin", b"\x00\x01\x02 binary payload \x03\n");
+        let head = repo.commit("head");
+        Scenario { repo, base, head }
+    }
+
+    #[test]
+    fn a_binary_rename_with_the_same_bytes_is_only_a_rename() {
+        // m1: it used to say 'renamed (similarity 100%)' and then 'Binary files
+        // differ'. The bytes are the same, so only the rename is printed.
+        let s = binary_rename();
+        let text = raw_of(&s, &Options::default());
+        assert!(text.contains("# renamed (similarity 100%)\n"), "{text}");
+        assert!(!text.contains("Binary files differ"), "{text}");
+    }
+
+    #[test]
+    fn binary_files_differ_only_when_the_ids_differ() {
+        // Whatever the model says, equal ids are equal bytes: a model that
+        // lists such a file as binary does not make raw claim a difference.
+        let s = binary_rename();
+        let mut model = model_of(&s, &Options::default());
+        model.not_analyzed.push(review_core::model::NotAnalyzed {
+            path: "new.bin".into(),
+            reason: Reason::Binary,
+        });
+        let (text, _) = render_text(&s, &model, &Options::default());
+        assert!(!text.contains("Binary files differ"), "{text}");
+        assert!(text.contains("# renamed (similarity 100%)\n"), "{text}");
+        // A real difference still says so.
+        let modified = review_testkit::binary_modified();
+        let model = model_of(&modified, &Options::default());
+        let (text, _) = render_text(&modified, &model, &Options::default());
+        assert!(text.contains("Binary files differ\n"), "{text}");
+    }
 }
