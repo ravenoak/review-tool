@@ -5,7 +5,12 @@ use std::path::Path;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::{Error, Options};
+use crate::changes::validate;
+use crate::linediff::LineHunk;
+use crate::{
+    Error, FileChange, Found, Options, Repo, Status, assign_ids, diff_lines,
+    empty_hunk_file_identity, escape_text, file_changes, file_fingerprints, line_file_identity,
+};
 
 /// The schema version of the model JSON. 0 means unstable until M2 (ADR 0012).
 pub const SCHEMA_VERSION: u32 = 0;
@@ -114,21 +119,14 @@ pub struct Model {
 }
 
 impl Model {
-    /// Pretty JSON with a trailing newline.
+    /// Pretty JSON with a trailing newline. Fields come out in the order they
+    /// are declared, and no map is used, so the text is the same on every run.
     pub fn to_json(&self) -> String {
-        String::new()
+        // The model holds strings, numbers and booleans only, so this cannot fail.
+        let mut json = serde_json::to_string_pretty(self).expect("the model serializes as JSON");
+        json.push('\n');
+        json
     }
-}
-
-/// Builds the model of `base..head` (stub).
-pub fn build_model(
-    _repo_path: &Path,
-    _base: &str,
-    _head: &str,
-    _rules: Option<&str>,
-    _opts: &Options,
-) -> Result<Model, Error> {
-    Err(Error::Git("not implemented".into()))
 }
 
 /// The built-in config, as far as it exists in M0b: a version constant. Config
@@ -166,6 +164,323 @@ pub(crate) fn version_of(
         sha.update(input);
     }
     sha.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The config file in the rules commit (ADR 0007).
+pub const CONFIG_PATH: &str = ".review-tool/config.toml";
+
+const GITLINK_MODE: u16 = 0o160000;
+const SYMLINK_MODE: u16 = 0o120000;
+/// A NUL in this many leading bytes of either blob makes a file binary. Our
+/// own rule: it never reads gitattributes (I2).
+const BINARY_SNIFF_BYTES: usize = 8192;
+const LFS_POINTER_PREFIX: &[u8] = b"version https://git-lfs.github.com/spec/v1\n";
+/// An LFS pointer is smaller than this.
+const LFS_POINTER_MAX_BYTES: usize = 1024;
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn octal(mode: Option<u16>) -> Option<String> {
+    mode.map(|m| format!("{m:o}"))
+}
+
+fn status_name(status: Status) -> &'static str {
+    match status {
+        Status::Added => "added",
+        Status::Deleted => "deleted",
+        Status::Modified => "modified",
+        Status::Renamed => "renamed",
+        Status::Copied => "copied",
+        Status::TypeChange => "type_change",
+    }
+}
+
+/// The path that names a change: the new path, else the old one.
+fn display_path(c: &FileChange) -> &[u8] {
+    c.new_path
+        .as_deref()
+        .or(c.old_path.as_deref())
+        .unwrap_or_default()
+}
+
+fn model_file(c: &FileChange) -> ModelFile {
+    // Git scores a similarity from 0 to 60000. An exact rename has no score.
+    let similarity_percent = match (c.status, c.similarity) {
+        (Status::Renamed | Status::Copied, None) => Some(100),
+        (Status::Renamed | Status::Copied, Some(score)) => Some((u32::from(score) * 100) / 60_000),
+        _ => None,
+    };
+    ModelFile {
+        status: status_name(c.status).to_owned(),
+        old_path: c.old_path.as_deref().map(escape_text),
+        new_path: c.new_path.as_deref().map(escape_text),
+        old_path_bytes_hex: c.old_path.as_deref().map(hex),
+        new_path_bytes_hex: c.new_path.as_deref().map(hex),
+        old_mode: octal(c.old_mode),
+        new_mode: octal(c.new_mode),
+        old_oid: c.old_oid.map(|o| o.to_string()),
+        new_oid: c.new_oid.map(|o| o.to_string()),
+        similarity_percent,
+    }
+}
+
+/// The config at the rules commit. M0b records the blob id and nothing else:
+/// the file is not parsed until M1, so it is not even read.
+///
+/// "No config" (`builtin`, no oid) is a path that holds nothing, a path that
+/// runs through a symlink or a gitlink, and an entry that is not a regular file
+/// (a directory, a symlink, a submodule). Nothing is followed and nothing is
+/// executed. A config over `max_blob_bytes` is also "no config", and the model
+/// lists it as `too_large`, so that M1 can read the file with the same cap and
+/// the model does not change meaning. Config in `head` or in the work tree is
+/// never consulted: only the rules commit's tree is.
+fn read_config(
+    repo: &Repo,
+    rules_commit: gix::ObjectId,
+    opts: &Options,
+    not_analyzed: &mut Vec<(Vec<u8>, Reason)>,
+) -> Result<Config, Error> {
+    let mut config = Config {
+        source: "builtin".to_owned(),
+        path: CONFIG_PATH.to_owned(),
+        oid: None,
+    };
+    if let Found::File(oid) = repo.find_file(rules_commit, CONFIG_PATH)? {
+        if repo.blob_size(oid)? > opts.max_blob_bytes {
+            not_analyzed.push((CONFIG_PATH.as_bytes().to_vec(), Reason::TooLarge));
+        } else {
+            config.source = "base".to_owned();
+            config.oid = Some(oid.to_string());
+        }
+    }
+    Ok(config)
+}
+
+/// Line hunks are counted against `max_hunks` across the files, in path order.
+/// After the first file that would pass the cap, every file that has line
+/// changes degrades (ADR 0009).
+#[derive(Default)]
+struct HunkBudget {
+    used: usize,
+    spent: bool,
+}
+
+/// What the engine knows about one file: its bytes (when read), its line hunks
+/// (when analyzed) and the reasons it is not fully analyzed.
+struct Unit {
+    old: Vec<u8>,
+    new: Vec<u8>,
+    hunks: Vec<LineHunk>,
+    reasons: Vec<Reason>,
+}
+
+impl Unit {
+    fn skipped(reason: Reason) -> Unit {
+        Unit {
+            old: Vec::new(),
+            new: Vec::new(),
+            hunks: Vec::new(),
+            reasons: vec![reason],
+        }
+    }
+}
+
+fn is_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(BINARY_SNIFF_BYTES).any(|b| *b == 0)
+}
+
+fn is_lfs_pointer(bytes: &[u8]) -> bool {
+    bytes.len() < LFS_POINTER_MAX_BYTES && bytes.starts_with(LFS_POINTER_PREFIX)
+}
+
+/// Reads and classifies one file. A gitlink and a symlink are decided by mode,
+/// before any object is looked up (a gitlink's id is not in the object store).
+/// Sizes come from the object header, before a blob is read.
+fn analyze(
+    repo: &Repo,
+    c: &FileChange,
+    opts: &Options,
+    budget: &mut HunkBudget,
+) -> Result<Unit, Error> {
+    let modes = [c.old_mode, c.new_mode];
+    if modes.contains(&Some(GITLINK_MODE)) {
+        return Ok(Unit::skipped(Reason::Submodule));
+    }
+    if modes.contains(&Some(SYMLINK_MODE)) {
+        return Ok(Unit::skipped(Reason::Symlink));
+    }
+    let ids = [c.old_oid, c.new_oid];
+    for id in ids.into_iter().flatten() {
+        if repo.blob_size(id)? > opts.max_blob_bytes {
+            return Ok(Unit::skipped(Reason::TooLarge));
+        }
+    }
+    let read = |id: Option<gix::ObjectId>| match id {
+        Some(id) => repo.read_blob(id),
+        None => Ok(Vec::new()),
+    };
+    let (old, new) = (read(c.old_oid)?, read(c.new_oid)?);
+    if is_binary(&old) || is_binary(&new) {
+        return Ok(Unit::skipped(Reason::Binary));
+    }
+    if is_lfs_pointer(&old) || is_lfs_pointer(&new) {
+        return Ok(Unit::skipped(Reason::LfsPointer));
+    }
+
+    // Text with a byte that is not UTF-8 still gets a line diff: it is listed,
+    // not hidden.
+    let mut reasons = Vec::new();
+    if std::str::from_utf8(&old).is_err() || std::str::from_utf8(&new).is_err() {
+        reasons.push(Reason::NonUtf8);
+    }
+    let mut hunks = Vec::new();
+    // Equal bytes (a pure rename, a mode change) have no line changes and need
+    // no diff.
+    if old != new {
+        if budget.spent {
+            reasons.push(Reason::HunkCapExceeded);
+        } else {
+            let found = diff_lines(&old, &new);
+            if budget.used.saturating_add(found.len()) > opts.max_hunks {
+                budget.spent = true;
+                reasons.push(Reason::HunkCapExceeded);
+            } else {
+                budget.used += found.len();
+                hunks = found;
+            }
+        }
+    }
+    Ok(Unit {
+        old,
+        new,
+        hunks,
+        reasons,
+    })
+}
+
+/// Builds the model of `base..head`: the diff from the merge base of the two
+/// to `head`, with the rules read from the commit `rules` names.
+///
+/// * `rules: None` reads the rules from the commit `base` resolves to, and the
+///   model says `rules.explicit = false`. `Some(spec)` resolves `spec` and says
+///   `explicit = true` (ADR 0010). In M0b the rules are one commit.
+/// * The options are validated first (R19).
+/// * Every file is in exactly one place: a file with line changes yields its
+///   line hunks, and any other file (no line changes, or not analyzed) yields
+///   one hunk of no lines (R3). A file that is not fully analyzed is also in
+///   `not_analyzed` with a reason.
+/// * Nothing in the repository is executed, and no network is used.
+pub fn build_model(
+    repo_path: &Path,
+    base: &str,
+    head: &str,
+    rules: Option<&str>,
+    opts: &Options,
+) -> Result<Model, Error> {
+    validate(opts)?;
+    let repo = Repo::open(repo_path)?;
+    let base_id = repo.resolve_commit(base)?;
+    let head_id = repo.resolve_commit(head)?;
+    let rules_id = match rules {
+        Some(spec) => repo.resolve_commit(spec)?,
+        None => base_id,
+    };
+    let merge_base = repo.merge_base(base_id, head_id)?;
+
+    let mut not_analyzed: Vec<(Vec<u8>, Reason)> = Vec::new();
+    let config = read_config(&repo, rules_id, opts, &mut not_analyzed)?;
+
+    let (changes, stats) = file_changes(&repo, merge_base, head_id, opts)?;
+    let mut files = Vec::with_capacity(changes.len());
+    let mut hunks = Vec::new();
+    let mut budget = HunkBudget::default();
+    for (index, c) in changes.iter().enumerate() {
+        let unit = analyze(&repo, c, opts, &mut budget)?;
+        for reason in &unit.reasons {
+            not_analyzed.push((display_path(c).to_vec(), *reason));
+        }
+        // The rename search was cut short: an added or deleted file may be the
+        // other half of a rename that was not found.
+        if stats.rename_limit_exceeded && matches!(c.status, Status::Added | Status::Deleted) {
+            not_analyzed.push((display_path(c).to_vec(), Reason::RenameLimitExceeded));
+        }
+
+        let modes = (c.old_mode.map(u32::from), c.new_mode.map(u32::from));
+        let (line_hunks, identity, old, new) = if unit.hunks.is_empty() {
+            // No lines: the oids tell the versions apart (R5), and the
+            // fingerprint reads no content.
+            let identity = empty_hunk_file_identity(
+                modes.0,
+                modes.1,
+                c.old_oid.map(|o| o.to_string()).as_deref(),
+                c.new_oid.map(|o| o.to_string()).as_deref(),
+            );
+            let none = LineHunk {
+                old_start: 0,
+                old_len: 0,
+                new_start: 0,
+                new_len: 0,
+            };
+            (vec![none], identity, Vec::new(), Vec::new())
+        } else {
+            let identity = line_file_identity(modes.0, modes.1);
+            (unit.hunks, identity, unit.old, unit.new)
+        };
+        let fingerprints = file_fingerprints(
+            &old,
+            &new,
+            &line_hunks,
+            c.old_path.as_deref(),
+            c.new_path.as_deref(),
+            &identity,
+        );
+        let ids = assign_ids(&fingerprints);
+        for ((h, fingerprint), id) in line_hunks.iter().zip(fingerprints).zip(ids) {
+            hunks.push(ModelHunk {
+                id,
+                fingerprint,
+                file: index,
+                old_start: h.old_start,
+                old_len: h.old_len,
+                new_start: h.new_start,
+                new_len: h.new_len,
+                change_kind: "edit".to_owned(),
+                content_kind: "code".to_owned(),
+            });
+        }
+        files.push(model_file(c));
+    }
+
+    // By raw path bytes, then reason, without repeats.
+    not_analyzed.sort();
+    not_analyzed.dedup();
+    let not_analyzed = not_analyzed
+        .into_iter()
+        .map(|(path, reason)| NotAnalyzed {
+            path: escape_text(&path),
+            reason,
+        })
+        .collect();
+
+    Ok(Model {
+        schema_version: SCHEMA_VERSION,
+        analyzer_version: analyzer_version(opts),
+        revisions: Revisions {
+            base: base_id.to_string(),
+            head: head_id.to_string(),
+            merge_base: merge_base.to_string(),
+        },
+        rules: Rules {
+            explicit: rules.is_some(),
+            oids: vec![rules_id.to_string()],
+        },
+        config,
+        files,
+        hunks,
+        not_analyzed,
+    })
 }
 
 #[cfg(test)]
