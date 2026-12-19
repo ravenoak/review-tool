@@ -1,45 +1,204 @@
-//! Hardened repository access (I2). Stub: the tests come first.
+//! Hardened repository access (I2, ADR 0008). Nothing here runs a program
+//! named by the reviewed repository, and nothing here reads repo-local config
+//! values.
 
+use std::fs;
+use std::io;
 use std::path::Path;
 
-use crate::Error;
+use gix::config::source::Kind;
 
-/// Rejects every repo-local config section. Stub.
+use crate::{Error, escape_text};
+
+/// Config filter: accepts a section only if it is not repo-local. gix applies
+/// it to its own lookups. It does not hide anything from
+/// `config_snapshot().string(key)`, so our code never reads repo config values.
+///
+/// Public (and hidden from docs) only so that the integration tests can use
+/// the very function `Repo::open` installs.
 #[doc(hidden)]
-pub fn reject_repo_local(_meta: &gix::config::file::Metadata) -> bool {
-    true
+pub fn reject_repo_local(meta: &gix::config::file::Metadata) -> bool {
+    meta.source.kind() != Kind::Repository
 }
 
-/// The options `Repo::open` uses. Stub.
+/// The options `Repo::open` uses. Isolated (no user, system or environment
+/// config, no `[include]`), the repo-local filter, and replace refs off.
+///
+/// Public (and hidden from docs) for the same reason as `reject_repo_local`:
+/// the tests open a repository with exactly these options.
 #[doc(hidden)]
 pub fn hardened_options() -> gix::open::Options {
     gix::open::Options::isolated()
+        .filter_config_section(reject_repo_local)
+        .config_overrides(["core.useReplaceRefs=false"])
 }
 
-/// A repository opened for reading only. Stub.
+/// The error and its causes on one line. gix's top message alone, such as
+/// "Repository configuration could not be loaded", hides the reason.
+fn chain(e: &dyn std::error::Error) -> String {
+    let mut text = e.to_string();
+    let mut cause = e.source();
+    while let Some(c) = cause {
+        text.push_str(": ");
+        text.push_str(&c.to_string());
+        cause = c.source();
+    }
+    text
+}
+
+fn git_error(e: impl std::error::Error) -> Error {
+    Error::Git(chain(&e))
+}
+
+/// An error for a revision that cannot be used. Everything from the user or
+/// the repository goes through `escape_text`, so it cannot move the cursor.
+fn revision_error(spec: &str, why: &str) -> Error {
+    Error::Usage(format!(
+        "cannot use {} as a commit: {}",
+        escape_text(spec.as_bytes()),
+        escape_text(why.as_bytes())
+    ))
+}
+
+/// True if `path` exists, without following a symlink. A dangling symlink
+/// counts, because git would still read the name.
+fn exists(path: &Path) -> Result<bool, Error> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(Error::Git(format!(
+            "cannot inspect {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+/// Refuses a repository whose object set depends on something outside it.
+/// `git_dir` is the common git directory. Plain file checks: gix cannot be told
+/// to ignore alternates, and a shallow boundary makes the merge-base depend on
+/// clone depth.
+fn refuse_unsupported(git_dir: &Path) -> Result<(), Error> {
+    if exists(&git_dir.join("objects/info/alternates"))? {
+        return Err(Error::Usage(
+            "refusing a repository with objects/info/alternates: its objects live outside it, \
+             so results would depend on other storage"
+                .into(),
+        ));
+    }
+    if exists(&git_dir.join("shallow"))? {
+        return Err(Error::Usage(
+            "refusing a shallow repository: the merge base would depend on clone depth. \
+             Fetch the full history first"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The git directory of the usual layouts, found without gix: `path/.git` when
+/// it is a directory, or `path` when it is a bare repository. A `.git` file (a
+/// linked worktree) is left to the check on gix's own common dir.
+fn guess_git_dir(path: &Path) -> Option<std::path::PathBuf> {
+    let dot_git = path.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    let bare = !exists(&dot_git).unwrap_or(true)
+        && path.join("HEAD").is_file()
+        && path.join("objects").is_dir();
+    bare.then(|| path.to_path_buf())
+}
+
+/// A repository opened for reading only.
 #[derive(Debug)]
 pub struct Repo {
-    _repo: gix::Repository,
+    repo: gix::Repository,
 }
 
 impl Repo {
-    pub fn open(_path: &Path) -> Result<Repo, Error> {
-        Err(Error::Git("not implemented".into()))
+    /// Opens the repository at `path` (a work tree or a git directory) with the
+    /// hardened options. A repository with alternates or a shallow boundary is
+    /// refused with `Error::Usage` before gix opens it. Nothing is discovered
+    /// upward from `path`.
+    pub fn open(path: &Path) -> Result<Repo, Error> {
+        if let Some(git_dir) = guess_git_dir(path) {
+            refuse_unsupported(&git_dir)?;
+        }
+        let repo = gix::open_opts(path, hardened_options()).map_err(git_error)?;
+        // The authoritative check, for layouts the guess does not cover.
+        refuse_unsupported(repo.common_dir())?;
+        Ok(Repo { repo })
     }
 
-    pub fn resolve_commit(&self, _spec: &str) -> Result<gix::ObjectId, Error> {
-        Err(Error::Git("not implemented".into()))
+    /// Resolves `spec` to a commit id, peeling annotated tags. A spec that
+    /// starts with `-` is refused before gix sees it, so it can never be read
+    /// as an option. A spec that is not one commit is a usage error.
+    pub fn resolve_commit(&self, spec: &str) -> Result<gix::ObjectId, Error> {
+        if spec.starts_with('-') {
+            return Err(revision_error(spec, "a revision cannot start with '-'"));
+        }
+        let id = self
+            .repo
+            .rev_parse_single(spec)
+            .map_err(|e| revision_error(spec, &chain(&e)))?;
+        let commit = id
+            .object()
+            .and_then(|object| object.peel_to_commit())
+            .map_err(|e| revision_error(spec, &chain(&e)))?;
+        Ok(commit.id)
     }
 
-    pub fn merge_base(&self, _a: gix::ObjectId, _b: gix::ObjectId) -> Result<gix::ObjectId, Error> {
-        Err(Error::Git("not implemented".into()))
+    /// The merge base of two commits. Unrelated histories are a usage error.
+    pub fn merge_base(&self, a: gix::ObjectId, b: gix::ObjectId) -> Result<gix::ObjectId, Error> {
+        match self.repo.merge_base(a, b).map_err(git_error)? {
+            Some(id) => Ok(id.detach()),
+            None => Err(Error::Usage(
+                "no merge base: the two commits have unrelated histories".into(),
+            )),
+        }
     }
 
+    /// The oid and bytes of the regular file at `path` in `commit`'s tree, or
+    /// `None` if nothing is there. `path` uses `/`; each part must match a name
+    /// exactly, so `.`, `..`, empty parts and a trailing `/` find nothing.
+    ///
+    /// A directory, a symlink or a submodule at `path` is a usage error, not
+    /// `None` and not a followed link: the caller asked for a file and one
+    /// exists under that name.
     pub fn read_at(
         &self,
-        _commit: gix::ObjectId,
-        _path: &str,
+        commit: gix::ObjectId,
+        path: &str,
     ) -> Result<Option<(gix::ObjectId, Vec<u8>)>, Error> {
-        Err(Error::Git("not implemented".into()))
+        let tree = self
+            .repo
+            .find_commit(commit)
+            .map_err(git_error)?
+            .tree()
+            .map_err(git_error)?;
+        let Some(entry) = tree
+            .lookup_entry(path.split('/').map(str::as_bytes))
+            .map_err(git_error)?
+        else {
+            return Ok(None);
+        };
+        // Check the mode first: a submodule's oid is not in the object store.
+        let mode = entry.mode();
+        if !mode.is_blob() {
+            let what = if mode.is_tree() {
+                "a directory"
+            } else if mode.is_link() {
+                "a symlink"
+            } else {
+                "a submodule"
+            };
+            return Err(Error::Usage(format!(
+                "{} is {what}, not a file",
+                escape_text(path.as_bytes())
+            )));
+        }
+        let id = entry.object_id();
+        let object = entry.object().map_err(git_error)?;
+        Ok(Some((id, object.detach().data)))
     }
 }
