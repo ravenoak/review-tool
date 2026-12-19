@@ -802,3 +802,28 @@ pub fn hostile_tree() -> Scenario {
         .to_owned();
     Scenario { repo, base, head }
 }
+
+/// The config on the fork commit, and the one `base` moves it to afterwards.
+pub const CONFIG_AT_FORK: &[u8] = b"# invented rules, at the fork\nversion = 1\n";
+pub const CONFIG_MOVED_ON_BASE: &[u8] =
+    b"# invented rules, changed on base after the fork\nversion = 1\n";
+
+/// Like `diverged`, with a config. The fork commit (tag `fork`) has
+/// `CONFIG_AT_FORK`. `base` (tip of `main`) changed it to
+/// `CONFIG_MOVED_ON_BASE` after the fork. `head` (tip of `feature`) leaves it
+/// alone and edits `code.txt`. So the config at `base` differs from the config
+/// at the merge base, and `rules: None` must read `base`'s (ADR 0010, I4).
+pub fn config_moved_after_fork() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write(CONFIG_PATH, CONFIG_AT_FORK);
+    repo.write("code.txt", b"one\n");
+    let fork = repo.commit("fork");
+    repo.git(&["tag", "fork", &fork]);
+    repo.write(CONFIG_PATH, CONFIG_MOVED_ON_BASE);
+    let base = repo.commit("main moves the config");
+    repo.git(&["checkout", "--quiet", "-b", "feature", &fork]);
+    repo.write("code.txt", b"one\ntwo\n");
+    let head = repo.commit("feature edits code");
+    repo.checkout("main");
+    Scenario { repo, base, head }
+}

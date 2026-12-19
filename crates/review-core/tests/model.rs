@@ -11,11 +11,11 @@ use review_core::model::{Model, ModelHunk, Reason};
 use review_core::{Error, Options, analyzer_version, build_model, escape_text};
 use review_testkit::{
     BIDI_PATH, CONFIG_PATH, RepoBuilder, Scenario, TRAP_SENTINEL, bidi, bidi_variant,
-    binary_modified, config_gitlink_parent, config_in_base, config_only_in_head,
-    config_symlinked_parent, diverged, empty_file_added, empty_file_renamed, file_to_symlink,
-    git_changed_paths, hostile_tree, identical, large_blob, lfs_pointer, many_renames,
-    mode_and_edit, mode_only, non_utf8, odd_paths, openable_scenarios, rename_pure, stack,
-    submodule_added, symlink_added, unrelated,
+    binary_modified, config_gitlink_parent, config_in_base, config_moved_after_fork,
+    config_only_in_head, config_symlinked_parent, diverged, empty_file_added, empty_file_renamed,
+    file_to_symlink, git_changed_paths, hostile_tree, identical, large_blob, lfs_pointer,
+    many_renames, mode_and_edit, mode_only, non_utf8, odd_paths, openable_scenarios, rename_pure,
+    stack, submodule_added, symlink_added, unrelated,
 };
 
 // ---- helpers ----
@@ -516,6 +516,26 @@ fn rules_default_to_base_and_say_so() {
     assert_eq!(m.rules.oids, std::slice::from_ref(&parent));
     assert_eq!(m.revisions.base, parent);
     assert_eq!(m.config.oid.as_deref(), Some(parent_config.as_str()));
+}
+
+/// `rules: None` reads the config from `base`, not from the merge base. Here
+/// `base` moved the config after the fork, so the two blobs differ. (Every
+/// other fixture has merge base == base, which cannot tell them apart.)
+#[test]
+fn rules_none_reads_config_from_base_not_merge_base() {
+    let mut s = config_moved_after_fork();
+    let at_base = rev_parse(&mut s.repo, &format!("{}:{CONFIG_PATH}", s.base));
+    let at_fork = rev_parse(&mut s.repo, &format!("fork:{CONFIG_PATH}"));
+    assert_ne!(at_base, at_fork, "the fixture must move the config on base");
+    let fork = rev_parse(&mut s.repo, "fork");
+    let m = build(&s);
+    assert_eq!(m.revisions.merge_base, fork);
+    assert_ne!(m.revisions.merge_base, m.revisions.base);
+    assert!(!m.rules.explicit);
+    assert_eq!(m.rules.oids, std::slice::from_ref(&m.revisions.base));
+    assert_eq!(m.config.source, "base");
+    assert_eq!(m.config.oid.as_deref(), Some(at_base.as_str()));
+    assert_ne!(m.config.oid.as_deref(), Some(at_fork.as_str()));
 }
 
 #[test]
