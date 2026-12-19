@@ -133,15 +133,6 @@ pub(crate) fn validate(opts: &Options) -> Result<(), Error> {
     Ok(())
 }
 
-/// STUB: returns no paths.
-pub fn changed_paths(
-    _repo: &Repo,
-    _base: gix::ObjectId,
-    _head: gix::ObjectId,
-) -> Result<std::collections::BTreeSet<Vec<u8>>, Error> {
-    Ok(Default::default())
-}
-
 /// The path to sort by, and to show.
 fn sort_key(c: &FileChange) -> &[u8] {
     c.new_path
@@ -174,6 +165,51 @@ pub fn file_changes(
     opts: &Options,
 ) -> Result<(Vec<FileChange>, DiffStats), Error> {
     validate(opts)?;
+    let rewrites = Rewrites {
+        copies: None,
+        percentage: Some(opts.rename_percentage),
+        limit: opts.rename_limit,
+        track_empty: false,
+    };
+    let (mut out, stats) = tree_changes(repo, base, head, Some(rewrites))?;
+    out.sort_by(|a, b| {
+        sort_key(a)
+            .cmp(sort_key(b))
+            .then_with(|| a.old_path.cmp(&b.old_path))
+    });
+    Ok((out, stats))
+}
+
+/// The paths that differ between `base` and `head`, old and new, with rename
+/// tracking off: a rename is the deletion of one path and the addition of
+/// another, and both are named. A plain two-tree diff, so pass the merge base
+/// as `base` for a review range. Directories never appear, as in
+/// [`file_changes`], which is the same diff with renames found.
+///
+/// This is the independent list that tree completeness checks the model's
+/// file units against (ADR 0009): it does not depend on the rename tracker.
+/// It uses the same hardened platform, and never calls `diff_resource_cache`,
+/// `diff_tree_to_tree` or `Tree::changes()`.
+pub fn changed_paths(
+    repo: &Repo,
+    base: gix::ObjectId,
+    head: gix::ObjectId,
+) -> Result<std::collections::BTreeSet<Vec<u8>>, Error> {
+    let (changes, _) = tree_changes(repo, base, head, None)?;
+    Ok(changes
+        .into_iter()
+        .flat_map(|c| [c.old_path, c.new_path])
+        .flatten()
+        .collect())
+}
+
+/// The tree diff behind `file_changes` and `changed_paths`, in gix's order.
+fn tree_changes(
+    repo: &Repo,
+    base: gix::ObjectId,
+    head: gix::ObjectId,
+    rewrites: Option<Rewrites>,
+) -> Result<(Vec<FileChange>, DiffStats), Error> {
     let repo = repo.gix();
     let lhs = base
         .attach(repo)
@@ -187,12 +223,6 @@ pub fn file_changes(
         .map_err(git_error)?;
 
     let mut platform = attribute_free_platform(repo.object_hash());
-    let rewrites = Rewrites {
-        copies: None,
-        percentage: Some(opts.rename_percentage),
-        limit: opts.rename_limit,
-        track_empty: false,
-    };
     let mut out = Vec::new();
     let outcome = gix_diff::tree_with_rewrites(
         gix::objs::TreeRefIter::from_bytes(&lhs.data, lhs.id.kind()),
@@ -208,16 +238,11 @@ pub fn file_changes(
         },
         tree_with_rewrites::Options {
             location: Some(gix_diff::tree::recorder::Location::Path),
-            rewrites: Some(rewrites),
+            rewrites,
         },
     )
     .map_err(git_error)?;
 
-    out.sort_by(|a, b| {
-        sort_key(a)
-            .cmp(sort_key(b))
-            .then_with(|| a.old_path.cmp(&b.old_path))
-    });
     let skipped = outcome
         .map(|o| o.num_similarity_checks_skipped_for_rename_tracking_due_to_limit)
         .unwrap_or(0);
