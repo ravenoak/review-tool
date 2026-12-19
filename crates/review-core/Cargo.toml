@@ -29,4 +29,6 @@ sha2 = { version = "0.11.3", default-features = false }
 
 [dev-dependencies]
 review-testkit = { path = "../review-testkit" }
+# Temp dirs for the fixture bin test. Already in the tree through review-testkit.
+tempfile = { version = "3.27.0", default-features = false }
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }

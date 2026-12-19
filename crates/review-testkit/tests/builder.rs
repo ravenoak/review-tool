@@ -237,6 +237,21 @@ fn git_safe_list_is_a_checked_allowlist() {
 }
 
 #[test]
+fn poisoned_is_not_git_safe() {
+    // No git calls here (R17): names only. `poisoned` must be openable, so the
+    // engine is tested on it, and must never be listed as git-safe, so no test
+    // loop runs git on it. The one deliberate git run is the positive control
+    // in review-core/tests/never_execute.rs.
+    let openable: Vec<&str> = openable_scenarios().iter().map(|(n, _)| *n).collect();
+    let safe: Vec<&str> = git_safe_scenarios().iter().map(|(n, _)| *n).collect();
+    assert!(openable.contains(&"poisoned"), "poisoned is not registered");
+    assert!(!safe.contains(&"poisoned"), "poisoned must not be git-safe");
+    // The second new scenario is benign and listed on both.
+    assert!(openable.contains(&"attributes_in_head"));
+    assert!(safe.contains(&"attributes_in_head"));
+}
+
+#[test]
 fn sha256_init_gives_64_hex_oids() {
     let mut repo = RepoBuilder::new_with_init(&["--object-format=sha256"]);
     repo.write("a", b"1\n");
