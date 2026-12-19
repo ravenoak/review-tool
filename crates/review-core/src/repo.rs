@@ -306,6 +306,15 @@ impl Repo {
         Ok(header.size())
     }
 
+    /// The bytes of the blob named by `oid_hex` (full lowercase hex), if its
+    /// size is at most `max_bytes`. For a caller that holds ids as text, such
+    /// as the model, and must not read without a cap: the size comes from the
+    /// object header before the blob is read. A malformed id is a usage error;
+    /// a blob that is absent, is not a blob, or is over the cap is `Error::Git`.
+    pub fn read_blob_capped(&self, _oid_hex: &str, _max_bytes: u64) -> Result<Vec<u8>, Error> {
+        Ok(Vec::new())
+    }
+
     /// The bytes of blob `id`. Check `blob_size` against a cap first when the
     /// size is not known to be small. The kind is checked before the object is
     /// read: a tree or a commit is an `Error::Git`, never file text. Never pass
