@@ -51,6 +51,13 @@ fn repo_local_config_is_filtered() {
         );
     }
 
+    // The filter that `open` installs gates gix's own lookups of programs.
+    // (The `string_filter` check above passes with any filter on the open.)
+    assert!(
+        matches!(snap.trusted_program("core.editor"), Ok(None)),
+        "open did not install the repo-local filter"
+    );
+
     // The control: `isolated()` alone sees every key. Without this, the
     // filter test above would pass on a fixture that holds no traps.
     let plain = gix::open_opts(path, gix::open::Options::isolated()).expect("plain open");
@@ -61,6 +68,10 @@ fn repo_local_config_is_filtered() {
             "{key} is not in the trap config, so the filter test proves nothing"
         );
     }
+    assert!(
+        matches!(snap.trusted_program("core.editor"), Ok(Some(_))),
+        "without the filter gix would trust the editor, so the check above proves something"
+    );
 }
 
 #[test]
