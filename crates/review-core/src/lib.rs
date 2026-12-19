@@ -18,5 +18,5 @@ pub use id::{
 pub use linediff::{LineHunk, apply_hunks, diff_lines, split_lines};
 pub use model::analyzer_version;
 pub use options::Options;
-pub use repo::Repo;
+pub use repo::{Found, Repo};
 pub use text::escape_text;
