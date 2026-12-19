@@ -9,7 +9,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
-use crate::changes::validate;
+use crate::changes::{mode_kind, validate};
 use crate::linediff::{LineHunk, lines};
 use crate::model::{ModelFile, ModelHunk, Reason, is_binary, is_lfs_pointer};
 use crate::repo::is_full_oid_hex;
@@ -258,11 +258,18 @@ fn read_side(
         .map_err(|_| fail("blob_unreadable", format!("file {file}")))
 }
 
-/// A symlink or a submodule on either side. These are never analyzed, so they
+/// A symlink or a submodule on either side, by the kind of the mode (the same
+/// reading as the engine, `mode_kind`). These are never analyzed, so they
 /// never have line hunks, and nothing is read for them: a gitlink's id is not
-/// in the object store, and a symlink is never followed.
+/// in the object store, and a symlink is never followed. A mode that does not
+/// parse is not special here, and the recompute rejects the model.
 fn is_special(f: &ModelFile) -> bool {
-    let special = |mode: &Option<String>| matches!(mode.as_deref(), Some("160000" | "120000"));
+    use gix::objs::tree::EntryKind::{Commit, Link};
+    let special = |mode: &Option<String>| {
+        mode.as_deref()
+            .and_then(|m| u16::from_str_radix(m, 8).ok())
+            .is_some_and(|m| matches!(mode_kind(m), Commit | Link))
+    };
     special(&f.old_mode) || special(&f.new_mode)
 }
 

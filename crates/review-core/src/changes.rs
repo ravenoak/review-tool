@@ -103,6 +103,21 @@ fn attribute_free_platform(object_hash: gix::hash::Kind) -> Platform {
     )
 }
 
+/// The kind of a raw tree entry mode, the way git and gix read it: from the
+/// type bits, so `120755` is a symlink and `160001` a submodule. Any type that
+/// is not a file, a symlink or a directory is a gitlink, as in
+/// `gix::objs::tree::EntryMode::kind`. The one place the engine and the
+/// verifier decide what a mode is (final review, m2): never compare a mode
+/// with `0o120000` or `0o160000` by equality.
+pub(crate) fn mode_kind(mode: u16) -> gix::objs::tree::EntryKind {
+    use gix::objs::tree::EntryKind;
+    match gix::objs::tree::EntryMode::try_from(u32::from(mode)) {
+        Ok(mode) => mode.kind(),
+        // Not a mode git writes: `kind` treats every unknown type as a gitlink.
+        Err(_) => EntryKind::Commit,
+    }
+}
+
 /// Regular file (either mode), symlink, submodule or directory. A change of
 /// class is a type change.
 fn class(mode: gix::objs::tree::EntryMode) -> u8 {

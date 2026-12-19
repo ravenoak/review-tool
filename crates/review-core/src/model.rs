@@ -5,7 +5,7 @@ use std::path::Path;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::changes::validate;
+use crate::changes::{mode_kind, validate};
 use crate::linediff::LineHunk;
 use crate::{
     Error, FileChange, Found, Options, Repo, Status, assign_ids, diff_lines,
@@ -185,8 +185,6 @@ pub(crate) fn version_of(
 /// The config file in the rules commit (ADR 0007).
 pub const CONFIG_PATH: &str = ".review-tool/config.toml";
 
-const GITLINK_MODE: u16 = 0o160000;
-const SYMLINK_MODE: u16 = 0o120000;
 /// A NUL in this many leading bytes of either blob makes a file binary. Our
 /// own rule: it never reads gitattributes (I2).
 const BINARY_SNIFF_BYTES: usize = 8192;
@@ -357,11 +355,12 @@ fn analyze(
     opts: &Options,
     budget: &mut HunkBudget,
 ) -> Result<Unit, Error> {
-    let modes = [c.old_mode, c.new_mode];
-    if modes.contains(&Some(GITLINK_MODE)) {
+    use gix::objs::tree::EntryKind::{Commit, Link};
+    let kinds = [c.old_mode, c.new_mode].map(|m| m.map(mode_kind));
+    if kinds.contains(&Some(Commit)) {
         return Ok(Unit::skipped(Reason::Submodule));
     }
-    if modes.contains(&Some(SYMLINK_MODE)) {
+    if kinds.contains(&Some(Link)) {
         return Ok(Unit::skipped(Reason::Symlink));
     }
     let ids = [c.old_oid, c.new_oid];
