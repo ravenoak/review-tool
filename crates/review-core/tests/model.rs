@@ -284,6 +284,45 @@ fn a_file_whose_own_hunks_pass_the_cap_degrades() {
     assert_eq!(reasons_of(&m, "rep.txt"), [Reason::HunkCapExceeded]);
 }
 
+/// Past the cap, a later file degrades even when its own hunks would fit.
+#[test]
+fn after_the_cap_every_later_file_with_line_changes_degrades() {
+    let lines = |edits: &[usize]| -> Vec<u8> {
+        (1..=20)
+            .map(|i| {
+                if edits.contains(&i) {
+                    format!("line {i} EDITED\n")
+                } else {
+                    format!("line {i}\n")
+                }
+            })
+            .collect::<String>()
+            .into_bytes()
+    };
+    let mut repo = RepoBuilder::new();
+    repo.write("a.txt", &lines(&[]));
+    repo.write("b.txt", &lines(&[]));
+    repo.write("c.txt", b"same\n");
+    let base = repo.commit("base");
+    // `a.txt` gets two hunks, `b.txt` one, and `c.txt` only a mode change.
+    repo.write("a.txt", &lines(&[3, 15]));
+    repo.write("b.txt", &lines(&[3]));
+    repo.chmod_x("c.txt");
+    let head = repo.commit("edit");
+    let opts = Options {
+        max_hunks: 1,
+        ..Options::default()
+    };
+    let m = build_with(&Scenario { repo, base, head }, &opts);
+    assert_one_zero_hunk(&m, "a.txt");
+    assert_eq!(reasons_of(&m, "a.txt"), [Reason::HunkCapExceeded]);
+    assert_one_zero_hunk(&m, "b.txt");
+    assert_eq!(reasons_of(&m, "b.txt"), [Reason::HunkCapExceeded]);
+    // No line changes: nothing to cap.
+    assert_one_zero_hunk(&m, "c.txt");
+    assert!(reasons_of(&m, "c.txt").is_empty());
+}
+
 #[test]
 fn rename_limit_exceeded_lists_the_files_that_may_be_unpaired_renames() {
     // The p and q files are not paired past the limit, so they show as added
@@ -578,11 +617,12 @@ fn diff_range_starts_at_merge_base() {
     assert_eq!(m.revisions.merge_base, fork);
     assert_eq!(m.revisions.base, s.base);
     assert_eq!(m.revisions.head, s.head);
-    // `main.txt` is on the base branch only: it is not part of the change.
+    // `main.txt` is on the base branch only: it is not part of the change. A
+    // diff from `base` itself would list it as deleted.
     let paths: Vec<&str> = m
         .files
         .iter()
-        .filter_map(|f| f.new_path.as_deref())
+        .map(|f| f.new_path.as_deref().or(f.old_path.as_deref()).unwrap())
         .collect();
     assert_eq!(paths, ["feature.txt"]);
 }
