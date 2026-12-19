@@ -1,0 +1,188 @@
+//! Named fixture scenarios for the repository-open tests.
+//!
+//! Scenarios that `Repo::open` accepts are listed in `openable_scenarios`.
+//! The ones it must refuse (`with_alternates`, `shallow`) are exported by name
+//! only. `sha256` and `reftable` are exported by name, and listed only if the
+//! engine reads them correctly.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+
+use crate::{RepoBuilder, Scenario};
+
+/// File that the `config_trap` script creates if anything ever runs it. It sits
+/// in the repository directory, next to the script.
+pub const TRAP_SENTINEL: &str = "TRAP_SENTINEL";
+
+/// Path and bytes of the file that `replace_ref` replaces. `read_at` must
+/// return these bytes, not the replacement's.
+pub const REPLACE_PATH: &str = "f.txt";
+pub const REPLACE_ORIGINAL: &[u8] = b"original bytes\n";
+
+/// Path and bytes at `head` in `sha256`, `reftable`, `annotated_tag` and the
+/// other two-commit scenarios.
+pub const BASIC_PATH: &str = "a.txt";
+pub const BASIC_HEAD_BYTES: &[u8] = b"one\nmore\n";
+
+/// Two commits: `a.txt` changes and `dir/b.txt` appears.
+fn two_commits(repo: &mut RepoBuilder) -> (String, String) {
+    repo.write(BASIC_PATH, b"one\n");
+    let base = repo.commit("first");
+    repo.write(BASIC_PATH, BASIC_HEAD_BYTES);
+    repo.write("dir/b.txt", b"two\n");
+    let head = repo.commit("second");
+    (base, head)
+}
+
+/// A repository whose local config names a harmless script for every setting
+/// that could run a program, plus an `[include]`. The script only touches
+/// `TRAP_SENTINEL` in the repository directory. The config is written as the
+/// very last step, with no git call after it, so building the fixture runs
+/// nothing either.
+pub fn config_trap() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    let (base, head) = two_commits(&mut repo);
+
+    let dir = repo.path().to_path_buf();
+    let script = dir.join("trap.sh");
+    let include = dir.join("trap.inc");
+    repo.write(
+        "trap.sh",
+        format!("#!/bin/sh\ntouch \"$(dirname \"$0\")/{TRAP_SENTINEL}\"\n").as_bytes(),
+    );
+    repo.chmod_x("trap.sh");
+    repo.write("trap.inc", b"[trap]\n\tincluded = yes\n");
+
+    let config = format!(
+        "[core]\n\tfsmonitor = {script}\n\thooksPath = {dir}\n\teditor = {script}\n\
+         [diff \"x\"]\n\ttextconv = {script}\n\
+         [filter \"y\"]\n\tsmudge = {script}\n\
+         [user]\n\tname = Trap Name\n\
+         [include]\n\tpath = {include}\n",
+        script = script.display(),
+        dir = dir.display(),
+        include = include.display(),
+    );
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(dir.join(".git/config"))
+        .expect("cannot open the repo config");
+    file.write_all(config.as_bytes())
+        .expect("cannot write the repo config");
+    drop(file);
+
+    Scenario { repo, base, head }
+}
+
+/// `f.txt` holds `REPLACE_ORIGINAL` at `head`, and `refs/replace/` swaps its
+/// blob for a different one.
+pub fn replace_ref() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("seed.txt", b"seed\n");
+    let base = repo.commit("first");
+    repo.write(REPLACE_PATH, REPLACE_ORIGINAL);
+    repo.write("other.txt", b"a different and longer replacement blob\n");
+    let head = repo.commit("second");
+    let original = repo.git(&["rev-parse", &format!("HEAD:{REPLACE_PATH}")]);
+    let other = repo.git(&["rev-parse", "HEAD:other.txt"]);
+    repo.git(&["replace", original.trim(), other.trim()]);
+    Scenario { repo, base, head }
+}
+
+/// An empty donor object store, named in `objects/info/alternates`.
+pub fn with_alternates() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    let (base, head) = two_commits(&mut repo);
+    repo.git(&["init", "--quiet", "--bare", "--template=", "donor.git"]);
+    let donor = repo.path().join("donor.git/objects");
+    write_alternates(repo.path(), &donor);
+    Scenario { repo, base, head }
+}
+
+fn write_alternates(repo: &Path, donor_objects: &Path) {
+    let file = repo.join(".git/objects/info/alternates");
+    fs::create_dir_all(file.parent().unwrap()).expect("cannot create objects/info");
+    fs::write(file, format!("{}\n", donor_objects.display())).expect("cannot write alternates");
+}
+
+/// A depth-1 fetch of a three-commit fixture into the repository, so the
+/// `shallow` file exists. `base` and `head` are both the one commit it holds.
+/// (Fetch, not clone: the builder owns the initialized directory.)
+pub fn shallow() -> Scenario {
+    let mut source = RepoBuilder::new();
+    source.write("a.txt", b"one\n");
+    source.commit("first");
+    source.write("a.txt", b"two\n");
+    source.commit("second");
+    source.write("a.txt", b"three\n");
+    let tip = source.commit("third");
+
+    let mut repo = RepoBuilder::new();
+    let url = format!("file://{}", source.path().display());
+    repo.git(&[
+        "fetch",
+        "--quiet",
+        "--update-head-ok",
+        "--depth",
+        "1",
+        &url,
+        "main:main",
+    ]);
+    Scenario {
+        repo,
+        base: tip.clone(),
+        head: tip,
+    }
+}
+
+/// A SHA-256 repository with two commits.
+pub fn sha256() -> Scenario {
+    let mut repo = RepoBuilder::new_with_init(&["--object-format=sha256"]);
+    let (base, head) = two_commits(&mut repo);
+    Scenario { repo, base, head }
+}
+
+/// A repository with the reftable ref backend and two commits.
+pub fn reftable() -> Scenario {
+    let mut repo = RepoBuilder::new_with_init(&["--ref-format=reftable"]);
+    let (base, head) = two_commits(&mut repo);
+    Scenario { repo, base, head }
+}
+
+/// Tag `v1` is an annotated tag object that points at `head`.
+pub fn annotated_tag() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    let (base, head) = two_commits(&mut repo);
+    repo.git(&["tag", "-a", "v1", "-m", "release", &head]);
+    Scenario { repo, base, head }
+}
+
+/// `base` is the tip of `main`, `head` the tip of `feature`. Both branch from
+/// one fork commit, which has the lightweight tag `fork`. HEAD ends on `main`.
+pub fn diverged() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("a.txt", b"fork\n");
+    let fork = repo.commit("fork");
+    repo.git(&["tag", "fork", &fork]);
+    repo.write("main.txt", b"main side\n");
+    let base = repo.commit("main work");
+    repo.git(&["checkout", "--quiet", "-b", "feature", &fork]);
+    repo.write("feature.txt", b"feature side\n");
+    let head = repo.commit("feature work");
+    repo.checkout("main");
+    Scenario { repo, base, head }
+}
+
+/// `base` is a root commit on `main`, `head` a second root commit on `other`.
+pub fn unrelated() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("a.txt", b"one\n");
+    let base = repo.commit("main root");
+    repo.git(&["checkout", "--quiet", "--orphan", "other"]);
+    repo.git(&["rm", "-r", "-f", "--quiet", "."]);
+    repo.write("z.txt", b"unrelated\n");
+    let head = repo.commit("other root");
+    repo.checkout("main");
+    Scenario { repo, base, head }
+}

@@ -11,7 +11,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
-use review_testkit::{RepoBuilder, git_changed_paths, git_name_status, openable_scenarios};
+use review_testkit::{
+    RepoBuilder, TRAP_SENTINEL, config_trap, git_changed_paths, git_name_status,
+    openable_scenarios, reftable, sha256, shallow, with_alternates,
+};
 
 const MARKER: &str = "LEAK_PROBE_";
 
@@ -261,4 +264,55 @@ fn unicode_names_are_not_normalized() {
     repo.commit("nfd");
     let out = repo.git(&["ls-tree", "-z", "--name-only", "HEAD"]);
     assert_eq!(out.trim_end_matches('\0'), nfd);
+}
+
+#[test]
+fn trap_fixture_is_armed_and_unrun() {
+    // No git call on a trap fixture after its build (R11, R17): plain reads only.
+    let scenario = config_trap();
+    let dir = scenario.repo.path();
+    let config = std::fs::read_to_string(dir.join(".git/config")).unwrap();
+    for needle in [
+        "fsmonitor = ",
+        "hooksPath = ",
+        "editor = ",
+        "textconv = ",
+        "smudge = ",
+        "name = Trap Name",
+        "[include]",
+    ] {
+        assert!(config.contains(needle), "{needle:?} missing in:\n{config}");
+    }
+    let mode = std::fs::metadata(dir.join("trap.sh"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o111, 0o111, "the trap script is not executable");
+    assert!(
+        !dir.join(TRAP_SENTINEL).exists(),
+        "building the trap ran it"
+    );
+}
+
+#[test]
+fn refused_and_format_scenarios_are_built() {
+    let alt = with_alternates();
+    assert!(
+        alt.repo
+            .path()
+            .join(".git/objects/info/alternates")
+            .is_file()
+    );
+
+    let shallow = shallow();
+    assert!(shallow.repo.path().join(".git/shallow").is_file());
+    assert_eq!(shallow.base, shallow.head);
+
+    let mut sha = sha256();
+    assert_eq!(sha.head.len(), 64);
+    assert_eq!(sha.repo.git(&["rev-parse", "HEAD"]).trim(), sha.head);
+
+    let mut reft = reftable();
+    assert!(reft.repo.path().join(".git/reftable").is_dir());
+    assert_eq!(reft.repo.git(&["rev-parse", "HEAD"]).trim(), reft.head);
 }
