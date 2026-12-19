@@ -13,8 +13,8 @@ use std::process::Command;
 
 use review_testkit::{
     RepoBuilder, TRAP_SENTINEL, config_trap, git_changed_paths, git_name_status,
-    lying_commit_graph, openable_scenarios, reftable, sha256, shallow, with_alternates,
-    with_grafts,
+    git_safe_scenarios, lying_commit_graph, openable_scenarios, reftable, sha256, shallow,
+    with_alternates, with_grafts,
 };
 
 const MARKER: &str = "LEAK_PROBE_";
@@ -203,6 +203,31 @@ fn registry_is_well_formed() {
         assert!(names.insert(name), "duplicate scenario name {name}");
         assert!(is_oid(&scenario.base), "{name}: base {:?}", scenario.base);
         assert!(is_oid(&scenario.head), "{name}: head {:?}", scenario.head);
+    }
+}
+
+#[test]
+fn git_safe_list_is_a_checked_allowlist() {
+    // No git calls here (R17): names only. Every entry is openable and none is
+    // a trap. Every openable scenario that is not a trap is listed, so a new
+    // benign scenario is not silently skipped by the oracle tests.
+    let is_trap = |name: &str| name.starts_with("config_trap") || name.starts_with("poisoned");
+    let openable: HashSet<&str> = openable_scenarios().iter().map(|(n, _)| *n).collect();
+    let safe: Vec<&str> = git_safe_scenarios().iter().map(|(n, _)| *n).collect();
+    let safe_set: HashSet<&str> = safe.iter().copied().collect();
+    assert_eq!(safe.len(), safe_set.len(), "duplicate names: {safe:?}");
+    for name in &safe {
+        assert!(
+            openable.contains(name),
+            "{name} is not in openable_scenarios"
+        );
+        assert!(!is_trap(name), "{name} is a trap and must not be git-safe");
+    }
+    for name in &openable {
+        assert!(
+            is_trap(name) || safe_set.contains(name),
+            "{name} is not a trap but is not listed as git-safe"
+        );
     }
 }
 

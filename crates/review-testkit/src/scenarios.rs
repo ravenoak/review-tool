@@ -496,3 +496,44 @@ pub fn attributes_in_base() -> Scenario {
     let head = repo.commit("change line endings and rename");
     Scenario { repo, base, head }
 }
+
+/// `empty.txt` (zero bytes) becomes `empty2.txt`. Git does not pair empty files
+/// as a rename, and neither does this tool.
+pub fn empty_file_renamed() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("empty.txt", b"");
+    repo.write("seed.txt", b"seed\n");
+    let base = repo.commit("base");
+    repo.remove("empty.txt");
+    repo.write("empty2.txt", b"");
+    let head = repo.commit("rename empty file");
+    Scenario { repo, base, head }
+}
+
+/// Three files move from `x/` to `y/` keeping their names (`f0.txt` to
+/// `f2.txt`), and three move from `p0.txt`..`p2.txt` to `q0.txt`..`q2.txt`.
+/// Every one of the six also has line 3 edited, so all are fuzzy renames. With
+/// a low rename limit the `p`/`q` files exceed it, while the `x`/`y` pairs
+/// share a basename and are paired before the limit applies.
+pub fn basename_and_limit() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    for i in 0..3 {
+        repo.write(format!("x/f{i}.txt"), &numbered(&format!("x{i}"), 20, None));
+        repo.write(format!("p{i}.txt"), &numbered(&format!("p{i}"), 20, None));
+    }
+    let base = repo.commit("base");
+    for i in 0..3 {
+        repo.remove(format!("x/f{i}.txt"));
+        repo.write(
+            format!("y/f{i}.txt"),
+            &numbered(&format!("x{i}"), 20, Some(3)),
+        );
+        repo.remove(format!("p{i}.txt"));
+        repo.write(
+            format!("q{i}.txt"),
+            &numbered(&format!("p{i}"), 20, Some(3)),
+        );
+    }
+    let head = repo.commit("move and rename");
+    Scenario { repo, base, head }
+}
