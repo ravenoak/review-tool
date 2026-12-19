@@ -232,22 +232,21 @@ impl Repo {
     /// `None` and not a followed link: the caller asked for a file and one
     /// exists under that name.
     ///
-    /// The read has no size cap. For a file that may be large, call
-    /// `find_file`, then `blob_size` against the cap, then `read_blob`.
+    /// A blob over `max_bytes` is an `Error::Git`, decided from the object
+    /// header before anything is read.
     pub fn read_at(
         &self,
         commit: gix::ObjectId,
         path: &str,
         max_bytes: u64,
     ) -> Result<Option<(gix::ObjectId, Vec<u8>)>, Error> {
-        let _ = max_bytes;
         match self.find_file(commit, path)? {
             Found::Missing => Ok(None),
             Found::NotAFile(what) => Err(Error::Usage(format!(
                 "{} is {what}, not a file",
                 shown(path, SPEC_CHARS)
             ))),
-            Found::File(id) => Ok(Some((id, self.read_blob(id)?))),
+            Found::File(id) => Ok(Some((id, self.read_blob_within(id, max_bytes)?))),
         }
     }
 
@@ -351,6 +350,11 @@ impl Repo {
                     shown(oid_hex, SPEC_CHARS)
                 ))
             })?;
+        self.read_blob_within(id, max_bytes)
+    }
+
+    /// The bytes of blob `id` if its header size is at most `max_bytes`.
+    fn read_blob_within(&self, id: gix::ObjectId, max_bytes: u64) -> Result<Vec<u8>, Error> {
         let size = self.blob_size(id)?;
         if size > max_bytes {
             return Err(Error::Git(format!(
