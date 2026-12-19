@@ -59,8 +59,31 @@ fn provenance(model: &Model) -> String {
     )
 }
 
-fn write_failed(e: std::io::Error) -> Error {
-    Error::Git(format!("cannot write the output: {e}"))
+/// Why a command stopped.
+pub(crate) enum Stop {
+    /// An error to print on stderr, with its exit code.
+    Failed(Error),
+    /// The reader of stdout went away (a closed pipe). Exit 2 and print
+    /// nothing: the reader already knows.
+    Quiet,
+}
+
+impl From<Error> for Stop {
+    fn from(e: Error) -> Stop {
+        Stop::Failed(e)
+    }
+}
+
+impl Stop {
+    /// A failed write to stdout. A closed pipe is quiet; anything else is an
+    /// error that does not claim to come from git.
+    pub(crate) fn write(e: std::io::Error) -> Stop {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            Stop::Quiet
+        } else {
+            Stop::Failed(Error::Usage(format!("cannot write the output: {e}")))
+        }
+    }
 }
 
 /// Builds the model, prints the provenance line, and then prints the data of
@@ -70,7 +93,7 @@ fn execute(
     out: &mut dyn Write,
     err: &mut dyn Write,
     verify: Verify,
-) -> Result<(), Error> {
+) -> Result<(), Stop> {
     // The default caps. M0b has no flag for them.
     let opts = Options::default();
     let (revs, rules) = match command {
@@ -84,7 +107,10 @@ fn execute(
     let data = match command {
         Command::Model { .. } => model.to_json(),
         // The hunks come from `build_model`: `raw` only prints them.
-        Command::Raw { .. } => raw::render(&revs.repo, &model, &opts)?,
+        Command::Raw { .. } => {
+            raw::render(&revs.repo, &model, &opts, out)?;
+            return out.flush().map_err(Stop::write);
+        }
         Command::Check { .. } => {
             verify(&revs.repo, &model, &opts)?;
             format!(
@@ -94,8 +120,8 @@ fn execute(
             )
         }
     };
-    out.write_all(data.as_bytes()).map_err(write_failed)?;
-    out.flush().map_err(write_failed)
+    out.write_all(data.as_bytes()).map_err(Stop::write)?;
+    out.flush().map_err(Stop::write)
 }
 
 /// Runs one command line (the program name first) with the given streams and
@@ -107,7 +133,8 @@ fn run_with(args: Vec<OsString>, out: &mut dyn Write, err: &mut dyn Write, verif
     };
     match execute(&cli.command, out, err, verify) {
         Ok(()) => 0,
-        Err(e) => {
+        Err(Stop::Quiet) => 2,
+        Err(Stop::Failed(e)) => {
             // Core escaped the message already. It goes through the escape
             // again: a message may carry text that no one escaped.
             report(err, "error: ", &e.to_string());

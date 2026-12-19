@@ -30,6 +30,7 @@ use std::path::Path;
 use review_core::model::{Model, ModelFile, ModelHunk, NotAnalyzed, Reason};
 use review_core::{Error, Options, Repo, split_lines};
 
+use crate::Stop;
 use crate::show::show;
 
 /// The name of a reason, as the model JSON writes it. No catch-all arm: a new
@@ -162,7 +163,18 @@ fn slice<'a, 'b>(lines: &'b [&'a [u8]], start: usize, len: usize) -> Result<&'b 
 /// The raw diff of `model`, read from the repository at `repo_path`. Nothing
 /// is returned unless the whole diff could be built, so a failure leaves
 /// stdout empty.
-pub fn render(repo_path: &Path, model: &Model, opts: &Options) -> Result<String, Error> {
+pub fn render(
+    repo_path: &Path,
+    model: &Model,
+    opts: &Options,
+    out: &mut dyn std::io::Write,
+) -> Result<(), Stop> {
+    let text = build(repo_path, model, opts)?;
+    out.write_all(text.as_bytes()).map_err(Stop::write)
+}
+
+/// The whole diff as one string.
+fn build(repo_path: &Path, model: &Model, opts: &Options) -> Result<String, Error> {
     let repo = Repo::open(repo_path)?;
     let mut by_file: Vec<Vec<&ModelHunk>> = vec![Vec::new(); model.files.len()];
     for hunk in &model.hunks {
