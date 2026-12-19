@@ -66,7 +66,7 @@ fn shown(text: &str, max: usize) -> String {
     escape_text(clipped.as_bytes())
 }
 
-fn git_error(e: impl std::error::Error) -> Error {
+pub(crate) fn git_error(e: impl std::error::Error) -> Error {
     Error::Git(shown(&chain(&e), CAUSE_CHARS))
 }
 
@@ -161,6 +161,11 @@ impl Repo {
         // The authoritative check, for layouts the guess does not cover.
         refuse_unsupported(repo.common_dir())?;
         Ok(Repo { repo })
+    }
+
+    /// The opened repository, for the engine's own readers.
+    pub(crate) fn gix(&self) -> &gix::Repository {
+        &self.repo
     }
 
     /// Resolves `spec` to a commit id, peeling annotated tags. A spec that

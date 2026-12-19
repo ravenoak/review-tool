@@ -275,14 +275,20 @@ fn names_are_raw_bytes() {
 }
 
 #[test]
-fn attributes_in_the_repository_do_not_change_the_result() {
-    // `.gitattributes` says `-diff -text filter=...` for every file. The tool
-    // ignores attributes, so the rename and its score equal the plain case.
-    let plain = the_only(run(&rename_edit()).0);
-    let with_attrs = the_only(run(&attributes_in_base()).0);
-    assert_eq!(with_attrs.status, Status::Renamed);
-    assert_eq!(with_attrs.similarity, plain.similarity);
-    assert!(with_attrs.similarity.is_some());
+fn attributes_in_the_repository_are_not_read() {
+    // `.gitattributes` says `-diff` for every file, which would make rename
+    // scoring read the files as binary. `crlf.txt` (CRLF) became `lf.txt` (LF)
+    // with the same lines: as text they are about 93 percent alike, as binary
+    // nothing matches. The tool ignores attributes, so it scores them as text.
+    let c = the_only(run(&attributes_in_base()).0);
+    assert_eq!(c.status, Status::Renamed);
+    assert_eq!(c.old_path.as_deref(), Some(b"crlf.txt".as_slice()));
+    assert_eq!(c.new_path.as_deref(), Some(b"lf.txt".as_slice()));
+    let score = c.similarity.expect("a fuzzy rename has a score");
+    assert!(
+        score > 50_000,
+        "scored as text, the CR does not count: {score}"
+    );
 }
 
 #[test]
