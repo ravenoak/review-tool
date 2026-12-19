@@ -977,6 +977,64 @@ fn a_text_file_with_an_lfs_first_line_cannot_be_hidden() {
 }
 
 #[test]
+fn a_model_under_a_spent_diff_budget_conserves() {
+    use review_core::model::Reason;
+    let (s, _) = shared();
+    // The fixture's text files are well over 100 bytes: the budget is spent
+    // early, and later files degrade. The degraded model is still accounted for.
+    let opts = Options {
+        max_total_diff_bytes: 100,
+        ..Options::default()
+    };
+    let m = build_with(s, &opts);
+    assert!(
+        m.not_analyzed
+            .iter()
+            .any(|n| n.reason == Reason::DiffBudgetExceeded),
+        "{:#?}",
+        m.not_analyzed
+    );
+    check_with(s, &m, &opts).expect("a degraded model conserves");
+}
+
+#[test]
+fn a_diff_budget_claim_on_a_file_that_was_analyzed_is_caught() {
+    use review_core::model::{NotAnalyzed, Reason};
+    // The claim cannot be derived from one file (it depends on the files
+    // before it), so it passes the per-file check and the recompute refuses it:
+    // with the options the check runs under, the engine finds line hunks.
+    for path in ["gone.txt", "added.txt", "b.txt"] {
+        let m = tampered(|m| {
+            make_zero_line(m, path);
+            m.not_analyzed.push(NotAnalyzed {
+                path: path.into(),
+                reason: Reason::DiffBudgetExceeded,
+            });
+            m.not_analyzed.sort_by(|a, b| a.path.cmp(&b.path));
+        });
+        assert_caught(&m, "recompute");
+    }
+}
+
+#[test]
+fn a_diff_budget_claim_does_not_stand_in_for_the_real_reason() {
+    use review_core::model::{NotAnalyzed, Reason};
+    // blob.bin is binary. A model that says the budget was spent instead is a
+    // different model from the one the engine builds.
+    let m = tampered(|m| {
+        for n in &mut m.not_analyzed {
+            if n.path == "blob.bin" {
+                *n = NotAnalyzed {
+                    path: "blob.bin".into(),
+                    reason: Reason::DiffBudgetExceeded,
+                };
+            }
+        }
+    });
+    assert_caught(&m, "recompute");
+}
+
+#[test]
 fn files_with_no_line_changes_still_conserve() {
     // Controls for the check above: equal bytes on both sides, or a file that is
     // not analyzed, with one zero-line hunk.

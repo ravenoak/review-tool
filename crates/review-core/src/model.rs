@@ -109,6 +109,10 @@ pub enum Reason {
     /// half of a rename that was not found. It keeps its line hunks.
     RenameLimitExceeded,
     HunkCapExceeded,
+    /// The total bytes the line diff may read in one model were spent
+    /// (`Options::max_total_diff_bytes`). Like `HunkCapExceeded`: the file
+    /// degrades to one zero-line unit.
+    DiffBudgetExceeded,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -298,6 +302,21 @@ impl Unit {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many line diffs `analyze` ran on this thread, and how many blobs it
+    /// read for them. Tests use these to show a bound on work without timing.
+    pub(crate) static DIFF_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static BLOB_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `diff_lines`, counted in tests.
+fn diff(old: &[u8], new: &[u8]) -> Vec<LineHunk> {
+    #[cfg(test)]
+    DIFF_CALLS.with(|c| c.set(c.get() + 1));
+    diff_lines(old, new)
+}
+
 pub(crate) fn is_binary(bytes: &[u8]) -> bool {
     bytes.iter().take(BINARY_SNIFF_BYTES).any(|b| *b == 0)
 }
@@ -370,7 +389,11 @@ fn analyze(
         }
     }
     let read = |id: Option<gix::ObjectId>| match id {
-        Some(id) => repo.read_blob(id),
+        Some(id) => {
+            #[cfg(test)]
+            BLOB_READS.with(|c| c.set(c.get() + 1));
+            repo.read_blob(id)
+        }
         None => Ok(Vec::new()),
     };
     let (old, new) = (read(c.old_oid)?, read(c.new_oid)?);
@@ -394,7 +417,7 @@ fn analyze(
         if budget.spent {
             reasons.push(Reason::HunkCapExceeded);
         } else {
-            let found = diff_lines(&old, &new);
+            let found = diff(&old, &new);
             if budget.used.saturating_add(found.len()) > opts.max_hunks {
                 budget.spent = true;
                 reasons.push(Reason::HunkCapExceeded);
@@ -786,5 +809,131 @@ mod tests {
                 "{size}"
             );
         }
+    }
+
+    use super::{BLOB_READS, DIFF_CALLS};
+    use crate::{Options, build_model};
+    use review_testkit::{RepoBuilder, mode_only};
+
+    fn counts() -> (usize, usize) {
+        (DIFF_CALLS.with(|c| c.get()), BLOB_READS.with(|c| c.get()))
+    }
+
+    fn reset() {
+        DIFF_CALLS.with(|c| c.set(0));
+        BLOB_READS.with(|c| c.set(0));
+    }
+
+    fn text(tag: &str, n: usize, edit: bool) -> Vec<u8> {
+        (0..n)
+            .map(|i| {
+                if edit && i == n / 2 {
+                    format!("{tag} EDITED {i}\n")
+                } else {
+                    format!("{tag} line {i}\n")
+                }
+            })
+            .collect::<String>()
+            .into_bytes()
+    }
+
+    /// Paths `a`, `b`, `c`, ... each hold the same old and new text.
+    fn same_pair_at(paths: &[&str]) -> (RepoBuilder, String, String) {
+        let mut repo = RepoBuilder::new();
+        for p in paths {
+            repo.write(p, &text("same", 40, false));
+        }
+        let base = repo.commit("base");
+        for p in paths {
+            repo.write(p, &text("same", 40, true));
+        }
+        let head = repo.commit("head");
+        (repo, base, head)
+    }
+
+    #[test]
+    fn a_pair_seen_again_is_diffed_once_and_has_the_same_hunks() {
+        let (repo, base, head) = same_pair_at(&["a.txt", "b.txt", "c.txt"]);
+        reset();
+        let m = build_model(repo.path(), &base, &head, None, &Options::default()).unwrap();
+        // One diff for three paths: the work does not grow with the paths.
+        assert_eq!(counts().0, 1, "diff calls");
+        let of = |file: usize| -> Vec<(usize, usize, usize, usize)> {
+            m.hunks
+                .iter()
+                .filter(|h| h.file == file)
+                .map(|h| (h.old_start, h.old_len, h.new_start, h.new_len))
+                .collect()
+        };
+        assert!(!of(0).is_empty());
+        assert_eq!(of(0), of(1));
+        assert_eq!(of(0), of(2));
+    }
+
+    #[test]
+    fn two_different_pairs_are_two_diffs() {
+        // The cache key is the pair of oids: the old side alone would reuse the
+        // wrong hunks.
+        let mut repo = RepoBuilder::new();
+        repo.write("a.txt", &text("same", 40, false));
+        repo.write("b.txt", &text("same", 40, false));
+        let base = repo.commit("base");
+        repo.write("a.txt", &text("same", 40, true));
+        let mut other = text("same", 40, false);
+        other.extend_from_slice(b"appended\n");
+        repo.write("b.txt", &other);
+        let head = repo.commit("head");
+        reset();
+        let m = build_model(repo.path(), &base, &head, None, &Options::default()).unwrap();
+        assert_eq!(counts().0, 2);
+        assert_ne!(m.hunks[0].old_start, m.hunks[1].old_start);
+    }
+
+    #[test]
+    fn equal_oids_are_not_read() {
+        // A mode-only change: the two sides are one blob, so nothing is read
+        // and nothing is diffed.
+        let s = mode_only();
+        reset();
+        let m = build_model(s.repo.path(), &s.base, &s.head, None, &Options::default()).unwrap();
+        assert_eq!(counts(), (0, 0));
+        assert_eq!(m.hunks.len(), 1);
+        assert_eq!(m.hunks[0].old_len + m.hunks[0].new_len, 0);
+    }
+
+    #[test]
+    fn the_budget_counts_each_pair_once() {
+        // One pair is about 2 * 40 lines * 12 bytes. A budget of 1.5 pairs
+        // covers three paths with the same pair (one charge). A fourth path
+        // with another pair needs a second charge and degrades.
+        let mut repo = RepoBuilder::new();
+        for p in ["a.txt", "b.txt", "c.txt"] {
+            repo.write(p, &text("same", 40, false));
+        }
+        repo.write("d.txt", &text("other", 40, false));
+        let base = repo.commit("base");
+        for p in ["a.txt", "b.txt", "c.txt"] {
+            repo.write(p, &text("same", 40, true));
+        }
+        repo.write("d.txt", &text("other", 40, true));
+        let head = repo.commit("head");
+        let pair = (text("same", 40, false).len() + text("same", 40, true).len()) as u64;
+        let opts = Options {
+            max_total_diff_bytes: pair + pair / 2,
+            ..Options::default()
+        };
+        let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        let listed: Vec<_> = m
+            .not_analyzed
+            .iter()
+            .map(|n| (n.path.as_str(), n.reason))
+            .collect();
+        assert_eq!(listed, [("d.txt", super::Reason::DiffBudgetExceeded)]);
+        // a, b, c have line hunks; d has its one zero-line hunk.
+        assert_eq!(m.files.len(), 4);
+        assert!(m.hunks.iter().filter(|h| h.file < 3).all(|h| h.new_len > 0));
+        let d: Vec<_> = m.hunks.iter().filter(|h| h.file == 3).collect();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].new_len + d[0].old_len, 0);
     }
 }

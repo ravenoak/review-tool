@@ -44,6 +44,7 @@ fn reason_name(reason: Reason) -> &'static str {
         Reason::NonUtf8 => "non_utf8",
         Reason::RenameLimitExceeded => "rename_limit_exceeded",
         Reason::HunkCapExceeded => "hunk_cap_exceeded",
+        Reason::DiffBudgetExceeded => "diff_budget_exceeded",
     }
 }
 

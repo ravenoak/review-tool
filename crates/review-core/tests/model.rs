@@ -140,6 +140,10 @@ fn analyzer_version_changes_with_options() {
             rename_limit: 2,
             ..Options::default()
         },
+        Options {
+            max_total_diff_bytes: 1000,
+            ..Options::default()
+        },
     ];
     for opts in other {
         assert_ne!(analyzer_version(&opts), default, "{opts:?}");
@@ -297,6 +301,80 @@ fn a_file_whose_own_hunks_pass_the_cap_degrades() {
 }
 
 /// Past the cap, a later file degrades even when its own hunks would fit.
+/// Files `f1.txt` to `f4.txt`, each with its own 30 lines and one edit.
+fn four_edited_files() -> Scenario {
+    let text = |tag: &str, edit: bool| -> Vec<u8> {
+        (0..30)
+            .map(|i| {
+                if edit && i == 15 {
+                    format!("{tag} EDITED {i}\n")
+                } else {
+                    format!("{tag} line {i}\n")
+                }
+            })
+            .collect::<String>()
+            .into_bytes()
+    };
+    let mut repo = RepoBuilder::new();
+    for i in 1..=4 {
+        repo.write(format!("f{i}.txt"), &text(&format!("file{i}"), false));
+    }
+    let base = repo.commit("base");
+    for i in 1..=4 {
+        repo.write(format!("f{i}.txt"), &text(&format!("file{i}"), true));
+    }
+    let head = repo.commit("head");
+    Scenario { repo, base, head }
+}
+
+#[test]
+fn the_diff_budget_degrades_later_files_in_path_order() {
+    let s = four_edited_files();
+    // Each file is about 2 * 30 * 14 = 840 bytes: room for two, not three.
+    let opts = Options {
+        max_total_diff_bytes: 2000,
+        ..Options::default()
+    };
+    let m = build_with(&s, &opts);
+    // Nothing is dropped: four files, four units.
+    assert_eq!(m.files.len(), 4);
+    for path in ["f1.txt", "f2.txt"] {
+        assert_line_hunks(&m, path);
+        assert!(reasons_of(&m, path).is_empty(), "{path}");
+    }
+    // Once the budget is spent, every later file with line changes degrades,
+    // the way the hunk cap does.
+    for path in ["f3.txt", "f4.txt"] {
+        assert_one_zero_hunk(&m, path);
+        assert_eq!(reasons_of(&m, path), [Reason::DiffBudgetExceeded], "{path}");
+    }
+    assert_eq!(m.hunks.len(), 2 + 2);
+    // The reason is written as the verifier and raw read it.
+    assert!(m.to_json().contains("\"diff_budget_exceeded\""));
+}
+
+#[test]
+fn the_default_diff_budget_leaves_a_normal_model_alone() {
+    let s = four_edited_files();
+    let m = build(&s);
+    assert!(m.not_analyzed.is_empty(), "{:#?}", m.not_analyzed);
+    for i in 1..=4 {
+        assert_line_hunks(&m, &format!("f{i}.txt"));
+    }
+}
+
+#[test]
+fn a_zero_diff_budget_is_a_usage_error() {
+    let s = four_edited_files();
+    let opts = Options {
+        max_total_diff_bytes: 0,
+        ..Options::default()
+    };
+    let err = build_model(s.repo.path(), &s.base, &s.head, None, &opts).unwrap_err();
+    assert!(matches!(err, Error::Usage(_)), "{err:?}");
+    assert!(err.to_string().contains("max_total_diff_bytes"), "{err}");
+}
+
 #[test]
 fn after_the_cap_every_later_file_with_line_changes_degrades() {
     let lines = |edits: &[usize]| -> Vec<u8> {
