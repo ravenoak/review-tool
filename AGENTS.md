@@ -28,4 +28,4 @@ Operational rules for agents and humans working in this repo. The design lives i
 
 ## Layout
 
-`crates/` code (created per milestone; `crates/review-core/AGENTS.md` has the engine rules) · `docs/adr/` decisions · `docs/superpowers/` specs and plans · `tests/fixtures/` synthetic repos · `corpus/` corpus manifest example only.
+`crates/` code (created per milestone; `crates/review-core/AGENTS.md` has the engine rules) · `docs/adr/` decisions · `docs/superpowers/` specs and plans · `crates/review-testkit/` synthetic repos for tests (fixtures are built by code, not stored) · `corpus/` corpus manifest example only.
