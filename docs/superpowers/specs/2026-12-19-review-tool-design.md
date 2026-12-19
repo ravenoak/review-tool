@@ -37,6 +37,7 @@ One approach survived, so there was no menu. The alternatives that did not survi
 ```
 review-core    git read (gix, isolated), units, hunks, model, classify, graph, cohorts, conservation; later governance, interdiff
 review-cli     `review-tool` and `rvt`: model, raw, check; later schema
+review-testkit dev-only (`publish = false`): synthetic repos for tests, the poisoned fixture, the `fixture` bin
 review-store   M2: SQLite behind a Store trait
 review-ui      M2: shell chosen by the spike
 review-mirror  M4: tool-owned bare mirror
@@ -45,11 +46,24 @@ review-github  M5: read-only API
 
 `review-core` has no network, no UI and no HTML. Only `review-mirror` and `review-github` may fetch. Each crate is created in the milestone that needs it.
 
+After M0b, three crates exist. `review-core` holds `repo` (the hardened open and blob reads), `changes` (file-level changes, rename tracking), `linediff` (line hunks, `apply_hunks`, `validate_hunks`), `id` (fingerprints and ids), `model` (`build_model`, `analyzer_version`), `verify` (`check_conservation`), `text` (`escape_text`), `options` and `error`. `review-cli` is a thin shell over it. `review-testkit` replaces the `tests/fixtures/` directory of the first plan, so that core and CLI tests share one builder. Engine rules for editors are in `crates/review-core/AGENTS.md`.
+
 ## The model
 
 The model is a pure function of (base, head, merge-base, rule sources, analyzer version) (ADR 0012). The JSON has `schema_version`, the recorded oids, `units`, `hunks`, `cohorts`, `nodes`, `edges` and `not_analyzed`. Order is by content-derived ID.
 
 **Units and hunks.** See ADR 0009. Hunk ID and fingerprint: ADR 0013. Hunks carry zero context lines.
+
+**The JSON as M0b emits it.** `review-tool model` prints the first version of the schema, with `schema_version` 0 (unstable). Fields appear in this order, with no map, so the text is deterministic.
+- `schema_version`, `analyzer_version` (ADR 0012).
+- `revisions`: `base`, `head`, `merge_base`, as full lowercase oids. The diff is `merge_base..head`.
+- `rules`: `explicit` (true if `--rules` was given) and `oids` (the rules commit, exactly one in M0b).
+- `config`: `source` (`base` or `builtin`), `path` (`.review-tool/config.toml`), `oid` (the blob id or null), and `reason`, which is present only as `too_large` when the rules commit's config is over the blob cap. The file is not parsed in M0b.
+- `files`: one per changed file, sorted by path bytes. `status` (`added`, `deleted`, `modified`, `renamed`, `copied`, `type_change`), `old_path` and `new_path` (escaped text), `old_path_bytes_hex` and `new_path_bytes_hex` (the exact bytes, lowercase hex), `old_mode` and `new_mode` (octal strings), `old_oid` and `new_oid`, `similarity_percent` (100 for an exact rename, null for other statuses).
+- `hunks`: sorted by (file, `old_start`). `id`, `fingerprint`, `file` (an index into `files`), `old_start`, `old_len`, `new_start`, `new_len`, `change_kind` (always `edit`), `content_kind` (always `code`). Offsets are 0-based line offsets and counts. Every file has at least one hunk. A file with no line changes, or one that is not analyzed, has one hunk with all four numbers 0.
+- `not_analyzed`: `path` (escaped) and `reason`, sorted by path bytes and reason. Reasons in M0b: `binary`, `submodule`, `symlink`, `too_large`, `lfs_pointer`, `non_utf8`, `rename_limit_exceeded`, `hunk_cap_exceeded`. The others in the list below arrive in M1.
+
+The JSON has no `units`, `cohorts`, `nodes` or `edges` yet. Order is by path and line, not by content-derived ID, until M1 adds the graph.
 
 **Classes.** Two axes, flags that only add attention, and a strict collapse rule: ADR 0011. Tiers: ADR 0005, rules source: ADR 0010. The config file is `.review-tool/config.toml`. In M0b only its oid is recorded. Its schema, with tier names and the replace-or-extend rule, is set by the M1 ADR. Until then the rule is: a base config extends the built-in defaults and never removes a top-tier path.
 
@@ -67,6 +81,13 @@ The model is a pure function of (base, head, merge-base, rule sources, analyzer 
 ## CLI
 
 `review-tool model --repo PATH --base REV --head REV [--rules REV]` prints the model as JSON. `raw` prints the raw diff with control characters escaped. `check` recomputes and verifies conservation. Exit codes: 0 pass, 1 conservation failure, 2 usage error. `--base` is the diff base. `--rules` names where rules are read from and defaults to `--base`. For a stack, pass the trunk root. The tool computes the merge-base and prints the base, head, merge-base and rule-source oids on every run (ADR 0010).
+
+As implemented in M0b:
+- `review-tool model|raw|check --repo PATH --base REV --head REV`, with `--repo` defaulting to `.`. `model` and `check` also take `--rules REV`. `raw` has no `--rules`. A revision that is empty or starts with `-` is refused. The caps (1 MiB per blob, 5,000 hunks, rename similarity 0.5, rename limit 1,000) have no flags.
+- Exit codes: 0 success. 1 conservation failure (the model does not account for the whole diff). 2 usage or environment error: bad arguments, a revision that does not resolve to one commit, no merge-base, a repository that is refused (alternates, grafts, shallow, reftable, sha256) or cannot be read. `--help` prints this table.
+- stdout holds only data (the model, the raw diff, or `conservation: ok (N files, M hunks)`), and nothing is printed there until the model is complete and, for `check`, verified. stderr gets one provenance line once the model is built, then any error: `base=<oid> head=<oid> merge_base=<oid> rules=<oids> (explicit|from --base)`.
+- Every line on both streams is escaped. A tab prints as `\x09`. `raw` prints 1-based `@@` headers, like git.
+- `raw` reads the two blobs of each file by the object ids in the model, size-capped, through `Repo::read_blob_capped`.
 
 ## Reviewed state
 
@@ -124,3 +145,18 @@ Checked 2026-12-18. Each is explained in the PR that adds it.
 ## Left to the builder
 
 File layout inside crates, error types, naming of internal modules, the proptest strategies, and the exact fixture contents, within the rules above.
+
+## Deviations from the brief and spec in M0b
+
+M0b shipped the thin engine slice. Where it differs from the brief, this spec or an ADR, and why:
+
+- **Fixtures.** `tests/fixtures/` became the dev-only crate `review-testkit`, so core and CLI tests share one builder. There is no fixture cache, because a build takes milliseconds. The poisoned fixture's builder never deletes the sentinel: a test asserts it is absent, and deleting it would make that test empty. The head oid of the poisoned fixture depends on the build directory, because `.gitmodules` holds the payload path.
+- **Line units.** They are implicit (ADR 0009): hunk ranges plus the blobs, with reconstruction as the proof.
+- **Hunks and offsets.** Every file has at least one hunk, with zero-line hunks for files with no line changes or not analyzed. Model offsets are 0-based and `raw` prints 1-based. `rename_limit_exceeded` and `non_utf8` files keep their line hunks, and `rename_limit_exceeded` lists every added or deleted file (an over-approximation).
+- **Identity.** The fingerprint layout is length-framed, includes the file modes, and the hunk id includes the group size. ADR 0013 is updated.
+- **Rules and config.** `--rules` defaults to `--base` and the model records that (ADR 0010). `rules.oids` has one entry. The config file is not parsed, only its blob oid is recorded (M1). `config.reason` is a field the plan did not list.
+- **Verifier.** ADR 0017. `cargo tree` assertions became `cargo-deny` bans.
+- **CLI.** `--help` uses `after_help`, because `-h` ignores `long_about`. `raw` has no `--rules`. A tab prints as `\x09`, not `\t`. `raw` reads blobs through `read_blob_capped`, added to core for it.
+- **I2 proof.** `exec-check` is not `platforms: [linux]`. The script prints `NOT VERIFIED` off Linux, and it counts every exec call-start, failed attempts included. The strace layer has not run on Linux yet.
+- **No empty model trait.** No placeholder trait or interface for a language model exists. `BACKLOG.md` parks it: the interface stays absent until a model is added, and P1 forbids one in v0.
+- **Revisions.** The model records oids. Pinning them in a tool-owned mirror starts in M4 (ADR 0016), so a force-push can lose a revision until then.
