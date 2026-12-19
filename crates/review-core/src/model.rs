@@ -44,7 +44,8 @@ pub struct Config {
     pub path: String,
     pub oid: Option<String>,
     /// Why the config was not used although the rules commit has one. Only
-    /// `too_large` today. Absent from the JSON otherwise (R26).
+    /// `too_large` today: the config blob is over `max_blob_bytes`, and
+    /// `source` is then `"builtin"`. Absent from the JSON otherwise (R26).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<Reason>,
 }

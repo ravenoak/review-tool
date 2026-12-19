@@ -2,8 +2,11 @@
 //!
 //! Neither value holds a line number, so a hunk keeps its identity when lines
 //! above it are added or removed. Both err toward "stale": a change to the hunk
-//! or to the lines around it gives a new value, and a reviewed mark is never
-//! carried to content it was not given for.
+//! or to the up to 3 old-blob lines on each side of it gives a new value, and a
+//! reviewed mark is never carried to content it was not given for. The context
+//! is read from the old blob only, so an edit in `new` at least one unchanged
+//! line away from a hunk leaves that hunk's fingerprint alone, and the edit
+//! shows as its own new hunk.
 
 use std::collections::HashMap;
 
