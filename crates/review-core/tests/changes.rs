@@ -569,6 +569,13 @@ fn changed_paths_lists_files_not_directories() {
 
 #[test]
 fn changed_paths_has_no_paths_for_equal_trees() {
-    let s = review_testkit::identical();
+    let mut repo = review_testkit::RepoBuilder::new();
+    repo.write("a.txt", b"one\n");
+    let only = repo.commit("only");
+    let s = Scenario {
+        repo,
+        base: only.clone(),
+        head: only,
+    };
     assert!(paths_of(&s).is_empty());
 }
