@@ -633,8 +633,9 @@ fn a_fuzzy_rename_of_blobs_over_the_cap_is_not_searched_for() {
 
     let (changes, stats) = run_with(&s, &cap(300));
     assert_eq!(changes.len(), 2, "{changes:#?}");
-    assert_eq!(changes[0].status, Status::Added, "{changes:#?}");
-    assert_eq!(changes[1].status, Status::Deleted, "{changes:#?}");
+    // By path: dir1/old_name.txt (deleted), then dir2/new_name.txt (added).
+    assert_eq!(changes[0].status, Status::Deleted, "{changes:#?}");
+    assert_eq!(changes[1].status, Status::Added, "{changes:#?}");
     assert!(stats.rename_search_skipped_over_cap, "{stats:?}");
     assert_eq!(stats.largest_rename_read, 0, "a blob over the cap was read");
 }
@@ -705,7 +706,8 @@ fn exact_renames_of_big_blobs_pair_one_to_one_and_prefer_the_same_name() {
     let head = repo.commit("head");
     let s = Scenario { repo, base, head };
     let (changes, _) = run_with(&s, &cap(300));
-    let pairs: Vec<(Option<&[u8]>, Option<&[u8]>, Status)> = changes
+    type Pair<'a> = (Option<&'a [u8]>, Option<&'a [u8]>, Status);
+    let pairs: Vec<Pair> = changes
         .iter()
         .map(|c| (c.old_path.as_deref(), c.new_path.as_deref(), c.status))
         .collect();
