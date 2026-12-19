@@ -1,14 +1,28 @@
 //! The command line of review-tool: `model`, `raw` and `check`.
+//!
+//! stdout is the data stream: the model JSON, the raw diff or the check line.
+//! Nothing is printed there until the model is built (and, for `check`,
+//! verified). stderr gets the provenance line (ADR 0010) once the model is
+//! built, then any error. Every line on either stream is escaped (I3), and
+//! the tool runs no program (I2).
 
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
 
-use review_core::{Error, Model, Options};
+use clap::Parser;
+use clap::error::ErrorKind;
+use review_core::{Error, Model, Options, build_model};
 
+mod args;
 mod exit;
+mod raw;
+mod show;
 
 pub use exit::exit_code;
+
+use args::{Cli, Command};
+use show::report;
 
 /// What `check` calls to verify a model.
 type Verify<'a> = &'a dyn Fn(&Path, &Model, &Options) -> Result<(), Error>;
@@ -28,15 +42,98 @@ pub fn run() -> std::process::ExitCode {
     std::process::ExitCode::from(code)
 }
 
+/// `base=<oid> head=<oid> merge_base=<oid> rules=<oids> (explicit|from --base)`,
+/// taken from the built model.
+fn provenance(model: &Model) -> String {
+    format!(
+        "base={} head={} merge_base={} rules={} ({})",
+        model.revisions.base,
+        model.revisions.head,
+        model.revisions.merge_base,
+        model.rules.oids.join(","),
+        if model.rules.explicit {
+            "explicit"
+        } else {
+            "from --base"
+        }
+    )
+}
+
+fn write_failed(e: std::io::Error) -> Error {
+    Error::Git(format!("cannot write the output: {e}"))
+}
+
+/// Builds the model, prints the provenance line, and then prints the data of
+/// the command in one write.
+fn execute(
+    command: &Command,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    verify: Verify,
+) -> Result<(), Error> {
+    // The default caps. M0b has no flag for them.
+    let opts = Options::default();
+    let (revs, rules) = match command {
+        Command::Model { revs, rules } | Command::Check { revs, rules } => {
+            (revs, rules.rules.as_deref())
+        }
+        Command::Raw { revs } => (revs, None),
+    };
+    let model = build_model(&revs.repo, &revs.base, &revs.head, rules, &opts)?;
+    report(err, "", &provenance(&model));
+    let data = match command {
+        Command::Model { .. } => model.to_json(),
+        // The hunks come from `build_model`: `raw` only prints them.
+        Command::Raw { .. } => raw::render(&revs.repo, &model, &opts)?,
+        Command::Check { .. } => {
+            verify(&revs.repo, &model, &opts)?;
+            format!(
+                "conservation: ok ({} files, {} hunks)\n",
+                model.files.len(),
+                model.hunks.len()
+            )
+        }
+    };
+    out.write_all(data.as_bytes()).map_err(write_failed)?;
+    out.flush().map_err(write_failed)
+}
+
 /// Runs one command line (the program name first) with the given streams and
-/// verifier. Skeleton.
-fn run_with(
-    _args: Vec<OsString>,
-    _out: &mut dyn Write,
-    _err: &mut dyn Write,
-    _verify: Verify,
-) -> u8 {
-    0
+/// verifier, and returns the exit code (see `exit::EXIT_CODES_HELP`).
+fn run_with(args: Vec<OsString>, out: &mut dyn Write, err: &mut dyn Write, verify: Verify) -> u8 {
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(e) => return clap_failure(&e, out, err),
+    };
+    match execute(&cli.command, out, err, verify) {
+        Ok(()) => 0,
+        Err(e) => {
+            // Core escaped the message already. It goes through the escape
+            // again: a message may carry text that no one escaped.
+            report(err, "error: ", &e.to_string());
+            exit_code(&e)
+        }
+    }
+}
+
+/// What to do with clap's own failure. Help goes to stdout with exit 0. Any
+/// other message echoes the arguments, which may hold anything, so it goes
+/// through the escape on stderr, one line at a time, with exit 2.
+fn clap_failure(e: &clap::Error, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    let text = e.render().to_string();
+    if !e.use_stderr() {
+        return match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+            Ok(()) => 0,
+            Err(_) => 2,
+        };
+    }
+    let first = if e.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+        "error: a subcommand or an argument is missing\n\n"
+    } else {
+        ""
+    };
+    report(err, first, &text);
+    2
 }
 
 #[cfg(test)]

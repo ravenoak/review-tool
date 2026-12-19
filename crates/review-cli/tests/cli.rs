@@ -746,8 +746,10 @@ fn raw_describes_files_without_line_changes() {
     // shown as an escape.
     let t = text_of(&non_utf8());
     assert!(t.contains("# note: non_utf8\n"), "{t}");
-    assert!(t.contains("\\xe9"), "{t}");
     assert!(t.contains("@@ "), "{t}");
+    // A byte that is not UTF-8 inside a changed line is shown as an escape.
+    let t = text_of(&two_versions("l.txt", b"caf\xe9\n", b"caf\xe9 au lait\n"));
+    assert!(t.contains("\n-caf\\xe9\n+caf\\xe9 au lait\n"), "{t}");
 }
 
 #[test]

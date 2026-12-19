@@ -1,8 +1,25 @@
-//! Exit codes.
+//! Exit codes (spec, CLI section).
 
-/// The exit code for an error. Skeleton.
-pub fn exit_code(_error: &review_core::Error) -> u8 {
-    0
+use review_core::Error;
+
+/// The table that `--help` prints. `exit_code` implements it, and a test pins
+/// both.
+pub const EXIT_CODES_HELP: &str = "\
+Exit codes:
+  0  success
+  1  conservation failure: the model does not account for the whole diff
+  2  usage or environment error: bad arguments, a revision that does not
+     resolve to one commit, no merge base, a repository that is refused
+     (alternates, grafts, shallow, reftable) or cannot be opened or read";
+
+/// The exit code for an error. Every variant is named, with no catch-all arm,
+/// so a variant added to `Error` stops the build here until it is mapped.
+pub fn exit_code(error: &Error) -> u8 {
+    match error {
+        Error::Usage(_) => 2,
+        Error::Git(_) => 2,
+        Error::Conservation(_) => 1,
+    }
 }
 
 #[cfg(test)]
