@@ -190,7 +190,7 @@ const SYMLINK_MODE: u16 = 0o120000;
 /// A NUL in this many leading bytes of either blob makes a file binary. Our
 /// own rule: it never reads gitattributes (I2).
 const BINARY_SNIFF_BYTES: usize = 8192;
-const LFS_POINTER_PREFIX: &[u8] = b"version https://git-lfs.github.com/spec/v1\n";
+const LFS_VERSION_LINE: &[u8] = b"version https://git-lfs.github.com/spec/v1";
 /// An LFS pointer is smaller than this.
 const LFS_POINTER_MAX_BYTES: usize = 1024;
 
@@ -304,8 +304,66 @@ pub(crate) fn is_binary(bytes: &[u8]) -> bool {
     bytes.iter().take(BINARY_SNIFF_BYTES).any(|b| *b == 0)
 }
 
+/// A Git LFS pointer file, parsed strictly (the format of the LFS spec, final
+/// review C1). Both the engine (`analyze`) and the verifier call this one
+/// function, so they cannot disagree about what is a pointer.
+///
+/// The bytes must be, with LF line endings and nothing else:
+/// * under 1 KiB, ASCII printable characters and line feeds only;
+/// * the line `version https://git-lfs.github.com/spec/v1`;
+/// * then `key value` lines, one space between, the key of lowercase letters,
+///   digits, `.` and `-`, the keys strictly ascending (so no key repeats);
+/// * the keys include `oid`, whose value is `sha256:` and 64 lowercase hex
+///   digits, and `size`, whose value is decimal digits only;
+/// * every line, the last one too, ends in a line feed.
+///
+/// Anything else, such as a script that merely begins with the version line,
+/// is ordinary text and is analyzed. Being stricter than git-lfs is the safe
+/// direction: a file that is not recognized gets line hunks.
 pub(crate) fn is_lfs_pointer(bytes: &[u8]) -> bool {
-    bytes.len() < LFS_POINTER_MAX_BYTES && bytes.starts_with(LFS_POINTER_PREFIX)
+    if bytes.len() >= LFS_POINTER_MAX_BYTES
+        || !bytes.iter().all(|b| matches!(b, b'\n' | b' '..=b'~'))
+        || bytes.last() != Some(&b'\n')
+    {
+        return false;
+    }
+    let mut lines = bytes[..bytes.len() - 1].split(|b| *b == b'\n');
+    if lines.next() != Some(LFS_VERSION_LINE) {
+        return false;
+    }
+    let (mut previous, mut oid, mut size): (Option<&[u8]>, bool, bool) = (None, false, false);
+    for line in lines {
+        let Some(space) = line.iter().position(|b| *b == b' ') else {
+            return false;
+        };
+        let (key, value) = (&line[..space], &line[space + 1..]);
+        let key_ok = !key.is_empty()
+            && key
+                .iter()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-'));
+        if !key_ok || value.is_empty() || previous.is_some_and(|p| p >= key) {
+            return false;
+        }
+        previous = Some(key);
+        match key {
+            b"oid" => {
+                oid = value.strip_prefix(b"sha256:").is_some_and(|hex| {
+                    hex.len() == 64 && hex.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                });
+                if !oid {
+                    return false;
+                }
+            }
+            b"size" => {
+                size = value.iter().all(u8::is_ascii_digit);
+                if !size {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    oid && size
 }
 
 /// Reads and classifies one file. A gitlink and a symlink are decided by mode,
