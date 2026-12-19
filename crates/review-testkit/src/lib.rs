@@ -1,48 +1,139 @@
 //! Dev-only fixture builder: synthetic git repositories for tests.
 //!
-//! This stub only lets the tests compile. The implementation follows in the
-//! next commit.
+//! Every git call here runs with a scrubbed environment, so the host's git
+//! configuration, identity and hooks cannot change a fixture. The same inputs
+//! give the same commit ids on every machine.
 
 // This crate builds fixtures by running git. No other crate may do that.
 #![allow(clippy::disallowed_methods)]
 
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
+use std::process::Command;
 
-/// A repository in a temporary directory.
+const AUTHOR_NAME: &str = "Fixture Author";
+const AUTHOR_EMAIL: &str = "fixture@example.invalid";
+/// 2026-01-01T00:00:00Z as Unix seconds. Commit n gets this plus 60 n.
+const EPOCH_START: u64 = 1_767_225_600;
+const EPOCH_STEP: u64 = 60;
+
+/// A git command with only `PATH` kept from the host environment. `tick` is
+/// the number of commits made so far, which sets the fixed dates.
+fn scrubbed_git(dir: &Path, tick: u64) -> Command {
+    let date = format!("{} +0000", EPOCH_START + EPOCH_STEP * tick);
+    let mut cmd = Command::new("git");
+    cmd.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", AUTHOR_NAME)
+        .env("GIT_AUTHOR_EMAIL", AUTHOR_EMAIL)
+        .env("GIT_AUTHOR_DATE", &date)
+        .env("GIT_COMMITTER_NAME", AUTHOR_NAME)
+        .env("GIT_COMMITTER_EMAIL", AUTHOR_EMAIL)
+        .env("GIT_COMMITTER_DATE", &date)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .current_dir(dir);
+    cmd
+}
+
+/// Runs `cmd` and returns stdout. Panics with stderr on failure: a fixture
+/// that cannot be built is a test bug.
+fn run(mut cmd: Command, args: &[&str]) -> String {
+    let out = cmd.args(args).output().expect("cannot run git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// A repository in a temporary directory, removed when the builder drops.
 pub struct RepoBuilder {
     dir: tempfile::TempDir,
+    commits: u64,
 }
 
 impl RepoBuilder {
+    /// An empty repository on branch `main`.
     pub fn new() -> Self {
-        Self {
-            dir: tempfile::tempdir().unwrap(),
-        }
+        let mut repo = Self {
+            dir: tempfile::tempdir().expect("cannot create a temp dir"),
+            commits: 0,
+        };
+        repo.git(&["init", "--quiet"]);
+        repo
     }
 
     pub fn path(&self) -> &Path {
         self.dir.path()
     }
 
-    pub fn write(&mut self, _rel: impl AsRef<Path>, _bytes: &[u8]) {}
-
-    pub fn symlink(&mut self, _rel: impl AsRef<Path>, _target: &str) {}
-
-    pub fn remove(&mut self, _rel: impl AsRef<Path>) {}
-
-    pub fn chmod_x(&mut self, _rel: impl AsRef<Path>) {}
-
-    pub fn git(&mut self, _args: &[&str]) -> String {
-        String::new()
+    /// Writes a file, creating parent directories. `rel` is relative to the
+    /// repository root and may point into `.git`, for a raw config write.
+    pub fn write(&mut self, rel: impl AsRef<Path>, bytes: &[u8]) {
+        let path = self.target(rel.as_ref());
+        fs::create_dir_all(path.parent().unwrap()).expect("cannot create directories");
+        fs::write(path, bytes).expect("cannot write a file");
     }
 
-    pub fn commit(&mut self, _msg: &str) -> String {
-        String::new()
+    pub fn symlink(&mut self, rel: impl AsRef<Path>, target: &str) {
+        let path = self.target(rel.as_ref());
+        fs::create_dir_all(path.parent().unwrap()).expect("cannot create directories");
+        symlink(target, path).expect("cannot create a symlink");
     }
 
-    pub fn branch(&mut self, _name: &str) {}
+    pub fn remove(&mut self, rel: impl AsRef<Path>) {
+        fs::remove_file(self.target(rel.as_ref())).expect("cannot remove a file");
+    }
 
-    pub fn checkout(&mut self, _name: &str) {}
+    pub fn chmod_x(&mut self, rel: impl AsRef<Path>) {
+        let path = self.target(rel.as_ref());
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("cannot chmod");
+    }
+
+    /// Runs git in the repository and returns stdout. It does not advance
+    /// the commit clock: use `commit` for that.
+    pub fn git(&mut self, args: &[&str]) -> String {
+        run(scrubbed_git(self.path(), self.commits), args)
+    }
+
+    /// Stages everything, commits (an empty commit is allowed) and returns
+    /// the commit id in hex. Each commit is 60 seconds after the previous one.
+    pub fn commit(&mut self, msg: &str) -> String {
+        self.git(&["add", "--all"]);
+        self.git(&["commit", "--quiet", "--allow-empty", "-m", msg]);
+        let oid = self.git(&["rev-parse", "HEAD"]).trim().to_owned();
+        self.commits += 1;
+        oid
+    }
+
+    /// Creates a branch at `HEAD` without switching to it.
+    pub fn branch(&mut self, name: &str) {
+        self.git(&["branch", name]);
+    }
+
+    pub fn checkout(&mut self, name: &str) {
+        self.git(&["checkout", "--quiet", name]);
+    }
+
+    fn target(&self, rel: &Path) -> std::path::PathBuf {
+        assert!(rel.is_relative(), "{rel:?} is not relative");
+        self.path().join(rel)
+    }
 }
 
 impl Default for RepoBuilder {
@@ -58,12 +149,20 @@ pub struct Scenario {
     pub head: String,
 }
 
-/// Every scenario that `Repo::open` accepts, by name.
+/// Every scenario that `Repo::open` accepts, by name. Each task that adds an
+/// openable scenario appends it here. Oracle tests skip the name "poisoned".
 pub fn openable_scenarios() -> Vec<(&'static str, Scenario)> {
     Vec::new()
 }
 
-/// Oracle: `git diff --name-status --no-renames`, sorted.
-pub fn git_name_status(_repo: &Path, _base: &str, _head: &str) -> Vec<String> {
-    Vec::new()
+/// Oracle: `git diff --name-status --no-renames base head`, one entry per
+/// line, sorted. Runs in the same scrubbed environment as the builder.
+pub fn git_name_status(repo: &Path, base: &str, head: &str) -> Vec<String> {
+    let out = run(
+        scrubbed_git(repo, 0),
+        &["diff", "--name-status", "--no-renames", base, head],
+    );
+    let mut lines: Vec<String> = out.lines().map(str::to_owned).collect();
+    lines.sort();
+    lines
 }
