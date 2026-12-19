@@ -25,3 +25,12 @@ The check does not depend on the diff algorithm, so a gix upgrade will not flake
 
 ## Undo
 Change the unit in a new ADR and bump `schema_version`.
+
+## Update
+Updated: 2026-12-19, M0b. Where the code differs from the text above:
+- **Line units are implicit.** There is no list of line units. A hunk's ranges plus the two blobs name the lines, and reconstruction (old blob plus hunks gives the new blob byte for byte) proves that none is missing. Offsets in the model are 0-based line offsets and counts (`raw` prints 1-based headers, like git).
+- **Every file unit has a hunk (zero-line hunks).** A file with no line changes, or one that is not analyzed, has exactly one hunk with all four numbers 0. A file never has both line hunks and a zero-line hunk. The verifier derives from the modes and blobs why a zero-line file may have different bytes (ADR 0017).
+- **Two reasons keep their line hunks.** `rename_limit_exceeded` and `non_utf8` are notes, not degradations. A file with either keeps its line hunks. `rename_limit_exceeded` lists every added or deleted file when the search was cut short, which over-approximates the files that may be half of a rename. `max_hunks` counts line hunks only.
+- **Check (c) has a model-side twin.** M0b has no shown, collapsed or grouped views, so it checks that hunk ids are unique (`hunk_duplicate_id`). The view-level multiset check arrives with the first view (M2).
+- **A failed check exits 1.** There is no banner yet. `review-tool check` prints a stable error code (ADR 0017) and exits 1.
+- **Oracle.** The fixture changed-path set is compared with `git diff -z --name-only --no-renames` (raw bytes, so odd names compare exactly), on scenarios listed as git-safe by the testkit.
