@@ -500,6 +500,16 @@ fn read_blob_capped_rejects_anything_but_a_full_lowercase_id() {
         repo.read_blob_capped(&commit, 1000),
         Err(Error::Git(_))
     ));
+    let tree = scenario.repo.git(&["rev-parse", "HEAD^{tree}"]);
+    let e = repo.read_blob_capped(tree.trim(), 1000).unwrap_err();
+    assert!(matches!(e, Error::Git(_)), "{e:?}");
+    assert!(message(e).contains("not a blob"));
+    // A 64-digit id is the wrong length for this (SHA-1) repository.
+    let long = "a".repeat(64);
+    assert!(matches!(
+        repo.read_blob_capped(&long, 1000),
+        Err(Error::Usage(_))
+    ));
 }
 
 /// A tree entry with a directory mode that names a blob is not a directory.
