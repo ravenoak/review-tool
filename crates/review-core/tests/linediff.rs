@@ -7,7 +7,8 @@
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 use review_core::{
-    LineHunk, apply_hunks, assign_ids, diff_lines, hunk_fingerprint, hunk_id, split_lines,
+    LineHunk, apply_hunks, assign_ids, diff_lines, empty_hunk_file_identity, file_fingerprints,
+    hunk_fingerprint, hunk_id, line_file_identity, split_lines,
 };
 
 // --- Reconstruction -------------------------------------------------------
@@ -638,6 +639,139 @@ fn hunk_id_fields_do_not_run_together() {
     assert_ne!(hunk_id(fp, 1, 2), hunk_id(fp, 2, 1));
     assert_ne!(hunk_id(fp, 11, 1), hunk_id(fp, 1, 11));
     assert_ne!(hunk_id("ab", 1, 1), hunk_id("a", 1, 1));
+}
+
+// --- File identity (R22) ---------------------------------------------------
+
+/// A file with edits at lines 2, 20 and 40 of 50.
+fn three_hunk_file() -> (Vec<u8>, Vec<u8>, Vec<LineHunk>) {
+    let old: Vec<String> = (0..50).map(|i| format!("line {i}")).collect();
+    let mut new = old.clone();
+    for i in [2, 20, 40] {
+        new[i] = format!("edited {i}");
+    }
+    let join = |v: &[String]| {
+        v.iter()
+            .map(|l| format!("{l}\n"))
+            .collect::<String>()
+            .into_bytes()
+    };
+    let (old, new) = (join(&old), join(&new));
+    let hunks = diff_lines(&old, &new);
+    assert_eq!(hunks.len(), 3);
+    (old, new, hunks)
+}
+
+#[test]
+fn chmod_changes_every_line_hunk_fingerprint() {
+    let (old, new, hunks) = three_hunk_file();
+    let plain = line_file_identity(Some(0o100644), Some(0o100644));
+    let exec = line_file_identity(Some(0o100644), Some(0o100755));
+    let before = file_fingerprints(&old, &new, &hunks, P, P, &plain);
+    let after = file_fingerprints(&old, &new, &hunks, P, P, &exec);
+    assert_eq!(before.len(), 3);
+    assert_eq!(after.len(), 3);
+    for (a, b) in before.iter().zip(&after) {
+        assert_ne!(a, b);
+    }
+}
+
+#[test]
+fn line_hunk_identity_excludes_oids() {
+    // The line-hunk helper has no oid parameter: an oid changes when any other
+    // hunk of the file changes, which would end hunk-level carry-over.
+    assert_eq!(
+        line_file_identity(Some(0o100644), Some(0o100755)),
+        b"100644:100755"
+    );
+    assert_eq!(line_file_identity(None, Some(0o100644)), b":100644");
+    assert_eq!(line_file_identity(Some(0o100644), None), b"100644:");
+    assert_eq!(line_file_identity(None, None), b":");
+    // The zero-line helper adds the oids.
+    assert_eq!(
+        empty_hunk_file_identity(Some(0o100644), Some(0o100755), Some("aa"), Some("bb")),
+        b"100644:100755:aa:bb"
+    );
+    assert_eq!(
+        empty_hunk_file_identity(None, Some(0o120000), None, Some("bb")),
+        b":120000::bb"
+    );
+    assert_eq!(empty_hunk_file_identity(None, None, None, None), b":::");
+    // Two different oid strings give different zero-line identities.
+    assert_ne!(
+        empty_hunk_file_identity(Some(0o100644), Some(0o100644), Some("aa"), Some("bb")),
+        empty_hunk_file_identity(Some(0o100644), Some(0o100644), Some("aa"), Some("cc"))
+    );
+}
+
+// --- One pass per file (R23) ---------------------------------------------------
+
+#[test]
+fn file_fingerprints_equals_mapping_hunk_fingerprint() {
+    let (old, new, hunks) = three_hunk_file();
+    let id = line_file_identity(Some(0o100644), Some(0o100644));
+    let each: Vec<String> = hunks
+        .iter()
+        .map(|h| hunk_fingerprint(&old, &new, h, P, P, &id))
+        .collect();
+    assert_eq!(file_fingerprints(&old, &new, &hunks, P, P, &id), each);
+    // Bad hunks give the same answer through both, and do not panic.
+    let bad = [
+        LineHunk {
+            old_start: usize::MAX,
+            old_len: usize::MAX,
+            new_start: 7,
+            new_len: usize::MAX,
+        },
+        LineHunk {
+            old_start: 49,
+            old_len: 9,
+            new_start: 90,
+            new_len: 1,
+        },
+    ];
+    let each: Vec<String> = bad
+        .iter()
+        .map(|h| hunk_fingerprint(&old, &new, h, None, None, &[]))
+        .collect();
+    assert_eq!(file_fingerprints(&old, &new, &bad, None, None, &[]), each);
+    assert_eq!(
+        file_fingerprints(&old, &new, &[], P, P, &[]),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn file_fingerprints_scale() {
+    // 200,000 lines, 20,000 single-line hunks. A per-hunk re-split of the file
+    // is quadratic and takes minutes here.
+    const LINES: usize = 200_000;
+    let old: String = (0..LINES).map(|i| format!("line {i}\n")).collect();
+    let new: String = (0..LINES)
+        .map(|i| {
+            if i % 10 == 5 {
+                format!("edited {i}\n")
+            } else {
+                format!("line {i}\n")
+            }
+        })
+        .collect();
+    let hunks: Vec<LineHunk> = (0..LINES / 10)
+        .map(|k| LineHunk {
+            old_start: k * 10 + 5,
+            old_len: 1,
+            new_start: k * 10 + 5,
+            new_len: 1,
+        })
+        .collect();
+    assert_eq!(hunks.len(), 20_000);
+    let started = std::time::Instant::now();
+    let fps = file_fingerprints(old.as_bytes(), new.as_bytes(), &hunks, P, P, &[]);
+    let elapsed = started.elapsed();
+    println!("file_fingerprints_scale: 20000 hunks in {elapsed:?}");
+    assert_eq!(fps.len(), 20_000);
+    assert!(fps.iter().all(|f| f.len() == 64));
+    assert!(elapsed.as_secs() < 10, "too slow: {elapsed:?}");
 }
 
 // --- Known answers --------------------------------------------------------
