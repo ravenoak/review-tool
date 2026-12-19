@@ -22,7 +22,11 @@ pub fn reject_repo_local(meta: &gix::config::file::Metadata) -> bool {
 }
 
 /// The options `Repo::open` uses. Isolated (no user, system or environment
-/// config, no `[include]`), the repo-local filter, and replace refs off.
+/// config, no `[include]`), the repo-local filter, replace refs off, and the
+/// commit-graph cache off. A commit-graph file in the repository is data the
+/// reviewed repository controls: a forged one moves the merge base with no
+/// error, and `core.commitGraph` is read from repo-local config, which the
+/// filter does not hide from gix's own lookup of that key.
 ///
 /// Public (and hidden from docs) for the same reason as `reject_repo_local`:
 /// the tests open a repository with exactly these options.
@@ -30,7 +34,7 @@ pub fn reject_repo_local(meta: &gix::config::file::Metadata) -> bool {
 pub fn hardened_options() -> gix::open::Options {
     gix::open::Options::isolated()
         .filter_config_section(reject_repo_local)
-        .config_overrides(["core.useReplaceRefs=false"])
+        .config_overrides(["core.useReplaceRefs=false", "core.commitGraph=false"])
 }
 
 /// The error and its causes on one line. gix's top message alone, such as
@@ -46,17 +50,32 @@ fn chain(e: &dyn std::error::Error) -> String {
     text
 }
 
-fn git_error(e: impl std::error::Error) -> Error {
-    Error::Git(chain(&e))
+/// Longest stretch of user or repository text that an error message repeats.
+const SPEC_CHARS: usize = 200;
+/// Longest cause chain from gix that an error message repeats.
+const CAUSE_CHARS: usize = 1000;
+
+/// At most `max` characters of `text`, with `...` if it was cut, and then
+/// escaped: nothing from the repository or the command line reaches a message
+/// unescaped (I3), and no message grows with its input.
+fn shown(text: &str, max: usize) -> String {
+    let mut clipped: String = text.chars().take(max).collect();
+    if text.chars().nth(max).is_some() {
+        clipped.push_str("...");
+    }
+    escape_text(clipped.as_bytes())
 }
 
-/// An error for a revision that cannot be used. Everything from the user or
-/// the repository goes through `escape_text`, so it cannot move the cursor.
+fn git_error(e: impl std::error::Error) -> Error {
+    Error::Git(shown(&chain(&e), CAUSE_CHARS))
+}
+
+/// An error for a revision that cannot be used.
 fn revision_error(spec: &str, why: &str) -> Error {
     Error::Usage(format!(
         "cannot use {} as a commit: {}",
-        escape_text(spec.as_bytes()),
-        escape_text(why.as_bytes())
+        shown(spec, SPEC_CHARS),
+        shown(why, CAUSE_CHARS / 2)
     ))
 }
 
@@ -73,15 +92,29 @@ fn exists(path: &Path) -> Result<bool, Error> {
     }
 }
 
-/// Refuses a repository whose object set depends on something outside it.
-/// `git_dir` is the common git directory. Plain file checks: gix cannot be told
-/// to ignore alternates, and a shallow boundary makes the merge-base depend on
-/// clone depth.
+/// Refuses a repository that we cannot read the same way on every gix version
+/// or whose history depends on something outside it. `git_dir` is the common
+/// git directory. Plain file checks: gix cannot be told to ignore alternates,
+/// a shallow boundary makes the merge-base depend on clone depth, grafts
+/// rewrite history, and reftable refs are not readable in this build.
 fn refuse_unsupported(git_dir: &Path) -> Result<(), Error> {
     if exists(&git_dir.join("objects/info/alternates"))? {
         return Err(Error::Usage(
             "refusing a repository with objects/info/alternates: its objects live outside it, \
              so results would depend on other storage"
+                .into(),
+        ));
+    }
+    if exists(&git_dir.join("info/grafts"))? {
+        return Err(Error::Usage(
+            "refusing a repository with info/grafts: it rewrites history, and gix ignores it \
+             today, so a gix upgrade could change results"
+                .into(),
+        ));
+    }
+    if exists(&git_dir.join("reftable"))? {
+        return Err(Error::Usage(
+            "refusing a repository that uses the reftable ref format: gix is built without it"
                 .into(),
         ));
     }
@@ -194,7 +227,7 @@ impl Repo {
             };
             return Err(Error::Usage(format!(
                 "{} is {what}, not a file",
-                escape_text(path.as_bytes())
+                shown(path, SPEC_CHARS)
             )));
         }
         let id = entry.object_id();
