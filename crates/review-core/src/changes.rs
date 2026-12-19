@@ -343,8 +343,8 @@ fn pair_big_exact(adds: Vec<Big>, dels: Vec<Big>) -> (Vec<FileChange>, Vec<Big>,
 /// every candidate blob whatever its size: the blob pipeline skips the size
 /// threshold when it is scoring renames
 /// (gix-diff-0.71.0/src/blob/pipeline.rs:407-413), and
-/// `rewrites::tracker` calls `similarity_signature` for any pair whose sizes
-/// are close (src/rewrites/tracker.rs:587-625). So a 400 MiB file renamed
+/// `Tracker::estimate_similarity` calls `similarity_signature` for any pair
+/// whose sizes are close (src/rewrites/tracker.rs:569-625). So a 400 MiB file renamed
 /// with an edit was read in full before `analyze` could look at the cap (R29).
 ///
 /// Instead this records the plain tree diff (`gix_diff::tree` with a

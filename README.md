@@ -10,11 +10,11 @@ What runs today, from `crates/review-cli` (the binary is `review-tool`, with the
 
 ```sh
 review-tool model --repo PATH --base REV --head REV [--rules REV]   # the review model as JSON
-review-tool raw   --repo PATH --base REV --head REV                 # the raw diff, control characters escaped
+review-tool raw   --repo PATH --base REV --head REV                 # the raw diff, control characters escaped; degraded files as plain diffs
 review-tool check --repo PATH --base REV --head REV [--rules REV]   # rebuild the model and verify that it adds up to the diff
 ```
 
-The model covers the diff from the merge-base of `--base` and `--head` to `--head`. Every hunk is `edit` and `code`. `check` exits 0 on success, 1 if the model does not account for the whole diff, and 2 for a usage or repository error. The design is in [`docs/superpowers/specs/`](docs/superpowers/specs/), and ADR 0017 describes the check.
+The model covers the diff from the merge-base of `--base` and `--head` to `--head`. Every hunk is `edit` and `code`. `check` exits 0 on success, 1 if the model does not account for the whole diff, and 2 for a usage or repository error. `raw` also exits 2 if it could not show a file in full (it marks that file in its output and prints the rest). The design is in [`docs/superpowers/specs/`](docs/superpowers/specs/), and ADR 0017 describes the check.
 
 Not done yet: classification, tiers and flags, the graph and cohorts, a config parser (only the config file's blob id is recorded), the UI, the store, and GitHub access. The Linux `strace` layer of the never-execute proof (`task exec-check`) has not run yet: on macOS it prints `NOT VERIFIED`. Hosted CI is a separate pull request.
 
