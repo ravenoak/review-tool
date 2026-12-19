@@ -216,6 +216,9 @@ impl Repo {
     /// A directory, a symlink or a submodule at `path` is a usage error, not
     /// `None` and not a followed link: the caller asked for a file and one
     /// exists under that name.
+    ///
+    /// The read has no size cap. For a file that may be large, call
+    /// `find_file`, then `blob_size` against the cap, then `read_blob`.
     pub fn read_at(
         &self,
         commit: gix::ObjectId,
