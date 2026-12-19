@@ -221,52 +221,68 @@ impl Repo {
         commit: gix::ObjectId,
         path: &str,
     ) -> Result<Option<(gix::ObjectId, Vec<u8>)>, Error> {
-        let tree = self
+        match self.find_file(commit, path)? {
+            Found::Missing => Ok(None),
+            Found::NotAFile(what) => Err(Error::Usage(format!(
+                "{} is {what}, not a file",
+                shown(path, SPEC_CHARS)
+            ))),
+            Found::File(id) => Ok(Some((id, self.read_blob(id)?))),
+        }
+    }
+
+    /// What `path` names in `commit`'s tree, without reading the blob.
+    ///
+    /// A path that runs through a symlink, a submodule or a file is `Missing`.
+    /// Nothing is followed (a symlink target is never read, a gitlink id is
+    /// never looked up), so a caller that wants a fixed file treats such a path
+    /// as "no file". `path` is split on `/`, and each part must match a name
+    /// exactly (see `read_at`).
+    pub fn find_file(&self, commit: gix::ObjectId, path: &str) -> Result<Found, Error> {
+        let mut tree = self
             .repo
             .find_commit(commit)
             .map_err(git_error)?
             .tree()
             .map_err(git_error)?;
-        let Some(entry) = tree
-            .lookup_entry(path.split('/').map(str::as_bytes))
-            .map_err(git_error)?
-        else {
-            return Ok(None);
-        };
-        // Check the mode first: a submodule's oid is not in the object store.
-        let mode = entry.mode();
-        if !mode.is_blob() {
-            let what = if mode.is_tree() {
-                "a directory"
-            } else if mode.is_link() {
-                "a symlink"
-            } else {
-                "a submodule"
+        let mut parts = path.split('/').peekable();
+        while let Some(part) = parts.next() {
+            let Some(entry) = tree.find_entry(part) else {
+                return Ok(Found::Missing);
             };
-            return Err(Error::Usage(format!(
-                "{} is {what}, not a file",
-                shown(path, SPEC_CHARS)
-            )));
+            let mode = entry.mode();
+            if parts.peek().is_some() {
+                // Only a directory can be entered. Anything else ends the walk
+                // before gix reads it: a gitlink's id is not in the object
+                // store, and a symlink is never followed.
+                if !mode.is_tree() {
+                    return Ok(Found::Missing);
+                }
+                let next = entry.object().map_err(git_error)?.into_tree();
+                tree = next;
+            } else if mode.is_tree() {
+                return Ok(Found::NotAFile("a directory"));
+            } else if mode.is_link() {
+                return Ok(Found::NotAFile("a symlink"));
+            } else if !mode.is_blob() {
+                // A submodule: its id is not in the object store.
+                return Ok(Found::NotAFile("a submodule"));
+            } else {
+                return Ok(Found::File(entry.object_id()));
+            }
         }
-        let id = entry.object_id();
-        let object = entry.object().map_err(git_error)?;
-        Ok(Some((id, object.detach().data)))
-    }
-
-    /// What `path` names in `commit`'s tree, without reading the blob.
-    pub fn find_file(&self, _commit: gix::ObjectId, _path: &str) -> Result<Found, Error> {
         Ok(Found::Missing)
     }
 
     /// The size of blob `id` in bytes, from its header: the blob is not read.
     /// Never pass a gitlink's id: it is not in the object store.
-    pub fn blob_size(&self, _id: gix::ObjectId) -> Result<u64, Error> {
-        Ok(0)
+    pub fn blob_size(&self, id: gix::ObjectId) -> Result<u64, Error> {
+        Ok(self.repo.find_header(id).map_err(git_error)?.size())
     }
 
     /// The bytes of blob `id`. Check `blob_size` first when the size is not
     /// known to be small. Never pass a gitlink's id.
-    pub fn read_blob(&self, _id: gix::ObjectId) -> Result<Vec<u8>, Error> {
-        Ok(Vec::new())
+    pub fn read_blob(&self, id: gix::ObjectId) -> Result<Vec<u8>, Error> {
+        Ok(self.repo.find_object(id).map_err(git_error)?.detach().data)
     }
 }
