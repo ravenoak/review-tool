@@ -1,6 +1,6 @@
 version: "3"
 
-# `task ci` is the merge gate. Hosted CI (a follow-up PR) runs the same task.
+# `task ci` is the merge gate. Hosted CI runs the same task.
 
 tasks:
   ci:

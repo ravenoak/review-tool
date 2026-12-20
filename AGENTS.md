@@ -4,7 +4,7 @@ Operational rules for agents and humans working in this repo. The design lives i
 
 ## Commands
 
-- `task ci`: the merge gate. Run it before every PR. Hosted CI (a follow-up PR) runs the same task.
+- `task ci`: the merge gate. Run it before every PR. Hosted CI runs the same task on Linux and macOS.
 - `task privacy`: local only. Scans tracked files and branch commit messages against a denylist kept outside the repo. Run it before every PR.
 - Do not add a hosted-CI step that the local gate lacks, except the Linux `strace` exec check (ADR 0015).
 
@@ -23,6 +23,9 @@ Operational rules for agents and humans working in this repo. The design lives i
 - Small commits, signed off (`git commit -s`). Commit email is the repo-local noreply address. Do not change global git config.
 - Explain every new dependency in the PR that adds it: what it is for, license, maintenance status, build-time code it runs.
 - Record each design decision as a short ADR in `docs/adr/`. Park ideas in `BACKLOG.md`.
+- Number each review ruling (R34 and up) and add it to `docs/adr/0018-m0b-rulings.md` in the PR that cites it. Name review findings F1, F2: C1 and I1 are taken.
+- File a GitHub issue for each gap or deferred finding when you find it. `BACKLOG.md` is for ideas.
+- Each commit builds (`cargo check --all-targets`). A RED stub fails closed.
 - Never ask for a token in chat. Read credentials from the environment, or from `gh auth token` in M5.
 - Report evidence with each milestone: what was tested, what was not, known gaps, deviations. Say "works" only for what you ran.
 

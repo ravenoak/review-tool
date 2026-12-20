@@ -16,7 +16,7 @@ review-tool check --repo PATH --base REV --head REV [--rules REV]   # rebuild th
 
 The model covers the diff from the merge-base of `--base` and `--head` to `--head`. Every hunk is `edit` and `code`. `check` exits 0 on success, 1 if the model does not account for the whole diff, and 2 for a usage or repository error. `raw` also exits 2 if it could not show a file in full (it marks that file in its output and prints the rest). The design is in [`docs/superpowers/specs/`](docs/superpowers/specs/), and ADR 0017 describes the check.
 
-Not done yet: classification, tiers and flags, the graph and cohorts, a config parser (only the config file's blob id is recorded), the UI, the store, and GitHub access. The Linux `strace` layer of the never-execute proof (`task exec-check`) has not run yet: on macOS it prints `NOT VERIFIED`. Hosted CI is a separate pull request.
+Not done yet: classification, tiers and flags, the graph and cohorts, a config parser (only the config file's blob id is recorded), the UI, the store, and GitHub access. The Linux `strace` layer of the never-execute proof (`task exec-check`) runs in hosted CI. On macOS it prints `NOT VERIFIED`. Known gaps and follow-up work are issues labeled `m0b-followup`. The ruling numbers (`R5`, `R27`) cited in code and ADRs are listed in ADR 0018.
 
 ## Design in one page
 
