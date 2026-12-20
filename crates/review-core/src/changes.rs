@@ -243,6 +243,23 @@ pub fn changed_paths(
         .collect())
 }
 
+/// `Tracker::try_push_change` may refuse a change and give it back. For an
+/// addition or a deletion of a non-tree entry, gix 0.71 never does: it refuses
+/// only a modification (when copies are off) and a tree entry, and neither is
+/// pushed here. If a later gix does, the change would be dropped without a
+/// word, so stop with an error instead (I1: nothing may be hidden). No test can
+/// reach this arm with gix 0.71.
+fn refuse_if_not_kept<T>(refused: Option<T>) -> Result<(), Error> {
+    match refused {
+        None => Ok(()),
+        // No path in the message: a path is repository bytes, and decoding it
+        // here would be lossy.
+        Some(_) => Err(git_error(std::io::Error::other(
+            "the rename tracker refused an addition or a deletion",
+        ))),
+    }
+}
+
 /// What the rename search needs besides the rewrite options: the cap above
 /// which a blob is never read by it (R29).
 #[derive(Clone, Copy)]
@@ -474,7 +491,10 @@ fn tree_changes(
                         oid,
                         relation: None,
                     };
-                    tracker.try_push_change(change, path.as_ref());
+                    refuse_if_not_kept(
+                        tracker.try_push_change(change, path.as_ref()),
+                        path.as_ref(),
+                    )?;
                 }
             }
             Rec::Deletion {
@@ -503,7 +523,10 @@ fn tree_changes(
                         oid,
                         relation: None,
                     };
-                    tracker.try_push_change(change, path.as_ref());
+                    refuse_if_not_kept(
+                        tracker.try_push_change(change, path.as_ref()),
+                        path.as_ref(),
+                    )?;
                 }
             }
         }
