@@ -983,15 +983,35 @@ mod tests {
     }
 
     #[test]
-    fn equal_oids_are_not_read() {
-        // A mode-only change: the two sides are one blob, so nothing is read
-        // and nothing is diffed.
+    fn equal_oids_are_read_once_and_not_diffed() {
+        // R33: a mode-only change is one blob on both sides. It is read once
+        // (to classify it: binary, pointer, non-UTF-8) and never diffed. This
+        // test said "read zero times" before R33; that was the defect.
         let s = mode_only();
         reset();
         let m = build_model(s.repo.path(), &s.base, &s.head, None, &Options::default()).unwrap();
-        assert_eq!(counts(), (0, 0));
+        assert_eq!(counts(), (0, 1));
         assert_eq!(m.hunks.len(), 1);
         assert_eq!(m.hunks[0].old_len + m.hunks[0].new_len, 0);
+    }
+
+    #[test]
+    fn equal_oids_are_not_charged_to_the_diff_budget() {
+        // No diff runs for a pair of equal blobs, so a budget of 1 byte does
+        // not degrade it: the size cap applies, the diff budget does not.
+        let s = eq_classes();
+        let opts = Options {
+            max_total_diff_bytes: 1,
+            ..Options::default()
+        };
+        let m = build_model(s.repo.path(), &s.base, &s.head, None, &opts).unwrap();
+        assert!(
+            m.not_analyzed
+                .iter()
+                .all(|n| n.reason != super::Reason::DiffBudgetExceeded),
+            "{:#?}",
+            m.not_analyzed
+        );
     }
 
     #[test]
