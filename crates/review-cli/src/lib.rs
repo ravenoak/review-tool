@@ -1,0 +1,285 @@
+//! The command line of review-tool: `model`, `raw` and `check`.
+//!
+//! stdout is the data stream: the model JSON, the raw diff or the check line.
+//! Nothing is printed there until the model is built (and, for `check`,
+//! verified). stderr gets the provenance line (ADR 0010) once the model is
+//! built, then any error. Every line on either stream is escaped (I3), and
+//! the tool runs no program (I2).
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::Path;
+
+use clap::Parser;
+use clap::error::ErrorKind;
+use review_core::{Error, Model, Options, build_model};
+
+mod args;
+mod exit;
+mod raw;
+mod show;
+
+pub use exit::exit_code;
+
+use args::{Cli, Command};
+use show::report;
+
+/// What `check` calls to verify a model.
+type Verify<'a> = &'a dyn Fn(&Path, &Model, &Options) -> Result<(), Error>;
+
+/// Runs the command line and returns the exit code.
+pub fn run() -> std::process::ExitCode {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let verify = |path: &Path, model: &Model, opts: &Options| {
+        review_core::check_conservation(path, model, opts)
+    };
+    let code = run_with(
+        args,
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+        &verify,
+    );
+    std::process::ExitCode::from(code)
+}
+
+/// `base=<oid> head=<oid> merge_base=<oid> rules=<oids> (explicit|from --base)`,
+/// taken from the built model.
+fn provenance(model: &Model) -> String {
+    format!(
+        "base={} head={} merge_base={} rules={} ({})",
+        model.revisions.base,
+        model.revisions.head,
+        model.revisions.merge_base,
+        model.rules.oids.join(","),
+        if model.rules.explicit {
+            "explicit"
+        } else {
+            "from --base"
+        }
+    )
+}
+
+/// Why a command stopped.
+#[derive(Debug)]
+pub(crate) enum Stop {
+    /// An error to print on stderr, with its exit code.
+    Failed(Error),
+    /// The reader of stdout went away (a closed pipe). Exit 2 and print
+    /// nothing: the reader already knows.
+    Quiet,
+}
+
+impl From<Error> for Stop {
+    fn from(e: Error) -> Stop {
+        Stop::Failed(e)
+    }
+}
+
+impl Stop {
+    /// A failed write to stdout. A closed pipe is quiet; anything else is an
+    /// error that does not claim to come from git.
+    pub(crate) fn write(e: std::io::Error) -> Stop {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            Stop::Quiet
+        } else {
+            Stop::Failed(Error::Usage(format!("cannot write the output: {e}")))
+        }
+    }
+}
+
+/// The end of a `raw` run: `missing` files could not be shown in full. The
+/// output says which; the exit code says it is incomplete.
+fn finish_raw(missing: usize) -> Result<(), Stop> {
+    if missing == 0 {
+        return Ok(());
+    }
+    Err(Stop::Failed(Error::Git(format!(
+        "raw: {missing} file(s) could not be shown in full; they are marked in the output"
+    ))))
+}
+
+/// Builds the model, prints the provenance line, and then prints the data of
+/// the command in one write.
+fn execute(
+    command: &Command,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    verify: Verify,
+) -> Result<(), Stop> {
+    // The default caps. M0b has no flag for them.
+    let opts = Options::default();
+    let (revs, rules) = match command {
+        Command::Model { revs, rules } | Command::Check { revs, rules } => {
+            (revs, rules.rules.as_deref())
+        }
+        Command::Raw { revs } => (revs, None),
+    };
+    let model = build_model(&revs.repo, &revs.base, &revs.head, rules, &opts)?;
+    report(err, "", &provenance(&model));
+    let data = match command {
+        Command::Model { .. } => model.to_json(),
+        // The hunks come from `build_model`: `raw` only prints them.
+        Command::Raw { .. } => {
+            let missing = raw::render(&revs.repo, &model, &opts, out)?;
+            out.flush().map_err(Stop::write)?;
+            return finish_raw(missing);
+        }
+        Command::Check { .. } => {
+            verify(&revs.repo, &model, &opts)?;
+            format!(
+                "conservation: ok ({} files, {} hunks, {} not analyzed)\n",
+                model.files.len(),
+                model.hunks.len(),
+                model.not_analyzed.len()
+            )
+        }
+    };
+    out.write_all(data.as_bytes()).map_err(Stop::write)?;
+    out.flush().map_err(Stop::write)
+}
+
+/// Runs one command line (the program name first) with the given streams and
+/// verifier, and returns the exit code (see `exit::EXIT_CODES_HELP`).
+fn run_with(args: Vec<OsString>, out: &mut dyn Write, err: &mut dyn Write, verify: Verify) -> u8 {
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(e) => return clap_failure(&e, out, err),
+    };
+    match execute(&cli.command, out, err, verify) {
+        Ok(()) => 0,
+        Err(Stop::Quiet) => 2,
+        Err(Stop::Failed(e)) => {
+            // Core escaped the message already. It goes through the escape
+            // again: a message may carry text that no one escaped.
+            report(err, "error: ", &e.to_string());
+            exit_code(&e)
+        }
+    }
+}
+
+/// What to do with clap's own failure. Help goes to stdout with exit 0. Any
+/// other message echoes the arguments, which may hold anything, so it goes
+/// through the escape on stderr, one line at a time, with exit 2.
+fn clap_failure(e: &clap::Error, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    let text = e.render().to_string();
+    if !e.use_stderr() {
+        return match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+            Ok(()) => 0,
+            Err(_) => 2,
+        };
+    }
+    let first = if e.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+        "error: a subcommand or an argument is missing\n\n"
+    } else {
+        ""
+    };
+    report(err, first, &text);
+    2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use review_testkit::rename_edit;
+
+    /// `check` builds the model with the engine and then verifies it, so the
+    /// public API cannot make the engine disagree with itself. This test
+    /// injects a verifier that fails, to show what the CLI does with a
+    /// conservation failure: exit 1, nothing on stdout, the provenance line
+    /// and the failure on stderr.
+    #[test]
+    fn check_fails_with_exit_1_on_conservation_failure() {
+        let s = rename_edit();
+        let args: Vec<OsString> = [
+            "review-tool".as_ref(),
+            "check".as_ref(),
+            "--repo".as_ref(),
+            s.repo.path().as_os_str(),
+            "--base".as_ref(),
+            s.base.as_ref(),
+            "--head".as_ref(),
+            s.head.as_ref(),
+        ]
+        .iter()
+        .map(|a: &&std::ffi::OsStr| (*a).to_owned())
+        .collect();
+        let failing = |_: &Path, _: &Model, _: &Options| -> Result<(), Error> {
+            Err(Error::Conservation("reconstruct (file 0)".into()))
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_with(args, &mut out, &mut err, &failing);
+        let err = String::from_utf8(err).expect("stderr is UTF-8");
+        assert_eq!(code, 1, "{err}");
+        assert!(out.is_empty(), "stdout holds {out:?}");
+        assert!(err.starts_with("base="), "{err}");
+        assert!(err.contains("(from --base)\n"), "{err}");
+        assert!(
+            err.ends_with("error: conservation: reconstruct (file 0)\n"),
+            "{err}"
+        );
+    }
+
+    /// A writer that always fails with this kind of error.
+    struct Broken(std::io::ErrorKind);
+
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(self.0, "the reader is gone"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn run_raw_into(out: &mut dyn Write) -> (u8, String) {
+        let s = rename_edit();
+        let args: Vec<OsString> = [
+            "review-tool".as_ref(),
+            "raw".as_ref(),
+            "--repo".as_ref(),
+            s.repo.path().as_os_str(),
+            "--base".as_ref(),
+            s.base.as_ref(),
+            "--head".as_ref(),
+            s.head.as_ref(),
+        ]
+        .iter()
+        .map(|a: &&std::ffi::OsStr| (*a).to_owned())
+        .collect();
+        let ok = |_: &Path, _: &Model, _: &Options| -> Result<(), Error> { Ok(()) };
+        let mut err = Vec::new();
+        let code = run_with(args, out, &mut err, &ok);
+        (code, String::from_utf8(err).expect("stderr is UTF-8"))
+    }
+
+    #[test]
+    fn a_closed_pipe_exits_2_and_says_nothing_more() {
+        let (code, err) = run_raw_into(&mut Broken(std::io::ErrorKind::BrokenPipe));
+        assert_eq!(code, 2);
+        // Only the provenance line, printed before the data: no error line.
+        assert!(err.starts_with("base="), "{err}");
+        assert!(!err.contains("error:"), "{err}");
+    }
+
+    #[test]
+    fn another_write_error_is_an_error_that_does_not_blame_git() {
+        let (code, err) = run_raw_into(&mut Broken(std::io::ErrorKind::PermissionDenied));
+        assert_eq!(code, 2);
+        assert!(err.contains("error: cannot write the output"), "{err}");
+        assert!(!err.contains("git:"), "{err}");
+    }
+
+    #[test]
+    fn a_raw_run_that_could_not_show_every_file_exits_2_with_a_message() {
+        assert!(finish_raw(0).is_ok());
+        let Err(Stop::Failed(e)) = finish_raw(3) else {
+            panic!("expected a failure");
+        };
+        assert_eq!(exit_code(&e), 2);
+        assert!(
+            e.to_string()
+                .contains("3 file(s) could not be shown in full"),
+            "{e}"
+        );
+    }
+}

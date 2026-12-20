@@ -1,0 +1,621 @@
+//! File-level changes between two commits (I1: nothing may be hidden).
+//!
+//! The tree diff and the rename tracker come from gix-diff. The tracker is
+//! driven here and fed only blobs within the size cap (see `tree_changes`).
+//! The rename tracker needs a blob platform to read file contents, and a platform built the usual
+//! way reads the index and `.gitattributes` and can name a clean/smudge or
+//! textconv driver from repository config. That is repository-controlled code
+//! (I2). Ours is built by hand with no attributes and no drivers, so no driver
+//! can ever be selected (see `attribute_free_platform`).
+
+use gix::prelude::ObjectIdExt;
+use gix_diff::{
+    Rewrites,
+    blob::{Pipeline, Platform, pipeline, platform},
+    rewrites::{Tracker, tracker},
+    tree::visit,
+};
+use gix_worktree::stack::{
+    State,
+    state::{Attributes, attributes},
+};
+
+use crate::repo::git_error;
+use crate::{Error, Options, Repo};
+
+/// How a path changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Added,
+    Deleted,
+    Modified,
+    Renamed,
+    Copied,
+    TypeChange,
+}
+
+/// One changed file. Paths are raw bytes: a name need not be UTF-8, and nothing
+/// here decodes or escapes one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChange {
+    pub status: Status,
+    pub old_path: Option<Vec<u8>>,
+    pub new_path: Option<Vec<u8>>,
+    /// Git file modes such as `0o100644`, `0o100755`, `0o120000`, `0o160000`.
+    pub old_mode: Option<u16>,
+    pub new_mode: Option<u16>,
+    /// A gitlink (mode `0o160000`) names a commit that is not in this
+    /// repository's object store. Never read an object by one of these.
+    pub old_oid: Option<gix::ObjectId>,
+    pub new_oid: Option<gix::ObjectId>,
+    /// Git's score, 0 to 60000, for a rename that is not exact. `None` for an
+    /// exact rename and for every other status.
+    pub similarity: Option<u16>,
+}
+
+/// Facts about the diff that are not a file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiffStats {
+    /// Rename detection skipped at least one similarity check because there
+    /// were more candidates than `Options::rename_limit` allows. Exact renames
+    /// and fuzzy renames between files that keep their basename are paired
+    /// before the limit applies, so they are still found. Other fuzzy renames
+    /// may be reported as a deletion plus an addition.
+    pub rename_limit_exceeded: bool,
+    /// The rename search left out at least one blob that is over
+    /// `Options::max_blob_bytes` (R29): a big added file and a deleted file, or
+    /// the reverse, that may be one rename that was not looked for. Such a
+    /// file is a plain addition or deletion, and `too_large` in the model. An
+    /// exact rename of a big blob (same id on both sides) is still found, with
+    /// no read, and does not set this.
+    pub rename_search_skipped_over_cap: bool,
+    /// The size in bytes of the biggest blob the rename search read. Never
+    /// above `Options::max_blob_bytes` (R29); 0 when it read none.
+    pub largest_rename_read: u64,
+}
+
+/// A blob platform that cannot see any attribute and has no driver.
+///
+/// * The attribute stack has no global patterns, no `info/attributes` and no
+///   id mappings, so no `.gitattributes` blob is ever looked up.
+/// * The driver list is empty, so no textconv or external diff command exists.
+/// * `Mode::ToGit` uses blobs as stored. The filter pipeline gets default options.
+///   gix-filter and gix-command run a program only when an attribute selects a
+///   driver, and none can be selected.
+///
+/// The root path is never touched: the attribute source is `IdMapping`, and the
+/// mapping list is empty.
+fn attribute_free_platform(object_hash: gix::hash::Kind) -> Platform {
+    let attrs = Attributes::new(
+        Default::default(),
+        None,
+        attributes::Source::IdMapping,
+        Default::default(),
+    );
+    let stack = gix_worktree::Stack::new(
+        "",
+        State::AttributesStack(attrs),
+        gix_worktree::glob::pattern::Case::Sensitive,
+        Vec::new(),
+        Vec::new(),
+    );
+    Platform::new(
+        platform::Options {
+            algorithm: None,
+            skip_internal_diff_if_external_is_configured: false,
+        },
+        Pipeline::new(
+            pipeline::WorktreeRoots::default(),
+            gix_filter::Pipeline::new(Default::default(), object_hash, Default::default()),
+            Vec::new(),
+            pipeline::Options::default(),
+        ),
+        pipeline::Mode::ToGit,
+        stack,
+    )
+}
+
+/// The kind of a raw tree entry mode, the way git and gix read it: from the
+/// type bits, so `120755` is a symlink and `160001` a submodule. Any type that
+/// is not a file, a symlink or a directory is a gitlink, as in
+/// `gix::objs::tree::EntryMode::kind`. The one place the engine and the
+/// verifier decide what a mode is (final review, m2): never compare a mode
+/// with `0o120000` or `0o160000` by equality.
+pub(crate) fn mode_kind(mode: u16) -> gix::objs::tree::EntryKind {
+    use gix::objs::tree::EntryKind;
+    match gix::objs::tree::EntryMode::try_from(u32::from(mode)) {
+        Ok(mode) => mode.kind(),
+        // Not a mode git writes: `kind` treats every unknown type as a gitlink.
+        Err(_) => EntryKind::Commit,
+    }
+}
+
+/// Regular file (either mode), symlink, submodule or directory. A change of
+/// class is a type change.
+fn class(mode: gix::objs::tree::EntryMode) -> u8 {
+    use gix::objs::tree::EntryKind::{Blob, BlobExecutable, Commit, Link, Tree};
+    match mode.kind() {
+        Blob | BlobExecutable => 0,
+        Link => 1,
+        Commit => 2,
+        Tree => 3,
+    }
+}
+
+/// Refuses options that gix would read in an unintended way: NaN or a value
+/// outside 0.0..=1.0 makes unrelated files match, and a limit of 0 means
+/// unlimited.
+pub(crate) fn validate(opts: &Options) -> Result<(), Error> {
+    if !(0.0..=1.0).contains(&opts.rename_percentage) {
+        return Err(Error::Usage(format!(
+            "rename_percentage must be a number from 0.0 to 1.0, got {}",
+            opts.rename_percentage
+        )));
+    }
+    if opts.rename_limit == 0 {
+        return Err(Error::Usage(
+            "rename_limit must be above 0: gix reads 0 as no limit".into(),
+        ));
+    }
+    if opts.max_total_diff_bytes == 0 {
+        return Err(Error::Usage(
+            "max_total_diff_bytes must be above 0: a model needs some bytes to diff".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The path to sort by, and to show.
+fn sort_key(c: &FileChange) -> &[u8] {
+    c.new_path
+        .as_deref()
+        .or(c.old_path.as_deref())
+        .unwrap_or_default()
+}
+
+/// The file-level changes from `base` to `head`, sorted by path bytes, and the
+/// diff stats. `base` and `head` are commit ids (a tree id works too); this is
+/// a plain two-tree diff, so pass the merge base as `base` for a review range.
+///
+/// Directories never appear, and no whole-directory rename is inferred: only
+/// the per-file renames are reported. A directory that becomes a file (or the
+/// reverse) shows as the deletion of one and the addition of the other.
+///
+/// The rename search reads no blob over `opts.max_blob_bytes` (R29). Such a
+/// blob is a plain addition or deletion, except that an addition and a
+/// deletion with the same blob id are an exact rename, found without a read.
+/// `DiffStats` says if the search skipped a blob for this reason.
+///
+/// Copy detection is off: a copied file is an addition.
+///
+/// `opts.rename_percentage` must be a number from 0.0 to 1.0 and
+/// `opts.rename_limit` must be above 0 (gix reads 0 as no limit): otherwise
+/// `Error::Usage`.
+///
+/// Never calls `diff_resource_cache`, `diff_tree_to_tree` or `Tree::changes()`,
+/// which read the index and `.gitattributes`.
+pub fn file_changes(
+    repo: &Repo,
+    base: gix::ObjectId,
+    head: gix::ObjectId,
+    opts: &Options,
+) -> Result<(Vec<FileChange>, DiffStats), Error> {
+    validate(opts)?;
+    let rewrites = Rewrites {
+        copies: None,
+        percentage: Some(opts.rename_percentage),
+        limit: opts.rename_limit,
+        track_empty: false,
+    };
+    let search = RenameSearch {
+        rewrites,
+        max_blob_bytes: opts.max_blob_bytes,
+    };
+    let (mut out, stats) = tree_changes(repo, base, head, Some(search))?;
+    out.sort_by(|a, b| {
+        sort_key(a)
+            .cmp(sort_key(b))
+            .then_with(|| a.old_path.cmp(&b.old_path))
+    });
+    Ok((out, stats))
+}
+
+/// The paths that differ between `base` and `head`, old and new, with rename
+/// tracking off: a rename is the deletion of one path and the addition of
+/// another, and both are named. A plain two-tree diff, so pass the merge base
+/// as `base` for a review range. Directories never appear, as in
+/// [`file_changes`], which is the same diff with renames found.
+///
+/// This is the independent list that tree completeness checks the model's
+/// file units against (ADR 0009): it does not depend on the rename tracker.
+/// It uses the same hardened platform, and never calls `diff_resource_cache`,
+/// `diff_tree_to_tree` or `Tree::changes()`.
+pub fn changed_paths(
+    repo: &Repo,
+    base: gix::ObjectId,
+    head: gix::ObjectId,
+) -> Result<std::collections::BTreeSet<Vec<u8>>, Error> {
+    let (changes, _) = tree_changes(repo, base, head, None)?;
+    Ok(changes
+        .into_iter()
+        .flat_map(|c| [c.old_path, c.new_path])
+        .flatten()
+        .collect())
+}
+
+/// `Tracker::try_push_change` may refuse a change and give it back. For an
+/// addition or a deletion of a non-tree entry, gix 0.71 never does: it refuses
+/// only a modification (when copies are off) and a tree entry, and neither is
+/// pushed here. If a later gix does, the change would be dropped without a
+/// word, so stop with an error instead (I1: nothing may be hidden). No test can
+/// reach this arm with gix 0.71.
+fn refuse_if_not_kept<T>(refused: Option<T>) -> Result<(), Error> {
+    match refused {
+        None => Ok(()),
+        // No path in the message: a path is repository bytes, and decoding it
+        // here would be lossy.
+        Some(_) => Err(git_error(std::io::Error::other(
+            "the rename tracker refused an addition or a deletion",
+        ))),
+    }
+}
+
+/// What the rename search needs besides the rewrite options: the cap above
+/// which a blob is never read by it (R29).
+#[derive(Clone, Copy)]
+struct RenameSearch {
+    rewrites: Rewrites,
+    max_blob_bytes: u64,
+}
+
+/// An object store that remembers the size of the biggest blob read through it.
+struct Metered<'a, T> {
+    inner: &'a T,
+    largest: std::cell::Cell<u64>,
+}
+
+impl<T: gix::objs::Find> gix::objs::Find for Metered<'_, T> {
+    fn try_find<'b>(
+        &self,
+        id: &gix::oid,
+        buffer: &'b mut Vec<u8>,
+    ) -> gix::Result<Option<gix::objs::Data<'b>>> {
+        let found = self.inner.try_find(id, buffer)?;
+        if let Some(data) = &found
+            && data.kind == gix::object::Kind::Blob
+        {
+            self.largest
+                .set(self.largest.get().max(data.data.len() as u64));
+        }
+        Ok(found)
+    }
+}
+
+impl<T: gix::objs::FindHeader> gix::objs::FindHeader for Metered<'_, T> {
+    fn try_header(&self, id: &gix::oid) -> gix::Result<Option<gix::objs::Header>> {
+        self.inner.try_header(id)
+    }
+}
+
+/// A blob over `max_blob_bytes` that the rename search does not read.
+struct Big {
+    path: gix::bstr::BString,
+    mode: gix::objs::tree::EntryMode,
+    oid: gix::ObjectId,
+}
+
+fn file_name(path: &[u8]) -> &[u8] {
+    path.iter()
+        .rposition(|b| *b == b'/')
+        .map_or(path, |i| &path[i + 1..])
+}
+
+/// Pairs big deletions with big additions that hold the very same blob, with
+/// no read: the same id is the same bytes, so this is an exact rename and
+/// needs no size or content (R29). One to one, destinations in path order,
+/// and a source with the same file name wins, like the tracker's exact pass.
+/// Returns the renames and the additions and deletions left over.
+fn pair_big_exact(adds: Vec<Big>, dels: Vec<Big>) -> (Vec<FileChange>, Vec<Big>, Vec<Big>) {
+    let mut adds = adds;
+    adds.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut dels: Vec<Option<Big>> = {
+        let mut d = dels;
+        d.sort_by(|a, b| a.path.cmp(&b.path));
+        d.into_iter().map(Some).collect()
+    };
+    let mut renames = Vec::new();
+    let mut unpaired = Vec::new();
+    for add in adds {
+        let mut best: Option<(usize, bool)> = None;
+        for (i, del) in dels.iter().enumerate() {
+            let Some(del) = del else { continue };
+            if del.oid != add.oid || class(del.mode) != class(add.mode) {
+                continue;
+            }
+            let same_name = file_name(&del.path) == file_name(&add.path);
+            if best.is_none_or(|(_, best_same)| same_name && !best_same) {
+                best = Some((i, same_name));
+            }
+        }
+        match best.and_then(|(i, _)| dels[i].take()) {
+            Some(del) => renames.push(FileChange {
+                status: Status::Renamed,
+                old_path: Some(del.path.into()),
+                new_path: Some(add.path.into()),
+                old_mode: Some(del.mode.value()),
+                new_mode: Some(add.mode.value()),
+                old_oid: Some(del.oid),
+                new_oid: Some(add.oid),
+                similarity: None,
+            }),
+            None => unpaired.push(add),
+        }
+    }
+    (renames, unpaired, dels.into_iter().flatten().collect())
+}
+
+/// The tree diff behind `file_changes` and `changed_paths`.
+///
+/// gix's own `tree_with_rewrites` is not used for the rename search. It reads
+/// every candidate blob whatever its size: the blob pipeline skips the size
+/// threshold when it is scoring renames
+/// (gix-diff-0.71.0/src/blob/pipeline.rs:407-413), and
+/// `Tracker::estimate_similarity` calls `similarity_signature` for any pair
+/// whose sizes are close (src/rewrites/tracker.rs:569-625). So a 400 MiB file renamed
+/// with an edit was read in full before `analyze` could look at the cap (R29).
+///
+/// Instead this records the plain tree diff (`gix_diff::tree` with a
+/// `Recorder`) and drives `gix_diff::rewrites::Tracker`, the same tracker
+/// `tree_with_rewrites` uses, over the additions and deletions:
+///
+/// * a blob over `max_blob_bytes` by its header (`find_header`, no read) never
+///   enters the tracker, so it is never read. It is a plain addition or
+///   deletion, unless an addition and a deletion hold the same blob id, which
+///   `pair_big_exact` pairs as an exact rename with no read;
+/// * everything else goes to the tracker, with the same options as before
+///   (similarity, limit, no copies, empty files not tracked) and the same
+///   attribute-free blob platform.
+///
+/// Directory entries are dropped, as before: `tree_with_rewrites` inferred
+/// directory renames on top of the file renames and `file_change` threw them
+/// away. The object store passed to the tracker is a `Metered` wrapper that
+/// reports the biggest blob read, so the bound is observable.
+fn tree_changes(
+    repo: &Repo,
+    base: gix::ObjectId,
+    head: gix::ObjectId,
+    search: Option<RenameSearch>,
+) -> Result<(Vec<FileChange>, DiffStats), Error> {
+    use gix_diff::tree::recorder::Change as Rec;
+    let repo = repo.gix();
+    let lhs = base
+        .attach(repo)
+        .object()
+        .and_then(|o| o.peel_to_tree())
+        .map_err(git_error)?;
+    let rhs = head
+        .attach(repo)
+        .object()
+        .and_then(|o| o.peel_to_tree())
+        .map_err(git_error)?;
+
+    let mut recorder = gix_diff::tree::Recorder::default()
+        .track_location(Some(gix_diff::tree::recorder::Location::Path));
+    gix_diff::tree(
+        gix::objs::TreeRefIter::from_bytes(&lhs.data, lhs.id.kind()),
+        gix::objs::TreeRefIter::from_bytes(&rhs.data, rhs.id.kind()),
+        gix_diff::tree::State::default(),
+        &repo.objects,
+        &mut recorder,
+    )
+    .map_err(git_error)?;
+
+    let mut out = Vec::new();
+    let mut stats = DiffStats::default();
+    let mut tracker = search.map(|s| Tracker::<visit::Change>::new(s.rewrites));
+    let (mut big_adds, mut big_dels) = (Vec::new(), Vec::new());
+    let (mut blob_adds, mut blob_dels) = (0usize, 0usize);
+    // Whether a blob is over the cap, by its header. Only a blob is looked up:
+    // a gitlink's id is not in the object store, and the tracker never reads
+    // a symlink.
+    let over_cap = |mode: gix::objs::tree::EntryMode, oid: gix::ObjectId| -> Result<bool, Error> {
+        let Some(search) = search else {
+            return Ok(false);
+        };
+        if !mode.is_blob() {
+            return Ok(false);
+        }
+        let size = repo.find_header(oid).map_err(git_error)?.size();
+        Ok(size > search.max_blob_bytes)
+    };
+    for record in recorder.records {
+        match record {
+            Rec::Modification {
+                previous_entry_mode,
+                previous_oid,
+                entry_mode,
+                oid,
+                path,
+            } => match (previous_entry_mode.is_tree(), entry_mode.is_tree()) {
+                // A directory whose contents changed: its files are listed.
+                (true, true) => {}
+                (false, false) => {
+                    let status = if class(previous_entry_mode) == class(entry_mode) {
+                        Status::Modified
+                    } else {
+                        Status::TypeChange
+                    };
+                    out.push(FileChange {
+                        status,
+                        old_path: Some(path.clone().into()),
+                        new_path: Some(path.into()),
+                        old_mode: Some(previous_entry_mode.value()),
+                        new_mode: Some(entry_mode.value()),
+                        old_oid: Some(previous_oid),
+                        new_oid: Some(oid),
+                        similarity: None,
+                    });
+                }
+                // gix reports a file turned into a directory (or back) as a
+                // deletion and an addition. If that ever changes, stop: this
+                // entry would otherwise be dropped silently.
+                _ => {
+                    return Err(git_error(gix::error::message(
+                        "a change between a file and a directory was reported as a modification",
+                    )));
+                }
+            },
+            Rec::Addition {
+                entry_mode,
+                oid,
+                path,
+                ..
+            } => {
+                if entry_mode.is_tree() {
+                    continue;
+                }
+                let Some(tracker) = tracker.as_mut() else {
+                    out.push(added(path, entry_mode, oid));
+                    continue;
+                };
+                blob_adds += usize::from(entry_mode.is_blob());
+                if over_cap(entry_mode, oid)? {
+                    big_adds.push(Big {
+                        path,
+                        mode: entry_mode,
+                        oid,
+                    });
+                } else {
+                    let change = visit::Change::Addition {
+                        entry_mode,
+                        oid,
+                        relation: None,
+                    };
+                    refuse_if_not_kept(tracker.try_push_change(change, path.as_ref()))?;
+                }
+            }
+            Rec::Deletion {
+                entry_mode,
+                oid,
+                path,
+                ..
+            } => {
+                if entry_mode.is_tree() {
+                    continue;
+                }
+                let Some(tracker) = tracker.as_mut() else {
+                    out.push(deleted(path, entry_mode, oid));
+                    continue;
+                };
+                blob_dels += usize::from(entry_mode.is_blob());
+                if over_cap(entry_mode, oid)? {
+                    big_dels.push(Big {
+                        path,
+                        mode: entry_mode,
+                        oid,
+                    });
+                } else {
+                    let change = visit::Change::Deletion {
+                        entry_mode,
+                        oid,
+                        relation: None,
+                    };
+                    refuse_if_not_kept(tracker.try_push_change(change, path.as_ref()))?;
+                }
+            }
+        }
+    }
+
+    if let (Some(mut tracker), Some(_)) = (tracker, search) {
+        let (renames, big_adds, big_dels) = pair_big_exact(big_adds, big_dels);
+        out.extend(renames);
+        // A big file with a possible partner that the search did not look at.
+        stats.rename_search_skipped_over_cap =
+            (!big_adds.is_empty() && blob_dels > 0) || (!big_dels.is_empty() && blob_adds > 0);
+        out.extend(big_adds.into_iter().map(|b| added(b.path, b.mode, b.oid)));
+        out.extend(big_dels.into_iter().map(|b| deleted(b.path, b.mode, b.oid)));
+
+        let mut platform = attribute_free_platform(repo.object_hash());
+        let metered = Metered {
+            inner: &repo.objects,
+            largest: std::cell::Cell::new(0),
+        };
+        let outcome = tracker
+            .emit(
+                |dest, source| {
+                    let path: Vec<u8> = dest.location.to_vec();
+                    out.push(match source {
+                        Some(src) => FileChange {
+                            status: match src.kind {
+                                tracker::visit::SourceKind::Rename => Status::Renamed,
+                                tracker::visit::SourceKind::Copy => Status::Copied,
+                            },
+                            old_path: Some(src.location.to_vec()),
+                            new_path: Some(path),
+                            old_mode: Some(src.entry_mode.value()),
+                            new_mode: Some(dest.change.entry_mode().value()),
+                            old_oid: Some(src.change.oid().to_owned()),
+                            new_oid: Some(dest.change.oid().to_owned()),
+                            similarity: src.similarity.map(|s| s.score()),
+                        },
+                        None => match dest.change {
+                            visit::Change::Addition {
+                                entry_mode, oid, ..
+                            } => added(path.into(), entry_mode, oid),
+                            visit::Change::Deletion {
+                                entry_mode, oid, ..
+                            } => deleted(path.into(), entry_mode, oid),
+                            // `try_push_change` never keeps a modification.
+                            visit::Change::Modification { .. } => {
+                                return std::ops::ControlFlow::Continue(());
+                            }
+                        },
+                    });
+                    std::ops::ControlFlow::Continue(())
+                },
+                &mut platform,
+                &metered,
+                |_| Ok::<(), std::convert::Infallible>(()),
+                tracker::Context::default(),
+            )
+            .map_err(git_error)?;
+        stats.rename_limit_exceeded =
+            outcome.num_similarity_checks_skipped_for_rename_tracking_due_to_limit > 0;
+        stats.largest_rename_read = metered.largest.get();
+    }
+    Ok((out, stats))
+}
+
+fn added(
+    path: gix::bstr::BString,
+    mode: gix::objs::tree::EntryMode,
+    oid: gix::ObjectId,
+) -> FileChange {
+    FileChange {
+        status: Status::Added,
+        old_path: None,
+        new_path: Some(path.into()),
+        old_mode: None,
+        new_mode: Some(mode.value()),
+        old_oid: None,
+        new_oid: Some(oid),
+        similarity: None,
+    }
+}
+
+fn deleted(
+    path: gix::bstr::BString,
+    mode: gix::objs::tree::EntryMode,
+    oid: gix::ObjectId,
+) -> FileChange {
+    FileChange {
+        status: Status::Deleted,
+        old_path: Some(path.into()),
+        new_path: None,
+        old_mode: Some(mode.value()),
+        new_mode: None,
+        old_oid: Some(oid),
+        new_oid: None,
+        similarity: None,
+    }
+}

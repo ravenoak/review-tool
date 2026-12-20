@@ -1,14 +1,50 @@
 version: "3"
 
-# `task ci` is the merge gate. Hosted CI (a follow-up PR) runs the same task.
-# Rust tasks (fmt, clippy, test, deny, feature assertions) arrive with the
-# Cargo workspace in M0b, and are added to `ci` there.
+# `task ci` is the merge gate. Hosted CI runs the same task.
 
 tasks:
   ci:
     desc: Merge gate
     cmds:
+      - task: fmt
+      - task: clippy
+      - task: test
+      - task: exec-check-selftest
+      - task: exec-check
+      - task: deny
       - task: compliance
+
+  fmt:
+    desc: Check formatting
+    cmds:
+      - cargo fmt --all --check
+
+  clippy:
+    desc: Lint, warnings are errors
+    cmds:
+      - cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    desc: Run all tests
+    cmds:
+      - cargo test --workspace
+
+  exec-check-selftest:
+    desc: Self-test of the exec-check log parser, on synthetic strace logs (every platform)
+    cmds:
+      - sh tests/exec_check/selftest.sh
+
+  exec-check:
+    desc: Linux only. Run the tool under strace on the poisoned fixture, require one exec (I2)
+    # Not `platforms: [linux]`: Task then skips without a word. The script
+    # prints a skip message on other systems, and fails on Linux without strace.
+    cmds:
+      - sh tests/exec_check/run.sh
+
+  deny:
+    desc: Licenses, bans, advisories and sources
+    cmds:
+      - cargo deny check
 
   compliance:
     desc: License headers and secret scan

@@ -26,3 +26,7 @@ Ideas parked on purpose (P2). Nothing here is scheduled. Move an item into scope
 - Measuring whether cohort ordering improves what reviewers find. The research shows position bias, but outcome gains are unproven.
 - Measuring static test-link precision on a labeled sample.
 - Co-change history as a third test-link tier. It needs a defined history window, because the result would otherwise depend on clone depth.
+
+## Found during M0b
+
+Tracked as GitHub issues labeled `m0b-followup`. Milestones M1 to M5 have their own issues labeled `milestone`. New findings go to issues, not here (P2 ideas stay in this file).

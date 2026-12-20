@@ -1,0 +1,98 @@
+---
+source: crates/review-cli/tests/cli.rs
+expression: redact(out.stdout_text())
+---
+{
+  "schema_version": 0,
+  "analyzer_version": "[redacted]",
+  "revisions": {
+    "base": "f2a87661d7732f460882ed86039afeaa49d4df0d",
+    "head": "d2dcb23b0bcda713d85b4ff9009368c68dda099f",
+    "merge_base": "f2a87661d7732f460882ed86039afeaa49d4df0d"
+  },
+  "rules": {
+    "explicit": false,
+    "oids": [
+      "f2a87661d7732f460882ed86039afeaa49d4df0d"
+    ]
+  },
+  "config": {
+    "source": "builtin",
+    "path": ".review-tool/config.toml",
+    "oid": null
+  },
+  "files": [
+    {
+      "status": "modified",
+      "old_path": "a\\x0ab",
+      "new_path": "a\\x0ab",
+      "old_path_bytes_hex": "610a62",
+      "new_path_bytes_hex": "610a62",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "4cb29ea38f70d7c61b2a3a25b02e3bdf44905402",
+      "new_oid": "1f39200a944080761509aa9bbd73bbb05989f71a",
+      "similarity_percent": null
+    },
+    {
+      "status": "modified",
+      "old_path": "bad\\xffn",
+      "new_path": "bad\\xffn",
+      "old_path_bytes_hex": "626164ff6e",
+      "new_path_bytes_hex": "626164ff6e",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "4cb29ea38f70d7c61b2a3a25b02e3bdf44905402",
+      "new_oid": "1f39200a944080761509aa9bbd73bbb05989f71a",
+      "similarity_percent": null
+    },
+    {
+      "status": "modified",
+      "old_path": "esc\\x1bn",
+      "new_path": "esc\\x1bn",
+      "old_path_bytes_hex": "6573631b6e",
+      "new_path_bytes_hex": "6573631b6e",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "4cb29ea38f70d7c61b2a3a25b02e3bdf44905402",
+      "new_oid": "1f39200a944080761509aa9bbd73bbb05989f71a",
+      "similarity_percent": null
+    }
+  ],
+  "hunks": [
+    {
+      "id": "3a1ccf1e0714885854b7f51d09b67d19505cf7551223445696fe0a6884427d88",
+      "fingerprint": "e9682a3ab198304996ca6e403a6c70b40a0f89c1d6f60c7edbc4746f3cd232f1",
+      "file": 0,
+      "old_start": 1,
+      "old_len": 1,
+      "new_start": 1,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code"
+    },
+    {
+      "id": "961547f95cce420388f3d947f5f8023880e6269da31247d3bdff2f6a0ec3a890",
+      "fingerprint": "aa586825ff3254b28f7704d41917a7bd7b625e8bead6ca389e9292aab7cac73d",
+      "file": 1,
+      "old_start": 1,
+      "old_len": 1,
+      "new_start": 1,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code"
+    },
+    {
+      "id": "8fb46a4c3449143feff5ba5fc0426830d8180c3b8583ee00c7135b691fc573e5",
+      "fingerprint": "8d71eb617605e709e3a2fa48e3816c2efa28a82462b63778a6f72b5dc2c0d4a2",
+      "file": 2,
+      "old_start": 1,
+      "old_len": 1,
+      "new_start": 1,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code"
+    }
+  ],
+  "not_analyzed": []
+}
