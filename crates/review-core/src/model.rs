@@ -416,21 +416,26 @@ fn pair_for(
         }
         None => Ok(Vec::new()),
     };
-    let (old, new) = (read(c.old_oid)?, read(c.new_oid)?);
+    // The same blob on both sides (an exact rename, a mode-only change) is
+    // read once. It is classified like any pair, and never diffed (R33).
+    let same = c.old_oid.is_some() && c.old_oid == c.new_oid;
+    let old = read(c.old_oid)?;
+    let new = if same { Vec::new() } else { read(c.new_oid)? };
+    let new_ref: &[u8] = if same { &old } else { &new };
     let mut pair = Pair {
         skip: None,
         non_utf8: false,
-        equal: old == new,
+        equal: same || old == new,
         diffed: None,
     };
-    if is_binary(&old) || is_binary(&new) {
+    if is_binary(&old) || is_binary(new_ref) {
         pair.skip = Some(Reason::Binary);
-    } else if is_lfs_pointer(&old) || is_lfs_pointer(&new) {
+    } else if is_lfs_pointer(&old) || is_lfs_pointer(new_ref) {
         pair.skip = Some(Reason::LfsPointer);
     } else {
         // Text with a byte that is not UTF-8 still gets a line diff: it is
         // listed, not hidden.
-        pair.non_utf8 = std::str::from_utf8(&old).is_err() || std::str::from_utf8(&new).is_err();
+        pair.non_utf8 = std::str::from_utf8(&old).is_err() || std::str::from_utf8(new_ref).is_err();
         // Equal bytes (a pure rename, a mode change) have no line changes and
         // need no diff. After either bound is spent nothing is diffed.
         if !pair.equal && !work.hunks_spent && !work.diff_spent {
@@ -456,7 +461,8 @@ fn pair_for(
 /// Classifies one file. A gitlink and a symlink are decided by mode, before
 /// any object is looked up (a gitlink's id is not in the object store). Sizes
 /// come from the object header, before a blob is read. Two ids that are the
-/// same blob (a mode-only change) are not read at all (R30).
+/// same blob (a mode-only change, an exact rename) are read once and classified
+/// like any pair, and never diffed (R30, R33).
 fn analyze(repo: &Repo, c: &FileChange, opts: &Options, work: &mut Work) -> Result<Unit, Error> {
     use gix::objs::tree::EntryKind::{Commit, Link};
     let kinds = [c.old_mode, c.new_mode].map(|m| m.map(mode_kind));
@@ -478,9 +484,6 @@ fn analyze(repo: &Repo, c: &FileChange, opts: &Options, work: &mut Work) -> Resu
         hunks: Vec::new(),
         reasons: Vec::new(),
     };
-    if c.old_oid.is_some() && c.old_oid == c.new_oid {
-        return Ok(unchanged);
-    }
     let pair = pair_for(repo, c, opts, work)?;
     if let Some(reason) = pair.skip {
         return Ok(Unit::skipped(reason));
