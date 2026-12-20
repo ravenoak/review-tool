@@ -567,6 +567,34 @@ mod tests {
     }
 
     #[test]
+    fn a_symlink_over_the_cap_prints_its_sizes_and_exits_clean() {
+        // The model classes a symlink by mode, before the size check, so a
+        // symlink whose target is over the cap reaches raw as a symlink. The
+        // capped reader would refuse it and the run would exit 2 every time.
+        // It prints ids and sizes like a too_large file, and counts as shown.
+        let mut repo = RepoBuilder::new();
+        repo.symlink("link", "../../a/long/target/path/one");
+        repo.write("keep.txt", b"keep\n");
+        let base = repo.commit("base");
+        repo.remove("link");
+        repo.symlink("link", "../../a/long/target/path/two");
+        let head = repo.commit("head");
+        let s = Scenario { repo, base, head };
+        let opts = Options {
+            max_blob_bytes: 10,
+            ..Options::default()
+        };
+        let model = model_of(&s, &opts);
+        let (text, missing) = render_text(&s, &model, &opts);
+        assert_eq!(missing, 0, "{text}");
+        assert!(text.contains("# not analyzed: symlink\n"), "{text}");
+        assert!(text.contains("# old ") && text.contains("# new "), "{text}");
+        assert!(text.contains(" 28 bytes\n"), "{text}");
+        assert!(!text.contains("unavailable"), "{text}");
+        assert!(!text.contains("@@"), "{text}");
+    }
+
+    #[test]
     fn a_retargeted_lfs_pointer_shows_the_changed_lines() {
         let s = review_testkit::lfs_pointer();
         let text = raw_of(&s, &Options::default());
