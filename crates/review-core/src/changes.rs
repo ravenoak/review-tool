@@ -491,10 +491,7 @@ fn tree_changes(
                         oid,
                         relation: None,
                     };
-                    refuse_if_not_kept(
-                        tracker.try_push_change(change, path.as_ref()),
-                        path.as_ref(),
-                    )?;
+                    refuse_if_not_kept(tracker.try_push_change(change, path.as_ref()))?;
                 }
             }
             Rec::Deletion {
@@ -523,10 +520,7 @@ fn tree_changes(
                         oid,
                         relation: None,
                     };
-                    refuse_if_not_kept(
-                        tracker.try_push_change(change, path.as_ref()),
-                        path.as_ref(),
-                    )?;
+                    refuse_if_not_kept(tracker.try_push_change(change, path.as_ref()))?;
                 }
             }
         }
