@@ -906,7 +906,7 @@ mod tests {
 
     use super::{BLOB_READS, DIFF_CALLS};
     use crate::{Options, build_model};
-    use review_testkit::{RepoBuilder, mode_only};
+    use review_testkit::{RepoBuilder, eq_classes, mode_only};
 
     fn counts() -> (usize, usize) {
         (DIFF_CALLS.with(|c| c.get()), BLOB_READS.with(|c| c.get()))
