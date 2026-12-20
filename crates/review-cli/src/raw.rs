@@ -299,6 +299,15 @@ fn push_degraded(
             let mut total: u64 = 0;
             for oid in [&file.old_oid, &file.new_oid].into_iter().flatten() {
                 match repo.blob_size_by_hex(oid) {
+                    // A blob over the cap is never read. Only a symlink gets
+                    // here that way (the model classes it by mode, before its
+                    // size): show the ids and sizes like a too_large file. It
+                    // is a degraded file shown as far as the cap allows, not a
+                    // read failure.
+                    Ok(size) if size > opts.max_blob_bytes => {
+                        push(buf, &format!("# not analyzed: {name}"));
+                        return Ok(push_sizes(buf, repo, file));
+                    }
                     Ok(size) => total = total.saturating_add(size),
                     Err(e) => return Ok(unavailable(buf, name, &e)),
                 }
