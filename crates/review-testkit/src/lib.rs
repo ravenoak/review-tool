@@ -291,6 +291,7 @@ pub fn git_safe_scenarios() -> Vec<(&'static str, Scenario)> {
         ("config_only_in_head", config_only_in_head()),
         ("stack", stack()),
         ("bidi", bidi()),
+        ("odd_modes", odd_modes()),
         ("odd_paths", odd_paths()),
         ("identical", identical()),
         ("config_symlinked_parent", config_symlinked_parent()),
