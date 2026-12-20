@@ -871,6 +871,53 @@ pub fn odd_modes() -> Scenario {
     Scenario { repo, base, head }
 }
 
+/// The paths of `eq_classes` that are renamed or chmod-ed with the same bytes.
+/// Both blob ids are equal for each, so no line diff is needed, but the kind
+/// of the file still counts (R33).
+///
+/// * `bin_old.dat` to `bin_new.dat`: a binary, renamed.
+/// * `mode_bin.dat`: a binary, 100644 to 100755.
+/// * `ptr_old.dat` to `ptr_new.dat`: an LFS pointer, renamed.
+/// * `latin_old.txt` to `latin_new.txt`: text with a byte that is not UTF-8.
+/// * `text_old.txt` to `text_new.txt`: plain text, renamed. No entry.
+/// * `mode_txt.sh`: plain text, 100644 to 100755. No entry.
+/// * `big_old.txt` to `big_new.txt`: about 600 bytes, so over a cap of 300.
+pub fn eq_classes() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    let binary: &[u8] = b"\x00\x01\x02 binary payload \x03\n";
+    let mode_binary: &[u8] = b"\x00\x09 another binary \x04\n";
+    let pointer = lfs_pointer_bytes('c', 4321);
+    let latin: &[u8] = b"caf\xe9 au lait\nsecond\n";
+    let text = numbered("text", 4, None);
+    let big = numbered("big", 40, None);
+    repo.write("bin_old.dat", binary);
+    repo.write("mode_bin.dat", mode_binary);
+    repo.write("ptr_old.dat", &pointer);
+    repo.write("latin_old.txt", latin);
+    repo.write("text_old.txt", &text);
+    repo.write("mode_txt.sh", b"#!/bin/sh\necho eq\n");
+    repo.write("big_old.txt", &big);
+    let base = repo.commit("base");
+    for old in [
+        "bin_old.dat",
+        "ptr_old.dat",
+        "latin_old.txt",
+        "text_old.txt",
+        "big_old.txt",
+    ] {
+        repo.remove(old);
+    }
+    repo.write("bin_new.dat", binary);
+    repo.write("ptr_new.dat", &pointer);
+    repo.write("latin_new.txt", latin);
+    repo.write("text_new.txt", &text);
+    repo.write("big_new.txt", &big);
+    repo.chmod_x("mode_bin.dat");
+    repo.chmod_x("mode_txt.sh");
+    let head = repo.commit("rename and chmod with the same bytes");
+    Scenario { repo, base, head }
+}
+
 /// The config on the fork commit, and the one `base` moves it to afterwards.
 pub const CONFIG_AT_FORK: &[u8] = b"# invented rules, at the fork\nversion = 1\n";
 pub const CONFIG_MOVED_ON_BASE: &[u8] =

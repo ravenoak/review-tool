@@ -13,9 +13,9 @@ use review_testkit::{
     BIDI_PATH, CONFIG_PATH, RepoBuilder, Scenario, TRAP_SENTINEL, bidi, bidi_variant,
     binary_modified, config_gitlink_parent, config_in_base, config_moved_after_fork,
     config_only_in_head, config_symlinked_parent, diverged, empty_file_added, empty_file_renamed,
-    file_to_symlink, git_changed_paths, hostile_tree, identical, large_blob, lfs_pointer,
-    many_renames, mode_and_edit, mode_only, non_utf8, odd_modes, odd_paths, openable_scenarios,
-    rename_pure, stack, submodule_added, symlink_added, unrelated,
+    eq_classes, file_to_symlink, git_changed_paths, hostile_tree, identical, large_blob,
+    lfs_pointer, many_renames, mode_and_edit, mode_only, non_utf8, odd_modes, odd_paths,
+    openable_scenarios, rename_pure, stack, submodule_added, symlink_added, unrelated,
 };
 
 // ---- helpers ----
@@ -216,6 +216,83 @@ fn submodule_symlink_lfs_are_not_analyzed() {
     let m = build(&lfs_pointer());
     assert_one_zero_hunk(&m, "asset.dat");
     assert_eq!(reasons_of(&m, "asset.dat"), [Reason::LfsPointer]);
+}
+
+/// The `not_analyzed` list as (path, reason) text pairs.
+fn listed(m: &Model) -> Vec<(String, &'static str)> {
+    m.not_analyzed
+        .iter()
+        .map(|n| {
+            let name = match n.reason {
+                Reason::Binary => "binary",
+                Reason::LfsPointer => "lfs_pointer",
+                Reason::NonUtf8 => "non_utf8",
+                Reason::TooLarge => "too_large",
+                other => panic!("unexpected reason {other:?}"),
+            };
+            (n.path.clone(), name)
+        })
+        .collect()
+}
+
+#[test]
+fn files_with_the_same_bytes_on_both_sides_keep_their_kind() {
+    // R33: an exact rename or a mode-only change has no line changes, so no
+    // diff is run, but a binary, a pointer or a non-UTF-8 file is still listed
+    // as one. P4: the lens may add attention and never drop it.
+    let s = eq_classes();
+    let m = build(&s);
+    assert_eq!(
+        listed(&m),
+        [
+            ("bin_new.dat".to_owned(), "binary"),
+            ("latin_new.txt".to_owned(), "non_utf8"),
+            ("mode_bin.dat".to_owned(), "binary"),
+            ("ptr_new.dat".to_owned(), "lfs_pointer"),
+        ]
+    );
+    // Plain text, renamed or chmod-ed, has no entry, as before.
+    for path in ["text_new.txt", "mode_txt.sh", "big_new.txt"] {
+        assert!(reasons_of(&m, path).is_empty(), "{path}");
+    }
+    // Every file is still one zero-line unit.
+    for path in [
+        "bin_new.dat",
+        "mode_bin.dat",
+        "ptr_new.dat",
+        "latin_new.txt",
+    ] {
+        assert_one_zero_hunk(&m, path);
+    }
+}
+
+#[test]
+fn a_file_with_the_same_blob_on_both_sides_over_the_cap_is_too_large() {
+    // The size cap applies to equal ids too, from the header, before a read.
+    let opts = Options {
+        max_blob_bytes: 300,
+        ..Options::default()
+    };
+    let m = build_with(&eq_classes(), &opts);
+    assert_eq!(reasons_of(&m, "big_new.txt"), [Reason::TooLarge]);
+    assert_one_zero_hunk(&m, "big_new.txt");
+    // The small files keep the kinds of the default run.
+    assert_eq!(listed(&m).len(), 5, "{:#?}", m.not_analyzed);
+}
+
+#[test]
+fn equal_oid_files_are_classified_and_conserve() {
+    let s = eq_classes();
+    for opts in [
+        Options::default(),
+        Options {
+            max_blob_bytes: 300,
+            ..Options::default()
+        },
+    ] {
+        let m = build_with(&s, &opts);
+        review_core::check_conservation(s.repo.path(), &m, &opts).expect("check_conservation");
+    }
 }
 
 #[test]
