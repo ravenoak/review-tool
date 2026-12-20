@@ -1,0 +1,415 @@
+//! Hardened repository access (I2, ADR 0008). Nothing here runs a program
+//! named by the reviewed repository, and nothing here reads repo-local config
+//! values.
+
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use gix::config::source::Kind;
+
+use crate::{Error, escape_text};
+
+/// Config filter: accepts a section only if it is not repo-local. gix applies
+/// it to its own lookups. It does not hide anything from
+/// `config_snapshot().string(key)`, so our code never reads repo config values.
+///
+/// Public (and hidden from docs) only so that the integration tests can use
+/// the very function `Repo::open` installs.
+#[doc(hidden)]
+pub fn reject_repo_local(meta: &gix::config::file::Metadata) -> bool {
+    meta.source.kind() != Kind::Repository
+}
+
+/// The options `Repo::open` uses. Isolated (no user, system or environment
+/// config, no `[include]`), the repo-local filter, replace refs off, and the
+/// commit-graph cache off. A commit-graph file in the repository is data the
+/// reviewed repository controls: a forged one moves the merge base with no
+/// error, and `core.commitGraph` is read from repo-local config, which the
+/// filter does not hide from gix's own lookup of that key.
+///
+/// Public (and hidden from docs) for the same reason as `reject_repo_local`:
+/// the tests open a repository with exactly these options.
+#[doc(hidden)]
+pub fn hardened_options() -> gix::open::Options {
+    gix::open::Options::isolated()
+        .filter_config_section(reject_repo_local)
+        .config_overrides(["core.useReplaceRefs=false", "core.commitGraph=false"])
+}
+
+/// The error and its causes on one line. gix's top message alone, such as
+/// "Repository configuration could not be loaded", hides the reason.
+fn chain(e: &dyn std::error::Error) -> String {
+    let mut text = e.to_string();
+    let mut cause = e.source();
+    while let Some(c) = cause {
+        text.push_str(": ");
+        text.push_str(&c.to_string());
+        cause = c.source();
+    }
+    text
+}
+
+/// Longest stretch of user or repository text that an error message repeats.
+const SPEC_CHARS: usize = 200;
+/// Longest cause chain from gix that an error message repeats.
+const CAUSE_CHARS: usize = 1000;
+
+/// At most `max` characters of `text`, with `...` if it was cut, and then
+/// escaped: nothing from the repository or the command line reaches a message
+/// unescaped (I3), and no message grows with its input.
+fn shown(text: &str, max: usize) -> String {
+    let mut clipped: String = text.chars().take(max).collect();
+    if text.chars().nth(max).is_some() {
+        clipped.push_str("...");
+    }
+    escape_text(clipped.as_bytes())
+}
+
+pub(crate) fn git_error(e: impl std::error::Error) -> Error {
+    Error::Git(shown(&chain(&e), CAUSE_CHARS))
+}
+
+/// An error for a revision that cannot be used.
+fn revision_error(spec: &str, why: &str) -> Error {
+    Error::Usage(format!(
+        "cannot use {} as a commit: {}",
+        shown(spec, SPEC_CHARS),
+        shown(why, CAUSE_CHARS / 2)
+    ))
+}
+
+/// True if `path` exists, without following a symlink. A dangling symlink
+/// counts, because git would still read the name.
+fn exists(path: &Path) -> Result<bool, Error> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(Error::Git(shown(
+            &format!("cannot inspect {}: {e}", path.display()),
+            CAUSE_CHARS,
+        ))),
+    }
+}
+
+/// Refuses a repository that we cannot read the same way on every gix version
+/// or whose history depends on something outside it. `git_dir` is the common
+/// git directory. Plain file checks: gix cannot be told to ignore alternates,
+/// a shallow boundary makes the merge-base depend on clone depth, grafts
+/// rewrite history, and reftable refs are not readable in this build.
+fn refuse_unsupported(git_dir: &Path) -> Result<(), Error> {
+    if exists(&git_dir.join("objects/info/alternates"))? {
+        return Err(Error::Usage(
+            "refusing a repository with objects/info/alternates: its objects live outside it, \
+             so results would depend on other storage"
+                .into(),
+        ));
+    }
+    if exists(&git_dir.join("info/grafts"))? {
+        return Err(Error::Usage(
+            "refusing a repository with info/grafts: it rewrites history, and gix ignores it \
+             today, so a gix upgrade could change results"
+                .into(),
+        ));
+    }
+    if exists(&git_dir.join("reftable"))? {
+        return Err(Error::Usage(
+            "refusing a repository that uses the reftable ref format: gix is built without it"
+                .into(),
+        ));
+    }
+    if exists(&git_dir.join("shallow"))? {
+        return Err(Error::Usage(
+            "refusing a shallow repository: the merge base would depend on clone depth. \
+             Fetch the full history first"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The git directory of the usual layouts, found without gix: `path/.git` when
+/// it is a directory, or `path` when it is a bare repository. A `.git` file (a
+/// linked worktree) is left to the check on gix's own common dir.
+fn guess_git_dir(path: &Path) -> Option<std::path::PathBuf> {
+    let dot_git = path.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    let bare = !exists(&dot_git).unwrap_or(true)
+        && path.join("HEAD").is_file()
+        && path.join("objects").is_dir();
+    bare.then(|| path.to_path_buf())
+}
+
+/// True if `s` is a full lowercase object id of exactly `hex_len` hex digits,
+/// where `hex_len` is `repo.object_hash().len_in_hex()` (40 for SHA-1, 64 for
+/// SHA-256). Tying the length to the repository's hash keeps the answer the
+/// same whichever hash kinds gix is built with (final review, f5). Nothing
+/// else is passed to the revision parser, so a ref name, an option or
+/// `HEAD~3` in a model is never resolved.
+pub(crate) fn is_full_oid_hex(s: &str, hex_len: usize) -> bool {
+    s.len() == hex_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// What a path names in a commit's tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Found {
+    /// Nothing is there, or the path runs through something that is not a
+    /// directory (a file, a symlink or a submodule in the middle of it).
+    Missing,
+    /// An entry is there and it is not a regular file: a directory, a symlink
+    /// or a submodule. The text says which.
+    NotAFile(&'static str),
+    /// A regular file, by blob id.
+    File(gix::ObjectId),
+}
+
+/// A repository opened for reading only.
+#[derive(Debug)]
+pub struct Repo {
+    repo: gix::Repository,
+}
+
+impl Repo {
+    /// Opens the repository at `path` (a work tree or a git directory) with the
+    /// hardened options. A repository with alternates or a shallow boundary is
+    /// refused with `Error::Usage` before gix opens it. Nothing is discovered
+    /// upward from `path`.
+    pub fn open(path: &Path) -> Result<Repo, Error> {
+        if let Some(git_dir) = guess_git_dir(path) {
+            refuse_unsupported(&git_dir)?;
+        }
+        let repo = gix::open_opts(path, hardened_options()).map_err(git_error)?;
+        // The authoritative check, for layouts the guess does not cover.
+        refuse_unsupported(repo.common_dir())?;
+        Ok(Repo { repo })
+    }
+
+    /// The length of a full object id in hex digits for this repository's hash.
+    pub(crate) fn hex_len(&self) -> usize {
+        self.repo.object_hash().len_in_hex()
+    }
+
+    /// The opened repository, for the engine's own readers.
+    pub(crate) fn gix(&self) -> &gix::Repository {
+        &self.repo
+    }
+
+    /// Resolves `spec` to a commit id, peeling annotated tags. A spec that
+    /// starts with `-` is refused before gix sees it, so it can never be read
+    /// as an option. A spec that is not one commit is a usage error.
+    pub fn resolve_commit(&self, spec: &str) -> Result<gix::ObjectId, Error> {
+        if spec.starts_with('-') {
+            return Err(revision_error(spec, "a revision cannot start with '-'"));
+        }
+        let id = self
+            .repo
+            .rev_parse_single(spec)
+            .map_err(|e| revision_error(spec, &chain(&e)))?;
+        let commit = id
+            .object()
+            .and_then(|object| object.peel_to_commit())
+            .map_err(|e| revision_error(spec, &chain(&e)))?;
+        Ok(commit.id)
+    }
+
+    /// The merge base of two commits. Unrelated histories are a usage error.
+    pub fn merge_base(&self, a: gix::ObjectId, b: gix::ObjectId) -> Result<gix::ObjectId, Error> {
+        match self.repo.merge_base(a, b).map_err(git_error)? {
+            Some(id) => Ok(id.detach()),
+            None => Err(Error::Usage(
+                "no merge base: the two commits have unrelated histories".into(),
+            )),
+        }
+    }
+
+    /// The oid and bytes of the regular file at `path` in `commit`'s tree, or
+    /// `None` if nothing is there. `path` uses `/`; each part must match a name
+    /// exactly, so `.`, `..`, empty parts and a trailing `/` find nothing.
+    ///
+    /// A directory, a symlink or a submodule at `path` is a usage error, not
+    /// `None` and not a followed link: the caller asked for a file and one
+    /// exists under that name.
+    ///
+    /// A blob over `max_bytes` is an `Error::Git`, decided from the object
+    /// header before anything is read.
+    pub fn read_at(
+        &self,
+        commit: gix::ObjectId,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<Option<(gix::ObjectId, Vec<u8>)>, Error> {
+        match self.find_file(commit, path)? {
+            Found::Missing => Ok(None),
+            Found::NotAFile(what) => Err(Error::Usage(format!(
+                "{} is {what}, not a file",
+                shown(path, SPEC_CHARS)
+            ))),
+            Found::File(id) => Ok(Some((id, self.read_blob_within(id, max_bytes)?))),
+        }
+    }
+
+    /// What `path` names in `commit`'s tree, without reading the blob.
+    ///
+    /// A path that runs through a symlink, a submodule or a file is `Missing`.
+    /// Nothing is followed (a symlink target is never read, a gitlink id is
+    /// never looked up), so a caller that wants a fixed file treats such a path
+    /// as "no file". `path` is split on `/`, and each part must match a name
+    /// exactly (see `read_at`).
+    pub fn find_file(&self, commit: gix::ObjectId, path: &str) -> Result<Found, Error> {
+        let mut tree = self
+            .repo
+            .find_commit(commit)
+            .map_err(git_error)?
+            .tree()
+            .map_err(git_error)?;
+        let mut parts = path.split('/').peekable();
+        while let Some(part) = parts.next() {
+            let Some(entry) = tree.find_entry(part) else {
+                return Ok(Found::Missing);
+            };
+            let mode = entry.mode();
+            if parts.peek().is_some() {
+                // Only a directory can be entered. Anything else ends the walk
+                // before gix reads it: a gitlink's id is not in the object
+                // store, and a symlink is never followed.
+                if !mode.is_tree() {
+                    return Ok(Found::Missing);
+                }
+                // The mode is data from the repository and can lie: a
+                // directory entry may name a blob. Check the kind from the
+                // header (no read), then convert with a fallible call. gix's
+                // `into_tree` panics on a wrong kind, so it is never used.
+                let header = self
+                    .repo
+                    .find_header(entry.object_id())
+                    .map_err(git_error)?;
+                if header.kind() != gix::object::Kind::Tree {
+                    return Ok(Found::Missing);
+                }
+                let next = entry
+                    .object()
+                    .map_err(git_error)?
+                    .try_into_tree()
+                    .map_err(git_error)?;
+                tree = next;
+            } else if mode.is_tree() {
+                return Ok(Found::NotAFile("a directory"));
+            } else if mode.is_link() {
+                return Ok(Found::NotAFile("a symlink"));
+            } else if !mode.is_blob() {
+                // A submodule: its id is not in the object store.
+                return Ok(Found::NotAFile("a submodule"));
+            } else {
+                return Ok(Found::File(entry.object_id()));
+            }
+        }
+        Ok(Found::Missing)
+    }
+
+    /// The size of blob `id` in bytes, from its header: the blob is not read.
+    /// An object that is not a blob (a tree or a commit named by a lying
+    /// entry) is an `Error::Git`. Never pass a gitlink's id.
+    pub fn blob_size(&self, id: gix::ObjectId) -> Result<u64, Error> {
+        let header = self.repo.find_header(id).map_err(git_error)?;
+        if header.kind() != gix::object::Kind::Blob {
+            return Err(Error::Git(shown(
+                &format!("object {id} is a {}, not a blob", header.kind()),
+                CAUSE_CHARS,
+            )));
+        }
+        Ok(header.size())
+    }
+
+    /// The bytes of the blob named by `oid_hex` (full lowercase hex), if its
+    /// size is at most `max_bytes`.
+    ///
+    /// This is an UNSCOPED read by object id: it reads any blob in the object
+    /// store, not only blobs that belong to a diff. It is size-capped (the size
+    /// comes from the object header before the blob is read), never runs
+    /// anything and never follows a ref. The string is parsed as an object id
+    /// and nothing else: it is never given to the revision parser, so a ref
+    /// name, `HEAD:path` or an option-like string is a usage error. Callers
+    /// must pass only ids that a model from `build_model` just produced, never
+    /// text from user arguments. A malformed id (not as many lowercase hex digits as
+    /// the repository's hash has, 40 for SHA-1) is `Error::Usage`; a blob that is absent, is not a
+    /// blob (a tree, a commit) or is over the cap is `Error::Git`. Messages
+    /// are escaped.
+    ///
+    /// Public (and hidden from docs) only for the CLI's `raw` view, like
+    /// `reject_repo_local`.
+    #[doc(hidden)]
+    pub fn read_blob_capped(&self, oid_hex: &str, max_bytes: u64) -> Result<Vec<u8>, Error> {
+        let id = self.parse_full_oid(oid_hex)?;
+        self.read_blob_within(id, max_bytes)
+    }
+
+    /// The size in bytes of the blob named by `oid_hex`, from its header. The
+    /// same id rules, and the same scope warning, as `read_blob_capped`.
+    #[doc(hidden)]
+    pub fn blob_size_by_hex(&self, oid_hex: &str) -> Result<u64, Error> {
+        self.blob_size(self.parse_full_oid(oid_hex)?)
+    }
+
+    /// `oid_hex` as an object id, if it is a full lowercase id for this
+    /// repository's hash. Anything else is `Error::Usage`.
+    fn parse_full_oid(&self, oid_hex: &str) -> Result<gix::ObjectId, Error> {
+        is_full_oid_hex(oid_hex, self.hex_len())
+            .then(|| gix::ObjectId::from_hex(oid_hex.as_bytes()).ok())
+            .flatten()
+            .ok_or_else(|| {
+                Error::Usage(format!(
+                    "{} is not a full lowercase object id",
+                    shown(oid_hex, SPEC_CHARS)
+                ))
+            })
+    }
+
+    /// The bytes of blob `id` if its header size is at most `max_bytes`.
+    fn read_blob_within(&self, id: gix::ObjectId, max_bytes: u64) -> Result<Vec<u8>, Error> {
+        let size = self.blob_size(id)?;
+        if size > max_bytes {
+            return Err(Error::Git(format!(
+                "blob {id} is {size} bytes, over the cap of {max_bytes}"
+            )));
+        }
+        self.read_blob(id)
+    }
+
+    /// The bytes of blob `id`. Check `blob_size` against a cap first when the
+    /// size is not known to be small. The kind is checked before the object is
+    /// read: a tree or a commit is an `Error::Git`, never file text. Never pass
+    /// a gitlink's id.
+    pub fn read_blob(&self, id: gix::ObjectId) -> Result<Vec<u8>, Error> {
+        self.blob_size(id)?;
+        Ok(self.repo.find_object(id).map_err(git_error)?.detach().data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_full_oid_hex;
+
+    #[test]
+    fn the_length_must_equal_the_hash_length_of_the_repository() {
+        let sha1 = "ab".repeat(20);
+        let sha256 = "cd".repeat(32);
+        assert!(is_full_oid_hex(&sha1, 40));
+        assert!(is_full_oid_hex(&sha256, 64));
+        // A SHA-256 id in a SHA-1 repository, and the reverse, is not an id.
+        assert!(!is_full_oid_hex(&sha256, 40));
+        assert!(!is_full_oid_hex(&sha1, 64));
+        for len in [0, 39, 41, 63, 65] {
+            assert!(!is_full_oid_hex(&"a".repeat(len), 40), "{len}");
+        }
+    }
+
+    #[test]
+    fn only_lowercase_hex_digits_count() {
+        assert!(!is_full_oid_hex(&"AB".repeat(20), 40));
+        assert!(!is_full_oid_hex(&format!("{}g", "a".repeat(39)), 40));
+        assert!(!is_full_oid_hex(&format!("{} ", "a".repeat(39)), 40));
+        assert!(!is_full_oid_hex(&format!("\n{}", "a".repeat(39)), 40));
+    }
+}

@@ -1,0 +1,34 @@
+[package]
+name = "review-core"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gix = { version = "=0.91.0", default-features = false, features = ["sha1", "revision"] }
+# Rename tracking. `blob` is gix-diff's rewrite tracker and blob platform.
+gix-diff = { version = "=0.71.0", default-features = false, features = ["blob", "sha1"] }
+# Named only to build the attribute-free blob platform by hand (see changes.rs).
+gix-filter = { version = "=0.37.0", default-features = false }
+gix-worktree = { version = "=0.60.0", default-features = false, features = ["attributes"] }
+sha2 = { version = "0.11.3", default-features = false }
+# The model and the options are serialized to JSON. `derive` pulls in serde_derive,
+# a proc macro that runs at build time and reads only our own source.
+serde = { version = "1.0.230", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+thiserror = "2.0.21"
+
+[build-dependencies]
+# build.rs hashes src/ for the analyzer version (ADR 0012).
+sha2 = { version = "0.11.3", default-features = false }
+
+[dev-dependencies]
+review-testkit = { path = "../review-testkit" }
+# Temp dirs for the fixture bin test. Already in the tree through review-testkit.
+tempfile = { version = "3.27.0", default-features = false }
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }

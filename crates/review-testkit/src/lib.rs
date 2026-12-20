@@ -1,0 +1,347 @@
+//! Dev-only fixture builder: synthetic git repositories for tests.
+//!
+//! Every git call here runs with a scrubbed environment, so the host's git
+//! configuration, identity and hooks cannot change a fixture. The same inputs
+//! give the same commit ids on every machine.
+
+// This crate builds fixtures by running git. No other crate may do that.
+#![allow(clippy::disallowed_methods)]
+
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+mod scenarios;
+
+pub use scenarios::{
+    BASIC_HEAD_BYTES, BASIC_PATH, BIDI_PATH, CONFIG_AT_BASE, CONFIG_AT_FORK, CONFIG_AT_HEAD,
+    CONFIG_MOVED_ON_BASE, CONFIG_PATH, EMPTY_BLOB_OID, GITLINK_OID, HOSTILE_DIR_ENTRY,
+    HOSTILE_FILE_ENTRY, PARENT_CONFIG, POISONED_COMMITTED_ATTRIBUTES, POISONED_PAYLOAD,
+    POISONED_REPO_DIR, POISONED_SENTINEL, PoisonedPaths, REPLACE_ORIGINAL, REPLACE_PATH,
+    TRAP_SENTINEL, TRUNK_CONFIG, annotated_tag, attributes_in_base, attributes_in_head,
+    basename_and_limit, bidi, bidi_variant, binary_modified, config_gitlink_parent, config_in_base,
+    config_moved_after_fork, config_only_in_head, config_symlinked_parent, config_trap, deleted,
+    dir_file_swap, directory_rename, diverged, empty_file_added, empty_file_renamed, eq_classes,
+    file_to_symlink, hostile_tree, identical, large_blob, lfs_pointer, lying_commit_graph,
+    many_renames, mode_and_edit, mode_only, non_utf8, odd_modes, odd_paths, poisoned, poisoned_in,
+    poisoned_paths, raw_byte_path, reftable, rename_edit, rename_pure, replace_ref, sha256,
+    shallow, stack, submodule_added, symlink_added, unrelated, with_alternates, with_grafts,
+};
+
+const AUTHOR_NAME: &str = "Fixture Author";
+const AUTHOR_EMAIL: &str = "fixture@example.invalid";
+/// 2026-01-01T00:00:00Z as Unix seconds. Commit n gets this plus 60 n.
+const EPOCH_START: u64 = 1_767_225_600;
+const EPOCH_STEP: u64 = 60;
+
+/// A git command with only `PATH` kept from the host environment. `tick` is
+/// the number of commits made so far, which sets the fixed dates.
+fn scrubbed_git(dir: &Path, tick: u64) -> Command {
+    let date = format!("{} +0000", EPOCH_START + EPOCH_STEP * tick);
+    let mut cmd = Command::new("git");
+    cmd.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", AUTHOR_NAME)
+        .env("GIT_AUTHOR_EMAIL", AUTHOR_EMAIL)
+        .env("GIT_AUTHOR_DATE", &date)
+        .env("GIT_COMMITTER_NAME", AUTHOR_NAME)
+        .env("GIT_COMMITTER_EMAIL", AUTHOR_EMAIL)
+        .env("GIT_COMMITTER_DATE", &date)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.precomposeUnicode=false",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .current_dir(dir);
+    cmd
+}
+
+/// Runs `cmd` and returns stdout. Panics with stderr on failure: a fixture
+/// that cannot be built is a test bug.
+fn run<S: AsRef<OsStr>>(mut cmd: Command, args: &[S]) -> String {
+    let out = cmd.args(args).output().expect("cannot run git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args.iter().map(AsRef::as_ref).collect::<Vec<&OsStr>>(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// A repository in a temporary directory, removed when the builder drops.
+pub struct RepoBuilder {
+    path: PathBuf,
+    /// The temp directory that holds `path`, if this builder owns one.
+    guard: Option<tempfile::TempDir>,
+    commits: u64,
+}
+
+impl RepoBuilder {
+    /// An empty repository on branch `main`.
+    pub fn new() -> Self {
+        Self::new_with_init(&[])
+    }
+
+    /// Like `new`, with extra arguments for `git init`, for example
+    /// `--object-format=sha256`. The template directory is always empty, so a
+    /// host template cannot change what is staged.
+    pub fn new_with_init(init_args: &[&str]) -> Self {
+        let dir = tempfile::tempdir().expect("cannot create a temp dir");
+        Self::init(dir.path().to_path_buf(), Some(dir), init_args)
+    }
+
+    /// An empty repository at `path`, which is created if it is missing and is
+    /// not removed on drop. For fixtures that must outlive the process, such
+    /// as the `fixture` binary's.
+    pub fn new_at(path: &Path) -> Self {
+        fs::create_dir_all(path).expect("cannot create the repository directory");
+        Self::init(path.to_path_buf(), None, &[])
+    }
+
+    fn init(path: PathBuf, guard: Option<tempfile::TempDir>, init_args: &[&str]) -> Self {
+        let mut repo = Self {
+            path,
+            guard,
+            commits: 0,
+        };
+        let mut args = vec!["init", "--quiet", "--template="];
+        args.extend_from_slice(init_args);
+        repo.git(&args);
+        repo
+    }
+
+    /// Removes `dir` when this builder drops. For a fixture whose repository
+    /// sits inside a larger temp root.
+    pub fn keep(&mut self, dir: tempfile::TempDir) {
+        assert!(self.guard.is_none(), "this builder already owns a temp dir");
+        self.guard = Some(dir);
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Writes a file, creating parent directories. `rel` is relative to the
+    /// repository root and may point into `.git`, for a raw config write.
+    pub fn write(&mut self, rel: impl AsRef<Path>, bytes: &[u8]) {
+        let path = self.target(rel.as_ref());
+        fs::create_dir_all(path.parent().unwrap()).expect("cannot create directories");
+        fs::write(path, bytes).expect("cannot write a file");
+    }
+
+    pub fn symlink(&mut self, rel: impl AsRef<Path>, target: &str) {
+        let path = self.target(rel.as_ref());
+        fs::create_dir_all(path.parent().unwrap()).expect("cannot create directories");
+        symlink(target, path).expect("cannot create a symlink");
+    }
+
+    pub fn remove(&mut self, rel: impl AsRef<Path>) {
+        fs::remove_file(self.target(rel.as_ref())).expect("cannot remove a file");
+    }
+
+    pub fn chmod_x(&mut self, rel: impl AsRef<Path>) {
+        let path = self.target(rel.as_ref());
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("cannot chmod");
+    }
+
+    /// Runs git in the repository and returns stdout. It does not advance
+    /// the commit clock: use `commit` for that.
+    pub fn git<S: AsRef<OsStr>>(&mut self, args: &[S]) -> String {
+        run(scrubbed_git(self.path(), self.commits), args)
+    }
+
+    /// Stages everything, commits (an empty commit is allowed) and returns
+    /// the commit id in hex. Each commit is 60 seconds after the previous one.
+    pub fn commit(&mut self, msg: &str) -> String {
+        self.git(&["add", "--all"]);
+        self.git(&["commit", "--quiet", "--allow-empty", "-m", msg]);
+        let oid = self.git(&["rev-parse", "HEAD"]).trim().to_owned();
+        self.commits += 1;
+        oid
+    }
+
+    /// Creates a branch at `HEAD` without switching to it.
+    pub fn branch(&mut self, name: &str) {
+        self.git(&["branch", name]);
+    }
+
+    pub fn checkout(&mut self, name: &str) {
+        self.git(&["checkout", "--quiet", name]);
+    }
+
+    fn target(&self, rel: &Path) -> std::path::PathBuf {
+        assert!(rel.is_relative(), "{rel:?} is not relative");
+        self.path().join(rel)
+    }
+}
+
+impl Default for RepoBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A repository plus the two revisions a test compares.
+pub struct Scenario {
+    pub repo: RepoBuilder,
+    pub base: String,
+    pub head: String,
+}
+
+/// Every scenario that `Repo::open` accepts, by name. Each task that adds an
+/// openable scenario appends it here. Oracle tests skip the name "poisoned".
+pub fn openable_scenarios() -> Vec<(&'static str, Scenario)> {
+    vec![
+        ("config_trap", config_trap()),
+        ("replace_ref", replace_ref()),
+        ("annotated_tag", annotated_tag()),
+        ("diverged", diverged()),
+        ("lying_commit_graph", lying_commit_graph()),
+        ("unrelated", unrelated()),
+        ("rename_pure", rename_pure()),
+        ("rename_edit", rename_edit()),
+        ("mode_only", mode_only()),
+        ("mode_and_edit", mode_and_edit()),
+        ("empty_file_added", empty_file_added()),
+        ("symlink_added", symlink_added()),
+        ("file_to_symlink", file_to_symlink()),
+        ("submodule_added", submodule_added()),
+        ("deleted", deleted()),
+        ("binary_modified", binary_modified()),
+        ("many_renames", many_renames()),
+        ("directory_rename", directory_rename()),
+        ("dir_file_swap", dir_file_swap()),
+        ("raw_byte_path", raw_byte_path()),
+        ("attributes_in_base", attributes_in_base()),
+        ("empty_file_renamed", empty_file_renamed()),
+        ("basename_and_limit", basename_and_limit()),
+        ("non_utf8", non_utf8()),
+        ("lfs_pointer", lfs_pointer()),
+        ("large_blob", large_blob()),
+        ("config_in_base", config_in_base()),
+        ("config_only_in_head", config_only_in_head()),
+        ("stack", stack()),
+        ("bidi", bidi()),
+        ("odd_paths", odd_paths()),
+        ("identical", identical()),
+        ("config_symlinked_parent", config_symlinked_parent()),
+        ("config_gitlink_parent", config_gitlink_parent()),
+        ("config_moved_after_fork", config_moved_after_fork()),
+        ("hostile_tree", hostile_tree()),
+        ("odd_modes", odd_modes()),
+        ("eq_classes", eq_classes()),
+        ("poisoned", poisoned()),
+        ("attributes_in_head", attributes_in_head()),
+    ]
+}
+
+/// Scenarios that a test may run system git on (R17b). An explicit allowlist,
+/// never "everything but the traps": a new trap fixture must not be covered by
+/// git by default. Each new benign scenario is added here by hand, and the
+/// oracle test's floor catches one that was forgotten.
+///
+/// Excluded on purpose: `config_trap` and `poisoned` (their repo config runs a
+/// program if git reads it). `lying_commit_graph` and `replace_ref` are listed:
+/// the oracles (`git_changed_paths`, `git_name_status`) are two-dot diffs and
+/// `git_changed_paths` runs with `--no-replace-objects` and
+/// `core.commitGraph=false`. A caller that runs git differently on these two
+/// must do the same.
+pub fn git_safe_scenarios() -> Vec<(&'static str, Scenario)> {
+    vec![
+        ("replace_ref", replace_ref()),
+        ("annotated_tag", annotated_tag()),
+        ("diverged", diverged()),
+        ("lying_commit_graph", lying_commit_graph()),
+        ("unrelated", unrelated()),
+        ("rename_pure", rename_pure()),
+        ("rename_edit", rename_edit()),
+        ("mode_only", mode_only()),
+        ("mode_and_edit", mode_and_edit()),
+        ("empty_file_added", empty_file_added()),
+        ("symlink_added", symlink_added()),
+        ("file_to_symlink", file_to_symlink()),
+        ("submodule_added", submodule_added()),
+        ("deleted", deleted()),
+        ("binary_modified", binary_modified()),
+        ("many_renames", many_renames()),
+        ("directory_rename", directory_rename()),
+        ("dir_file_swap", dir_file_swap()),
+        ("raw_byte_path", raw_byte_path()),
+        ("attributes_in_base", attributes_in_base()),
+        ("empty_file_renamed", empty_file_renamed()),
+        ("basename_and_limit", basename_and_limit()),
+        ("non_utf8", non_utf8()),
+        ("lfs_pointer", lfs_pointer()),
+        ("large_blob", large_blob()),
+        ("config_in_base", config_in_base()),
+        ("config_only_in_head", config_only_in_head()),
+        ("stack", stack()),
+        ("bidi", bidi()),
+        ("odd_modes", odd_modes()),
+        ("eq_classes", eq_classes()),
+        ("odd_paths", odd_paths()),
+        ("identical", identical()),
+        ("config_symlinked_parent", config_symlinked_parent()),
+        ("config_gitlink_parent", config_gitlink_parent()),
+        ("config_moved_after_fork", config_moved_after_fork()),
+        ("attributes_in_head", attributes_in_head()),
+    ]
+}
+
+/// Oracle: `git diff --name-status --no-renames base head`, one entry per
+/// line, sorted. Runs in the same scrubbed environment as the builder.
+pub fn git_name_status(repo: &Path, base: &str, head: &str) -> Vec<String> {
+    let out = run(
+        scrubbed_git(repo, 0),
+        &["diff", "--name-status", "--no-renames", base, head],
+    );
+    let mut lines: Vec<String> = out.lines().map(str::to_owned).collect();
+    lines.sort();
+    lines
+}
+
+/// Oracle for paths: `git diff -z --name-only --no-renames base head`, as raw
+/// bytes, with no quoting.
+pub fn git_changed_paths(repo: &Path, base: &str, head: &str) -> BTreeSet<Vec<u8>> {
+    // Replace refs and the commit-graph are repository data: turn both off so
+    // the answer is the same on every scenario, `lying_commit_graph` included.
+    let out = scrubbed_git(repo, 0)
+        .args([
+            "--no-replace-objects",
+            "-c",
+            "core.commitGraph=false",
+            "diff",
+            "-z",
+            "--name-only",
+            "--no-renames",
+            base,
+            head,
+        ])
+        .output()
+        .expect("cannot run git");
+    assert!(
+        out.status.success(),
+        "git diff failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect()
+}
