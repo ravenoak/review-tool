@@ -29,4 +29,4 @@ Ideas parked on purpose (P2). Nothing here is scheduled. Move an item into scope
 
 ## Found during M0b
 
-Tracked as GitHub issues labeled `m0b-followup`. Milestones M1 to M5 have their own issues labeled `milestone`. New findings go to issues, not here (P2 ideas stay in this file).
+Tracked as GitHub issues labeled `m0b-followup` (#4 to #34, #40 and #41). Milestones M1 to M5 have their own issues labeled `milestone`. New findings go to issues, not here (P2 ideas stay in this file).
