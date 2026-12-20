@@ -1,11 +1,17 @@
 //! The `raw` view: a unified diff of the model, with every byte from the
 //! repository escaped (I3).
 //!
-//! Where it comes from: the hunks are the ones `build_model` produced (engine
-//! output) and nothing else. This module does not diff anything itself. It
-//! reads the two blobs of each file that has line hunks, by the ids in the
-//! model, and prints the lines the hunks name. It does not run the
-//! conservation check (that is `check`).
+//! Where it comes from: for a file with line hunks, the hunks are the ones
+//! `build_model` produced (engine output). This module reads the two blobs by
+//! the ids in the model and prints the lines the hunks name. It does not run
+//! the conservation check (that is `check`).
+//!
+//! The one place it diffs is the fallback for a file the model did not
+//! line-diff (a symlink, an LFS pointer, a file past the hunk cap or the diff
+//! budget): it runs the same line diff on the two blobs and prints it under
+//! `# not analyzed: <reason>, plain diff` (I6, R28). Those plain diffs have
+//! their own byte budget (R32), and a file left out is marked and makes the
+//! run exit 2.
 //!
 //! Format, per file in the model's order:
 //!
@@ -356,12 +362,12 @@ pub fn render(
     })
 }
 
-/// How `render` reads a blob: by id, under a cap. A seam, so that a test can
-/// make a read fail after output started.
 /// Reads one side of a file: the blob a model oid names, or nothing for an
 /// absent side.
 type ReadSide<'a> = &'a dyn Fn(Option<&str>) -> Result<Vec<u8>, Error>;
 
+/// How `render` reads a blob: by id, under a cap. A seam, so that a test can
+/// make a read fail after output started.
 type ReadBlob<'a> = &'a dyn Fn(&Repo, &str, u64) -> Result<Vec<u8>, Error>;
 
 fn render_with(
