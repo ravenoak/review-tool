@@ -1073,6 +1073,47 @@ mod tests {
     }
 
     #[test]
+    fn files_with_the_same_bytes_on_both_sides_are_marked_by_their_kind() {
+        // R33: the model lists them, and raw says what each is.
+        let s = review_testkit::eq_classes();
+        let opts = Options {
+            max_blob_bytes: 300,
+            ..Options::default()
+        };
+        let model = model_of(&s, &opts);
+        let (text, missing) = render_text(&s, &model, &opts);
+        assert_eq!(missing, 0, "{text}");
+        let chunk = |path: &str| -> String {
+            let start = text.find(&format!("+++ b/{path}\n")).expect(path);
+            let rest = &text[start..];
+            let end = rest.find("\n--- ").map_or(rest.len(), |i| i + 1);
+            rest[..end].to_owned()
+        };
+        // A binary with the same bytes: the rename or mode line only.
+        assert!(chunk("bin_new.dat").contains("# renamed (similarity 100%)\n"));
+        assert!(!text.contains("Binary files differ"), "{text}");
+        assert!(chunk("mode_bin.dat").contains("# mode 100644 -> 100755\n"));
+        // A pointer is marked, with an empty plain diff.
+        assert!(
+            chunk("ptr_new.dat").contains("# not analyzed: lfs_pointer, plain diff\n"),
+            "{text}"
+        );
+        assert!(!chunk("ptr_new.dat").contains("@@"));
+        // Non-UTF-8 text is a note.
+        assert!(
+            chunk("latin_new.txt").contains("# note: non_utf8\n"),
+            "{text}"
+        );
+        // Over the cap: sizes, nothing read.
+        let big = chunk("big_new.txt");
+        assert!(big.contains("# not analyzed: too_large\n"), "{big}");
+        assert!(big.contains("# new "), "{big}");
+        // Plain text stays plain.
+        assert!(chunk("text_new.txt").contains("# no line changes\n"));
+        assert!(!chunk("text_new.txt").contains("# not analyzed"));
+    }
+
+    #[test]
     fn binary_files_differ_only_when_the_ids_differ() {
         // Whatever the model says, equal ids are equal bytes: a model that
         // lists such a file as binary does not make raw claim a difference.
