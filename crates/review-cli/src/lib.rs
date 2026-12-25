@@ -8,12 +8,12 @@
 //! or clap builds and does not escape core's again (#18). The tool runs no
 //! program (I2).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::Path;
 
-use clap::Parser;
 use clap::error::ErrorKind;
+use clap::{CommandFactory, FromArgMatches};
 use review_core::{Error, Model, Options, build_model};
 
 mod args;
@@ -24,7 +24,7 @@ mod show;
 pub use exit::exit_code;
 
 use args::{Cli, Command};
-use show::{report, report_escaped};
+use show::{report, report_escaped, show};
 
 /// What `check` calls to verify a model.
 type Verify<'a> = &'a dyn Fn(&Path, &Model, &Options) -> Result<(), Error>;
@@ -148,7 +148,19 @@ fn execute(
 /// Runs one command line (the program name first) with the given streams and
 /// verifier, and returns the exit code (see `exit::EXIT_CODES_HELP`).
 fn run_with(args: Vec<OsString>, out: &mut dyn Write, err: &mut dyn Write, verify: Verify) -> u8 {
-    let cli = match Cli::try_parse_from(args) {
+    if let Some(message) = control_character_in(&args) {
+        report_escaped(err, "error: ", &message);
+        return 2;
+    }
+    // The program name is one of two fixed names, never `argv[0]` as typed:
+    // clap would print it in help (stdout) and in usage lines.
+    let name = program_name(args.first().map(OsString::as_os_str));
+    let parsed = Cli::command()
+        .bin_name(name)
+        .display_name(name)
+        .try_get_matches_from(args)
+        .and_then(|matches| Cli::from_arg_matches(&matches));
+    let cli = match parsed {
         Ok(cli) => cli,
         Err(e) => return clap_failure(&e, out, err),
     };
@@ -166,6 +178,41 @@ fn run_with(args: Vec<OsString>, out: &mut dyn Write, err: &mut dyn Write, verif
             exit_code(&e)
         }
     }
+}
+
+/// `rvt` if the program was started by that name, else `review-tool` (ADR 0007).
+/// Only the file name of `argv[0]` is compared, and only two fixed strings come
+/// out, so nothing typed reaches the output.
+fn program_name(argv0: Option<&OsStr>) -> &'static str {
+    let is_rvt = argv0.and_then(|a| Path::new(a).file_name()) == Some(OsStr::new("rvt"));
+    if is_rvt { "rvt" } else { "review-tool" }
+}
+
+/// The message for the first argument (after the program name) that holds a
+/// control character, or `None`. clap echoes an argument it rejects, and a line
+/// feed in it would forge a line. The argument in the message is escaped and
+/// cut, so the message is one line. A byte that is not UTF-8 is not a control
+/// character, but C0, DEL and C1 are.
+fn control_character_in(args: &[OsString]) -> Option<String> {
+    /// The most bytes of an argument that the message repeats.
+    const SHOWN_BYTES: usize = 200;
+    let has_control = |arg: &OsStr| {
+        let bytes = arg.as_encoded_bytes();
+        bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
+            || std::str::from_utf8(bytes).is_ok_and(|t| t.chars().any(char::is_control))
+    };
+    let (i, arg) = args
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, a)| has_control(a))?;
+    let bytes = arg.as_encoded_bytes();
+    let cut = bytes.len() > SHOWN_BYTES;
+    Some(format!(
+        "argument {i} contains a control character: {}{}",
+        show(&bytes[..bytes.len().min(SHOWN_BYTES)]),
+        if cut { "..." } else { "" }
+    ))
 }
 
 /// What to do with clap's own failure. Help goes to stdout with exit 0. Any

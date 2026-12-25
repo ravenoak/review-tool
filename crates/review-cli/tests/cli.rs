@@ -479,6 +479,10 @@ fn flag_like_revisions_are_usage_errors() {
 
 #[test]
 fn stderr_escapes_hostile_error_text() {
+    // Since #24 every case below holds a control character (ESC or a line
+    // feed) and is refused by the CLI before clap or core see it, with a
+    // message that shows the argument escaped. What core builds from text that
+    // is not a control character is covered by `an_error_is_escaped_once`.
     let s = rename_edit();
     let p = path_of(&s);
     let hostile = "\u{1b}[31m\u{202e}y";

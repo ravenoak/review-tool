@@ -45,6 +45,7 @@ pub struct Rules {
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// Print the review model as JSON
+    #[command(after_help = after_help())]
     Model {
         #[command(flatten)]
         revs: Revs,
@@ -52,11 +53,13 @@ pub enum Command {
         rules: Rules,
     },
     /// Print the raw diff, with control characters escaped
+    #[command(after_help = after_help())]
     Raw {
         #[command(flatten)]
         revs: Revs,
     },
     /// Build the model and verify that it accounts for the whole diff
+    #[command(after_help = after_help())]
     Check {
         #[command(flatten)]
         revs: Revs,
@@ -68,6 +71,7 @@ pub enum Command {
 #[derive(Parser, Debug)]
 #[command(
     name = "review-tool",
+    version,
     about = "Review a change as a conserved model of its diff",
     after_help = after_help()
 )]
