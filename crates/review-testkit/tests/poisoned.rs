@@ -348,3 +348,18 @@ fn poisoned_in_refuses_an_unsafe_or_occupied_root() {
     assert!(err.contains("not empty"), "{err}");
     assert_eq!(fs::read_dir(&occupied).unwrap().count(), 1);
 }
+
+/// A dangling symlink named as the directory is not ours to remove, whatever
+/// the build does (review F5). The link must survive and the run must fail.
+#[test]
+fn fixture_bin_leaves_a_dangling_symlink_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(dir.path().join("nowhere"), &link).unwrap();
+    let (code, _, _) = fixture(&["poisoned", link.to_str().unwrap()]);
+    assert_eq!(code, Some(2));
+    assert!(
+        fs::symlink_metadata(&link).is_ok(),
+        "the fixture bin removed a symlink it did not make"
+    );
+}
