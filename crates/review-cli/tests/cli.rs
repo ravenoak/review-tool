@@ -13,8 +13,8 @@ use std::process::Command;
 use review_core::escape_text;
 use review_testkit::{
     RepoBuilder, Scenario, TRAP_SENTINEL, bidi, binary_modified, config_trap, empty_file_added,
-    mode_only, non_utf8, odd_paths, openable_scenarios, rename_edit, rename_pure, shallow, stack,
-    symlink_added, unrelated, with_alternates, with_grafts,
+    hostile_config_entry, mode_only, non_utf8, odd_paths, openable_scenarios, rename_edit,
+    rename_pure, shallow, stack, symlink_added, unrelated, with_alternates, with_grafts,
 };
 
 const TOOL: &str = env!("CARGO_BIN_EXE_review-tool");
@@ -252,6 +252,21 @@ fn assert_usage_error(what: &str, args: &[OsString]) -> Out {
     );
     assert_terminal_safe(what, &out.stderr);
     out
+}
+
+/// R34: a lying entry on the config path of the rules commit is an error
+/// (exit 2) for `model` and `check`, not a model built on built-in rules.
+#[test]
+fn a_lying_config_entry_is_an_error_for_model_and_check() {
+    let s = hostile_config_entry();
+    for cmd in ["model", "check"] {
+        let out = assert_usage_error(cmd, &cmd_args(cmd, &s, &[]));
+        assert!(
+            out.stderr_text().contains("a tree, not a blob"),
+            "{cmd}: {}",
+            out.stderr_text()
+        );
+    }
 }
 
 #[test]

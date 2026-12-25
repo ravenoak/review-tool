@@ -13,9 +13,9 @@ use review_testkit::{
     BIDI_PATH, CONFIG_PATH, RepoBuilder, Scenario, TRAP_SENTINEL, bidi, bidi_variant,
     binary_modified, config_gitlink_parent, config_in_base, config_moved_after_fork,
     config_only_in_head, config_symlinked_parent, diverged, empty_file_added, empty_file_renamed,
-    eq_classes, file_to_symlink, git_changed_paths, hostile_tree, identical, large_blob,
-    lfs_pointer, many_renames, mode_and_edit, mode_only, non_utf8, odd_modes, odd_paths,
-    openable_scenarios, rename_pure, stack, submodule_added, symlink_added, unrelated,
+    eq_classes, file_to_symlink, git_changed_paths, hostile_config_entry, hostile_tree, identical,
+    large_blob, lfs_pointer, many_renames, mode_and_edit, mode_only, non_utf8, odd_modes,
+    odd_paths, openable_scenarios, rename_pure, stack, submodule_added, symlink_added, unrelated,
 };
 
 // ---- helpers ----
@@ -895,6 +895,21 @@ fn an_oversized_rules_config_is_not_a_file_of_the_diff() {
     assert!(m.not_analyzed.is_empty(), "{:#?}", m.not_analyzed);
     assert_eq!(m.files.len(), 1);
     assert_line_hunks(&m, CONFIG_PATH);
+}
+
+/// R34: a lying entry in the diff degrades one file, but a lying entry on the
+/// config path of the rules commit stays an error. Built-in rules in its place
+/// would change governance without a word (I4).
+#[test]
+fn a_lying_entry_on_the_config_path_is_an_error_not_builtin_rules() {
+    let s = hostile_config_entry();
+    let result = build_model(s.repo.path(), &s.base, &s.head, None, &Options::default());
+    match result {
+        Err(Error::Git(message)) => {
+            assert!(message.contains("a tree, not a blob"), "{message}");
+        }
+        other => panic!("expected Error::Git, got {other:?}"),
+    }
 }
 
 /// A config path that goes through a symlink or a gitlink means "no config":
