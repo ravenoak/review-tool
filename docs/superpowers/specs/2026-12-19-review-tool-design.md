@@ -130,7 +130,7 @@ Checked 2026-12-18. Each is explained in the PR that adds it.
 
 | Need | Crate | Note |
 |---|---|---|
-| Git | `gix` 0.91, `gix-diff` (blob feature) | MSRV 1.95, pre-1.0, monthly releases |
+| Git | `gix` 0.91, `gix-diff` (blob feature) | pre-1.0, monthly releases; the workspace `rust-version` is the pinned toolchain, 1.100 |
 | Parsing | `tree-sitter` 0.27 with python 0.25 and rust 0.24 grammars | grammars compile C at build time |
 | Markdown | `comrak` 1.4, default features off | the default `cli` and `syntect-onig` features pull C code |
 | Sentences | `unicode-segmentation` | rule-based |
@@ -158,6 +158,6 @@ M0b shipped the thin engine slice. Where it differs from the brief, this spec or
 - **Verifier.** ADR 0017. `cargo tree` assertions became `cargo-deny` bans.
 - **Raw, budgets and rename search (final review).** `raw` shows degraded files as plain diffs and exits 2 when it could not show a file in full (ADR 0009). `Options.max_total_diff_bytes` and the reason `diff_budget_exceeded` bound the line-diff work (ADR 0009, 0017). The rename search reads no blob over `max_blob_bytes`: an over-cap pair is an addition and a deletion, both `too_large`, and an exact rename of an over-cap blob is still found (ADR 0008). An LFS pointer is exactly the three canonical lines (ADR 0009). A file with the same blob on both sides (an exact rename, a mode-only change) is classified (binary, pointer, non-UTF-8, over the cap) and listed in `not_analyzed` like any other, and is not line-diffed (ADR 0009, R33).
 - **CLI.** `--help` uses `after_help`, because `-h` ignores `long_about`. `raw` has no `--rules`. A tab prints as `\x09`, not `\t`. `raw` reads blobs through `read_blob_capped`, added to core for it.
-- **I2 proof.** `exec-check` is not `platforms: [linux]`. The script prints `NOT VERIFIED` off Linux, and it counts every exec call-start, failed attempts included. The strace layer has not run on Linux yet.
+- **I2 proof.** `exec-check` is not `platforms: [linux]`. The script prints `NOT VERIFIED` off Linux, and it counts every exec call-start, failed attempts included. The strace layer first ran on hosted Linux CI on 2026-12-20 (run 50572975792): all 26 positive controls fired and the check printed `ok`.
 - **No empty model trait.** No placeholder trait or interface for a language model exists. `BACKLOG.md` parks it: the interface stays absent until a model is added, and P1 forbids one in v0.
 - **Revisions.** The model records oids. Pinning them in a tool-owned mirror starts in M4 (ADR 0016), so a force-push can lose a revision until then.

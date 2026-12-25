@@ -29,7 +29,7 @@ Read [`CONSTITUTION.md`](CONSTITUTION.md) for the principles and invariants, [`d
 
 ## Contributing
 
-Read [`AGENTS.md`](AGENTS.md). Run `task ci` before opening a pull request. It needs [Task](https://taskfile.dev), the Rust toolchain in `rust-toolchain.toml`, `cargo-deny`, `reuse` and `gitleaks`, and on Linux `strace`. It runs formatting, clippy, the tests, the exec-check self-test and check, `cargo deny`, and the license and secret scans. Sign off commits with `git commit -s`, which certifies the [Developer Certificate of Origin](DCO).
+Read [`AGENTS.md`](AGENTS.md). Run `task ci` before opening a pull request. It needs [Task](https://taskfile.dev), the Rust toolchain in `rust-toolchain.toml`, `cargo-deny`, `reuse` and `gitleaks`, and on Linux `strace`. It runs formatting, clippy, the tests, the exec-check self-test and check, `cargo deny`, and the license and secret scans. `cargo deny` fetches the advisory database, so `task ci` needs network access. Sign off commits with `git commit -s`, which certifies the [Developer Certificate of Origin](DCO).
 
 ## Security
 
