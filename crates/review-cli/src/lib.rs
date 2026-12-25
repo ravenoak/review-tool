@@ -359,7 +359,7 @@ mod tests {
             assert!(
                 err.starts_with("error: ")
                     && err.contains(
-                        "more than the limit of 2 changed entries (files, and directories added or removed)"
+                        "more than the limit of 2 changed entries (files, and directories touched, added or removed)"
                     ),
                 "{cmd}: {err}"
             );

@@ -550,6 +550,9 @@ struct Bounded<'a> {
     seen: usize,
     over: bool,
     max_depth: usize,
+    /// The most trees queued at once, for the tests (R38).
+    #[cfg(test)]
+    peak_queued: usize,
     /// The directories above the tree being listed.
     level: usize,
     /// The level of each tree that is queued, in queue order.
@@ -585,6 +588,10 @@ impl gix_diff::tree::Visit for Bounded<'_> {
 
     fn push_back_tracked_path_component(&mut self, component: &gix::bstr::BStr) {
         self.queued.push_back(self.level.saturating_add(1));
+        #[cfg(test)]
+        {
+            self.peak_queued = self.peak_queued.max(self.queued.len());
+        }
         self.recorder.push_back_tracked_path_component(component);
     }
 
@@ -619,6 +626,9 @@ thread_local! {
     /// ended. A test uses it to show that the walk stops at the limit and does
     /// not collect the whole diff first (R35).
     pub(crate) static RECORDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The most trees the last walk on this thread had queued at once. Each
+    /// holds a copy of its path, so it is the live memory of the walk (R38).
+    pub(crate) static PEAK_QUEUED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The tree diff behind `file_changes` and `changed_paths`.
@@ -676,6 +686,8 @@ fn tree_changes(
         seen: 0,
         over: false,
         max_depth,
+        #[cfg(test)]
+        peak_queued: 0,
         level: 0,
         queued: std::collections::VecDeque::new(),
         too_deep: false,
@@ -691,7 +703,10 @@ fn tree_changes(
         &mut walk,
     );
     #[cfg(test)]
-    RECORDED.with(|c| c.set(walk.recorder.records.len()));
+    {
+        RECORDED.with(|c| c.set(walk.recorder.records.len()));
+        PEAK_QUEUED.with(|c| c.set(walk.peak_queued));
+    }
     if walk.over {
         return Err(too_many_changed_files(max_entries));
     }
@@ -1075,8 +1090,9 @@ mod tests {
                     open.resolve_commit(&s.base).unwrap(),
                     open.resolve_commit(&s.head).unwrap(),
                 );
+                // 3000 directories and one file are 3001 entries (R38).
                 let opts = Options {
-                    max_changed_files: 2,
+                    max_changed_files: 5000,
                     max_tree_depth: 10_000,
                     ..Options::default()
                 };
@@ -1086,7 +1102,37 @@ mod tests {
                 RECORDED.with(std::cell::Cell::get)
             },
         );
-        assert!(kept <= 2, "{kept} records kept for a limit of 2");
+        assert!(kept <= 1, "{kept} records kept for one changed file");
+    }
+
+    /// R38: the trees a walk has queued at once are bounded by the limit, and not
+    /// by the files times the depth. Each queued tree holds a copy of its path,
+    /// and a real directory change used to be uncounted, so many disjoint deep
+    /// chains grew the queue without a bound.
+    #[test]
+    fn many_disjoint_deep_chains_queue_no_more_trees_than_the_limit() {
+        let s = review_testkit::deep_chains(200, 50);
+        let open = Repo::open(s.repo.path()).unwrap();
+        let (base, head) = (
+            open.resolve_commit(&s.base).unwrap(),
+            open.resolve_commit(&s.head).unwrap(),
+        );
+        let opts = Options {
+            max_changed_files: 100,
+            ..Options::default()
+        };
+        RECORDED.with(|c| c.set(0));
+        PEAK_QUEUED.with(|c| c.set(0));
+        assert!(matches!(
+            changed_sides(&open, base, head, &opts),
+            Err(Error::Usage(_))
+        ));
+        let (kept, queued) = (
+            RECORDED.with(std::cell::Cell::get),
+            PEAK_QUEUED.with(std::cell::Cell::get),
+        );
+        assert!(kept <= 100, "{kept} records kept for a limit of 100");
+        assert!(queued <= 101, "{queued} trees queued for a limit of 100");
     }
 
     /// R38: the walk stops at the depth limit, and keeps nothing for the levels.

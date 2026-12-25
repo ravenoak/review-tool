@@ -43,7 +43,7 @@ fn assert_refusal(result: Result<impl std::fmt::Debug, Error>, limit: usize) {
         Err(Error::Usage(message)) => {
             assert!(
                 message.contains(&format!(
-                    "more than the limit of {limit} changed entries (files, and directories added or removed)"
+                    "more than the limit of {limit} changed entries (files, and directories touched, added or removed)"
                 )),
                 "{message}"
             );
@@ -169,6 +169,117 @@ fn the_count_is_of_entries_so_a_new_directory_counts_with_its_files() {
     );
     let m = build_model(s.repo.path(), &s.base, &s.head, None, &limit(4)).expect("four entries");
     assert_eq!(m.files.len(), 2);
+}
+
+#[test]
+fn a_directory_that_holds_a_changed_file_counts_as_an_entry() {
+    // R35 (wording, R38): a file changed under three existing directories is
+    // four entries, the file and the three directories touched. A walk that
+    // left them uncounted would hold a path and a queued tree for each, and
+    // many disjoint chains would grow that without a bound.
+    let mut repo = RepoBuilder::new();
+    repo.write("a/b/c/f.txt", b"one\n");
+    let base = repo.commit("base");
+    repo.write("a/b/c/f.txt", b"two\n");
+    let head = repo.commit("head");
+    let s = Scenario { repo, base, head };
+    assert_refusal(
+        build_model(s.repo.path(), &s.base, &s.head, None, &limit(3)),
+        3,
+    );
+    let m = build_model(s.repo.path(), &s.base, &s.head, None, &limit(4)).expect("four entries");
+    assert_eq!(m.files.len(), 1);
+}
+
+#[test]
+fn many_disjoint_deep_chains_are_refused_by_the_count_of_trees() {
+    // 200 chains of 51 directories and one file each: 10,400 entries, and the
+    // refusal comes when the count passes 100, long before the files.
+    let s = review_testkit::deep_chains(200, 50);
+    let (repo, base, head) = ids(&s);
+    assert_refusal(file_changes(&repo, base, head, &limit(100)), 100);
+    assert_refusal(changed_paths(&repo, base, head, &limit(100)), 100);
+    assert_refusal(
+        build_model(s.repo.path(), &s.base, &s.head, None, &limit(100)),
+        100,
+    );
+}
+
+#[test]
+fn the_entries_of_disjoint_chains_are_every_directory_and_file() {
+    // Two chains of 3 directories under `cNNN`: (1 + 3 + 1) entries each.
+    let s = review_testkit::deep_chains(2, 3);
+    assert_refusal(
+        build_model(s.repo.path(), &s.base, &s.head, None, &limit(9)),
+        9,
+    );
+    let m = build_model(s.repo.path(), &s.base, &s.head, None, &limit(10)).expect("ten entries");
+    assert_eq!(m.files.len(), 2);
+}
+
+// ---- R38: the bytes of a path ----
+
+fn assert_too_long(result: Result<impl std::fmt::Debug, Error>) {
+    match result {
+        Err(Error::Usage(message)) => assert_eq!(
+            message,
+            "a path is longer than 4096 bytes; use git diff for a change this size"
+        ),
+        other => panic!("expected a usage error, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_path_of_several_long_names_over_4096_bytes_is_refused_by_every_walk() {
+    // 14 directories of 300 bytes and `f.txt`: 14 * 301 + 5 = 4219 bytes.
+    let s = review_testkit::long_path(14, 300);
+    let (repo, base, head) = ids(&s);
+    assert_too_long(file_changes(&repo, base, head, &Options::default()));
+    assert_too_long(changed_paths(&repo, base, head, &Options::default()));
+    assert_too_long(build_model(
+        s.repo.path(),
+        &s.base,
+        &s.head,
+        None,
+        &Options::default(),
+    ));
+    // The same shape with 13 directories is 3918 bytes, and passes the walks.
+    let ok = review_testkit::long_path(13, 300);
+    let m = build_model(
+        ok.repo.path(),
+        &ok.base,
+        &ok.head,
+        None,
+        &Options::default(),
+    )
+    .expect("under the limit");
+    assert_eq!(m.files.len(), 1);
+    check_conservation(ok.repo.path(), &m, &Options::default()).expect("under the limit");
+    // The verifier refuses the long one too, whatever model it is handed.
+    assert_too_long(check_conservation(s.repo.path(), &m, &Options::default()));
+}
+
+#[test]
+fn a_path_of_exactly_4096_bytes_passes_and_one_more_is_refused() {
+    // One name of 4090 bytes, a slash and `f.txt`: 4096. One byte more: 4097.
+    let at = review_testkit::long_path(1, 4090);
+    let m = build_model(
+        at.repo.path(),
+        &at.base,
+        &at.head,
+        None,
+        &Options::default(),
+    )
+    .expect("4096 bytes");
+    assert_eq!(m.files.len(), 1);
+    let over = review_testkit::long_path(1, 4091);
+    assert_too_long(build_model(
+        over.repo.path(),
+        &over.base,
+        &over.head,
+        None,
+        &Options::default(),
+    ));
 }
 
 // ---- R38: the depth of the tree walk ----

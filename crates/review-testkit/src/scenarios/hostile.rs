@@ -334,6 +334,48 @@ pub fn deep_chain(depth: usize) -> Scenario {
     Scenario { repo, base, head }
 }
 
+/// Two commits that both hold a file at each of `paths`, with content `one` in
+/// `base` and `two` in `head`: every file changes. The paths are put in the
+/// index with plumbing, so they may be longer than a file system allows.
+fn changed_at(paths: &[String]) -> Scenario {
+    let mut repo = RepoBuilder::new();
+    let commit = |repo: &mut RepoBuilder, content: &[u8], parent: Option<&str>| {
+        let blob = hash_blob(repo, content);
+        let infos: Vec<String> = paths.iter().map(|p| format!("100644,{blob},{p}")).collect();
+        let mut args = vec!["update-index", "--add"];
+        for info in &infos {
+            args.extend(["--cacheinfo", info]);
+        }
+        repo.git(&args);
+        let tree = repo.git(&["write-tree"]).trim().to_owned();
+        let mut args = vec!["commit-tree", &tree, "-m", "paths"];
+        if let Some(parent) = parent {
+            args.extend(["-p", parent]);
+        }
+        repo.git(&args).trim().to_owned()
+    };
+    let base = commit(&mut repo, b"one\n", None);
+    let head = commit(&mut repo, b"two\n", Some(&base));
+    Scenario { repo, base, head }
+}
+
+/// `chains` disjoint chains of `depth` nested directories, each with one file
+/// at the bottom, all changed (R38). `c000/d/d/.../f.txt`, and so on. Each
+/// chain is `depth + 1` directories (the first is `cNNN`) and one file.
+pub fn deep_chains(chains: usize, depth: usize) -> Scenario {
+    let paths: Vec<String> = (0..chains)
+        .map(|i| format!("c{i:03}/{}f.txt", "d/".repeat(depth)))
+        .collect();
+    changed_at(&paths)
+}
+
+/// One changed file at `x.../x.../f.txt`, with `dirs` directories whose names
+/// are `name_len` bytes long: a path of `dirs * (name_len + 1) + 5` bytes (R38).
+pub fn long_path(dirs: usize, name_len: usize) -> Scenario {
+    let path = format!("{}f.txt", format!("{}/", "x".repeat(name_len)).repeat(dirs));
+    changed_at(&[path])
+}
+
 /// `n` directory entries that name the same real subtree in both commits, once
 /// with the mode written `40000` and once `040000` (a leading zero git does not
 /// write). The trees differ in bytes, and the entries are the same directory.

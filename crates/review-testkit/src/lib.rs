@@ -30,14 +30,15 @@ pub use scenarios::{
     PoisonedPaths, REPLACE_ORIGINAL, REPLACE_PATH, TRAP_SENTINEL, TRUNK_CONFIG, annotated_tag,
     attributes_in_base, attributes_in_head, bare, basename_and_limit, bidi, bidi_variant,
     binary_modified, config_gitlink_parent, config_in_base, config_moved_after_fork,
-    config_only_in_head, config_symlinked_parent, config_trap, deep_chain, deleted, dir_file_swap,
-    directory_rename, diverged, empty_file_added, empty_file_renamed, eq_classes, file_to_symlink,
-    hostile_config_entry, hostile_config_parent, hostile_dir_modes, hostile_tree,
-    hostile_tree_diff, hostile_tree_swap, identical, large_blob, lfs_pointer, lying_commit_graph,
-    lying_dir_modifications, many_renames, mode_and_edit, mode_only, mode_spellings, non_utf8,
-    odd_modes, odd_paths, poisoned, poisoned_in, poisoned_paths, raw_byte_path, reftable,
-    rename_edit, rename_pure, replace_ref, sha256, shallow, shared_blob_pair, stack,
-    submodule_added, symlink_added, unrelated, with_alternates, with_grafts,
+    config_only_in_head, config_symlinked_parent, config_trap, deep_chain, deep_chains, deleted,
+    dir_file_swap, directory_rename, diverged, empty_file_added, empty_file_renamed, eq_classes,
+    file_to_symlink, hostile_config_entry, hostile_config_parent, hostile_dir_modes, hostile_tree,
+    hostile_tree_diff, hostile_tree_swap, identical, large_blob, lfs_pointer, long_path,
+    lying_commit_graph, lying_dir_modifications, many_renames, mode_and_edit, mode_only,
+    mode_spellings, non_utf8, odd_modes, odd_paths, poisoned, poisoned_in, poisoned_paths,
+    raw_byte_path, reftable, rename_edit, rename_pure, replace_ref, sha256, shallow,
+    shared_blob_pair, stack, submodule_added, symlink_added, unrelated, with_alternates,
+    with_grafts,
 };
 
 const AUTHOR_NAME: &str = "Fixture Author";
