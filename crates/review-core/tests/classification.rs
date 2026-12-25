@@ -1068,11 +1068,19 @@ fn a_file_with_no_line_hunks_is_not_scanned() {
     let m = build_with(&s, &opts);
     assert!(!m.hunks.is_empty());
     assert!(m.hunks.iter().all(is_zero_line), "nothing is diffed");
-    assert!(
-        m.hunks
-            .iter()
-            .all(|h| h.flags.iter().all(|f| *f == Flag::RulesChanged))
-    );
+    // No flag comes from a line, because no line was read. The one flag left is
+    // the lockfile's: a `Cargo.lock` that was not compared and has a new side is
+    // flagged (R50, F1 of the M1.2 review), where this test used to expect none.
+    for h in &m.hunks {
+        assert!(
+            h.flags
+                .iter()
+                .all(|f| matches!(f, Flag::RulesChanged | Flag::LockfileNewSource)),
+            "{h:?}"
+        );
+    }
+    assert_eq!(flags_of(&m, "Cargo.lock"), [Flag::LockfileNewSource]);
+    assert_eq!(flags_of(&m, "docs/notes.md"), []);
     // The same under the blob cap: a file over it is not read.
     let opts = Options {
         max_blob_bytes: 5,
@@ -1082,8 +1090,9 @@ fn a_file_with_no_line_hunks_is_not_scanned() {
     assert!(m.hunks.iter().all(|h| !h.flags.contains(&Flag::Bidi)));
 }
 
-/// A `Cargo.lock` over `max_blob_bytes` is not read, so not parsed: no flag, and
-/// the model is built. One at the cap that is not TOML flags nothing either.
+/// A `Cargo.lock` over `max_blob_bytes` is not read, so not parsed. The tool
+/// cannot prove there is no new source, so it is flagged (R50, F1 of the M1.2
+/// review: this test used to expect no flag). The model is built.
 #[test]
 fn a_cargo_lock_over_the_cap_is_not_parsed() {
     let s = review_testkit::lockfile_new_source();
@@ -1094,7 +1103,10 @@ fn a_cargo_lock_over_the_cap_is_not_parsed() {
     };
     let m = build_with(&s, &opts);
     // The head file is longer than the base's: over the cap, not read.
-    assert_eq!(flags_of(&m, "new_registry/Cargo.lock"), []);
+    assert_eq!(
+        flags_of(&m, "new_registry/Cargo.lock"),
+        [Flag::LockfileNewSource]
+    );
     assert!(
         m.not_analyzed
             .iter()

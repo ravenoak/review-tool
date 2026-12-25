@@ -5,7 +5,9 @@ use std::path::Path;
 use std::rc::Rc;
 
 use super::classify::{Flag, classify_files, finish_config, hunk_flags, with_content_flags};
-use super::flags::{hunk_content_flags, is_cargo_lock, lock_new_source, read_head_attrs};
+use super::flags::{
+    hunk_content_flags, is_cargo_lock, lock_new_source, lock_not_compared, read_head_attrs,
+};
 use super::rules::read_rule_sources;
 use super::{
     Model, ModelFile, ModelHunk, NotAnalyzed, Reason, Revisions, Rules, SCHEMA_VERSION,
@@ -398,7 +400,10 @@ pub fn build_model(
 
         let file = model_file(c);
         let zero_line = unit.hunks.is_empty();
-        let (content_flags, lock_flag) = (unit.flags, unit.lock_new_source);
+        // A `Cargo.lock` that was not compared is flagged too (R50).
+        let lock_flag = unit.lock_new_source
+            || (zero_line && lock_not_compared(c.new_path.as_deref(), &c.old_oid, &c.new_oid));
+        let content_flags = unit.flags;
         let modes = (c.old_mode.map(u32::from), c.new_mode.map(u32::from));
         let (line_hunks, identity, old, new) = if zero_line {
             // No lines: the oids tell the versions apart (R5), and the

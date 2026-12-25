@@ -12,7 +12,9 @@ use std::path::Path;
 use crate::changes::{Sides, changed_sides, entry_lies, mode_kind, validate};
 use crate::linediff::{LineHunk, lines};
 use crate::model::classify::{Flag, classify_files, finish_config, hunk_flags, with_content_flags};
-use crate::model::flags::{hunk_content_flags, is_cargo_lock, lock_new_source, read_head_attrs};
+use crate::model::flags::{
+    hunk_content_flags, is_cargo_lock, lock_new_source, lock_not_compared, read_head_attrs,
+};
 use crate::model::rules::read_rule_sources;
 use crate::model::{ModelFile, ModelHunk, Reason, change_kind_of, is_binary, is_lfs_pointer};
 use crate::repo::is_full_oid_hex;
@@ -579,7 +581,16 @@ fn check_files(
                 work: work_spent,
             };
             check_no_line_changes(repo, f, file, opts, &claims, spent, &mut cache)?;
-            content.extend(std::iter::repeat_n(Vec::new(), run));
+            // The lockfile flag of a pair that was not compared comes from the
+            // path and the ids alone (R50). Every other content flag needs
+            // lines.
+            let new_path = file_paths(f, file)?.1;
+            let flags = if lock_not_compared(new_path.as_deref(), &f.old_oid, &f.new_oid) {
+                vec![Flag::LockfileNewSource]
+            } else {
+                Vec::new()
+            };
+            content.extend(std::iter::repeat_n(flags, run));
         } else {
             if cap_spent {
                 return Err(fail("hunk_after_cap", format!("file {file}")));

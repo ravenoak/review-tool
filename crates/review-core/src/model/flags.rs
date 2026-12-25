@@ -13,7 +13,7 @@ use gix::bstr::ByteSlice;
 use gix_glob::Pattern;
 
 use super::classify::Flag;
-use crate::config::{compile, factor, matches, trim_leading_slashes};
+use crate::config::{ascii_fold_map, compile, factor, matches, trim_leading_slashes};
 use crate::linediff::{LineHunk, lines};
 use crate::text::{Hidden, hidden_class};
 use crate::{Found, Options, Repo};
@@ -117,9 +117,34 @@ pub(crate) fn hunk_content_flags(new: &[u8], hunks: &[LineHunk]) -> Vec<Vec<Flag
 }
 
 /// True if the file name is `Cargo.lock`, the one lockfile whose sources are
-/// read in M1.2 (R50). The name is exact, like the lockfile content kind.
+/// read in M1.2 (R50). For the flag only, the name is matched as a
+/// case-insensitive filesystem reads it: ASCII case folded, and the characters
+/// that fold to ASCII mapped (U+212A is `k`), as the `t0` floor does (R40).
+/// `cargo.lock` is then the file Cargo reads, and a head must not rename the
+/// lockfile out of the flag. The content kind and the tier stay exact: `t2` is
+/// more attention than `t3`.
 pub(crate) fn is_cargo_lock(path: &[u8]) -> bool {
-    path.rsplit(|&b| b == b'/').next() == Some(b"Cargo.lock".as_slice())
+    const NAME: &[u8] = b"Cargo.lock";
+    let name = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
+    name.eq_ignore_ascii_case(NAME)
+        || ascii_fold_map(name).is_some_and(|mapped| mapped.eq_ignore_ascii_case(NAME))
+}
+
+/// True if a `Cargo.lock` has a new side that was never compared with the old
+/// one: the pair has no line hunks, the file has a new side, and the blob ids
+/// differ (R50). That happens when the file is over the blob cap, past a diff
+/// bound or the hunk cap, binary, an LFS pointer, a symlink, a gitlink or a
+/// lying entry. The tool cannot prove there is no new source, so it flags, or a
+/// head could pad the file to avoid the flag. Equal ids (an exact rename, a
+/// mode change) have the same content and are not flagged. The rule reads the
+/// path and the ids only, so the verifier applies it with no blob. An added
+/// empty `Cargo.lock` is flagged too (no old id), which only adds attention.
+pub(crate) fn lock_not_compared<T: PartialEq>(
+    new_path: Option<&[u8]>,
+    old_oid: &Option<T>,
+    new_oid: &Option<T>,
+) -> bool {
+    new_path.is_some_and(is_cargo_lock) && new_oid.is_some() && old_oid != new_oid
 }
 
 /// The `source` strings of the `package` tables of a `Cargo.lock`, or `None` if
