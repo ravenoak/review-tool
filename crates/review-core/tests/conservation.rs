@@ -1789,6 +1789,26 @@ fn a_forged_marker_or_lockfile_flag_fails() {
     let mut m = build(&s);
     hunk_of(&mut m, "same_sources/Cargo.lock").flags = vec![Flag::LockfileNewSource];
     assert_eq!(code_of(check(&s, &m)), "flags_mismatch");
+    // The unparsable sides are flagged by the verifier too (ruling on R49):
+    // clearing the flag hides a possible new source, so it fails.
+    check(&s, &build(&s)).expect("the honest model passes");
+    for path in [
+        "broken/Cargo.lock",
+        "old_broken/Cargo.lock",
+        "both_broken/Cargo.lock",
+    ] {
+        let mut m = build(&s);
+        assert_eq!(
+            hunk_of(&mut m, path).flags,
+            [Flag::LockfileNewSource],
+            "{path}"
+        );
+        hunk_of(&mut m, path).flags.clear();
+        assert_eq!(code_of(check(&s, &m)), "flags_mismatch", "{path}");
+    }
+    let mut m = build(&s);
+    hunk_of(&mut m, "old_broken_no_source/Cargo.lock").flags = vec![Flag::LockfileNewSource];
+    assert_eq!(code_of(check(&s, &m)), "flags_mismatch");
 }
 
 /// The message names a position and never text of the model.

@@ -894,14 +894,53 @@ fn lockfile_same_sources_is_not_flagged() {
     }
 }
 
-/// A lockfile that does not parse flags nothing and is still listed as one: the
-/// model does not fail (R50).
+/// A lockfile whose new side does not parse is flagged: the tool cannot prove
+/// there is no new source, and a head must not be able to hide one by making
+/// the file unparsable (R49 as ruled). The kind and the tier stay, and the
+/// model is built. This replaces the plan's `lockfile_parse_error_flags_nothing`
+/// by ruling.
 #[test]
-fn lockfile_parse_error_flags_nothing() {
+fn lockfile_new_side_unparsable_is_flagged() {
     let m = build(&review_testkit::lockfile_new_source());
-    assert_eq!(flags_of(&m, "broken/Cargo.lock"), []);
+    assert_eq!(flags_of(&m, "broken/Cargo.lock"), [Flag::LockfileNewSource]);
     assert_eq!(kind_of(&m, "broken/Cargo.lock"), ContentKind::Lockfile);
+    assert_eq!(class_of(&m, "broken/Cargo.lock").0, Tier::T3);
     assert!(!hunks_of(&m, "broken/Cargo.lock").is_empty());
+}
+
+/// An unparsable old side makes every source of the new side new.
+#[test]
+fn lockfile_old_side_unparsable_is_flagged() {
+    let m = build(&review_testkit::lockfile_new_source());
+    assert_eq!(
+        flags_of(&m, "old_broken/Cargo.lock"),
+        [Flag::LockfileNewSource]
+    );
+    // But a new side with no source at all has nothing new.
+    assert_eq!(flags_of(&m, "old_broken_no_source/Cargo.lock"), []);
+    assert_eq!(
+        kind_of(&m, "old_broken_no_source/Cargo.lock"),
+        ContentKind::Lockfile
+    );
+}
+
+#[test]
+fn lockfile_both_unparsable_is_flagged() {
+    let m = build(&review_testkit::lockfile_new_source());
+    assert_eq!(
+        flags_of(&m, "both_broken/Cargo.lock"),
+        [Flag::LockfileNewSource]
+    );
+}
+
+/// A removed lockfile has no new side, and only `Cargo.lock` is read.
+#[test]
+fn a_deleted_lockfile_and_other_lockfile_names_do_not_flag() {
+    let m = build(&review_testkit::lockfile_new_source());
+    assert_eq!(flags_of(&m, "deleted/Cargo.lock"), []);
+    assert_eq!(kind_of(&m, "deleted/Cargo.lock"), ContentKind::Lockfile);
+    assert_eq!(flags_of(&m, "other_names/yarn.lock"), []);
+    assert_eq!(kind_of(&m, "other_names/yarn.lock"), ContentKind::Lockfile);
 }
 
 // ---- resource bounds of the flags ----
@@ -1075,9 +1114,10 @@ fn m_len(s: &Scenario, path: &str) -> u64 {
 }
 
 /// Hostile text in a `Cargo.lock`: nesting a hundred thousand deep, within the
-/// size cap, fails to parse and flags nothing. The model is built.
+/// size cap, fails to parse. That is flagged (the tool cannot prove there is no
+/// new source) and the model is built.
 #[test]
-fn a_deeply_nested_cargo_lock_flags_nothing() {
+fn a_deeply_nested_cargo_lock_is_flagged_and_does_not_fail() {
     let mut repo = RepoBuilder::new();
     repo.write("Cargo.lock", b"version = 3\n");
     let base = repo.commit("base");
@@ -1085,7 +1125,7 @@ fn a_deeply_nested_cargo_lock_flags_nothing() {
     repo.write("Cargo.lock", deep.as_bytes());
     let head = repo.commit("hostile lockfile");
     let m = build(&Scenario { repo, base, head });
-    assert_eq!(flags_of(&m, "Cargo.lock"), []);
+    assert_eq!(flags_of(&m, "Cargo.lock"), [Flag::LockfileNewSource]);
     assert_eq!(kind_of(&m, "Cargo.lock"), ContentKind::Lockfile);
 }
 

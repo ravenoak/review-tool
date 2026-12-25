@@ -76,7 +76,15 @@ fn cargo_lock(packages: &[(&str, &str, Option<&str>)]) -> Vec<u8> {
 /// * `added`: the file is new and holds a registry source. Flagged.
 /// * `same_sources`: a version bump from the same registry. Not flagged.
 /// * `path_package`: head adds a package with no `source`. Not flagged.
-/// * `broken`: head is not TOML. Not flagged, and still listed as a lockfile.
+/// * `broken`: head is not TOML (base is). Flagged: the tool cannot prove there
+///   is no new source (R49 as ruled in M1.2). Still listed as a lockfile.
+/// * `old_broken`: base is not TOML, head holds a registry source. Flagged.
+/// * `old_broken_no_source`: base is not TOML, head holds a package with no
+///   source. Not flagged.
+/// * `both_broken`: neither side is TOML. Flagged.
+/// * `deleted`: the file is removed in head, so there is no new side. Not flagged.
+/// * `other_names/yarn.lock`: another lockfile name with a new `source` text.
+///   Only `Cargo.lock` is read, so not flagged.
 pub fn lockfile_new_source() -> Scenario {
     let mut repo = RepoBuilder::new();
     let alpha = |v| cargo_lock(&[("alpha", v, Some(REGISTRY))]);
@@ -85,6 +93,20 @@ pub fn lockfile_new_source() -> Scenario {
     repo.write("same_sources/Cargo.lock", &alpha("1.0.0"));
     repo.write("path_package/Cargo.lock", &alpha("1.0.0"));
     repo.write("broken/Cargo.lock", &alpha("1.0.0"));
+    repo.write("old_broken/Cargo.lock", b"version = 3\n[[package\n");
+    repo.write(
+        "old_broken_no_source/Cargo.lock",
+        b"version = 3\n[[package\n",
+    );
+    repo.write("both_broken/Cargo.lock", b"version = 3\n[[package\n");
+    // Not the text of any added file, so git does not pair it as a rename.
+    let omega: Vec<(String, &str, Option<&str>)> = (0..12)
+        .map(|i| (format!("omega{i}"), "9.9.9", Some(MIRROR)))
+        .collect();
+    let omega: Vec<(&str, &str, Option<&str>)> =
+        omega.iter().map(|(n, v, s)| (n.as_str(), *v, *s)).collect();
+    repo.write("deleted/Cargo.lock", &cargo_lock(&omega));
+    repo.write("other_names/yarn.lock", b"alpha@1:\n  version \"1.0.0\"\n");
     let base = repo.commit("base");
     repo.write(
         "new_registry/Cargo.lock",
@@ -107,6 +129,20 @@ pub fn lockfile_new_source() -> Scenario {
         &cargo_lock(&[("alpha", "1.0.0", Some(REGISTRY)), ("local", "0.0.1", None)]),
     );
     repo.write("broken/Cargo.lock", b"version = 3\n[[package\nname = \n");
+    repo.write("old_broken/Cargo.lock", &alpha("1.0.0"));
+    repo.write(
+        "old_broken_no_source/Cargo.lock",
+        &cargo_lock(&[("local", "0.0.1", None)]),
+    );
+    repo.write(
+        "both_broken/Cargo.lock",
+        b"version = 3\n[[package\nname = \n",
+    );
+    repo.remove("deleted/Cargo.lock");
+    repo.write(
+        "other_names/yarn.lock",
+        b"alpha@1:\n  version \"1.0.0\"\nbeta@2:\n  resolved \"https://mirror.example.invalid/beta\"\n",
+    );
     let head = repo.commit("change lockfile sources");
     Scenario { repo, base, head }
 }

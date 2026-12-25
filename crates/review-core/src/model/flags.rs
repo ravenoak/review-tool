@@ -483,20 +483,30 @@ mod tests {
         assert!(!lock_new_source(&a, b"[[package]]\nname = \"p\"\n"));
         assert!(!lock_new_source(&a, b"package = 3\n"));
         assert!(!lock_new_source(&a, b"package = [1, 2]\n"));
-        // A parse failure of either side flags nothing.
-        assert!(!lock_new_source(&a, b"[[package\n"));
-        assert!(!lock_new_source(b"[[package\n", &a));
-        assert!(!lock_new_source(&a, b"\xff\xfe not toml"));
+        // The tool cannot prove there is no new source when a side does not
+        // parse (ruling on R49): an unparsable new side flags, an unparsable old
+        // side makes every source of the new side new, and both flags.
+        assert!(lock_new_source(&a, b"[[package\n"));
+        assert!(lock_new_source(&a, b"\xff\xfe not toml"));
+        assert!(lock_new_source(b"[[package\n", &a));
+        assert!(lock_new_source(b"[[package\n", b"[[also bad\n"));
+        assert!(lock_new_source(b"", b"[[package\n"));
+        // An unparsable old side and a new side with no source: nothing new.
+        assert!(!lock_new_source(b"[[package\n", b""));
+        assert!(!lock_new_source(
+            b"[[package\n",
+            b"[[package]]\nname = \"p\"\nversion = \"1\"\n"
+        ));
     }
 
     /// Hostile text: deep nesting and a very long string fail to parse or parse
-    /// without a panic or a stack overflow, and flag nothing.
+    /// without a panic or a stack overflow. Text that does not parse flags.
     #[test]
     fn lock_new_source_survives_hostile_text() {
         let deep = format!("a = {}", "[".repeat(200_000));
-        assert!(!lock_new_source(b"", deep.as_bytes()));
+        assert!(lock_new_source(b"", deep.as_bytes()));
         let tables = format!("{}x = 1\n", "[a]\n".repeat(50_000));
-        assert!(!lock_new_source(b"", tables.as_bytes()));
+        assert!(lock_new_source(b"", tables.as_bytes()));
         let long = format!("[[package]]\nsource = \"{}\"\n", "r".repeat(900_000));
         assert!(
             lock_new_source(b"", long.as_bytes()),
