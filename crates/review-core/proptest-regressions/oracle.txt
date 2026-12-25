@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 25001555f50ff13690b520509b4d0201bbb5e0c5e77aa601d001c030b686136e # shrinks to ([Slot { present: false, mode: 0, object: 0 }, Slot { present: false, mode: 0, object: 0 }, Slot { present: false, mode: 0, object: 0 }, Slot { present: true, mode: 5, object: 5 }], [Slot { present: false, mode: 0, object: 0 }, Slot { present: false, mode: 0, object: 0 }, Slot { present: false, mode: 0, object: 0 }, Slot { present: true, mode: 6, object: 0 }])
+cc 9f9f2aa6d252f8b174e3945a31211534c3e571c48444ef7626775a3d0fa7bb14 # shrinks to ([Slot { present: false, mode: 0, object: 0 }, Slot { present: false, mode: 0, object: 0 }, Slot { present: false, mode: 0, object: 0 }, Slot { present: true, mode: 6, object: 0 }], [Slot { present: false, mode: 0, object: 0 }, Slot { present: false, mode: 0, object: 0 }, Slot { present: false, mode: 0, object: 0 }, Slot { present: false, mode: 0, object: 0 }])
