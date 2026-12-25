@@ -12,8 +12,8 @@ Exit codes:
      resolve to one commit, no merge base, a repository that is refused
      (alternates, grafts, shallow, reftable) or cannot be opened or read, or
      a change of more than 250,000 changed entries (files, and directories
-     added or removed) or with a path nested more than 1,024 directories,
-     which is refused with no model (use git diff for it).
+     touched, added or removed), a path nested more than 1,024 directories
+     or a path over 4,096 bytes, which is refused with no model (use git diff for it).
      Also `raw` when it could not show a file in full (a blob it could not
      read, or a plain diff left out for its size or diff-work bound): the
      output marks which, and the run exits 2 after printing the rest";
