@@ -1576,8 +1576,8 @@ fn the_baseline_is_the_old_blob_only_when_the_old_path_is_a_cargo_lock_name() {
 }
 
 /// An exact rename into the name that the tool cannot read (over the blob cap)
-/// cannot be proved to hold no source: flagged. The same file at its own name,
-/// moved, is not.
+/// cannot be proved to hold no source: flagged. The same file moved to another
+/// directory with edits is flagged too (R53: its baseline is empty).
 #[test]
 fn an_unreadable_exact_rename_into_cargo_lock_is_flagged() {
     let body = {
