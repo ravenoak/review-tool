@@ -71,7 +71,9 @@ fn scrubbed_git(dir: &Path, tick: u64) -> Command {
 }
 
 /// Runs `cmd` and returns stdout. Panics with stderr on failure: a fixture
-/// that cannot be built is a test bug.
+/// that cannot be built is a test bug. Panics too if stdout is not UTF-8: the
+/// result is text (oids, refs), and a path that is not UTF-8 must be read as
+/// bytes (see `git_changed_paths`), not guessed at.
 fn run<S: AsRef<OsStr>>(mut cmd: Command, args: &[S]) -> String {
     let out = cmd.args(args).output().expect("cannot run git");
     assert!(
@@ -80,7 +82,12 @@ fn run<S: AsRef<OsStr>>(mut cmd: Command, args: &[S]) -> String {
         args.iter().map(AsRef::as_ref).collect::<Vec<&OsStr>>(),
         String::from_utf8_lossy(&out.stderr)
     );
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    String::from_utf8(out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "git {:?} printed output that is not UTF-8: {e}",
+            args.iter().map(AsRef::as_ref).collect::<Vec<&OsStr>>()
+        )
+    })
 }
 
 /// A repository in a temporary directory, removed when the builder drops.
