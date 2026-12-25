@@ -304,7 +304,11 @@ fn analyze(repo: &Repo, c: &FileChange, opts: &Options, work: &mut Work) -> Resu
             ..unchanged
         });
     }
-    if work.work_spent && !work.diff_spent {
+    // `diff_spent` is not tested here: `pair_for` sets `work_spent` only while
+    // `diff_spent` is false and sets `diff_spent` only while `work_spent` is
+    // false, and neither is set once either is, so the two are never both true
+    // (one bound is spent at a time, R36).
+    if work.work_spent {
         reasons.push(Reason::DiffWorkExceeded);
         return Ok(Unit {
             reasons,
