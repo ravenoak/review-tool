@@ -74,7 +74,11 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 ///    paths of the file units differ from the paths a plain two-tree diff
 ///    without rename tracking lists). The same diff gives the modes: a file
 ///    with no line hunks must have them (`mode_mismatch`, step 3).
-/// 3. Per file, from the blobs named by the model. A file with one zero-line
+/// 3. `not_analyzed` against the files, with no repository read:
+///    `not_analyzed_file` (an index out of range), `not_analyzed_path` (the
+///    path is not the one that names that file) and `not_analyzed_hex` (the
+///    path bytes are not the file's).
+/// 4. Per file, from the blobs named by the model. A file with one zero-line
 ///    hunk must have no line changes (`zero_line_changed`): equal bytes, or a
 ///    symlink, submodule, bad-object, over-cap, binary or LFS-pointer file, or a claimed
 ///    `hunk_cap_exceeded` or `diff_budget_exceeded`. After a file that claims
@@ -90,7 +94,7 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 ///    the hunks to the old text does not give the new text, or the swapped
 ///    hunks do not give the old text back). `apply_hunks` runs only on hunks
 ///    that passed `validate_hunks`.
-/// 4. `recompute`: `build_model` over the revisions the model records (not
+/// 5. `recompute`: `build_model` over the revisions the model records (not
 ///    ref names) must give a model equal to this one. This catches everything
 ///    the checks above cannot see: fingerprints, ids, modes, oids of files
 ///    without line hunks, `not_analyzed`, the config.
@@ -106,12 +110,13 @@ pub fn check_conservation(repo_path: &Path, model: &Model, opts: &Options) -> Re
     recompute(repo_path, model, opts)
 }
 
-/// Steps 1 to 3: everything that does not rebuild the model. Its own function
+/// Steps 1 to 4: everything that does not rebuild the model. Its own function
 /// so that a test can show that a check fails on a tampered model by itself,
 /// and not only because the recompute (step 4) would refuse the model anyway.
 fn independent_checks(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> {
     check_structure(model, opts, repo.hex_len())?;
     let modes = check_paths(repo, model)?;
+    check_not_analyzed(model)?;
     check_files(repo, model, opts, &modes)
 }
 
@@ -234,6 +239,32 @@ fn check_paths(repo: &Repo, model: &Model) -> Result<Sides, Error> {
         ));
     }
     Ok(modes)
+}
+
+/// `not_analyzed` names each file by its index and its path bytes (#17). The
+/// index must be in range (`not_analyzed_file`), the escaped path must be the
+/// one that names that file, the new path else the old one
+/// (`not_analyzed_path`), and the hex must be the exact bytes of that path
+/// (`not_analyzed_hex`), compared with what the file carries and not with the
+/// entry's own text. Runs after `check_paths`, which has vouched for the hex of
+/// every file. Which reasons a file has is the recompute's to check.
+fn check_not_analyzed(model: &Model) -> Result<(), Error> {
+    for (i, n) in model.not_analyzed.iter().enumerate() {
+        let Some(f) = model.files.get(n.file) else {
+            return Err(fail("not_analyzed_file", format!("entry {i}")));
+        };
+        if n.path != shown_path(f, n.file)? {
+            return Err(fail("not_analyzed_path", format!("entry {i}")));
+        }
+        let bytes = f
+            .new_path_bytes_hex
+            .as_ref()
+            .or(f.old_path_bytes_hex.as_ref());
+        if bytes != Some(&n.path_bytes_hex) {
+            return Err(fail("not_analyzed_hex", format!("entry {i}")));
+        }
+    }
+    Ok(())
 }
 
 /// The object id a model names for one side of a file, if it names one. An id

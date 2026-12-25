@@ -594,7 +594,7 @@ pub fn build_model(
     };
     let merge_base = repo.merge_base(base_id, head_id)?;
 
-    let mut not_analyzed: Vec<(Vec<u8>, Reason)> = Vec::new();
+    let mut not_analyzed: Vec<(Vec<u8>, Reason, usize)> = Vec::new();
     let config = read_config(&repo, rules_id, opts)?;
 
     let (changes, stats) = file_changes(&repo, merge_base, head_id, opts)?;
@@ -604,12 +604,12 @@ pub fn build_model(
     for (index, c) in changes.iter().enumerate() {
         let unit = analyze(&repo, c, opts, &mut work)?;
         for reason in &unit.reasons {
-            not_analyzed.push((display_path(c).to_vec(), *reason));
+            not_analyzed.push((display_path(c).to_vec(), *reason, index));
         }
         // The rename search was cut short: an added or deleted file may be the
         // other half of a rename that was not found.
         if stats.rename_limit_exceeded && matches!(c.status, Status::Added | Status::Deleted) {
-            not_analyzed.push((display_path(c).to_vec(), Reason::RenameLimitExceeded));
+            not_analyzed.push((display_path(c).to_vec(), Reason::RenameLimitExceeded, index));
         }
 
         let modes = (c.old_mode.map(u32::from), c.new_mode.map(u32::from));
@@ -658,16 +658,16 @@ pub fn build_model(
         files.push(model_file(c));
     }
 
-    // By raw path bytes, then reason, without repeats.
+    // By raw path bytes, then reason, without repeats. A path belongs to one
+    // file, so the index never changes the order.
     not_analyzed.sort();
     not_analyzed.dedup();
     let not_analyzed = not_analyzed
         .into_iter()
-        .map(|(path, reason)| NotAnalyzed {
-            // RED stub: the real values arrive with the GREEN commit.
-            file: 0,
+        .map(|(path, reason, file)| NotAnalyzed {
+            file,
             path: escape_text(&path),
-            path_bytes_hex: String::new(),
+            path_bytes_hex: hex(&path),
             reason,
         })
         .collect();

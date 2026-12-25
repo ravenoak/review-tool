@@ -61,7 +61,7 @@ The model is a pure function of (base, head, merge-base, rule sources, analyzer 
 - `config`: `source` (`rules` if the rules commit has the file, whether `--rules` was explicit or defaulted to `--base`, else `builtin`), `path` (`.review-tool/config.toml`), `oid` (the blob id or null), and `reason`, which is present only as `too_large` when the rules commit's config is over the blob cap. The file is not parsed in M0b.
 - `files`: one per changed file, sorted by path bytes. `status` (`added`, `deleted`, `modified`, `renamed`, `copied`, `type_change`), `old_path` and `new_path` (escaped text), `old_path_bytes_hex` and `new_path_bytes_hex` (the exact bytes, lowercase hex), `old_mode` and `new_mode` (octal strings), `old_oid` and `new_oid`, `similarity_percent` (100 for an exact rename, null for other statuses).
 - `hunks`: sorted by (file, `old_start`). `id`, `fingerprint`, `file` (an index into `files`), `old_start`, `old_len`, `new_start`, `new_len`, `change_kind` (always `edit`), `content_kind` (always `code`). Offsets are 0-based line offsets and counts. Every file has at least one hunk. A file with no line changes, or one that is not analyzed, has one hunk with all four numbers 0.
-- `not_analyzed`: `path` (escaped) and `reason`, sorted by path bytes and reason. Reasons in M0b: `binary`, `submodule`, `symlink`, `too_large`, `lfs_pointer`, `non_utf8`, `rename_limit_exceeded`, `hunk_cap_exceeded`, `diff_budget_exceeded`, `bad_object`. The others in the list below arrive in M1.
+- `not_analyzed`: `file` (an index into `files`: the join key), `path` (escaped), `path_bytes_hex` (the exact bytes of that path, lowercase hex) and `reason`, in that order, sorted by path bytes and reason. The path is the one that names the file: its `new_path`, else its `old_path`, and the hex is that side's `*_path_bytes_hex`. Reasons in M0b: `binary`, `submodule`, `symlink`, `too_large`, `lfs_pointer`, `non_utf8`, `rename_limit_exceeded`, `hunk_cap_exceeded`, `diff_budget_exceeded`, `bad_object`. The others in the list below arrive in M1.
 
 The JSON has no `units`, `cohorts`, `nodes` or `edges` yet. Order is by path and line, not by content-derived ID, until M1 adds the graph.
 
@@ -76,7 +76,7 @@ The JSON has no `units`, `cohorts`, `nodes` or `edges` yet. Order is by path and
 
 **Cohorts.** Connected components over hunk relations. Cycles condense into one node (SCC). Order is topological on defines to uses, with a deterministic tie-break.
 
-**Not analyzed.** `not_analyzed[]` entries have a path and a reason: unsupported_language, parse_error, too_large, binary, submodule, symlink, non_utf8, lfs_pointer, parse_budget_exceeded, rename_limit_exceeded, hunk_cap_exceeded, diff_budget_exceeded, bad_object. Tree-sitter budgets use the progress callback. Blob size is read from the object header before the blob.
+**Not analyzed.** `not_analyzed[]` entries have a file index, a path (escaped text and exact bytes) and a reason: unsupported_language, parse_error, too_large, binary, submodule, symlink, non_utf8, lfs_pointer, parse_budget_exceeded, rename_limit_exceeded, hunk_cap_exceeded, diff_budget_exceeded, bad_object. Tree-sitter budgets use the progress callback. Blob size is read from the object header before the blob.
 
 ## CLI
 
