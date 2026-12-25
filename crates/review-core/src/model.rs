@@ -14,17 +14,18 @@ pub struct Revisions {
     pub merge_base: String,
 }
 
-/// Where the rules came from (ADR 0010).
+/// Where the rules came from (ADR 0010, R41).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Rules {
     /// True if the caller named the rules commit, false if it defaulted to `base`.
     pub explicit: bool,
-    /// The rule-source commit ids. In M0b exactly one.
+    /// The rule-source commit ids, without repeats, in this order: the rules
+    /// commit, the merge base, and the `base` commit when `explicit` is true.
+    /// The first gives the full rule set and the others add `t0` globs only.
     pub oids: Vec<String>,
 }
 
-/// The config file in the rules commit. M0b records its blob id and does not
-/// parse it (M1).
+/// The config file in the rules commit (ADR 0020).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Config {
     /// `"rules"` if the rules commit has the file (whether `--rules` was explicit
@@ -37,6 +38,14 @@ pub struct Config {
     /// `source` is then `"builtin"`. Absent from the JSON otherwise (R26).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<Reason>,
+    /// Why the config at the rules commit is not applied although it exists
+    /// (R42): one of the codes of `ConfigError` (`parse_error`,
+    /// `unknown_version`, `unknown_key`, `invalid_glob`, `negated_glob`,
+    /// `too_many_globs`), or `glob_work_exceeded` (R44). `source` is then
+    /// `"builtin"` and `oid` still names the file. Absent when there is no
+    /// error; `too_large` stays in `reason` (R26).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// One changed file. Paths are `escape_text` of the raw bytes, so the JSON is
@@ -164,6 +173,7 @@ pub const CONFIG_PATH: &str = ".review-tool/config.toml";
 
 mod builder;
 mod not_analyzed;
+pub(crate) mod rules;
 mod version;
 
 pub use builder::build_model;
