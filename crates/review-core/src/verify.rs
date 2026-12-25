@@ -72,11 +72,15 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 /// 2. Tree completeness, with the paths the model names: `path_hex`,
 ///    `files_unsorted`, `path_duplicate`, and `path_set` (the old and new
 ///    paths of the file units differ from the paths a plain two-tree diff
-///    without rename tracking lists).
+///    without rename tracking lists). The same diff gives the modes: a file
+///    with no line hunks must have them (`mode_mismatch`, step 3).
 /// 3. Per file, from the blobs named by the model. A file with one zero-line
 ///    hunk must have no line changes (`zero_line_changed`): equal bytes, or a
 ///    symlink, submodule, bad-object, over-cap, binary or LFS-pointer file, or a claimed
-///    `hunk_cap_exceeded` or `diff_budget_exceeded`. A file with line hunks:
+///    `hunk_cap_exceeded` or `diff_budget_exceeded`. After a file that claims
+///    `hunk_cap_exceeded`, a file with line hunks is `hunk_after_cap` and a
+///    changed text file with none that does not claim it is `cap_missing`. A
+///    file with line hunks:
 ///    `special_file`, `blob_oid`, `blob_unreadable`, `blob_too_large`, the
 ///    hunk problems of `validate_hunks` (`hunk_empty`, `hunk_range`,
 ///    `hunk_overlap`, `hunk_shift`, `hunk_tail`), and `reconstruct` (applying
