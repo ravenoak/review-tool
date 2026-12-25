@@ -4,11 +4,16 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
-use super::classify::{classify_files, finish_config, hunk_flags};
+use super::classify::{Flag, classify_files, finish_config, hunk_flags, with_content_flags};
+use super::flags::{
+    LockBaselineBudget, MAX_LOCK_BASELINE_BYTES, baseline_is_old, empty_baseline_flag,
+    exact_into_lock, hunk_content_flags, is_cargo_lock, lock_baseline, lock_new_source,
+    lock_not_compared, read_head_attrs,
+};
 use super::rules::read_rule_sources;
 use super::{
     Model, ModelFile, ModelHunk, NotAnalyzed, Reason, Revisions, Rules, SCHEMA_VERSION,
-    analyzer_version, is_binary, is_lfs_pointer,
+    analyzer_version, change_kind_of, is_binary, is_lfs_pointer,
 };
 use crate::changes::{entry_lies, mode_kind, validate};
 use crate::linediff::LineHunk;
@@ -91,6 +96,11 @@ struct Work {
     diff_lines_used: u64,
     work_spent: bool,
     pairs: HashMap<(Option<gix::ObjectId>, Option<gix::ObjectId>), Rc<Pair>>,
+    /// The `lockfile_new_source` answer of a blob renamed exactly into a
+    /// `Cargo.lock` name, by blob id: it reads and parses the blob once.
+    empty_baseline: HashMap<gix::ObjectId, bool>,
+    /// The bytes parsed for those answers, against `MAX_LOCK_BASELINE_BYTES`.
+    lock_budget: LockBaselineBudget,
 }
 
 /// What reading and diffing the two blobs of a pair gives. A function of the
@@ -109,6 +119,13 @@ struct Diffed {
     old: Rc<Vec<u8>>,
     new: Rc<Vec<u8>>,
     hunks: Vec<LineHunk>,
+    /// The flags each hunk gets from its added lines (R48, R49). A function of
+    /// the pair, so every path that holds the pair shares it.
+    flags: Vec<Vec<Flag>>,
+    /// Whether the new `Cargo.lock` has a source the baseline lacks (R50),
+    /// worked out once for each baseline: `[0]` is none (the old path is not a
+    /// `Cargo.lock` name), `[1]` is the old blob.
+    lock_new_source: [std::cell::OnceCell<bool>; 2],
 }
 
 /// What the engine knows about one file: its bytes (when diffed), its line
@@ -118,6 +135,11 @@ struct Unit {
     new: Rc<Vec<u8>>,
     hunks: Vec<LineHunk>,
     reasons: Vec<Reason>,
+    /// The content flags of each of `hunks`, in order.
+    flags: Vec<Vec<Flag>>,
+    /// The new `Cargo.lock` has a source the old lacks: every hunk gets the
+    /// flag.
+    lock_new_source: bool,
 }
 
 impl Unit {
@@ -127,6 +149,8 @@ impl Unit {
             new: Rc::default(),
             hunks: Vec::new(),
             reasons: vec![reason],
+            flags: Vec::new(),
+            lock_new_source: false,
         }
     }
 }
@@ -200,10 +224,13 @@ fn pair_for(
                 work.diff_bytes_used += bytes;
                 work.diff_lines_used += lines;
                 let hunks = diff(&old, &new);
+                let flags = hunk_content_flags(&new, &hunks);
                 pair.diffed = Some(Diffed {
                     old: Rc::new(old),
                     new: Rc::new(new),
                     hunks,
+                    flags,
+                    lock_new_source: Default::default(),
                 });
             }
         }
@@ -221,6 +248,47 @@ fn pair_for(
 /// same blob (a mode-only change, an exact rename) are read once and classified
 /// like any pair, and never diffed (R30, R33).
 fn analyze(repo: &Repo, c: &FileChange, opts: &Options, work: &mut Work) -> Result<Unit, Error> {
+    let mut unit = analyze_unit(repo, c, opts, work)?;
+    let (old_path, new_path) = (c.old_path.as_deref(), c.new_path.as_deref());
+    if exact_into_lock(old_path, new_path, &c.old_oid, &c.new_oid)
+        && let Some(id) = c.new_oid
+    {
+        // The content is unchanged, so nothing was compared, and the baseline is
+        // empty (R50). A blob the analysis did not read counts as unprovable.
+        // A binary blob and a pointer were read, so they are read again here and
+        // charged to the budget, and `empty_baseline_flag` flags them unparsed.
+        let skipped = unit.reasons.iter().any(|r| {
+            matches!(
+                r,
+                Reason::Submodule | Reason::Symlink | Reason::TooLarge | Reason::BadObject
+            )
+        });
+        unit.lock_new_source = if skipped {
+            true
+        } else if let Some(&done) = work.empty_baseline.get(&id) {
+            done
+        } else {
+            // A blob that would pass the budget is not read: the tool cannot
+            // prove there is no source in it, so it flags.
+            let flag = if work.lock_budget.fits(repo.blob_size(id)?) {
+                empty_baseline_flag(&mut work.lock_budget, Some(&repo.read_blob(id)?))
+            } else {
+                true
+            };
+            work.empty_baseline.insert(id, flag);
+            flag
+        };
+    }
+    Ok(unit)
+}
+
+/// `analyze` without the lockfile answer for a rename into the lockfile's name.
+fn analyze_unit(
+    repo: &Repo,
+    c: &FileChange,
+    opts: &Options,
+    work: &mut Work,
+) -> Result<Unit, Error> {
     use gix::objs::tree::EntryKind::{Commit, Link};
     // An entry that lies about its object is never read (R34). This comes first,
     // before the mode is taken for a submodule or a symlink: the lie is read by
@@ -251,6 +319,8 @@ fn analyze(repo: &Repo, c: &FileChange, opts: &Options, work: &mut Work) -> Resu
         new: Rc::default(),
         hunks: Vec::new(),
         reasons: Vec::new(),
+        flags: Vec::new(),
+        lock_new_source: false,
     };
     let pair = pair_for(repo, c, opts, work)?;
     if let Some(reason) = pair.skip {
@@ -303,11 +373,23 @@ fn analyze(repo: &Repo, c: &FileChange, opts: &Options, work: &mut Work) -> Resu
         });
     }
     work.hunks_used += diffed.hunks.len();
+    let is_lock = c.new_path.as_deref().is_some_and(is_cargo_lock);
+    // The baseline is the old blob only for a case-only rename in place (R53).
+    let old_is_lock = baseline_is_old(c.old_path.as_deref(), c.new_path.as_deref());
+    let lock_new_source = is_lock
+        && *diffed.lock_new_source[usize::from(old_is_lock)].get_or_init(|| {
+            lock_new_source(
+                lock_baseline(c.old_path.as_deref(), c.new_path.as_deref(), &diffed.old),
+                &diffed.new,
+            )
+        });
     Ok(Unit {
         old: Rc::clone(&diffed.old),
         new: Rc::clone(&diffed.new),
         hunks: diffed.hunks.clone(),
         reasons,
+        flags: diffed.flags.clone(),
+        lock_new_source,
     })
 }
 
@@ -330,6 +412,19 @@ pub fn build_model(
     rules: Option<&str>,
     opts: &Options,
 ) -> Result<Model, Error> {
+    build_model_with_lock_cap(repo_path, base, head, rules, opts, MAX_LOCK_BASELINE_BYTES)
+}
+
+/// `build_model` with the budget of the exact-rename baseline given, so a
+/// test can show the bound with small blobs. The one place the cap is set.
+pub(crate) fn build_model_with_lock_cap(
+    repo_path: &Path,
+    base: &str,
+    head: &str,
+    rules: Option<&str>,
+    opts: &Options,
+    lock_cap: u64,
+) -> Result<Model, Error> {
     validate(opts)?;
     let repo = Repo::open(repo_path)?;
     let base_id = repo.resolve_commit(base)?;
@@ -345,8 +440,10 @@ pub fn build_model(
 
     let (changes, stats) = file_changes(&repo, merge_base, head_id, opts)?;
     // Tier and flags are decided per file, in file order, before the hunks (R44).
+    let attrs = read_head_attrs(&repo, head_id, opts);
     let classified = classify_files(
         &sources.rules,
+        &attrs,
         opts.max_glob_work,
         changes
             .iter()
@@ -356,7 +453,10 @@ pub fn build_model(
     let config_error = finish_config(&mut config, classified.work_exceeded);
     let mut files = Vec::with_capacity(changes.len());
     let mut hunks = Vec::new();
-    let mut work = Work::default();
+    let mut work = Work {
+        lock_budget: LockBaselineBudget::new(lock_cap),
+        ..Work::default()
+    };
     for (index, c) in changes.iter().enumerate() {
         let unit = analyze(&repo, c, opts, &mut work)?;
         for reason in &unit.reasons {
@@ -368,8 +468,14 @@ pub fn build_model(
             not_analyzed.push((display_path(c).to_vec(), Reason::RenameLimitExceeded, index));
         }
 
+        let file = model_file(c);
+        let zero_line = unit.hunks.is_empty();
+        // A `Cargo.lock` that was not compared is flagged too (R50).
+        let lock_flag = unit.lock_new_source
+            || (zero_line && lock_not_compared(c.new_path.as_deref(), &c.old_oid, &c.new_oid));
+        let content_flags = unit.flags;
         let modes = (c.old_mode.map(u32::from), c.new_mode.map(u32::from));
-        let (line_hunks, identity, old, new) = if unit.hunks.is_empty() {
+        let (line_hunks, identity, old, new) = if zero_line {
             // No lines: the oids tell the versions apart (R5), and the
             // fingerprint reads no content.
             let identity = empty_hunk_file_identity(
@@ -398,7 +504,12 @@ pub fn build_model(
             &identity,
         );
         let ids = assign_ids(&fingerprints);
-        for ((h, fingerprint), id) in line_hunks.iter().zip(fingerprints).zip(ids) {
+        for (j, ((h, fingerprint), id)) in line_hunks.iter().zip(fingerprints).zip(ids).enumerate()
+        {
+            let mut extra = content_flags.get(j).cloned().unwrap_or_default();
+            if lock_flag {
+                extra.push(Flag::LockfileNewSource);
+            }
             hunks.push(ModelHunk {
                 id,
                 fingerprint,
@@ -407,13 +518,16 @@ pub fn build_model(
                 old_len: h.old_len,
                 new_start: h.new_start,
                 new_len: h.new_len,
-                change_kind: "edit".to_owned(),
-                content_kind: "code".to_owned(),
+                change_kind: change_kind_of(&file, zero_line),
+                content_kind: classified.files[index].content_kind,
                 tier: classified.files[index].tier,
-                flags: hunk_flags(&classified.files[index], config_error),
+                flags: with_content_flags(
+                    hunk_flags(&classified.files[index], config_error),
+                    &extra,
+                ),
             });
         }
-        files.push(model_file(c));
+        files.push(file);
     }
 
     // By raw path bytes, then reason, without repeats. A path belongs to one
@@ -451,9 +565,13 @@ pub fn build_model(
 
 #[cfg(test)]
 mod tests {
-    use super::{BLOB_READS, DIFF_CALLS};
-    use crate::{Options, build_model};
-    use review_testkit::{RepoBuilder, eq_classes, mode_only};
+    use super::{BLOB_READS, DIFF_CALLS, build_model_with_lock_cap};
+    use crate::model::flags::{LOCK_PARSES, LOCK_READS};
+    use crate::{Flag, Model, Options, build_model};
+    use review_testkit::{
+        RepoBuilder, eq_classes, exact_lock_renames, exact_renames_into_lock_names,
+        lock_binary_blob, lock_comment_blob, lock_pointer_blob, mode_only,
+    };
 
     fn counts() -> (usize, usize) {
         (DIFF_CALLS.with(|c| c.get()), BLOB_READS.with(|c| c.get()))
@@ -595,5 +713,137 @@ mod tests {
         let d: Vec<_> = m.hunks.iter().filter(|h| h.file == 3).collect();
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].new_len + d[0].old_len, 0);
+    }
+
+    // ---- F3: the parse of an exact-rename baseline is bounded ----
+
+    fn parses() -> usize {
+        LOCK_PARSES.with(|c| c.get())
+    }
+
+    fn flagged(m: &Model, dir: &str) -> bool {
+        let path = format!("{dir}/Cargo.lock");
+        let file = m
+            .files
+            .iter()
+            .position(|f| f.new_path.as_deref() == Some(path.as_str()))
+            .unwrap_or_else(|| panic!("no file {path}"));
+        assert_eq!(m.files[file].status, "renamed", "{path}");
+        let mut flags = m.hunks.iter().filter(|h| h.file == file).map(|h| &h.flags);
+        let first = flags.next().expect("a hunk");
+        assert!(flags.all(|f| f == first), "one answer for the file");
+        first.contains(&Flag::LockfileNewSource)
+    }
+
+    fn with_cap(blobs: &[(&str, &str, usize)], cap: u64) -> (Model, usize) {
+        let s = exact_lock_renames(blobs);
+        LOCK_PARSES.with(|c| c.set(0));
+        let m = build_model_with_lock_cap(
+            s.repo.path(),
+            &s.base,
+            &s.head,
+            None,
+            &Options::default(),
+            cap,
+        )
+        .unwrap();
+        (m, parses())
+    }
+
+    /// Three distinct blobs of 100 bytes against a cap of 250: the first two are
+    /// parsed (200 bytes, no source, no flag) and the third would pass the cap,
+    /// so it is not parsed and flags (the tool cannot prove it holds no source).
+    #[test]
+    fn a_blob_that_would_pass_the_parse_cap_is_flagged_and_not_parsed() {
+        let blobs = [("a", "one", 100), ("b", "two", 100), ("c", "three", 100)];
+        let (m, parsed) = with_cap(&blobs, 250);
+        assert_eq!(parsed, 2, "parses");
+        assert!(!flagged(&m, "a"));
+        assert!(!flagged(&m, "b"));
+        assert!(flagged(&m, "c"));
+    }
+
+    /// A blob that two paths hold is charged once: 100 + 100 = 200 fits in 250,
+    /// and the later path of the repeated blob gets the cached answer. Charging
+    /// the cache hit would make 300 and flag `c`.
+    #[test]
+    fn a_repeated_blob_is_charged_once() {
+        let blobs = [("a", "same", 100), ("b", "same", 100), ("c", "other", 100)];
+        let (m, parsed) = with_cap(&blobs, 250);
+        assert_eq!(parsed, 2, "parses");
+        assert!(!flagged(&m, "a"));
+        assert!(!flagged(&m, "b"));
+        assert!(!flagged(&m, "c"));
+    }
+
+    /// A blob that fits exactly is parsed, and one byte less does not fit.
+    #[test]
+    fn a_blob_that_fits_the_parse_cap_exactly_is_parsed() {
+        let blobs = [("a", "one", 100), ("b", "two", 100)];
+        let (m, parsed) = with_cap(&blobs, 200);
+        assert_eq!(parsed, 2, "parses at the cap");
+        assert!(!flagged(&m, "a") && !flagged(&m, "b"));
+        let (m, parsed) = with_cap(&blobs, 199);
+        assert_eq!(parsed, 1, "parses one byte under");
+        assert!(!flagged(&m, "a") && flagged(&m, "b"));
+    }
+
+    fn with_cap_bytes(blobs: &[(&str, Vec<u8>)], cap: u64) -> (Model, usize, usize) {
+        let s = exact_renames_into_lock_names(blobs);
+        LOCK_PARSES.with(|c| c.set(0));
+        LOCK_READS.with(|c| c.set(0));
+        let m = build_model_with_lock_cap(
+            s.repo.path(),
+            &s.base,
+            &s.head,
+            None,
+            &Options::default(),
+            cap,
+        )
+        .unwrap();
+        (m, LOCK_READS.with(|c| c.get()), parses())
+    }
+
+    /// Reading and scanning a blob is work, so a binary blob and an LFS pointer
+    /// are charged to the budget like a blob that parses, and not parsed. A
+    /// binary blob of 100 bytes against a cap of 150 leaves 50: the text blob
+    /// after it would pass the cap, so it is not read and flags. (Charged only on
+    /// a parse, the text blob would parse, hold no source and not flag.)
+    #[test]
+    fn a_binary_blob_is_charged_and_leaves_less_for_the_next() {
+        let blobs = [
+            ("a", lock_binary_blob("bin", 100)),
+            ("b", lock_comment_blob("txt", 100)),
+        ];
+        let (m, reads, parsed) = with_cap_bytes(&blobs, 150);
+        assert!(flagged(&m, "a"), "binary is unprovable");
+        assert!(flagged(&m, "b"), "past the cap, not read");
+        assert_eq!((reads, parsed), (1, 0), "reads, parses");
+    }
+
+    /// The same for a pointer, and a third blob over the cap is not read (the
+    /// read counter) and flags. Nothing is parsed up to there. With a cap that
+    /// fits all three, the third is read and parsed and does not flag.
+    #[test]
+    fn a_pointer_and_a_binary_blob_are_charged_and_a_third_over_the_cap_is_not_read() {
+        let pointer = lock_pointer_blob("ptr");
+        let blobs = [
+            ("a", lock_binary_blob("bin", 100)),
+            ("b", pointer.clone()),
+            ("c", lock_comment_blob("txt", 100)),
+        ];
+        let fits_two = 100 + pointer.len() as u64;
+        let (m, reads, parsed) = with_cap_bytes(&blobs, fits_two + 99);
+        assert!(flagged(&m, "a") && flagged(&m, "b") && flagged(&m, "c"));
+        assert_eq!((reads, parsed), (2, 0), "the third is not read");
+        let (m, reads, parsed) = with_cap_bytes(&blobs, fits_two + 100);
+        assert!(flagged(&m, "a") && flagged(&m, "b"));
+        assert!(!flagged(&m, "c"), "it fits and holds no source");
+        assert_eq!((reads, parsed), (3, 1), "all read, one parsed");
+    }
+
+    #[test]
+    fn the_real_cap_is_sixteen_mebibytes() {
+        assert_eq!(super::MAX_LOCK_BASELINE_BYTES, 16 * 1024 * 1024);
     }
 }

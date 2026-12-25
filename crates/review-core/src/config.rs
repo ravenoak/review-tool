@@ -92,6 +92,27 @@ impl WorkMeter {
     pub fn budget(&self) -> u64 {
         self.budget
     }
+
+    /// Spends `units`. False, and the meter is marked spent, if the meter is
+    /// spent already or the charge would pass the budget; a refused charge is
+    /// not counted. A charge that brings the total to exactly the budget
+    /// passes, and so does a charge of zero while the meter has room. The sum
+    /// is checked, not wrapped (R44).
+    pub(crate) fn charge(&mut self, units: u64) -> bool {
+        if self.spent {
+            return false;
+        }
+        match self.used.checked_add(units) {
+            Some(total) if total <= self.budget => {
+                self.used = total;
+                true
+            }
+            _ => {
+                self.spent = true;
+                false
+            }
+        }
+    }
 }
 
 /// Where a tier glob came from. A built-in glob is a floor (R40).
@@ -129,6 +150,10 @@ pub struct RuleSet {
     fold_factor: u64,
     generated: Vec<Pattern>,
     governs: Vec<(String, Vec<String>)>,
+    /// The work factor of the content kind rules of the config: the wildcards
+    /// of each `generated` glob plus one, and one for each `[[governs]]` doc
+    /// (R44, ADR 0021).
+    kind_factor: u64,
 }
 
 /// The file as written. Unknown keys are refused at every level.
@@ -194,6 +219,7 @@ impl RuleSet {
         set.rules.extend(own.rules);
         set.generated = own.generated;
         set.governs = own.governs;
+        set.kind_factor = own.kind_factor;
         Ok(set)
     }
 
@@ -244,6 +270,15 @@ impl RuleSet {
             .saturating_mul((path_len as u64).saturating_add(1))
     }
 
+    /// The units charged for the generated globs and the `[[governs]]` docs of
+    /// the config, against the path that names a file's content kind (R44,
+    /// ADR 0021): the wildcards of each glob plus one, and one for each doc,
+    /// times `path_len + 1`. Saturating. Zero for a rule set with none.
+    pub fn generated_units(&self, path_len: usize) -> u64 {
+        self.kind_factor
+            .saturating_mul((path_len as u64).saturating_add(1))
+    }
+
     /// The units `tier_of_metered` charges for `path`: `work_units` for the
     /// path as it is, plus, if the path has a character that folds to ASCII,
     /// the folded built-in `t0` globs once more for the mapped path (R40, R44).
@@ -266,19 +301,10 @@ impl RuleSet {
     /// refused charge is not counted. A charge that brings the total to exactly
     /// the budget passes. The charge (`path_units`) is made before any glob runs.
     pub fn tier_of_metered(&self, path: &[u8], meter: &mut WorkMeter) -> Tier {
-        if meter.spent {
-            return Tier::T0;
-        }
-        let charge = self.path_units(path);
-        match meter.used.checked_add(charge) {
-            Some(total) if total <= meter.budget => {
-                meter.used = total;
-                self.tier_of(path)
-            }
-            _ => {
-                meter.spent = true;
-                Tier::T0
-            }
+        if meter.charge(self.path_units(path)) {
+            self.tier_of(path)
+        } else {
+            Tier::T0
         }
     }
 
@@ -287,6 +313,13 @@ impl RuleSet {
     pub fn is_generated(&self, path: &[u8]) -> bool {
         let path = trim_leading_slashes(path);
         self.generated.iter().any(|glob| matches(glob, path, false))
+    }
+
+    /// Whether `path` is the `doc` of a `[[governs]]` entry of the config: the
+    /// same bytes, case-sensitive (ADR 0021).
+    pub(crate) fn is_governs_doc(&self, path: &[u8]) -> bool {
+        let path = trim_leading_slashes(path);
+        self.governs.iter().any(|(doc, _)| doc.as_bytes() == path)
     }
 
     /// The `[[governs]]` entries as (doc, paths).
@@ -378,14 +411,14 @@ pub(crate) fn ascii_fold_map(path: &[u8]) -> Option<Vec<u8>> {
     changed.then_some(out)
 }
 
-fn trim_leading_slashes(path: &[u8]) -> &[u8] {
+pub(crate) fn trim_leading_slashes(path: &[u8]) -> &[u8] {
     let start = path.iter().take_while(|&&b| b == b'/').count();
     &path[start..]
 }
 
 /// Whether `glob` matches the repo-relative `path` (a file). `*` and `?` do
 /// not cross `/`. `fold` ignores ASCII case.
-fn matches(glob: &Pattern, path: &[u8], fold: bool) -> bool {
+pub(crate) fn matches(glob: &Pattern, path: &[u8], fold: bool) -> bool {
     glob.matches_repo_relative_path(
         path.as_bstr(),
         path.rfind_byte(b'/').map(|i| i + 1),
@@ -454,6 +487,10 @@ fn read(bytes: &[u8], origin: Origin) -> Result<RuleSet, ConfigError> {
         .iter()
         .map(|t| compile(t))
         .collect::<Result<_, _>>()?;
+    let raw_generated_factor = raw
+        .generated
+        .iter()
+        .fold(0u64, |sum, t| sum.saturating_add(factor(t)));
     let mut governs = Vec::with_capacity(raw.governs.len());
     for entry in raw.governs {
         // The doc is a repo-relative path: not absolute, no `..` (M1.5 reads it).
@@ -479,12 +516,14 @@ fn read(bytes: &[u8], origin: Origin) -> Result<RuleSet, ConfigError> {
         .iter()
         .filter(|r| r.fold)
         .fold(0u64, |sum, r| sum.saturating_add(r.factor));
+    let kind_factor = raw_generated_factor.saturating_add(governs.len() as u64);
     Ok(RuleSet {
         rules,
         glob_factor,
         fold_factor,
         generated,
         governs,
+        kind_factor,
     })
 }
 
@@ -494,7 +533,7 @@ fn has_dotdot_component(path: &str) -> bool {
 }
 
 /// The work factor of a glob: its wildcards plus one (R44).
-fn factor(text: &str) -> u64 {
+pub(crate) fn factor(text: &str) -> u64 {
     count_wildcards(text) as u64 + 1
 }
 
@@ -505,7 +544,7 @@ fn count_wildcards(text: &str) -> usize {
 }
 
 /// Check one glob against the bounds and the dialect, then compile it.
-fn compile(text: &str) -> Result<Pattern, ConfigError> {
+pub(crate) fn compile(text: &str) -> Result<Pattern, ConfigError> {
     if text.starts_with('!') {
         return Err(ConfigError::NegatedGlob);
     }

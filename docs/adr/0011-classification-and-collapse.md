@@ -19,6 +19,9 @@ Option 2. Each hunk has exactly one value on each axis.
 - A hunk with no lines (pure rename or mode change, ADR 0009) has change kind renamed when only the path changed, otherwise edit.
 - Flags only add attention: bidi, zero-width, control or confusable characters (these force the hunk expanded in any class), rules changed, claims generated, lockfile adds a new source, marked without opening.
 
+## Update
+Updated: 2026-12-25, M1.2 (ADR 0021). Content kind gains a seventh value, `prose` (`.md`, `.rst`, `.txt`, `.adoc` outside governance), and the kinds are now computed by path (R45, R46). Change kind `renamed` is emitted for a hunk with no lines whose file is a 100 percent rename with equal modes and equal blob ids; it is a label only, and M1 collapses nothing (the hunk stays listed in every tier). The flags `bidi`, `zero_width`, `control`, `claims_generated` and `lockfile_new_source` are emitted (R48 to R50). `confusable` is not yet (issue #67). `lockfile_new_source` reads `Cargo.lock` only (issue #66). An exact rename of a symlink is `edit`, not `renamed`, because a relative target means something else after the move (R52); a rename is `governance` by content kind if either path is (R51).
+
 ## Consequences
 Big mechanical changes show more expanded items than a tool that trusts heuristics. The reviewer can always see why.
 

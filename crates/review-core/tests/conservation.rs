@@ -20,8 +20,9 @@ use proptest::prelude::*;
 use proptest::test_runner::{Config, FileFailurePersistence, TestRunner};
 use review_core::model::{Model, ModelHunk};
 use review_core::{
-    Error, Flag, Options, Repo, Tier, assign_ids, build_model, changed_paths, check_conservation,
-    empty_hunk_file_identity, file_fingerprints, line_file_identity,
+    ChangeKind, ContentKind, Error, Flag, Options, Repo, Tier, assign_ids, build_model,
+    changed_paths, check_conservation, empty_hunk_file_identity, file_fingerprints,
+    line_file_identity,
 };
 use review_testkit::{
     RepoBuilder, Scenario, git_changed_paths, git_safe_scenarios, hostile_tree_diff, many_renames,
@@ -773,11 +774,14 @@ fn zero_line_hunk_rules_are_enforced() {
 #[test]
 fn a_line_hunk_on_a_binary_file_is_caught() {
     // Both blobs are one line long, so the hunk reconstructs byte for byte.
-    // Only the recompute knows the file is not analyzed.
+    // Only the recompute knows the file is not analyzed. The flag is the one the
+    // verifier finds in the line (its bytes are control characters), so that the
+    // model is consistent with the blobs in every other way.
     let m = tampered(|m| {
         let at = hunk_positions(m, file_idx(m, "blob.bin"));
         m.hunks[at[0]].old_len = 1;
         m.hunks[at[0]].new_len = 1;
+        m.hunks[at[0]].flags = vec![Flag::Control];
     });
     assert_caught(&m, "recompute");
 }
@@ -904,8 +908,9 @@ fn make_zero_line(m: &mut Model, path: &str) {
     .remove(0);
     let id = assign_ids(std::slice::from_ref(&fingerprint)).remove(0);
     let at = hunk_positions(m, i)[0];
-    // The file keeps its tier and flags.
-    let (tier, flags) = (m.hunks[at].tier, m.hunks[at].flags.clone());
+    // The file keeps its tier, content kind and flags.
+    let (tier, content_kind) = (m.hunks[at].tier, m.hunks[at].content_kind);
+    let flags = m.hunks[at].flags.clone();
     m.hunks.retain(|h| h.file != i);
     m.hunks.insert(
         at,
@@ -917,8 +922,8 @@ fn make_zero_line(m: &mut Model, path: &str) {
             old_len: 0,
             new_start: 0,
             new_len: 0,
-            change_kind: "edit".into(),
-            content_kind: "code".into(),
+            change_kind: review_core::ChangeKind::Edit,
+            content_kind,
             tier,
             flags,
         },
@@ -1296,7 +1301,7 @@ fn any_other_edit_is_caught_by_the_recompute() {
             m.not_analyzed[0].reason = review_core::model::Reason::Symlink
         }),
         ("files", |m| m.files[0].status = "added".into()),
-        ("hunks", |m| m.hunks[0].change_kind = "move".into()),
+        ("hunks", |m| m.hunks[0].fingerprint.push('0')),
     ];
     for (section, edit) in edits {
         let m = tampered(edit);
@@ -1634,5 +1639,634 @@ fn a_config_error_mismatch_does_not_echo_the_model() {
             assert!(!message.contains('\u{202e}'), "{message:?}");
         }
         other => panic!("expected a conservation failure, got {other:?}"),
+    }
+}
+
+// ---- content kind (R45 to R47) ----
+
+#[test]
+fn tampered_content_kind_fails() {
+    let s = governed();
+    let mut m = build(&s);
+    // A governance file called prose or code, and a code file called generated
+    // or a lockfile: the kinds label and sort, and a lie about one is refused.
+    for lie in [ContentKind::Prose, ContentKind::Code] {
+        hunk_of(&mut m, "AGENTS.md").content_kind = lie;
+        assert_eq!(code_of(check(&s, &m)), "content_kind_mismatch", "{lie:?}");
+    }
+    for lie in [ContentKind::Generated, ContentKind::Lockfile] {
+        let mut m = build(&s);
+        hunk_of(&mut m, "src/b.rs").content_kind = lie;
+        assert_eq!(code_of(check(&s, &m)), "content_kind_mismatch", "{lie:?}");
+    }
+    // Only one hunk of a file need be wrong.
+    let m = build(&s);
+    let file = file_idx(&m, "lib/a.rs");
+    let mut lie = m.clone();
+    let hunk = lie.hunks.iter_mut().find(|h| h.file == file).expect("hunk");
+    hunk.content_kind = ContentKind::Test;
+    assert_eq!(code_of(check(&s, &lie)), "content_kind_mismatch");
+}
+
+/// The meter is spent in the same pass for the content kind: a model built
+/// with a budget that runs out gives the later files their built-in kind, and
+/// the verifier, which runs the same pass, agrees. A kind from the config's
+/// `generated` globs on such a file is refused.
+#[test]
+fn the_verifier_agrees_on_the_content_kind_of_a_spent_budget() {
+    let mut repo = RepoBuilder::new();
+    repo.write(
+        ".review-tool/config.toml",
+        b"version = 1\ngenerated = ['gen/**']\n",
+    );
+    for p in ["AGENTS.md", "gen/a.json", "gen/b.json"] {
+        repo.write(p, b"one\n");
+    }
+    let base = repo.commit("base");
+    for p in ["AGENTS.md", "gen/a.json", "gen/b.json"] {
+        repo.write(p, b"one\ntwo\n");
+    }
+    let head = repo.commit("edit");
+    let s = Scenario { repo, base, head };
+    let rules =
+        review_core::RuleSet::parse(b"version = 1\ngenerated = ['gen/**']\n").expect("parses");
+    let len = "AGENTS.md".len();
+    let opts = work(rules.work_units(len) + rules.generated_units(len));
+    let m = build_with(&s, &opts);
+    assert_eq!(m.config.error.as_deref(), Some("glob_work_exceeded"));
+    assert_eq!(
+        hunk_of(&mut m.clone(), "gen/a.json").content_kind,
+        ContentKind::Config,
+        "built-in rules after the budget is spent"
+    );
+    check_with(&s, &m, &opts).expect("the honest model passes");
+    let mut lie = m.clone();
+    hunk_of(&mut lie, "gen/b.json").content_kind = ContentKind::Generated;
+    assert_eq!(
+        code_of(check_with(&s, &lie, &opts)),
+        "content_kind_mismatch"
+    );
+    // With the default budget the same kind is the honest one.
+    let honest = build(&s);
+    check(&s, &honest).expect("passes");
+    assert_eq!(
+        hunk_of(&mut honest.clone(), "gen/a.json").content_kind,
+        ContentKind::Generated
+    );
+}
+
+// ---- change kind (ADR 0011) ----
+
+#[test]
+fn tampered_change_kind_fails() {
+    // A renamed file called an edit, and an edited file called renamed.
+    let s = review_testkit::rename_pure();
+    let m = build(&s);
+    assert_eq!(m.hunks[0].change_kind, ChangeKind::Renamed);
+    check(&s, &m).expect("the honest model passes");
+    let mut lie = m.clone();
+    lie.hunks[0].change_kind = ChangeKind::Edit;
+    assert_eq!(code_of(check(&s, &lie)), "change_kind_mismatch");
+    let s = governed();
+    let mut m = build(&s);
+    hunk_of(&mut m, "src/b.rs").change_kind = ChangeKind::Renamed;
+    assert_eq!(code_of(check(&s, &m)), "change_kind_mismatch");
+    // A fuzzy rename's line hunks are edits.
+    let s = review_testkit::rename_edit();
+    let mut m = build(&s);
+    m.hunks[0].change_kind = ChangeKind::Renamed;
+    assert_eq!(code_of(check(&s, &m)), "change_kind_mismatch");
+}
+
+// ---- character and marker flags (ADR 0021) ----
+
+/// Flags the verifier computes and the model lacks are a failure: a tampered
+/// model cannot hide the attention a hunk got from its lines.
+#[test]
+fn a_forged_missing_bidi_flag_fails() {
+    let s = review_testkit::bidi_added_line();
+    let mut m = build(&s);
+    check(&s, &m).expect("the honest model passes");
+    assert_eq!(hunk_of(&mut m, "Cargo.lock").flags, [Flag::Bidi]);
+    hunk_of(&mut m, "Cargo.lock").flags.clear();
+    assert_eq!(code_of(check(&s, &m)), "flags_mismatch");
+    // The same for the others: a missing flag, and a flag the lines do not earn.
+    for (path, flag) in [
+        ("docs/notes.md", Flag::ZeroWidth),
+        ("src/ctl.py", Flag::Control),
+    ] {
+        let mut m = build(&s);
+        assert_eq!(hunk_of(&mut m, path).flags, [flag], "{path}");
+        hunk_of(&mut m, path).flags.clear();
+        assert_eq!(code_of(check(&s, &m)), "flags_mismatch", "{path}");
+    }
+    let mut m = build(&s);
+    hunk_of(&mut m, "src/clean.rs").flags = vec![Flag::ZeroWidth];
+    assert_eq!(code_of(check(&s, &m)), "flags_mismatch");
+    // A flag on a hunk that only removes a line.
+    let mut m = build(&s);
+    hunk_of(&mut m, "src/removed.rs").flags = vec![Flag::Bidi];
+    assert_eq!(code_of(check(&s, &m)), "flags_mismatch");
+}
+
+#[test]
+fn a_forged_marker_or_lockfile_flag_fails() {
+    let s = review_testkit::generated_markers();
+    for path in ["gen/marked.rs", "api.pb.rs"] {
+        let mut m = build(&s);
+        check(&s, &m).expect("the honest model passes");
+        hunk_of(&mut m, path).flags.clear();
+        assert_eq!(code_of(check(&s, &m)), "flags_mismatch", "{path}");
+    }
+    let mut m = build(&s);
+    hunk_of(&mut m, "lib/edge41.rs").flags = vec![Flag::ClaimsGenerated];
+    assert_eq!(code_of(check(&s, &m)), "flags_mismatch");
+    let s = review_testkit::lockfile_new_source();
+    let mut m = build(&s);
+    check(&s, &m).expect("the honest model passes");
+    hunk_of(&mut m, "new_registry/Cargo.lock").flags.clear();
+    assert_eq!(code_of(check(&s, &m)), "flags_mismatch");
+    let mut m = build(&s);
+    hunk_of(&mut m, "same_sources/Cargo.lock").flags = vec![Flag::LockfileNewSource];
+    assert_eq!(code_of(check(&s, &m)), "flags_mismatch");
+    // The unparsable sides are flagged by the verifier too (ruling on R50):
+    // clearing the flag hides a possible new source, so it fails.
+    check(&s, &build(&s)).expect("the honest model passes");
+    for path in [
+        "broken/Cargo.lock",
+        "old_broken/Cargo.lock",
+        "both_broken/Cargo.lock",
+    ] {
+        let mut m = build(&s);
+        assert_eq!(
+            hunk_of(&mut m, path).flags,
+            [Flag::LockfileNewSource],
+            "{path}"
+        );
+        hunk_of(&mut m, path).flags.clear();
+        assert_eq!(code_of(check(&s, &m)), "flags_mismatch", "{path}");
+    }
+    let mut m = build(&s);
+    hunk_of(&mut m, "old_broken_no_source/Cargo.lock").flags = vec![Flag::LockfileNewSource];
+    assert_eq!(code_of(check(&s, &m)), "flags_mismatch");
+}
+
+/// The message names a position and never text of the model.
+#[test]
+fn a_flags_mismatch_does_not_echo_the_model() {
+    let s = review_testkit::bidi_added_line();
+    let mut m = build(&s);
+    let path = "docs/notes.md";
+    let file = file_idx(&m, path);
+    hunk_of(&mut m, path).flags.clear();
+    m.files[file].new_path = Some("ECHOED-\u{1b}[2J-\u{202e}".into());
+    match check(&s, &m) {
+        Err(Error::Conservation(message)) => {
+            assert!(!message.contains("ECHOED"), "{message:?}");
+            assert!(!message.contains('\u{1b}') && !message.contains('\u{202e}'));
+        }
+        other => panic!("expected a conservation failure, got {other:?}"),
+    }
+}
+
+/// Paths that hold the same blob pair are verified once (#22). The lockfile
+/// answer is the one thing that depends on the name, so the same pair at a
+/// `Cargo.lock` and at another name must each get its own flags, in either
+/// order of the paths.
+#[test]
+fn a_shared_pair_at_a_lockfile_and_another_name_is_checked_for_each() {
+    for (first, second) in [
+        ("a/notes.txt", "z/Cargo.lock"),
+        ("a/Cargo.lock", "z/notes.txt"),
+    ] {
+        let old = b"[[package]]\nname = \"p\"\nversion = \"1\"\nsource = \"registry+a\"\n";
+        let new = b"[[package]]\nname = \"p\"\nversion = \"1\"\nsource = \"registry+b\"\n";
+        let mut repo = RepoBuilder::new();
+        repo.write(first, old);
+        repo.write(second, old);
+        let base = repo.commit("base");
+        repo.write(first, new);
+        repo.write(second, new);
+        let head = repo.commit("head");
+        let s = Scenario { repo, base, head };
+        let mut m = build(&s);
+        let (lock, other) = if first.ends_with("Cargo.lock") {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert_eq!(hunk_of(&mut m, lock).flags, [Flag::LockfileNewSource]);
+        assert_eq!(hunk_of(&mut m, other).flags, []);
+        check(&s, &m).unwrap_or_else(|e| panic!("{first} {second}: {e}"));
+        // A lie on either path is caught, whichever was verified first.
+        for path in [lock, other] {
+            let mut lie = m.clone();
+            let flags = &mut hunk_of(&mut lie, path).flags;
+            if flags.is_empty() {
+                flags.push(Flag::LockfileNewSource);
+            } else {
+                flags.clear();
+            }
+            assert_eq!(code_of(check(&s, &lie)), "flags_mismatch", "{path}");
+        }
+    }
+}
+
+// ---- a lockfile the tool cannot compare (F1 of the M1.2 review; R50) ----
+
+/// The verifier derives the flag of a pair that was not compared from the oids
+/// alone, for each bound, and rejects a model that drops it or adds it where the
+/// blobs are equal.
+#[test]
+fn the_verifier_agrees_on_a_lockfile_that_was_not_compared() {
+    let s = review_testkit::lockfile_unprovable();
+    let cap = review_testkit::LOCKFILE_UNPROVABLE_CAP;
+    let bounds = [
+        ("no bound", Options::default()),
+        (
+            "blob cap",
+            Options {
+                max_blob_bytes: cap,
+                ..Options::default()
+            },
+        ),
+        (
+            "diff budget",
+            Options {
+                max_total_diff_bytes: 1,
+                ..Options::default()
+            },
+        ),
+        (
+            "line bound",
+            Options {
+                max_total_diff_lines: 1,
+                ..Options::default()
+            },
+        ),
+        (
+            "hunk cap",
+            Options {
+                max_hunks: 1,
+                ..Options::default()
+            },
+        ),
+    ];
+    for (what, opts) in bounds {
+        let m = build_with(&s, &opts);
+        check_with(&s, &m, &opts).unwrap_or_else(|e| panic!("{what}: honest model: {e}"));
+        assert_eq!(
+            hunk_of(&mut m.clone(), "Cargo.lock").flags,
+            [Flag::LockfileNewSource],
+            "{what}"
+        );
+        // Dropping the flag hides a possible new source.
+        let mut lie = m.clone();
+        hunk_of(&mut lie, "Cargo.lock").flags.clear();
+        assert_eq!(
+            code_of(check_with(&s, &lie, &opts)),
+            "flags_mismatch",
+            "{what}"
+        );
+        // Equal blobs and another name must not carry the flag.
+        for path in [
+            "modeonly/Cargo.lock",
+            "renamed/Cargo.lock",
+            "other/yarn.lock",
+        ] {
+            let mut lie = m.clone();
+            hunk_of(&mut lie, path).flags = vec![Flag::LockfileNewSource];
+            assert_eq!(
+                code_of(check_with(&s, &lie, &opts)),
+                "flags_mismatch",
+                "{what}: {path}"
+            );
+        }
+    }
+}
+
+/// F2: the verifier uses the same folded name rule as the engine.
+#[test]
+fn the_verifier_agrees_on_a_case_folded_cargo_lock_name() {
+    let mut repo = RepoBuilder::new();
+    repo.write("CARGO.LOCK", b"version = 3\n");
+    let base = repo.commit("base");
+    repo.write(
+        "CARGO.LOCK",
+        b"version = 3\n\n[[package]]\nname = \"p\"\nversion = \"1\"\nsource = \"registry+x\"\n",
+    );
+    let head = repo.commit("add a source");
+    let s = Scenario { repo, base, head };
+    let mut m = build(&s);
+    check(&s, &m).expect("the honest model passes");
+    assert_eq!(
+        hunk_of(&mut m, "CARGO.LOCK").flags,
+        [Flag::LockfileNewSource]
+    );
+    hunk_of(&mut m, "CARGO.LOCK").flags.clear();
+    assert_eq!(code_of(check(&s, &m)), "flags_mismatch");
+}
+
+// ---- R51, R52 (F3, F4 of the M1.2 review) ----
+
+/// The verifier recomputes the kind of a rename from both paths (R51), with the
+/// meter, and the change kind of a symlink rename from the modes (R52).
+#[test]
+fn the_verifier_checks_the_kind_of_a_governance_rename_and_a_symlink_rename() {
+    let mut repo = RepoBuilder::new();
+    repo.write("AGENTS.md", &numbered("agents", 12, &[]));
+    repo.write("target.txt", b"one\n");
+    repo.symlink("links/a", "../target.txt");
+    let base = repo.commit("base");
+    repo.remove("AGENTS.md");
+    repo.write("notes/old.md", &numbered("agents", 12, &[]));
+    repo.remove("links/a");
+    repo.symlink("deep/a", "../target.txt");
+    let head = repo.commit("move");
+    let s = Scenario { repo, base, head };
+    let mut m = build(&s);
+    check(&s, &m).expect("the honest model passes");
+    assert_eq!(
+        hunk_of(&mut m, "notes/old.md").content_kind,
+        review_core::ContentKind::Governance
+    );
+    // The new path alone would say prose.
+    hunk_of(&mut m, "notes/old.md").content_kind = review_core::ContentKind::Prose;
+    assert_eq!(code_of(check(&s, &m)), "content_kind_mismatch");
+    let mut m = build(&s);
+    assert_eq!(
+        hunk_of(&mut m, "deep/a").change_kind,
+        review_core::ChangeKind::Edit
+    );
+    hunk_of(&mut m, "deep/a").change_kind = review_core::ChangeKind::Renamed;
+    assert_eq!(code_of(check(&s, &m)), "change_kind_mismatch");
+}
+
+// ---- the baseline of lockfile_new_source (R50) ----
+
+/// The verifier uses the same baseline: the exact renames (read from the blob in
+/// the zero-line branch) and the pair shared by two paths with different old
+/// names (the cache must not answer one for the other), in either path order.
+#[test]
+fn the_verifier_agrees_on_the_baseline_of_a_lockfile_rename() {
+    let s = review_testkit::lockfile_baseline();
+    let m = build(&s);
+    check(&s, &m).expect("the honest model passes");
+    for path in [
+        "exact_in/Cargo.lock",
+        "junk/Cargo.lock",
+        "w/Cargo.lock",
+        "b/Cargo.lock",
+        "Cargo.lock",
+        "y/Cargo.lock",
+    ] {
+        assert_eq!(
+            hunk_of(&mut m.clone(), path).flags,
+            [Flag::LockfileNewSource],
+            "{path}"
+        );
+        let mut lie = m.clone();
+        hunk_of(&mut lie, path).flags.clear();
+        assert_eq!(code_of(check(&s, &lie)), "flags_mismatch", "{path}");
+    }
+    for path in [
+        "vendor/out.dat",
+        "fold/CARGO.LOCK",
+        "plain/Cargo.lock",
+        "m/Cargo.lock",
+        "case/Cargo.lock",
+    ] {
+        let mut lie = m.clone();
+        hunk_of(&mut lie, path).flags = vec![Flag::LockfileNewSource];
+        assert_eq!(code_of(check(&s, &lie)), "flags_mismatch", "{path}");
+    }
+}
+
+/// The same shared blob pair with the path order reversed: the in-place
+/// modification sorts after the rename.
+#[test]
+fn a_shared_pair_with_two_old_names_is_checked_for_each_in_either_order() {
+    for (modified, renamed) in [
+        ("m/Cargo.lock", "w/Cargo.lock"),
+        ("z/Cargo.lock", "a/Cargo.lock"),
+    ] {
+        let old = b"version = 3\n# s\n\n[[package]]\nname = \"p\"\nversion = \"1\"\nsource = \"registry+a\"\n\n[[package]]\nname = \"q\"\nversion = \"1\"\nsource = \"registry+a\"\n\n[[package]]\nname = \"r\"\nversion = \"1\"\nsource = \"registry+a\"\n";
+        let new = [old.as_slice(), b"# comment\n"].concat();
+        let mut repo = RepoBuilder::new();
+        repo.write(modified, old);
+        repo.write("v/s.toml", old);
+        let base = repo.commit("base");
+        repo.write(modified, &new);
+        repo.remove("v/s.toml");
+        repo.write(renamed, &new);
+        let head = repo.commit("head");
+        let s = Scenario { repo, base, head };
+        let mut m = build(&s);
+        assert_eq!(hunk_of(&mut m, modified).flags, [], "{modified}");
+        assert_eq!(
+            hunk_of(&mut m, renamed).flags,
+            [Flag::LockfileNewSource],
+            "{renamed}"
+        );
+        check(&s, &m).unwrap_or_else(|e| panic!("{modified} {renamed}: {e}"));
+    }
+}
+
+/// An exact rename into the lockfile's name whose blob the tool does not read
+/// (over the blob cap, a symlink whose target text happens to be TOML) cannot be
+/// proved to hold no source: both flag, and the verifier agrees without reading
+/// the blob as text.
+#[test]
+fn the_verifier_agrees_on_an_unread_exact_rename_into_the_lockfile_name() {
+    let mut repo = RepoBuilder::new();
+    let body: String = (0..30).map(|i| format!("# padding {i:03}\n")).collect();
+    repo.write("vendor/big.toml", format!("version = 3\n{body}").as_bytes());
+    repo.symlink("v/link", "k=1");
+    let base = repo.commit("base");
+    repo.remove("vendor/big.toml");
+    repo.write(
+        "exact/Cargo.lock",
+        format!("version = 3\n{body}").as_bytes(),
+    );
+    repo.remove("v/link");
+    repo.symlink("w/Cargo.lock", "k=1");
+    let head = repo.commit("move");
+    let s = Scenario { repo, base, head };
+    let opts = Options {
+        max_blob_bytes: 100,
+        ..Options::default()
+    };
+    let m = build_with(&s, &opts);
+    check_with(&s, &m, &opts).expect("the honest model passes");
+    for path in ["exact/Cargo.lock", "w/Cargo.lock"] {
+        assert_eq!(
+            hunk_of(&mut m.clone(), path).flags,
+            [Flag::LockfileNewSource],
+            "{path}"
+        );
+        let mut lie = m.clone();
+        hunk_of(&mut lie, path).flags.clear();
+        assert_eq!(
+            code_of(check_with(&s, &lie, &opts)),
+            "flags_mismatch",
+            "{path}"
+        );
+    }
+}
+
+// ---- review of the lockfile baseline (F1, F4, F5 of the second review) ----
+
+/// A symlink whose target is `#` and a file that holds `#` are one blob. Renamed
+/// exactly into `Cargo.lock` names, the symlink is never read (the engine flags
+/// it) and the file is read and parsed (`#` is a comment: no source, no flag). The
+/// verifier must not let the answer for the symlink answer for the file, in
+/// either path order.
+#[test]
+fn a_symlink_and_a_file_that_share_a_blob_get_their_own_answer_in_either_order() {
+    for (link_dir, file_dir) in [("a", "z"), ("z", "a")] {
+        let mut repo = RepoBuilder::new();
+        repo.symlink("l/x", "#");
+        repo.write("f/y", b"#");
+        let base = repo.commit("base");
+        repo.remove("l/x");
+        repo.remove("f/y");
+        repo.symlink(format!("{link_dir}/Cargo.lock"), "#");
+        repo.write(format!("{file_dir}/Cargo.lock"), b"#");
+        let head = repo.commit("head");
+        let s = Scenario { repo, base, head };
+        let mut m = build(&s);
+        assert_eq!(
+            hunk_of(&mut m, &format!("{link_dir}/Cargo.lock")).flags,
+            [Flag::LockfileNewSource],
+            "the symlink is never read"
+        );
+        assert_eq!(
+            hunk_of(&mut m, &format!("{file_dir}/Cargo.lock")).flags,
+            [],
+            "a comment has no source"
+        );
+        check(&s, &m).unwrap_or_else(|e| panic!("{link_dir} {file_dir}: {e}"));
+    }
+}
+
+/// The same with a gitlink whose id is the id of an existing blob.
+#[test]
+fn a_gitlink_and_a_file_that_share_an_oid_get_their_own_answer_in_either_order() {
+    for (link_dir, file_dir) in [("a", "z"), ("z", "a")] {
+        let mut repo = RepoBuilder::new();
+        repo.write("f/y", b"#");
+        repo.write("keep", b"k");
+        repo.commit("first");
+        let blob = repo.git(&["rev-parse", "HEAD:f/y"]).trim().to_owned();
+        repo.git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{blob},g/sub"),
+        ]);
+        repo.git(&["commit", "--quiet", "-m", "gitlink"]);
+        let base = repo.git(&["rev-parse", "HEAD"]).trim().to_owned();
+        repo.git(&["rm", "--quiet", "--cached", "g/sub"]);
+        repo.git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{blob},{link_dir}/Cargo.lock"),
+        ]);
+        std::fs::create_dir_all(repo.path().join(file_dir)).unwrap();
+        repo.git(&["mv", "f/y", &format!("{file_dir}/Cargo.lock")]);
+        repo.git(&["commit", "--quiet", "-m", "head"]);
+        let head = repo.git(&["rev-parse", "HEAD"]).trim().to_owned();
+        let s = Scenario { repo, base, head };
+        let mut m = build(&s);
+        assert_eq!(
+            hunk_of(&mut m, &format!("{link_dir}/Cargo.lock")).flags,
+            [Flag::LockfileNewSource],
+            "a gitlink is never read"
+        );
+        assert_eq!(
+            hunk_of(&mut m, &format!("{file_dir}/Cargo.lock")).flags,
+            [],
+            "{link_dir} {file_dir}"
+        );
+        check(&s, &m).unwrap_or_else(|e| panic!("{link_dir} {file_dir}: {e}"));
+    }
+}
+
+/// A gitlink exactly renamed into the lockfile's name, with an id that no object
+/// store holds, is flagged and the model passes `check` (F4: it kills the mutant
+/// that drops `Submodule` from the engine's list of unread kinds).
+#[test]
+fn a_gitlink_with_an_absent_oid_renamed_into_the_lockfile_name_is_flagged() {
+    let absent = review_testkit::GITLINK_OID;
+    let mut repo = RepoBuilder::new();
+    repo.write("keep", b"k");
+    repo.commit("first");
+    repo.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("160000,{absent},g/sub"),
+    ]);
+    repo.git(&["commit", "--quiet", "-m", "gitlink"]);
+    let base = repo.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    repo.git(&["rm", "--quiet", "--cached", "g/sub"]);
+    repo.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("160000,{absent},h/Cargo.lock"),
+    ]);
+    repo.git(&["commit", "--quiet", "-m", "head"]);
+    let head = repo.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    let s = Scenario { repo, base, head };
+    let mut m = build(&s);
+    assert_eq!(
+        hunk_of(&mut m, "h/Cargo.lock").flags,
+        [Flag::LockfileNewSource]
+    );
+    check(&s, &m).expect("the honest model passes");
+    hunk_of(&mut m, "h/Cargo.lock").flags.clear();
+    assert_eq!(code_of(check(&s, &m)), "flags_mismatch");
+}
+
+/// F5: a blob pair shared by a rename from another name and an in-place edit, in
+/// which the old-blob baseline flags too. The verifier keeps one answer for each
+/// baseline; with the rename path sorted first, a cache that used one slot for
+/// both would give the later path the answer of the empty baseline (here the same
+/// `true`) and the other way round on the next pair.
+#[test]
+fn a_shared_pair_where_the_old_baseline_flags_is_checked_for_each_in_either_order() {
+    for (renamed, modified) in [
+        ("a/Cargo.lock", "z/Cargo.lock"),
+        ("z/Cargo.lock", "a/Cargo.lock"),
+    ] {
+        let old = b"version = 3\n# s\n\n[[package]]\nname = \"p\"\nversion = \"1\"\nsource = \"registry+a\"\n\n[[package]]\nname = \"q\"\nversion = \"1\"\nsource = \"registry+a\"\n\n[[package]]\nname = \"r\"\nversion = \"1\"\nsource = \"registry+a\"\n";
+        let new = [
+            old.as_slice(),
+            b"\n[[package]]\nname = \"s\"\nversion = \"1\"\nsource = \"registry+evil\"\n",
+        ]
+        .concat();
+        let mut repo = RepoBuilder::new();
+        repo.write(modified, old);
+        repo.write("v/s.toml", old);
+        let base = repo.commit("base");
+        repo.write(modified, &new);
+        repo.remove("v/s.toml");
+        repo.write(renamed, &new);
+        let head = repo.commit("head");
+        let s = Scenario { repo, base, head };
+        let mut m = build(&s);
+        // Both flag, for two different reasons: a new source against the old
+        // blob, and a source against the empty baseline.
+        assert_eq!(hunk_of(&mut m, modified).flags, [Flag::LockfileNewSource]);
+        assert_eq!(hunk_of(&mut m, renamed).flags, [Flag::LockfileNewSource]);
+        check(&s, &m).unwrap_or_else(|e| panic!("{renamed} {modified}: {e}"));
+        // And a forged absence on either is caught, so neither answer is lost.
+        for path in [renamed, modified] {
+            let mut lie = m.clone();
+            hunk_of(&mut lie, path).flags.clear();
+            assert_eq!(code_of(check(&s, &lie)), "flags_mismatch", "{path}");
+        }
     }
 }

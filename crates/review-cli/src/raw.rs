@@ -1350,8 +1350,8 @@ mod tests {
                 old_len: 0,
                 new_start: 0,
                 new_len: 0,
-                change_kind: "edit".into(),
-                content_kind: "code".into(),
+                change_kind: review_core::ChangeKind::Edit,
+                content_kind: review_core::ContentKind::Code,
                 tier: review_core::Tier::T2,
                 flags: Vec::new(),
             });

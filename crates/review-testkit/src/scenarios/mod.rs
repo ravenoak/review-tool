@@ -16,6 +16,7 @@ use crate::RepoBuilder;
 
 mod changes;
 mod config;
+mod flags;
 mod hostile;
 mod open;
 mod poisoned;
@@ -23,6 +24,7 @@ mod rules;
 
 pub use changes::*;
 pub use config::*;
+pub use flags::*;
 pub use hostile::*;
 pub use open::*;
 pub use poisoned::*;

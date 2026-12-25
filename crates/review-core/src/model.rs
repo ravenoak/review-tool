@@ -4,6 +4,8 @@ use serde::Serialize;
 
 use crate::Tier;
 
+pub use content::ContentKind;
+
 /// The schema version of the model JSON. 0 means unstable until M2 (ADR 0012).
 pub const SCHEMA_VERSION: u32 = 0;
 
@@ -75,6 +77,44 @@ pub struct ModelFile {
     pub similarity_percent: Option<u32>,
 }
 
+/// What kind of change a hunk is (ADR 0011). M1.2 has `edit` and `renamed`;
+/// later parts add `moved`, `whitespace_only` and `mechanical`. A kind is a
+/// label: it never hides a hunk, and nothing collapses in M1 (P4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeKind {
+    Edit,
+    Renamed,
+}
+
+/// The change kind of a hunk of `file`, from the file's own fields (ADR 0011).
+/// Shared by the engine and the verifier, so both read the same fields.
+///
+/// `renamed` is a hunk with no lines (`zero_line`) of a file that is a 100
+/// percent rename with an unchanged mode: the two blob ids are the same and the
+/// two modes are the same. Every other hunk is `edit`: a rename with edits (its
+/// hunks have lines), a rename that changes the mode, a fuzzy rename's zero-line
+/// hunk (the ids differ), a copy, a type change, a symlink (R52: its relative
+/// target means something else after a move) and any hunk of a file that is not
+/// a rename.
+pub(crate) fn change_kind_of(file: &ModelFile, zero_line: bool) -> ChangeKind {
+    // Equal blob ids make the content equal; the modes are compared as the
+    // model states them, and a missing side is no rename.
+    // R52: a symlink's target is a relative path and means something else after
+    // a move, so an exact rename of a symlink is an edit.
+    let exact = file.status == "renamed"
+        && file.old_mode.as_deref() != Some("120000")
+        && file.old_oid.is_some()
+        && file.old_oid == file.new_oid
+        && file.old_mode.is_some()
+        && file.old_mode == file.new_mode;
+    if zero_line && exact {
+        ChangeKind::Renamed
+    } else {
+        ChangeKind::Edit
+    }
+}
+
 /// One hunk. Line numbers are 0-based offsets and counts. A hunk with no lines
 /// is all zeros (a pure rename, a mode change, a file that is not analyzed).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -87,13 +127,14 @@ pub struct ModelHunk {
     pub old_len: usize,
     pub new_start: usize,
     pub new_len: usize,
-    pub change_kind: String,
-    pub content_kind: String,
+    pub change_kind: ChangeKind,
+    pub content_kind: ContentKind,
     /// The tier of the file the hunk belongs to (R40, R43, R44): the higher
     /// tier of its old and new path, computed once per file.
     pub tier: Tier,
-    /// Attention flags (M1.1: `config_error` and `rules_changed`), sorted by
-    /// name and without repeats. They only add attention (P4).
+    /// Attention flags (`bidi`, `claims_generated`, `config_error`, `control`,
+    /// `lockfile_new_source`, `rules_changed`, `zero_width`), sorted by name and
+    /// without repeats. They only add attention (P4).
     pub flags: Vec<Flag>,
 }
 
@@ -184,11 +225,80 @@ pub const CONFIG_PATH: &str = ".review-tool/config.toml";
 
 mod builder;
 pub(crate) mod classify;
+pub(crate) mod content;
+pub(crate) mod flags;
 mod not_analyzed;
 pub(crate) mod rules;
 mod version;
 
 pub use builder::build_model;
+#[cfg(test)]
+pub(crate) use builder::build_model_with_lock_cap;
 pub use classify::Flag;
 pub(crate) use not_analyzed::{is_binary, is_lfs_pointer};
 pub use version::analyzer_version;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(status: &str, same_oid: bool, same_mode: bool) -> ModelFile {
+        ModelFile {
+            status: status.to_owned(),
+            old_path: Some("a".to_owned()),
+            new_path: Some("b".to_owned()),
+            old_path_bytes_hex: Some("61".to_owned()),
+            new_path_bytes_hex: Some("62".to_owned()),
+            old_mode: Some("100644".to_owned()),
+            new_mode: Some(if same_mode { "100644" } else { "100755" }.to_owned()),
+            old_oid: Some("1".repeat(40)),
+            new_oid: Some(if same_oid { "1" } else { "2" }.repeat(40)),
+            similarity_percent: None,
+        }
+    }
+
+    #[test]
+    fn only_an_exact_rename_without_lines_and_with_one_mode_is_renamed() {
+        use ChangeKind::{Edit, Renamed};
+        // (status, same oid, same mode, zero-line hunk) and the kind.
+        let table = [
+            ("renamed", true, true, true, Renamed),
+            ("renamed", true, true, false, Edit),
+            ("renamed", true, false, true, Edit),
+            ("renamed", false, true, true, Edit),
+            ("renamed", false, true, false, Edit),
+            // A copy is never a rename, though its ids and modes are equal.
+            ("copied", true, true, true, Edit),
+            ("modified", true, true, true, Edit),
+            ("added", true, true, true, Edit),
+            ("type_change", true, true, true, Edit),
+        ];
+        for (status, oid, mode, zero, want) in table {
+            let f = file(status, oid, mode);
+            assert_eq!(
+                change_kind_of(&f, zero),
+                want,
+                "{status} {oid} {mode} {zero}"
+            );
+        }
+        // R52: the exact rename of a symlink is an edit, because a relative
+        // target means something else after the move. A gitlink (160000) and a
+        // file (100644, 100755) are renamed as before.
+        for (mode, want) in [
+            ("120000", Edit),
+            ("160000", Renamed),
+            ("100755", Renamed),
+            ("100644", Renamed),
+        ] {
+            let mut f = file("renamed", true, true);
+            f.old_mode = Some(mode.to_owned());
+            f.new_mode = Some(mode.to_owned());
+            assert_eq!(change_kind_of(&f, true), want, "mode {mode}");
+        }
+        // No ids at all (a deleted side) is not a rename of equal blobs.
+        let mut f = file("renamed", true, true);
+        f.old_oid = None;
+        f.new_oid = None;
+        assert_eq!(change_kind_of(&f, true), Edit);
+    }
+}

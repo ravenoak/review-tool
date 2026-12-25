@@ -106,8 +106,15 @@ fn poisoned_repo_still_models_correctly() {
     assert!(
         m.hunks
             .iter()
-            .all(|h| h.change_kind == "edit" && h.content_kind == "code")
+            .all(|h| h.change_kind == review_core::ChangeKind::Edit)
     );
+    // The names that look like config or prose are labeled by the path alone.
+    let kind = |path: &str| hunks_of(&m, path)[0].content_kind;
+    assert_eq!(kind("README.md"), review_core::ContentKind::Prose);
+    assert_eq!(kind("notes.txt"), review_core::ContentKind::Prose);
+    assert_eq!(kind("a.py"), review_core::ContentKind::Code);
+    assert_eq!(kind(".gitmodules"), review_core::ContentKind::Code);
+    assert_eq!(kind("vendor/lib"), review_core::ContentKind::Code);
 
     // The replace ref swaps head's `notes.txt` blob. The tool reads the real one.
     let repo = Repo::open(s.repo.path()).expect("open");

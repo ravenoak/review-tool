@@ -1221,11 +1221,39 @@ fn invalid_options_are_a_usage_error_before_anything_opens() {
 // ---- kinds, ids, fingerprints ----
 
 #[test]
-fn every_hunk_is_edit_code() {
+fn every_hunk_has_kinds_and_ids() {
+    use review_core::{ChangeKind, ContentKind};
     for (name, m) in models() {
         for h in &m.hunks {
-            assert_eq!(h.change_kind, "edit", "{name}");
-            assert_eq!(h.content_kind, "code", "{name}");
+            // The kinds follow the paths (`classification.rs` owns the rules):
+            // these fixtures hold plain text, prose and code names, and the
+            // only change kind other than an edit is a pure rename (no lines).
+            let file = &m.files[h.file];
+            let path = file.new_path.as_deref().or(file.old_path.as_deref());
+            let path = path.expect("a path");
+            let want = if path.starts_with(".review-tool/")
+                || path.starts_with("docs/adr/")
+                || path == "AGENTS.md"
+            {
+                ContentKind::Governance
+            } else if path.ends_with("Cargo.lock")
+                || path.ends_with("package-lock.json")
+                || path.ends_with("yarn.lock")
+            {
+                ContentKind::Lockfile
+            } else if *name == "lockfile_and_generated" && path.starts_with("gen/") {
+                // The only scenario whose config has a `generated` glob.
+                ContentKind::Generated
+            } else if path.ends_with(".txt") || path.ends_with(".md") {
+                ContentKind::Prose
+            } else {
+                ContentKind::Code
+            };
+            assert_eq!(h.content_kind, want, "{name}: {path}");
+            let pure_rename = file.status == "renamed" && file.old_oid == file.new_oid;
+            if h.change_kind == ChangeKind::Renamed {
+                assert!(pure_rename, "{name}: {path}");
+            }
             assert!(is_hex64(&h.id) && is_hex64(&h.fingerprint), "{name}: {h:?}");
         }
         assert_eq!(m.schema_version, 0);
