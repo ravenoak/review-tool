@@ -420,7 +420,7 @@ fn path_set_matches_git() {
             gix::ObjectId::from_hex(m.revisions.head.as_bytes()).unwrap(),
         );
         assert_eq!(
-            changed_paths(&repo, mb, head).expect("paths"),
+            changed_paths(&repo, mb, head, &Options::default()).expect("paths"),
             git,
             "{name}"
         );

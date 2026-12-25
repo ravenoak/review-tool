@@ -671,7 +671,7 @@ fn paths_of(s: &Scenario) -> BTreeSet<Vec<u8>> {
     let repo = Repo::open(s.repo.path()).expect("open");
     let base = repo.resolve_commit(&s.base).expect("base");
     let head = repo.resolve_commit(&s.head).expect("head");
-    changed_paths(&repo, base, head).expect("changed_paths")
+    changed_paths(&repo, base, head, &Options::default()).expect("changed_paths")
 }
 
 #[test]

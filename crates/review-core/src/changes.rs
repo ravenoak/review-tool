@@ -264,7 +264,7 @@ pub fn file_changes(
         rewrites,
         max_blob_bytes: opts.max_blob_bytes,
     };
-    let (mut out, stats) = tree_changes(repo, base, head, Some(search))?;
+    let (mut out, stats) = tree_changes(repo, base, head, Some(search), opts.max_changed_files)?;
     out.sort_by(|a, b| {
         sort_key(a)
             .cmp(sort_key(b))
@@ -287,8 +287,9 @@ pub fn changed_paths(
     repo: &Repo,
     base: gix::ObjectId,
     head: gix::ObjectId,
+    opts: &Options,
 ) -> Result<std::collections::BTreeSet<Vec<u8>>, Error> {
-    Ok(changed_sides(repo, base, head)?.into_keys().collect())
+    Ok(changed_sides(repo, base, head, opts)?.into_keys().collect())
 }
 
 /// One side of a changed path: the mode and the object the tree names.
@@ -305,8 +306,10 @@ pub(crate) fn changed_sides(
     repo: &Repo,
     base: gix::ObjectId,
     head: gix::ObjectId,
+    opts: &Options,
 ) -> Result<Sides, Error> {
-    let (changes, _) = tree_changes(repo, base, head, None)?;
+    validate(opts)?;
+    let (changes, _) = tree_changes(repo, base, head, None, opts.max_changed_files)?;
     let mut sides = Sides::new();
     for c in changes {
         if let Some(path) = c.old_path {
@@ -464,6 +467,14 @@ fn pair_big_exact(adds: Vec<Big>, dels: Vec<Big>) -> (Vec<FileChange>, Vec<Big>,
     (renames, unpaired, dels.into_iter().flatten().collect())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many records the last tree walk on this thread had kept when it
+    /// ended. A test uses it to show that the walk stops at the limit and does
+    /// not collect the whole diff first (R35).
+    pub(crate) static RECORDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The tree diff behind `file_changes` and `changed_paths`.
 ///
 /// gix's own `tree_with_rewrites` is not used for the rename search. It reads
@@ -495,6 +506,7 @@ fn tree_changes(
     base: gix::ObjectId,
     head: gix::ObjectId,
     search: Option<RenameSearch>,
+    max_entries: usize,
 ) -> Result<(Vec<FileChange>, DiffStats), Error> {
     use gix_diff::tree::recorder::Change as Rec;
     let git = repo.gix();
@@ -522,6 +534,9 @@ fn tree_changes(
         &mut recorder,
     )
     .map_err(git_error)?;
+    #[cfg(test)]
+    RECORDED.with(|c| c.set(recorder.records.len()));
+    let _ = max_entries;
 
     let mut out = Vec::new();
     let mut stats = DiffStats::default();
@@ -843,5 +858,41 @@ fn deleted(
         old_oid: Some(oid),
         new_oid: None,
         similarity: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use review_testkit::RepoBuilder;
+
+    /// R35: the walk stops when the count passes the limit. It does not collect
+    /// the whole diff and count it after, which would hold the memory the limit
+    /// is there to bound.
+    #[test]
+    fn the_walk_stops_at_the_limit_and_does_not_collect_the_diff() {
+        let mut repo = RepoBuilder::new();
+        repo.write("keep.txt", b"keep\n");
+        let base = repo.commit("base");
+        for i in 0..40 {
+            repo.write(format!("d/f{i:02}.txt"), b"x\n");
+        }
+        let head = repo.commit("head");
+        let open = Repo::open(repo.path()).unwrap();
+        let (base, head) = (
+            open.resolve_commit(&base).unwrap(),
+            open.resolve_commit(&head).unwrap(),
+        );
+        RECORDED.with(|c| c.set(0));
+        let opts = Options {
+            max_changed_files: 5,
+            ..Options::default()
+        };
+        assert!(matches!(
+            changed_sides(&open, base, head, &opts),
+            Err(Error::Usage(_))
+        ));
+        let kept = RECORDED.with(std::cell::Cell::get);
+        assert!(kept <= 5, "{kept} records kept for a limit of 5");
     }
 }

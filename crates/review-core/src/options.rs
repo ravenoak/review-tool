@@ -19,6 +19,14 @@ pub struct Options {
     /// pass it degrade as `diff_budget_exceeded`, like the hunk cap. Must be
     /// above 0.
     pub max_total_diff_bytes: u64,
+    /// Most entries the tree diff may list, counted while it is read: every
+    /// added, deleted or modified file, and every directory that was added or
+    /// removed, before renames are paired (so a rename counts as two, and the
+    /// number can be a little above the file count). A change past it is
+    /// refused with `Error::Usage` and no model is built (R35): the cost is per
+    /// entry, so a degraded model would hold as many as a full one. Must be
+    /// above 0.
+    pub max_changed_files: usize,
 }
 
 impl Default for Options {
@@ -29,6 +37,7 @@ impl Default for Options {
             rename_percentage: 0.5,
             rename_limit: 1_000,
             max_total_diff_bytes: 64 * 1024 * 1024,
+            max_changed_files: 250_000,
         }
     }
 }

@@ -115,7 +115,7 @@ pub fn check_conservation(repo_path: &Path, model: &Model, opts: &Options) -> Re
 /// and not only because the recompute (step 5) would refuse the model anyway.
 fn independent_checks(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> {
     check_structure(model, opts, repo.hex_len())?;
-    let modes = check_paths(repo, model)?;
+    let modes = check_paths(repo, model, opts)?;
     check_not_analyzed(model)?;
     check_files(repo, model, opts, &modes)
 }
@@ -204,11 +204,11 @@ fn file_paths(f: &ModelFile, index: usize) -> Result<(RawPath, RawPath), Error> 
 
 /// Step 2: tree completeness (ADR 0009, b). Returns the modes of the changed
 /// paths from the same diff, for the per-file checks.
-fn check_paths(repo: &Repo, model: &Model) -> Result<Sides, Error> {
+fn check_paths(repo: &Repo, model: &Model, opts: &Options) -> Result<Sides, Error> {
     let base = repo.resolve_commit(&model.revisions.base)?;
     let head = repo.resolve_commit(&model.revisions.head)?;
     let merge_base = repo.merge_base(base, head)?;
-    let modes = changed_sides(repo, merge_base, head)?;
+    let modes = changed_sides(repo, merge_base, head, opts)?;
 
     let mut named: BTreeSet<Vec<u8>> = BTreeSet::new();
     let mut previous: Option<(Vec<u8>, Option<Vec<u8>>)> = None;
@@ -800,6 +800,28 @@ mod tests {
         independent_checks(&Repo::open(repo.path()).unwrap(), model, opts)
     }
 
+    /// R35: the verifier counts the tree diff itself, with its own walk, and
+    /// refuses a change over the limit before it compares the paths with the
+    /// model. The recompute is not reached: `independent_checks` stops first.
+    #[test]
+    fn the_independent_path_check_refuses_a_change_over_the_file_limit() {
+        let (repo, base, head) = capped_repo();
+        let model = build_model(repo.path(), &base, &head, None, &Options::default()).unwrap();
+        let few = Options {
+            max_changed_files: 2,
+            ..Options::default()
+        };
+        match independent(&repo, &model, &few) {
+            Err(Error::Usage(m)) => assert!(m.contains("limit of 2 changed files"), "{m}"),
+            other => panic!("expected a usage error, got {other:?}"),
+        }
+        let exact = Options {
+            max_changed_files: 3,
+            ..Options::default()
+        };
+        independent(&repo, &model, &exact).expect("at the limit");
+    }
+
     fn code_of(result: Result<(), Error>) -> String {
         match result {
             Err(Error::Conservation(message)) => message.split(' ').next().unwrap().to_owned(),
@@ -905,7 +927,7 @@ mod tests {
             "not_analyzed_path",
             "the text is checked on its own"
         );
-        let modes = check_paths(&open, &m).unwrap();
+        let modes = check_paths(&open, &m, &opts).unwrap();
         check_files(&open, &m, &opts, &modes).expect("file 2 claims the cap by its index");
     }
 
@@ -1182,11 +1204,12 @@ mod tests {
             repo.resolve_commit(&s.head).unwrap(),
         );
         type Pair = (Option<u16>, Option<u16>);
-        let modes: Vec<(Vec<u8>, Pair)> = crate::changes::changed_sides(&repo, base, head)
-            .unwrap()
-            .into_iter()
-            .map(|(p, (o, n))| (p, (o.map(|s| s.0), n.map(|s| s.0))))
-            .collect();
+        let modes: Vec<(Vec<u8>, Pair)> =
+            crate::changes::changed_sides(&repo, base, head, &Options::default())
+                .unwrap()
+                .into_iter()
+                .map(|(p, (o, n))| (p, (o.map(|s| s.0), n.map(|s| s.0))))
+                .collect();
         let odd = Some(0o040755);
         let expected: Vec<(Vec<u8>, Pair)> = vec![
             (b"odd_add".to_vec(), (None, odd)),
