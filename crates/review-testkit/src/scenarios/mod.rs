@@ -99,3 +99,26 @@ fn hash_blob(repo: &mut RepoBuilder, bytes: &[u8]) -> String {
     repo.remove("scratch.tmp");
     oid
 }
+
+/// The bytes of a hex string, or `None` if it is not hex of even length.
+#[allow(dead_code)] // Used from the next commit on.
+fn unhex(_hex: &str) -> Option<Vec<u8>> {
+    Some(Vec::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unhex;
+
+    #[test]
+    fn unhex_reads_hex_and_refuses_the_rest() {
+        assert_eq!(unhex("0aFf"), Some(vec![0x0a, 0xff]));
+        assert_eq!(unhex(""), Some(vec![]));
+        // Not hex, odd length, a sign, and a multi-byte character that a
+        // byte-wise slice would split.
+        assert_eq!(unhex("zz"), None);
+        assert_eq!(unhex("abc"), None);
+        assert_eq!(unhex("+1"), None);
+        assert_eq!(unhex("é1"), None);
+    }
+}
