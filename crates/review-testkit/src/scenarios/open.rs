@@ -132,6 +132,16 @@ pub fn reftable() -> Scenario {
     Scenario { repo, base, head }
 }
 
+/// A bare repository (no work tree, `HEAD` and `objects` at the top) with the
+/// two commits of `sha256` and `reftable`. Built by fetching into an empty bare
+/// repository, so it has no `.git` entry.
+pub fn bare() -> Scenario {
+    // RED: a repository with a work tree, which the test refuses.
+    let mut repo = RepoBuilder::new();
+    let (base, head) = two_commits(&mut repo);
+    Scenario { repo, base, head }
+}
+
 /// Tag `v1` is an annotated tag object that points at `head`.
 pub fn annotated_tag() -> Scenario {
     let mut repo = RepoBuilder::new();

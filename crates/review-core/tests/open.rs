@@ -6,15 +6,15 @@
 
 use gix::ObjectId;
 use review_core::repo::{hardened_options, reject_repo_local};
-use review_core::{Error, Found, Repo};
+use review_core::{Error, Found, Options, Repo, build_model, check_conservation};
 
 /// A cap for reads of small fixture files.
 const READ_CAP: u64 = 1 << 20;
 use review_testkit::{
     BASIC_HEAD_BYTES, BASIC_PATH, HOSTILE_DIR_ENTRY, HOSTILE_FILE_ENTRY, REPLACE_ORIGINAL,
-    REPLACE_PATH, RepoBuilder, TRAP_SENTINEL, annotated_tag, config_trap, diverged, hostile_tree,
-    lying_commit_graph, reftable, replace_ref, sha256, shallow, unrelated, with_alternates,
-    with_grafts,
+    REPLACE_PATH, RepoBuilder, TRAP_SENTINEL, annotated_tag, bare, config_trap, diverged,
+    hostile_tree, lying_commit_graph, reftable, replace_ref, sha256, shallow, unrelated,
+    with_alternates, with_grafts,
 };
 
 fn oid(hex: &str) -> ObjectId {
@@ -123,6 +123,36 @@ fn replace_refs_are_off() {
         replaced.data, REPLACE_ORIGINAL,
         "the fixture has no effective replace ref, so the test proves nothing"
     );
+}
+
+/// A bare repository has no work tree and no `.git` entry: `HEAD`, `objects`
+/// and `refs` sit at the top. `Repo::open` reads it like any other (#30), and
+/// so do the model and the conservation check.
+#[test]
+fn a_bare_repository_opens_and_reads() {
+    let s = bare();
+    let path = s.repo.path();
+    assert!(
+        path.join("HEAD").is_file() && path.join("objects").is_dir() && !path.join(".git").exists(),
+        "the fixture is not a bare repository: {path:?}"
+    );
+
+    let repo = open(path);
+    let base = repo.resolve_commit(&s.base).expect("resolve base");
+    let head = repo.resolve_commit(&s.head).expect("resolve head");
+    assert_eq!(head, oid(&s.head));
+    assert_eq!(repo.resolve_commit("HEAD").expect("HEAD"), head);
+    assert_eq!(repo.merge_base(base, head).expect("merge base"), base);
+    let (_, bytes) = repo
+        .read_at(head, BASIC_PATH, READ_CAP)
+        .expect("read")
+        .expect("present");
+    assert_eq!(bytes, BASIC_HEAD_BYTES);
+
+    let opts = Options::default();
+    let model = build_model(path, &s.base, &s.head, None, &opts).expect("model");
+    assert!(!model.hunks.is_empty());
+    check_conservation(path, &model, &opts).expect("conserves");
 }
 
 #[test]

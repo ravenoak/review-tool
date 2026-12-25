@@ -21,7 +21,7 @@ pub use scenarios::{
     CONFIG_MOVED_ON_BASE, CONFIG_PATH, EMPTY_BLOB_OID, GITLINK_OID, HOSTILE_DIR_ENTRY,
     HOSTILE_FILE_ENTRY, PARENT_CONFIG, POISONED_COMMITTED_ATTRIBUTES, POISONED_PAYLOAD,
     POISONED_REPO_DIR, POISONED_SENTINEL, PoisonedPaths, REPLACE_ORIGINAL, REPLACE_PATH,
-    TRAP_SENTINEL, TRUNK_CONFIG, annotated_tag, attributes_in_base, attributes_in_head,
+    TRAP_SENTINEL, TRUNK_CONFIG, annotated_tag, attributes_in_base, attributes_in_head, bare,
     basename_and_limit, bidi, bidi_variant, binary_modified, config_gitlink_parent, config_in_base,
     config_moved_after_fork, config_only_in_head, config_symlinked_parent, config_trap, deleted,
     dir_file_swap, directory_rename, diverged, empty_file_added, empty_file_renamed, eq_classes,
