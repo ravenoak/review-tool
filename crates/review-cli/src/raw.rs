@@ -938,6 +938,38 @@ mod tests {
         );
     }
 
+    /// The `# not shown:` line carries a core error as core wrote it, already
+    /// escaped (#18): a backslash in it is not escaped a second time.
+    #[test]
+    fn a_core_error_in_a_not_shown_line_is_not_escaped_twice() {
+        let s = four_files();
+        let opts = Options::default();
+        let model = model_of(&s, &opts);
+        let victim = model.files[1].new_oid.clone().unwrap();
+        let seen = std::cell::Cell::new(0);
+        let read = |repo: &Repo, hex: &str, cap: u64| {
+            if hex == victim {
+                seen.set(seen.get() + 1);
+                if seen.get() > 1 {
+                    return Err(Error::Git("object a\\x1bb".into()));
+                }
+            }
+            repo.read_blob_capped(hex, cap)
+        };
+        let mut out = Chunks::default();
+        render_with(s.repo.path(), &model, &opts, &mut out, &read)
+            .unwrap_or_else(|_| panic!("render failed"));
+        let text: String = out
+            .0
+            .iter()
+            .map(|c| String::from_utf8_lossy(c).into_owned())
+            .collect();
+        assert!(
+            text.contains("# not shown: git: object a\\x1bb\n"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn a_blob_that_cannot_be_read_mid_stream_is_marked_and_the_run_goes_on() {
         // The up-front check read every blob once. A blob that vanishes after

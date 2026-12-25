@@ -219,6 +219,38 @@ mod tests {
         );
     }
 
+    /// Core escapes its error text (I3), and the CLI prints it as it is (#18).
+    /// The verifier here returns text as core writes it: a control byte already
+    /// shown as `\x1b`. The CLI must not escape the backslash again.
+    #[test]
+    fn a_core_error_is_printed_as_core_escaped_it() {
+        let s = rename_edit();
+        let args: Vec<OsString> = [
+            "review-tool".as_ref(),
+            "check".as_ref(),
+            "--repo".as_ref(),
+            s.repo.path().as_os_str(),
+            "--base".as_ref(),
+            s.base.as_ref(),
+            "--head".as_ref(),
+            s.head.as_ref(),
+        ]
+        .iter()
+        .map(|a: &&std::ffi::OsStr| (*a).to_owned())
+        .collect();
+        let failing = |_: &Path, _: &Model, _: &Options| -> Result<(), Error> {
+            Err(Error::Conservation("path a\\x1bb\\x0ac".into()))
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_with(args, &mut out, &mut err, &failing);
+        let err = String::from_utf8(err).expect("stderr is UTF-8");
+        assert_eq!(code, 1, "{err}");
+        assert!(
+            err.ends_with("error: conservation: path a\\x1bb\\x0ac\n"),
+            "{err}"
+        );
+    }
+
     /// A writer that always fails with this kind of error.
     struct Broken(std::io::ErrorKind);
 

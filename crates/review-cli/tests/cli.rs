@@ -534,6 +534,39 @@ fn stderr_escapes_hostile_error_text() {
     }
 }
 
+/// #18: core escapes the text of its errors, and the CLI prints it as it is.
+/// U+202E is not a control character, so it reaches core, which shows it as
+/// `\u{202e}`. One backslash, not two. Text that clap or the CLI builds is
+/// escaped exactly once, by the CLI.
+#[test]
+fn an_error_is_escaped_once() {
+    let s = rename_edit();
+    let p = path_of(&s);
+    let out = assert_usage_error(
+        "core error",
+        &os(&[
+            "model",
+            "--repo",
+            &p,
+            "--base=\u{202e}nope",
+            "--head",
+            &s.head,
+        ]),
+    );
+    let text = out.stderr_text();
+    assert!(
+        text.contains("cannot use \\u{202e}nope as a commit"),
+        "{text}"
+    );
+
+    // clap builds this message, and it echoes the flag. ESC is shown once.
+    let out = assert_usage_error("clap error", &os(&["model", "--\u{1b}x\u{202e}"]));
+    let text = out.stderr_text();
+    assert!(text.contains("--\\x1bx\\u{202e}"), "{text}");
+    assert!(!text.contains("\\\\x1b"), "doubled: {text}");
+    assert!(!text.contains("\\\\u{202e}"), "doubled: {text}");
+}
+
 #[test]
 fn stdout_is_empty_on_error() {
     let s = rename_edit();
