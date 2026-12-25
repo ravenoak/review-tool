@@ -217,6 +217,7 @@ pub fn openable_scenarios() -> Vec<(&'static str, Scenario)> {
         ("config_trap", config_trap()),
         ("replace_ref", replace_ref()),
         ("annotated_tag", annotated_tag()),
+        ("bare", bare()),
         ("diverged", diverged()),
         ("lying_commit_graph", lying_commit_graph()),
         ("unrelated", unrelated()),
@@ -286,6 +287,7 @@ pub fn git_safe_scenarios() -> Vec<(&'static str, Scenario)> {
     vec![
         ("replace_ref", replace_ref()),
         ("annotated_tag", annotated_tag()),
+        ("bare", bare()),
         ("diverged", diverged()),
         ("lying_commit_graph", lying_commit_graph()),
         ("unrelated", unrelated()),

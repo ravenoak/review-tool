@@ -136,9 +136,12 @@ pub fn reftable() -> Scenario {
 /// two commits of `sha256` and `reftable`. Built by fetching into an empty bare
 /// repository, so it has no `.git` entry.
 pub fn bare() -> Scenario {
-    // RED: a repository with a work tree, which the test refuses.
-    let mut repo = RepoBuilder::new();
-    let (base, head) = two_commits(&mut repo);
+    let mut source = RepoBuilder::new();
+    let (base, head) = two_commits(&mut source);
+
+    let repo = RepoBuilder::new_with_init(&["--bare"]);
+    let url = format!("file://{}", source.path().display());
+    repo.git(&["fetch", "--quiet", &url, "main:main"]);
     Scenario { repo, base, head }
 }
 
