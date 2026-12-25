@@ -1009,4 +1009,33 @@ mod positive_control {
         );
         fs::remove_file(&p.sentinel).unwrap();
     }
+
+    // The poisoned replace ref swaps head's `notes.txt` blob for `README.md`'s.
+    // `engine_never_executes_payloads` shows that the tool reads the real blob.
+    // That proves something only if git itself follows the ref, so ask git:
+    // with replace refs on it shows the replacement, and with them off (the
+    // flag `--no-replace-objects` is what sets `GIT_NO_REPLACE_OBJECTS`) the
+    // original. `cat-file -p` runs no driver and reads no attributes.
+    #[test]
+    fn git_honours_the_poisoned_replace_ref() {
+        let s = poisoned();
+        let p = poisoned_paths(&s);
+        let work = lab(&s, "lab-replace", CONFIG_ONLY);
+        let spec = format!("{}:notes.txt", s.head);
+
+        let replaced = git(&work, &["cat-file", "-p", &spec], b"");
+        assert!(replaced.status.success());
+        assert_eq!(
+            replaced.stdout, b"# demo\nmore\n",
+            "git did not follow the replace ref: the fixture's ref is inert"
+        );
+        let original = git(
+            &work,
+            &["--no-replace-objects", "cat-file", "-p", &spec],
+            b"",
+        );
+        assert!(original.status.success());
+        assert_eq!(original.stdout, b"alpha\nbeta\ngamma\n");
+        assert!(!p.sentinel.exists());
+    }
 }
