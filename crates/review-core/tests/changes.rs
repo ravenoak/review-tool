@@ -13,9 +13,9 @@ use review_core::{
 use review_testkit::{
     EMPTY_BLOB_OID, GITLINK_OID, Scenario, TRAP_SENTINEL, attributes_in_base, basename_and_limit,
     binary_modified, config_trap, deleted, dir_file_swap, directory_rename, empty_file_added,
-    empty_file_renamed, file_to_symlink, git_changed_paths, git_safe_scenarios, hostile_tree_diff,
-    hostile_tree_swap, many_renames, mode_and_edit, mode_only, openable_scenarios, raw_byte_path,
-    rename_edit, rename_pure, submodule_added, symlink_added,
+    empty_file_renamed, file_to_symlink, git_changed_paths, git_safe_scenarios, hostile_dir_modes,
+    hostile_tree_diff, hostile_tree_swap, many_renames, mode_and_edit, mode_only,
+    openable_scenarios, raw_byte_path, rename_edit, rename_pure, submodule_added, symlink_added,
 };
 
 const REG: u16 = 0o100644;
@@ -614,6 +614,39 @@ fn a_file_and_a_lying_entry_at_one_path_are_one_type_change() {
     }
     let unique: BTreeSet<&Vec<u8>> = named.iter().collect();
     assert_eq!(named.len(), unique.len(), "{named:?}");
+}
+
+/// A directory type with permission bits (040755) that names a blob is walked
+/// like a directory, so it must be reported like any entry that lies, on the
+/// side or sides it is on (F1).
+#[test]
+fn a_directory_mode_with_permission_bits_that_lies_is_a_change() {
+    let s = hostile_dir_modes();
+    let (changes, _) = run(&s);
+    let got: Vec<(String, Status, Option<u16>, Option<u16>)> = changes
+        .iter()
+        .map(|c| {
+            (
+                String::from_utf8(c.new_path.clone().or(c.old_path.clone()).unwrap()).unwrap(),
+                c.status,
+                c.old_mode,
+                c.new_mode,
+            )
+        })
+        .collect();
+    let odd = 0o040755;
+    let expected = [
+        ("odd_add", Status::Added, None, Some(odd)),
+        ("odd_del", Status::Deleted, Some(odd), None),
+        ("odd_mod", Status::Modified, Some(odd), Some(odd)),
+        ("x.txt", Status::Modified, Some(REG), Some(REG)),
+    ]
+    .map(|(p, s, o, n)| (p.to_owned(), s, o, n));
+    assert_eq!(got, expected);
+    assert_eq!(
+        paths_of(&s),
+        paths(&["odd_add", "odd_del", "odd_mod", "x.txt"])
+    );
 }
 
 #[test]

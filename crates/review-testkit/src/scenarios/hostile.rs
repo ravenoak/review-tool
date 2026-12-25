@@ -221,6 +221,54 @@ pub fn hostile_tree_swap() -> Scenario {
     Scenario { repo, base, head }
 }
 
+/// Names of the entries in `hostile_dir_modes` that have a directory type with
+/// permission bits (mode 040755) and name a blob.
+pub const ODD_DIR_ADDED: &str = "odd_add";
+pub const ODD_DIR_DELETED: &str = "odd_del";
+pub const ODD_DIR_MODIFIED: &str = "odd_mod";
+
+/// Directory entries whose mode is not exactly 040000 but has the directory
+/// type bits (040755), and that name a blob. git reads the type from the upper
+/// bits, so these are directories that do not hold: one added in `head`
+/// (`odd_add`), one deleted (`odd_del`), and one that names another blob in
+/// each commit (`odd_mod`). `x.txt` is an ordinary changed file.
+///
+/// Not git-safe, like `hostile_tree_diff` (R17b). It runs no program, and git
+/// is not called after the last write.
+pub fn hostile_dir_modes() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    let a = hash_blob(&mut repo, b"aaa\n");
+    let c = hash_blob(&mut repo, b"ccc\n");
+    let hidden = hash_blob(&mut repo, b"hidden payload\n");
+    let x1 = hash_blob(&mut repo, b"one\n");
+    let x2 = hash_blob(&mut repo, b"two\n");
+    let before = literal_tree(
+        &mut repo,
+        &[
+            ("40755", ODD_DIR_DELETED, &hidden),
+            ("40755", ODD_DIR_MODIFIED, &a),
+            ("100644", "x.txt", &x1),
+        ],
+    );
+    let after = literal_tree(
+        &mut repo,
+        &[
+            ("40755", ODD_DIR_ADDED, &hidden),
+            ("40755", ODD_DIR_MODIFIED, &c),
+            ("100644", "x.txt", &x2),
+        ],
+    );
+    let base = repo
+        .git(&["commit-tree", &before, "-m", "base"])
+        .trim()
+        .to_owned();
+    let head = repo
+        .git(&["commit-tree", &after, "-p", &base, "-m", "head"])
+        .trim()
+        .to_owned();
+    Scenario { repo, base, head }
+}
+
 /// The path of the lying entry in `hostile_config_entry`.
 pub const HOSTILE_CONFIG_PATH: &str = ".review-tool/config.toml";
 

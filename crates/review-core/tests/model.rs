@@ -13,10 +13,10 @@ use review_testkit::{
     BIDI_PATH, CONFIG_PATH, RepoBuilder, Scenario, TRAP_SENTINEL, bidi, bidi_variant,
     binary_modified, config_gitlink_parent, config_in_base, config_moved_after_fork,
     config_only_in_head, config_symlinked_parent, diverged, empty_file_added, empty_file_renamed,
-    eq_classes, file_to_symlink, git_changed_paths, hostile_config_entry, hostile_tree,
-    hostile_tree_diff, hostile_tree_swap, identical, large_blob, lfs_pointer, many_renames,
-    mode_and_edit, mode_only, non_utf8, odd_modes, odd_paths, openable_scenarios, rename_pure,
-    stack, submodule_added, symlink_added, unrelated,
+    eq_classes, file_to_symlink, git_changed_paths, hostile_config_entry, hostile_dir_modes,
+    hostile_tree, hostile_tree_diff, hostile_tree_swap, identical, large_blob, lfs_pointer,
+    many_renames, mode_and_edit, mode_only, non_utf8, odd_modes, odd_paths, openable_scenarios,
+    rename_pure, stack, submodule_added, symlink_added, unrelated,
 };
 
 // ---- helpers ----
@@ -961,6 +961,51 @@ fn a_lying_entry_in_the_diff_degrades_that_file_and_keeps_the_rest() {
         .map(|n| n["reason"].as_str().unwrap())
         .collect();
     assert_eq!(reasons, ["bad_object"; 3]);
+}
+
+/// F1 of the review of R34: a directory entry whose mode has the directory
+/// type bits but is not exactly 040000 (040755) and names a blob is a lie like
+/// any other. The tree walk enters it (it goes by the type bits), so the
+/// engine must list it, never drop it: it was in no file of the model, and
+/// `check` agreed, which breaks I1 and P4.
+#[test]
+fn a_directory_entry_with_permission_bits_that_names_a_blob_is_listed() {
+    let s = hostile_dir_modes();
+    let m = build(&s);
+    let paths: Vec<&str> = m
+        .files
+        .iter()
+        .map(|f| f.new_path.as_deref().or(f.old_path.as_deref()).unwrap())
+        .collect();
+    assert_eq!(paths, ["odd_add", "odd_del", "odd_mod", "x.txt"]);
+    for path in ["odd_add", "odd_del", "odd_mod"] {
+        assert_one_zero_hunk(&m, path);
+        assert_eq!(reasons_of(&m, path), [Reason::BadObject], "{path}");
+    }
+    assert_line_hunks(&m, "x.txt");
+    let at = |path: &str| &m.files[file_index(&m, path)];
+    assert_eq!(
+        (
+            at("odd_add").status.as_str(),
+            at("odd_add").new_mode.as_deref()
+        ),
+        ("added", Some("40755"))
+    );
+    assert_eq!(
+        (
+            at("odd_del").status.as_str(),
+            at("odd_del").old_mode.as_deref()
+        ),
+        ("deleted", Some("40755"))
+    );
+    assert_eq!(
+        (
+            at("odd_mod").old_mode.as_deref(),
+            at("odd_mod").new_mode.as_deref()
+        ),
+        (Some("40755"), Some("40755"))
+    );
+    assert_eq!(m.not_analyzed.len(), 3, "{:#?}", m.not_analyzed);
 }
 
 /// R34: a file and a lying directory-mode entry at the same path, one on each

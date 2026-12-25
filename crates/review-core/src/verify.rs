@@ -998,4 +998,29 @@ mod tests {
             );
         }
     }
+
+    /// The independent diff names a directory-type entry with permission bits
+    /// that names a blob, with its mode (F1).
+    #[test]
+    fn changed_modes_names_a_directory_mode_with_permission_bits_that_lies() {
+        let s = review_testkit::hostile_dir_modes();
+        let repo = Repo::open(s.repo.path()).unwrap();
+        let (base, head) = (
+            repo.resolve_commit(&s.base).unwrap(),
+            repo.resolve_commit(&s.head).unwrap(),
+        );
+        let modes = crate::changes::changed_modes(&repo, base, head).unwrap();
+        let named: Vec<(&[u8], (Option<u16>, Option<u16>))> =
+            modes.iter().map(|(p, m)| (p.as_slice(), *m)).collect();
+        let odd = Some(0o040755);
+        assert_eq!(
+            named,
+            [
+                (&b"odd_add"[..], (None, odd)),
+                (&b"odd_del"[..], (odd, None)),
+                (&b"odd_mod"[..], (odd, odd)),
+                (&b"x.txt"[..], (Some(0o100644), Some(0o100644))),
+            ]
+        );
+    }
 }
