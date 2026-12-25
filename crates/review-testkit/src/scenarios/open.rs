@@ -184,39 +184,80 @@ pub fn lying_commit_graph() -> Scenario {
     scenario.repo.git(&["commit-graph", "write", "--reachable"]);
     let file = scenario.repo.path().join(".git/objects/info/commit-graph");
     let mut data = fs::read(&file).expect("cannot read the commit-graph");
+    lie_about_parent(&mut data, &scenario.base, &scenario.head)
+        .unwrap_or_else(|e| panic!("lying_commit_graph: {e}"));
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).expect("cannot chmod");
+    fs::write(&file, &data).expect("cannot write the commit-graph");
+    scenario
+}
 
+/// Rewrites commit-graph bytes so that `head`'s first parent is `base`. Only
+/// for a SHA-1 graph of exactly three commits: the offsets below are 20-byte
+/// ids. Any other shape is an error that says so, never an out-of-range index.
+fn lie_about_parent(data: &mut [u8], base: &str, head: &str) -> Result<(), String> {
+    const IDS: usize = 3;
+    const ID_LEN: usize = 20;
+    const RECORD: usize = 36;
+    if data.len() < 8 || &data[..4] != b"CGPH" {
+        return Err("the file is not a commit-graph".to_owned());
+    }
     // Header: 4 bytes signature, version, hash version, chunk count, base
     // graph count. Then 12-byte chunk entries: 4-byte id, 8-byte offset.
+    if data[5] != 1 {
+        return Err(format!(
+            "this graph uses hash version {} (SHA-256 is 2), and the patch only knows SHA-1 \
+             (20-byte ids)",
+            data[5]
+        ));
+    }
     let chunks = usize::from(data[6]);
     let (mut oidl, mut cdat) = (0, 0);
     for i in 0..=chunks {
         let entry = 8 + 12 * i;
-        let offset = u64::from_be_bytes(data[entry + 4..entry + 12].try_into().unwrap());
-        match &data[entry..entry + 4] {
-            b"OIDL" => oidl = offset as usize,
-            b"CDAT" => cdat = offset as usize,
+        let end = entry + 12;
+        let Some(chunk) = data.get(entry..end) else {
+            return Err("the chunk table is cut short".to_owned());
+        };
+        let offset = u64::from_be_bytes(chunk[4..12].try_into().expect("8 bytes"));
+        let offset = usize::try_from(offset).map_err(|_| "a chunk offset is too large")?;
+        match &chunk[..4] {
+            b"OIDL" => oidl = offset,
+            b"CDAT" => cdat = offset,
             _ => {}
         }
     }
-    // Three commits, SHA-1 (20-byte ids), sorted by id. A CDAT record is the
-    // tree id, two parent indexes, then generation and time words: 36 bytes.
-    let ids: Vec<String> = (0..3)
-        .map(|i| hex(&data[oidl + 20 * i..oidl + 20 * (i + 1)]))
-        .collect();
-    let main_at = ids.iter().position(|id| *id == scenario.base).unwrap();
-    let feature_at = ids.iter().position(|id| *id == scenario.head).unwrap();
-    let feature = cdat + 36 * feature_at;
-    let main = cdat + 36 * main_at;
-    data[feature + 20..feature + 24].copy_from_slice(&(main_at as u32).to_be_bytes());
+    // Sorted by id. A CDAT record is the tree id, two parent indexes, then
+    // generation and time words.
+    let ids: Vec<String> = (0..IDS)
+        .map(|i| {
+            data.get(oidl + ID_LEN * i..oidl + ID_LEN * (i + 1))
+                .map(hex)
+                .ok_or_else(|| "the commit list is cut short".to_owned())
+        })
+        .collect::<Result<_, _>>()?;
+    let at = |id: &str| {
+        ids.iter()
+            .position(|found| found == id)
+            .ok_or_else(|| format!("{id} is not one of the {IDS} commits in the graph"))
+    };
+    let (main_at, feature_at) = (at(base)?, at(head)?);
+    let feature = cdat + RECORD * feature_at;
+    let main = cdat + RECORD * main_at;
+    if data.len() < feature.max(main) + RECORD {
+        return Err("the commit data is cut short".to_owned());
+    }
+    let main_at = u32::try_from(main_at).expect("at most three");
+    data[feature + 20..feature + 24].copy_from_slice(&main_at.to_be_bytes());
     // Keep the generation numbers plausible: feature one above main.
-    let main_gen = u32::from_be_bytes(data[main + 28..main + 32].try_into().unwrap()) >> 2;
-    let low_bits = u32::from_be_bytes(data[feature + 28..feature + 32].try_into().unwrap()) & 3;
+    let main_gen = u32::from_be_bytes(data[main + 28..main + 32].try_into().expect("4 bytes")) >> 2;
+    let low_bits = u32::from_be_bytes(
+        data[feature + 28..feature + 32]
+            .try_into()
+            .expect("4 bytes"),
+    ) & 3;
     data[feature + 28..feature + 32]
         .copy_from_slice(&(((main_gen + 1) << 2) | low_bits).to_be_bytes());
-
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).expect("cannot chmod");
-    fs::write(&file, &data).expect("cannot write the commit-graph");
-    scenario
+    Ok(())
 }
 
 /// A repository with `info/grafts` in the git directory. The file turns the
@@ -226,12 +267,6 @@ pub fn with_grafts() -> Scenario {
     let (base, head) = two_commits(&mut repo);
     repo.write(".git/info/grafts", format!("{head}\n").as_bytes());
     Scenario { repo, base, head }
-}
-
-/// Rewrites commit-graph bytes so that `head`'s first parent is `base`.
-#[allow(dead_code)] // Used from the next commit on.
-fn lie_about_parent(_data: &mut [u8], _base: &str, _head: &str) -> Result<(), String> {
-    Ok(())
 }
 
 #[cfg(test)]
