@@ -1615,3 +1615,23 @@ fn a_model_that_claims_no_glob_error_when_the_meter_would_trip_fails() {
         "config_error_mismatch"
     );
 }
+
+/// F8: a failure message names what the verifier computed, not text the model
+/// controls (a model may be hostile).
+#[test]
+fn a_config_error_mismatch_does_not_echo_the_model() {
+    let s = governed();
+    let mut m = build(&s);
+    m.config.error = Some("ECHOED-\u{1b}[2J-\u{202e}-text".into());
+    match check(&s, &m) {
+        Err(Error::Conservation(message)) => {
+            assert!(message.starts_with("config_error_mismatch"), "{message}");
+            assert!(
+                !message.contains("ECHOED") && !message.contains('\u{1b}'),
+                "{message:?}"
+            );
+            assert!(!message.contains('\u{202e}'), "{message:?}");
+        }
+        other => panic!("expected a conservation failure, got {other:?}"),
+    }
+}
