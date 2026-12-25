@@ -1931,7 +1931,7 @@ fn the_verifier_agrees_on_a_lockfile_that_was_not_compared() {
         // Equal blobs and another name must not carry the flag.
         for path in [
             "modeonly/Cargo.lock",
-            "renamed_to/Cargo.lock",
+            "renamed/Cargo.lock",
             "other/yarn.lock",
         ] {
             let mut lie = m.clone();

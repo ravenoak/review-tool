@@ -1339,7 +1339,7 @@ fn equal_blobs_and_other_names_are_not_flagged_when_the_pair_is_not_compared() {
     for (what, opts, _) in all {
         let m = build_with(&s, &opts);
         assert_eq!(flags_of(&m, "modeonly/Cargo.lock"), [], "{what}");
-        assert_eq!(flags_of(&m, "renamed_to/Cargo.lock"), [], "{what}");
+        assert_eq!(flags_of(&m, "renamed/Cargo.lock"), [], "{what}");
         assert_eq!(flags_of(&m, "other/yarn.lock"), [], "{what}");
     }
 }
@@ -1609,7 +1609,10 @@ fn an_unreadable_exact_rename_into_cargo_lock_is_flagged() {
                 && n.reason == review_core::model::Reason::TooLarge)
     );
     assert_eq!(flags_of(&m, "exact/Cargo.lock"), [Flag::LockfileNewSource]);
-    assert_eq!(flags_of(&m, "b/Cargo.lock"), []);
+    // `a/Cargo.lock` to `b/Cargo.lock` is a move across directories: the baseline
+    // is empty (R53), so its source is new where it lands. (Before R53 the old
+    // blob was the baseline and this was not flagged.)
+    assert_eq!(flags_of(&m, "b/Cargo.lock"), [Flag::LockfileNewSource]);
 }
 
 /// A symlink whose target text is valid TOML with no source, renamed exactly into

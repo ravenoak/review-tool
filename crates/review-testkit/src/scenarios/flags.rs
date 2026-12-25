@@ -2,6 +2,7 @@
 //! Builders only: the tests that use them live in `review-core`. Every name,
 //! registry and checksum here is invented.
 
+use super::{commit_index, hash_blob, stage_entry};
 use crate::{RepoBuilder, Scenario};
 
 /// `n` lines `tag 0` to `tag n-1`, each ending in a newline.
@@ -401,15 +402,19 @@ pub const LOCKFILE_UNPROVABLE_CAP: u64 = 300;
 ///   the cap.
 /// * `modeonly/Cargo.lock`: head makes it executable. Equal blobs, no flag.
 /// * `other/yarn.lock`: head grows it over the cap. Another name, no flag (#66).
-/// * `renamed_from/Cargo.lock` to `renamed_to/Cargo.lock`: an exact rename.
-///   Equal blobs, no flag.
+/// * `renamed/cargo.lock` to `renamed/Cargo.lock`: an exact, case-only rename
+///   (staged by name, so it needs no case-sensitive checkout). Equal blobs, no
+///   flag. (A rename into another directory has an empty baseline: R53.)
 pub fn lockfile_unprovable() -> Scenario {
     let mut repo = RepoBuilder::new();
     repo.write("Cargo.lock", &lock_body(&[], 0));
     repo.write("modeonly/Cargo.lock", &lock_body(&[("m", MIRROR)], 0));
     repo.write("other/yarn.lock", b"alpha@1:\n  version \"1.0.0\"\n");
-    repo.write("renamed_from/Cargo.lock", &lock_body(&[("r", GIT)], 0));
-    let base = repo.commit("base");
+    repo.git(&["add", "--all"]);
+    let renamed = lock_body(&[("r", GIT)], 0);
+    let renamed_oid = hash_blob(&mut repo, &renamed);
+    stage_entry(&mut repo, "100644", &renamed_oid, b"renamed/cargo.lock");
+    let base = commit_index(&mut repo, "base");
     let mut head_lock = lock_body(
         &[("evil", "registry+https://evil.example.invalid/index")],
         60,
@@ -425,9 +430,9 @@ pub fn lockfile_unprovable() -> Scenario {
         yarn.push_str(&format!("# padding line {i:03}\n"));
     }
     repo.write("other/yarn.lock", yarn.as_bytes());
-    repo.remove("renamed_from/Cargo.lock");
-    repo.write("renamed_to/Cargo.lock", &lock_body(&[("r", GIT)], 0));
-    let head = repo.commit("add a source to a lockfile");
+    repo.git(&["add", "--all"]);
+    stage_entry(&mut repo, "100644", &renamed_oid, b"renamed/Cargo.lock");
+    let head = commit_index(&mut repo, "add a source to a lockfile");
     Scenario { repo, base, head }
 }
 
@@ -484,18 +489,26 @@ pub fn lockfile_baseline() -> Scenario {
         "junk/z.toml",
         b"junk [[package\nthis is not toml\nzzz\nzzz\n",
     );
-    repo.write("fold/cargo.lock", &tagged_lock("fold", 4, Some(GIT)));
     repo.write(
         "tests/fixtures/Cargo.lock",
         &tagged_lock("fixture", 4, Some(GIT)),
     );
     repo.write("x/Cargo.lock", &tagged_lock("across", 8, Some(REGISTRY)));
-    repo.write("case/cargo.lock", &tagged_lock("casefold", 8, Some(MIRROR)));
     repo.write("edit/e.toml", &tagged_lock("edit", 8, Some(REGISTRY)));
     let shared_old = tagged_lock("shared", 8, Some(REGISTRY));
     repo.write("m/Cargo.lock", &shared_old);
     repo.write("v/s.toml", &shared_old);
-    let base = repo.commit("base");
+    // The two case-only renames are staged by name, with no work tree file: a
+    // case-insensitive checkout cannot hold `cargo.lock` and `CARGO.LOCK` as two
+    // paths, and the index can.
+    repo.git(&["add", "--all"]);
+    let fold = tagged_lock("fold", 4, Some(GIT));
+    let casefold_old = tagged_lock("casefold", 8, Some(MIRROR));
+    let fold_oid = hash_blob(&mut repo, &fold);
+    let case_oid = hash_blob(&mut repo, &casefold_old);
+    stage_entry(&mut repo, "100644", &fold_oid, b"fold/cargo.lock");
+    stage_entry(&mut repo, "100644", &case_oid, b"case/cargo.lock");
+    let base = commit_index(&mut repo, "base");
     repo.remove("vendor/x.toml");
     repo.write("exact_in/Cargo.lock", &tagged_lock("x", 4, Some(REGISTRY)));
     repo.remove("a/Cargo.lock");
@@ -509,18 +522,15 @@ pub fn lockfile_baseline() -> Scenario {
         "junk/Cargo.lock",
         b"junk [[package\nthis is not toml\nzzz\nzzz\n",
     );
-    repo.remove("fold/cargo.lock");
-    repo.write("fold/CARGO.LOCK", &tagged_lock("fold", 4, Some(GIT)));
     repo.remove("tests/fixtures/Cargo.lock");
     repo.write("Cargo.lock", &tagged_lock("fixture", 4, Some(GIT)));
     repo.remove("x/Cargo.lock");
     let mut across = String::from_utf8(tagged_lock("across", 8, Some(REGISTRY))).expect("text");
     across.push_str("# moved\n");
     repo.write("y/Cargo.lock", across.as_bytes());
-    repo.remove("case/cargo.lock");
     let mut casefold = String::from_utf8(tagged_lock("casefold", 8, Some(MIRROR))).expect("text");
     casefold.push_str("# renamed\n");
-    repo.write("case/Cargo.lock", casefold.as_bytes());
+    let casefold_new_oid = hash_blob(&mut repo, casefold.as_bytes());
     repo.remove("edit/e.toml");
     let mut edited = String::from_utf8(tagged_lock("edit", 8, Some(REGISTRY))).expect("text");
     edited.push_str("# one more comment\n");
@@ -532,6 +542,9 @@ pub fn lockfile_baseline() -> Scenario {
     repo.write("m/Cargo.lock", shared_new.as_bytes());
     repo.remove("v/s.toml");
     repo.write("w/Cargo.lock", shared_new.as_bytes());
-    let head = repo.commit("move and change lockfiles");
+    repo.git(&["add", "--all"]);
+    stage_entry(&mut repo, "100644", &fold_oid, b"fold/CARGO.LOCK");
+    stage_entry(&mut repo, "100644", &casefold_new_oid, b"case/Cargo.lock");
+    let head = commit_index(&mut repo, "move and change lockfiles");
     Scenario { repo, base, head }
 }

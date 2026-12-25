@@ -130,21 +130,47 @@ pub(crate) fn is_cargo_lock(path: &[u8]) -> bool {
         || ascii_fold_map(name).is_some_and(|mapped| mapped.eq_ignore_ascii_case(NAME))
 }
 
-/// The baseline `lockfile_new_source` compares the new `Cargo.lock` with: the old
-/// blob only when the old path is also a `Cargo.lock` name (the same folded
-/// matcher), else nothing (R50). A file that held sources under another name and
-/// takes the lockfile's name has every source new to Cargo.
-pub(crate) fn lock_baseline<'a>(old_path: Option<&[u8]>, old: &'a [u8]) -> &'a [u8] {
-    if old_path.is_some_and(is_cargo_lock) {
+/// The directory part of a path: everything before the last `/`, or nothing.
+fn parent_dir(path: &[u8]) -> &[u8] {
+    path.iter()
+        .rposition(|&b| b == b'/')
+        .map_or(&[][..], |i| &path[..i])
+}
+
+/// True if the old blob is the baseline `lockfile_new_source` compares the new
+/// `Cargo.lock` with: the old and the new path are both `Cargo.lock` names (the
+/// folded matcher) with the same parent directory, so only a case-only rename
+/// keeps it, as a file at the same place is the same lockfile (R50, R53). A file
+/// that held sources under another name, or in another directory, and lands as a
+/// lockfile has every source new to Cargo: its baseline is empty. One function
+/// for the engine and the verifier.
+pub(crate) fn baseline_is_old(old_path: Option<&[u8]>, new_path: Option<&[u8]>) -> bool {
+    match (old_path, new_path) {
+        (Some(o), Some(n)) => {
+            is_cargo_lock(o) && is_cargo_lock(n) && parent_dir(o) == parent_dir(n)
+        }
+        _ => false,
+    }
+}
+
+/// The baseline bytes for `lockfile_new_source`: `old` if `baseline_is_old`, else
+/// nothing.
+pub(crate) fn lock_baseline<'a>(
+    old_path: Option<&[u8]>,
+    new_path: Option<&[u8]>,
+    old: &'a [u8],
+) -> &'a [u8] {
+    if baseline_is_old(old_path, new_path) {
         old
     } else {
         &[]
     }
 }
 
-/// True for an exact rename (equal blob ids) into a `Cargo.lock` name from a
-/// path that is not one: the content did not change, so no line was compared, and
-/// the baseline is empty (R50).
+/// True for an exact rename (equal blob ids) into a `Cargo.lock` name whose
+/// baseline is not the old blob: from another name, or from another directory.
+/// The content did not change, so no line was compared, and the baseline is empty
+/// (R50, R53).
 pub(crate) fn exact_into_lock<T: PartialEq>(
     old_path: Option<&[u8]>,
     new_path: Option<&[u8]>,
@@ -152,7 +178,8 @@ pub(crate) fn exact_into_lock<T: PartialEq>(
     new_oid: &Option<T>,
 ) -> bool {
     new_path.is_some_and(is_cargo_lock)
-        && old_path.is_some_and(|p| !is_cargo_lock(p))
+        && old_path.is_some()
+        && !baseline_is_old(old_path, new_path)
         && old_oid.is_some()
         && old_oid == new_oid
 }

@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use super::classify::{Flag, classify_files, finish_config, hunk_flags, with_content_flags};
 use super::flags::{
-    empty_baseline_flag, exact_into_lock, hunk_content_flags, is_cargo_lock, lock_baseline,
-    lock_new_source, lock_not_compared, read_head_attrs,
+    baseline_is_old, empty_baseline_flag, exact_into_lock, hunk_content_flags, is_cargo_lock,
+    lock_baseline, lock_new_source, lock_not_compared, read_head_attrs,
 };
 use super::rules::read_rule_sources;
 use super::{
@@ -368,12 +368,12 @@ fn analyze_unit(
     }
     work.hunks_used += diffed.hunks.len();
     let is_lock = c.new_path.as_deref().is_some_and(is_cargo_lock);
-    // The baseline is the old blob only if the old path is a Cargo.lock name too.
-    let old_is_lock = c.old_path.as_deref().is_some_and(is_cargo_lock);
+    // The baseline is the old blob only for a case-only rename in place (R53).
+    let old_is_lock = baseline_is_old(c.old_path.as_deref(), c.new_path.as_deref());
     let lock_new_source = is_lock
         && *diffed.lock_new_source[usize::from(old_is_lock)].get_or_init(|| {
             lock_new_source(
-                lock_baseline(c.old_path.as_deref(), &diffed.old),
+                lock_baseline(c.old_path.as_deref(), c.new_path.as_deref(), &diffed.old),
                 &diffed.new,
             )
         });

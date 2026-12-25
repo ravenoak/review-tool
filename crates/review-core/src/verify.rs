@@ -13,8 +13,8 @@ use crate::changes::{Sides, changed_sides, entry_lies, mode_kind, validate};
 use crate::linediff::{LineHunk, lines};
 use crate::model::classify::{Flag, classify_files, finish_config, hunk_flags, with_content_flags};
 use crate::model::flags::{
-    empty_baseline_flag, exact_into_lock, hunk_content_flags, is_cargo_lock, lock_baseline,
-    lock_new_source, lock_not_compared, read_head_attrs,
+    baseline_is_old, empty_baseline_flag, exact_into_lock, hunk_content_flags, is_cargo_lock,
+    lock_baseline, lock_new_source, lock_not_compared, read_head_attrs,
 };
 use crate::model::rules::read_rule_sources;
 use crate::model::{ModelFile, ModelHunk, Reason, change_kind_of, is_binary, is_lfs_pointer};
@@ -799,8 +799,8 @@ fn check_file(
     );
     let (old_path, new_path) = file_paths(f, file)?;
     let is_lock = new_path.as_deref().is_some_and(is_cargo_lock);
-    // The baseline is the old blob only if the old path is a Cargo.lock name too.
-    let old_is_lock = old_path.as_deref().is_some_and(is_cargo_lock);
+    // The baseline is the old blob only for a case-only rename in place (R53).
+    let old_is_lock = baseline_is_old(old_path.as_deref(), new_path.as_deref());
     let slot = usize::from(old_is_lock);
     // The same blobs with the same hunks were rebuilt before. A path named
     // `Cargo.lock` needs the lockfile answer too, and reads again if the entry
@@ -842,7 +842,12 @@ fn check_file(
         return Err(fail("reconstruct", format!("file {file}, inverse")));
     }
     let flags = hunk_content_flags(&new, &hunks);
-    let lock = is_lock.then(|| lock_new_source(lock_baseline(old_path.as_deref(), &old), &new));
+    let lock = is_lock.then(|| {
+        lock_new_source(
+            lock_baseline(old_path.as_deref(), new_path.as_deref(), &old),
+            &new,
+        )
+    });
     // Keep the answer of the other baseline, if a path with the other old name
     // made the entry before.
     let mut answers = cache
