@@ -263,7 +263,9 @@ mod tests {
             ("tests/CLAUDE.md", Governance),
             ("tests/data.json", Test),
             ("tests/notes.md", Test),
-            // a name that is a lockfile only in its exact spelling (R40)
+            // a name that is a lockfile only in its exact spelling (R40). The
+            // flag `lockfile_new_source` follows the folded name instead (R50,
+            // checked below), so these are `code` at `t2` and still flagged.
             ("cargo.lock", Code),
             ("Cargo.LOCK", Code),
             // config globs and `[[governs]]` docs stay case-sensitive
@@ -275,6 +277,19 @@ mod tests {
         ];
         for (path, want) in table {
             assert_eq!(kind(path), *want, "{path}");
+        }
+        // The kind is exact, and the flag is not: these spellings are the file
+        // Cargo reads on a case-insensitive filesystem (R50, F2 of the review).
+        for name in [
+            "cargo.lock",
+            "Cargo.LOCK",
+            "CARGO.LOCK",
+            "x/Cargo.loc\u{212a}",
+        ] {
+            assert!(
+                crate::model::flags::is_cargo_lock(name.as_bytes()),
+                "{name}"
+            );
         }
     }
 
