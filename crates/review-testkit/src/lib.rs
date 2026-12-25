@@ -256,7 +256,12 @@ pub fn openable_scenarios() -> Vec<(&'static str, Scenario)> {
 /// a program or git cannot be trusted on it; otherwise add it to
 /// `git_safe_scenarios`.
 pub fn trap_scenario_names() -> &'static [&'static str] {
-    &[]
+    &[
+        "config_trap",
+        // A tree no git client writes: git may refuse or misread it.
+        "hostile_tree",
+        "poisoned",
+    ]
 }
 
 /// Scenarios that a test may run system git on (R17b). An explicit allowlist,
