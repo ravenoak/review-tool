@@ -114,27 +114,26 @@ fn execute(
     out: &mut dyn Write,
     err: &mut dyn Write,
     verify: Verify,
+    opts: &Options,
 ) -> Result<(), Stop> {
-    // The default caps. M0b has no flag for them.
-    let opts = Options::default();
     let (revs, rules) = match command {
         Command::Model { revs, rules } | Command::Check { revs, rules } => {
             (revs, rules.rules.as_deref())
         }
         Command::Raw { revs } => (revs, None),
     };
-    let model = build_model(&revs.repo, &revs.base, &revs.head, rules, &opts)?;
+    let model = build_model(&revs.repo, &revs.base, &revs.head, rules, opts)?;
     report(err, "", &provenance(&model));
     let data = match command {
         Command::Model { .. } => model.to_json(),
         // The hunks come from `build_model`: `raw` only prints them.
         Command::Raw { .. } => {
-            let missing = raw::render(&revs.repo, &model, &opts, out)?;
+            let missing = raw::render(&revs.repo, &model, opts, out)?;
             out.flush().map_err(Stop::write)?;
             return finish_raw(missing);
         }
         Command::Check { .. } => {
-            verify(&revs.repo, &model, &opts)?;
+            verify(&revs.repo, &model, opts)?;
             format!(
                 "conservation: ok ({} files, {} hunks, {} not analyzed)\n",
                 model.files.len(),
@@ -150,6 +149,18 @@ fn execute(
 /// Runs one command line (the program name first) with the given streams and
 /// verifier, and returns the exit code (see `exit::EXIT_CODES_HELP`).
 fn run_with(args: Vec<OsString>, out: &mut dyn Write, err: &mut dyn Write, verify: Verify) -> u8 {
+    // The default caps. M0b has no flag for them.
+    run_with_options(args, out, err, verify, &Options::default())
+}
+
+/// `run_with` under the given caps: the seam that lets a test set a small one.
+fn run_with_options(
+    args: Vec<OsString>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    verify: Verify,
+    opts: &Options,
+) -> u8 {
     if let Some(message) = control_character_in(&args) {
         report_escaped(err, "error: ", &message);
         return 2;
@@ -166,7 +177,7 @@ fn run_with(args: Vec<OsString>, out: &mut dyn Write, err: &mut dyn Write, verif
         Ok(cli) => cli,
         Err(e) => return clap_failure(&e, out, err),
     };
-    match execute(&cli.command, out, err, verify) {
+    match execute(&cli.command, out, err, verify, opts) {
         Ok(()) => 0,
         Err(Stop::Quiet) => 2,
         Err(Stop::Failed(e)) => {
@@ -310,6 +321,50 @@ mod tests {
             err.ends_with("error: conservation: path a\\x1bb\\x0ac\n"),
             "{err}"
         );
+    }
+
+    /// R35: a change over the file limit is refused by every command with
+    /// exit 2, nothing on stdout, no provenance line (no model was built) and
+    /// one error line that gives the limit and names no path.
+    #[test]
+    fn a_change_over_the_file_limit_exits_2_for_every_command() {
+        let s = review_testkit::many_renames();
+        let opts = Options {
+            max_changed_files: 2,
+            ..Options::default()
+        };
+        for cmd in ["model", "raw", "check"] {
+            let args: Vec<OsString> = [
+                "review-tool".as_ref(),
+                cmd.as_ref(),
+                "--repo".as_ref(),
+                s.repo.path().as_os_str(),
+                "--base".as_ref(),
+                s.base.as_ref(),
+                "--head".as_ref(),
+                s.head.as_ref(),
+            ]
+            .iter()
+            .map(|a: &&std::ffi::OsStr| (*a).to_owned())
+            .collect();
+            let real = |path: &Path, model: &Model, opts: &Options| {
+                review_core::check_conservation(path, model, opts)
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run_with_options(args, &mut out, &mut err, &real, &opts);
+            let err = String::from_utf8(err).expect("stderr is UTF-8");
+            assert_eq!(code, 2, "{cmd}: {err}");
+            assert!(out.is_empty(), "{cmd}: stdout holds {out:?}");
+            assert_eq!(err.lines().count(), 1, "{cmd}: {err}");
+            assert!(
+                err.starts_with("error: ")
+                    && err.contains(
+                        "more than the limit of 2 changed entries (files, and directories touched, added or removed)"
+                    ),
+                "{cmd}: {err}"
+            );
+            assert!(err.contains("use git diff"), "{cmd}: {err}");
+        }
     }
 
     /// A backstop for I3: if core ever let a raw control or invisible character

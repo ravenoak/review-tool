@@ -81,12 +81,15 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 /// 4. Per file, from the blobs named by the model. A file with one zero-line
 ///    hunk must have no line changes (`zero_line_changed`): equal bytes, or a
 ///    symlink, submodule, bad-object, over-cap, binary or LFS-pointer file, or a claimed
-///    `hunk_cap_exceeded` or `diff_budget_exceeded`. After a file that claims
+///    `hunk_cap_exceeded`, `diff_budget_exceeded` or `diff_work_exceeded`. After a file that claims
 ///    `hunk_cap_exceeded`, a file with line hunks is `hunk_after_cap` and a
 ///    changed text file with none that does not claim it is `cap_missing`. After
 ///    a file that claims `diff_budget_exceeded` (the cap not spent first), a file
 ///    with line hunks is `hunk_after_budget` and a changed text file with none
-///    that does not claim the budget is `budget_missing`. A
+///    that does not claim the budget is `budget_missing`. After a file that
+///    claims `diff_work_exceeded` (neither of the others spent first, R36), a
+///    file with line hunks is `hunk_after_work` and a changed text file with
+///    none that does not claim it is `work_missing`. A
 ///    file with line hunks:
 ///    `special_file`, `blob_oid`, `blob_unreadable`, `blob_too_large`, the
 ///    hunk problems of `validate_hunks` (`hunk_empty`, `hunk_range`,
@@ -115,7 +118,7 @@ pub fn check_conservation(repo_path: &Path, model: &Model, opts: &Options) -> Re
 /// and not only because the recompute (step 5) would refuse the model anyway.
 fn independent_checks(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> {
     check_structure(model, opts, repo.hex_len())?;
-    let modes = check_paths(repo, model)?;
+    let modes = check_paths(repo, model, opts)?;
     check_not_analyzed(model)?;
     check_files(repo, model, opts, &modes)
 }
@@ -204,11 +207,11 @@ fn file_paths(f: &ModelFile, index: usize) -> Result<(RawPath, RawPath), Error> 
 
 /// Step 2: tree completeness (ADR 0009, b). Returns the modes of the changed
 /// paths from the same diff, for the per-file checks.
-fn check_paths(repo: &Repo, model: &Model) -> Result<Sides, Error> {
+fn check_paths(repo: &Repo, model: &Model, opts: &Options) -> Result<Sides, Error> {
     let base = repo.resolve_commit(&model.revisions.base)?;
     let head = repo.resolve_commit(&model.revisions.head)?;
     let merge_base = repo.merge_base(base, head)?;
-    let modes = changed_sides(repo, merge_base, head)?;
+    let modes = changed_sides(repo, merge_base, head, opts)?;
 
     let mut named: BTreeSet<Vec<u8>> = BTreeSet::new();
     let mut previous: Option<(Vec<u8>, Option<Vec<u8>>)> = None;
@@ -356,14 +359,15 @@ fn is_special(f: &ModelFile) -> bool {
     special(&f.old_mode) || special(&f.new_mode)
 }
 
-/// The files the model says lost their line hunks to the hunk cap or to the
-/// diff budget, by file index (`not_analyzed.file`, #50). These two reasons
+/// The files the model says lost their line hunks to the hunk cap, the diff
+/// budget or the line bound, by file index (`not_analyzed.file`, #50). These reasons
 /// cannot be derived from a single file (they depend on the files before it),
 /// so they are read from the model, and the recompute checks the claim. What the
 /// order of files says about them is checked here (see `check_files`).
 struct Claims {
     hunk_cap: Vec<bool>,
     diff_budget: Vec<bool>,
+    diff_work: Vec<bool>,
 }
 
 impl Claims {
@@ -373,6 +377,10 @@ impl Claims {
 
     fn diff_budget(&self, file: usize) -> bool {
         self.diff_budget.get(file).copied().unwrap_or(false)
+    }
+
+    fn diff_work(&self, file: usize) -> bool {
+        self.diff_work.get(file).copied().unwrap_or(false)
     }
 }
 
@@ -411,13 +419,16 @@ fn check_files(repo: &Repo, model: &Model, opts: &Options, modes: &Sides) -> Res
     let claims = Claims {
         hunk_cap: claimed(model, |r| r == Reason::HunkCapExceeded),
         diff_budget: claimed(model, |r| r == Reason::DiffBudgetExceeded),
+        diff_work: claimed(model, |r| r == Reason::DiffWorkExceeded),
     };
     // An earlier file claims the hunk cap, or, if it is not spent, the diff
-    // budget. The engine can spend only one of them: once the cap is spent
-    // nothing is diffed and the budget cannot be, and once the budget is spent
-    // nothing is diffed and the cap cannot be.
+    // budget, or, if neither is, the line bound. The engine can spend only one
+    // of them: once one is spent nothing is diffed, so the others cannot be.
+    // The order of the three is the engine's: the cap, then the budget, then
+    // the line bound (`analyze`, R36).
     let mut cap_spent = false;
     let mut budget_spent = false;
+    let mut work_spent = false;
     let mut cache = Cache::default();
     let mut start = 0;
     while let Some(first) = model.hunks.get(start) {
@@ -439,6 +450,7 @@ fn check_files(repo: &Repo, model: &Model, opts: &Options, modes: &Sides) -> Res
             let spent = Spent {
                 cap: cap_spent,
                 budget: budget_spent,
+                work: work_spent,
             };
             check_no_line_changes(repo, f, file, opts, &claims, spent, &mut cache)?;
         } else {
@@ -448,13 +460,19 @@ fn check_files(repo: &Repo, model: &Model, opts: &Options, modes: &Sides) -> Res
             if budget_spent {
                 return Err(fail("hunk_after_budget", format!("file {file}")));
             }
+            if work_spent {
+                return Err(fail("hunk_after_work", format!("file {file}")));
+            }
             check_file(repo, f, group, file, opts, &mut cache)?;
         }
-        if !cap_spent && !budget_spent {
+        if !cap_spent && !budget_spent && !work_spent {
             cap_spent = claims.hunk_cap(file);
         }
-        if !cap_spent && !budget_spent {
+        if !cap_spent && !budget_spent && !work_spent {
             budget_spent = claims.diff_budget(file);
+        }
+        if !cap_spent && !budget_spent && !work_spent {
+            work_spent = claims.diff_work(file);
         }
     }
     Ok(())
@@ -522,14 +540,15 @@ fn check_sides(f: &ModelFile, file: usize, sides: &Sides) -> Result<(), Error> {
 /// over `max_blob_bytes`, a binary file or an LFS pointer.
 /// Each of those is derived here from the modes and the blobs, with the
 /// engine's own rules and order, and not taken from `not_analyzed`. The one
-/// reasons that cannot be derived are `hunk_cap_exceeded` and
-/// `diff_budget_exceeded`, which are read from the model and checked by the
+/// reasons that cannot be derived are `hunk_cap_exceeded`,
+/// `diff_budget_exceeded` and `diff_work_exceeded`, which are read from the model and checked by the
 /// recompute.
-/// Which of the two bounds an earlier file in the model has claimed.
+/// Which of the three bounds an earlier file in the model has claimed.
 #[derive(Clone, Copy)]
 struct Spent {
     cap: bool,
     budget: bool,
+    work: bool,
 }
 
 fn check_no_line_changes(
@@ -582,17 +601,20 @@ fn check_no_line_changes(
     if excused {
         return Ok(());
     }
-    // Text that differs, with no line hunk: only a spent hunk cap or a spent
-    // diff budget allows it. After the cap is spent it must be the cap, and
-    // after the budget is spent it must be the budget, as the engine gives them.
+    // Text that differs, with no line hunk: only a spent hunk cap, diff budget
+    // or line bound allows it. After one is spent it must be that one, as the
+    // engine gives it.
     let capped = claims.hunk_cap(file);
     let budgeted = claims.diff_budget(file);
+    let worked = claims.diff_work(file);
     let (excused, code) = if spent.cap {
         (capped, "cap_missing")
     } else if spent.budget {
         (budgeted, "budget_missing")
+    } else if spent.work {
+        (worked, "work_missing")
     } else {
-        (capped || budgeted, "zero_line_changed")
+        (capped || budgeted || worked, "zero_line_changed")
     };
     if excused {
         return Ok(());
@@ -800,6 +822,28 @@ mod tests {
         independent_checks(&Repo::open(repo.path()).unwrap(), model, opts)
     }
 
+    /// R35: the verifier counts the tree diff itself, with its own walk, and
+    /// refuses a change over the limit before it compares the paths with the
+    /// model. The recompute is not reached: `independent_checks` stops first.
+    #[test]
+    fn the_independent_path_check_refuses_a_change_over_the_file_limit() {
+        let (repo, base, head) = capped_repo();
+        let model = build_model(repo.path(), &base, &head, None, &Options::default()).unwrap();
+        let few = Options {
+            max_changed_files: 2,
+            ..Options::default()
+        };
+        match independent(&repo, &model, &few) {
+            Err(Error::Usage(m)) => assert!(m.contains("limit of 2 changed entries"), "{m}"),
+            other => panic!("expected a usage error, got {other:?}"),
+        }
+        let exact = Options {
+            max_changed_files: 3,
+            ..Options::default()
+        };
+        independent(&repo, &model, &exact).expect("at the limit");
+    }
+
     fn code_of(result: Result<(), Error>) -> String {
         match result {
             Err(Error::Conservation(message)) => message.split(' ').next().unwrap().to_owned(),
@@ -905,7 +949,7 @@ mod tests {
             "not_analyzed_path",
             "the text is checked on its own"
         );
-        let modes = check_paths(&open, &m).unwrap();
+        let modes = check_paths(&open, &m, &opts).unwrap();
         check_files(&open, &m, &opts, &modes).expect("file 2 claims the cap by its index");
     }
 
@@ -978,6 +1022,77 @@ mod tests {
             code_of(independent(&repo, &capped, &opts)),
             "budget_missing"
         );
+    }
+
+    /// The three files of `capped_repo` with a line bound that `a.txt` fits and
+    /// `b.txt` would pass (60 lines a pair): `b.txt` is the first file that
+    /// claims `diff_work_exceeded`, and `c.txt` after it claims it too (R36).
+    fn work_options() -> Options {
+        Options {
+            max_total_diff_lines: 100,
+            ..Options::default()
+        }
+    }
+
+    #[test]
+    fn an_honest_model_that_spent_the_line_bound_passes_the_independent_checks() {
+        let (repo, base, head) = capped_repo();
+        let opts = work_options();
+        let model = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        let claimed: Vec<(&str, crate::model::Reason)> = model
+            .not_analyzed
+            .iter()
+            .map(|n| (n.path.as_str(), n.reason))
+            .collect();
+        assert_eq!(
+            claimed,
+            [
+                ("b.txt", crate::model::Reason::DiffWorkExceeded),
+                ("c.txt", crate::model::Reason::DiffWorkExceeded)
+            ]
+        );
+        independent(&repo, &model, &opts).expect("an honest model passes");
+    }
+
+    /// `c.txt` has its line hunks back although `b.txt` before it claims the
+    /// line bound. The hunks are valid and rebuild the text, so only the order
+    /// of the bound says it is wrong.
+    #[test]
+    fn a_file_with_line_hunks_after_the_first_work_claim_is_caught() {
+        let (repo, base, head) = capped_repo();
+        let opts = work_options();
+        let spent = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        let full = build_model(repo.path(), &base, &head, None, &Options::default()).unwrap();
+        let mut m = spent.clone();
+        m.hunks.retain(|h| h.file != 2);
+        m.hunks
+            .extend(full.hunks.iter().filter(|h| h.file == 2).cloned());
+        m.not_analyzed.retain(|n| n.path != "c.txt");
+        assert_eq!(code_of(independent(&repo, &m, &opts)), "hunk_after_work");
+    }
+
+    /// `c.txt` is changed text with no line hunks after the file that spent the
+    /// line bound, and claims nothing, the hunk cap or the byte budget. The
+    /// engine gives every later changed text file `diff_work_exceeded`: once the
+    /// bound is spent nothing is diffed, so no other bound can be spent.
+    #[test]
+    fn a_later_changed_text_file_must_claim_the_line_bound() {
+        use crate::model::Reason;
+        let (repo, base, head) = capped_repo();
+        let opts = work_options();
+        let honest = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        let mut none = honest.clone();
+        none.not_analyzed.retain(|n| n.path != "c.txt");
+        assert_eq!(code_of(independent(&repo, &none, &opts)), "work_missing");
+        for other in [Reason::HunkCapExceeded, Reason::DiffBudgetExceeded] {
+            let mut m = honest.clone();
+            for n in &mut m.not_analyzed {
+                if n.path == "c.txt" {
+                    n.reason = other;
+                }
+            }
+            assert_eq!(code_of(independent(&repo, &m, &opts)), "work_missing");
+        }
     }
 
     fn tamper_mode(m: &mut crate::Model, path: &str, old: Option<&str>, new: Option<&str>) {
@@ -1182,11 +1297,12 @@ mod tests {
             repo.resolve_commit(&s.head).unwrap(),
         );
         type Pair = (Option<u16>, Option<u16>);
-        let modes: Vec<(Vec<u8>, Pair)> = crate::changes::changed_sides(&repo, base, head)
-            .unwrap()
-            .into_iter()
-            .map(|(p, (o, n))| (p, (o.map(|s| s.0), n.map(|s| s.0))))
-            .collect();
+        let modes: Vec<(Vec<u8>, Pair)> =
+            crate::changes::changed_sides(&repo, base, head, &Options::default())
+                .unwrap()
+                .into_iter()
+                .map(|(p, (o, n))| (p, (o.map(|s| s.0), n.map(|s| s.0))))
+                .collect();
         let odd = Some(0o040755);
         let expected: Vec<(Vec<u8>, Pair)> = vec![
             (b"odd_add".to_vec(), (None, odd)),

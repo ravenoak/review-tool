@@ -4,13 +4,16 @@
 //! Where it comes from: for a file with line hunks, the hunks are the ones
 //! `build_model` produced (engine output). This module reads the two blobs by
 //! the ids in the model and prints the lines the hunks name. It does not run
-//! the conservation check (that is `check`).
+//! the conservation check (that is `check`). The validation pass reads the
+//! blobs of a file with hunks and keeps them for the stream pass, up to
+//! `Options::max_total_diff_bytes`, so raw reads each once (R37).
 //!
 //! The one place it diffs is the fallback for a file the model did not
 //! line-diff (a symlink, an LFS pointer, a file past the hunk cap or the diff
 //! budget): it runs the same line diff on the two blobs and prints it under
 //! `# not analyzed: <reason>, plain diff` (I6, R28). Those plain diffs have
-//! their own byte budget (R32), and a file left out is marked and makes the
+//! their own byte budget (R32) and
+//! their own line bound (R36), and a file left out is marked and makes the
 //! run exit 2.
 //!
 //! Format, per file in the model's order:
@@ -36,7 +39,9 @@ use std::path::Path;
 use std::rc::Rc;
 
 use review_core::model::{Model, ModelFile, ModelHunk, Reason};
-use review_core::{Error, LineHunk, Options, Repo, diff_lines, split_lines, validate_hunks};
+use review_core::{
+    Error, LineHunk, Options, Repo, diff_lines, line_count, split_lines, validate_hunks,
+};
 
 use crate::Stop;
 use crate::show::{core_text, show};
@@ -55,6 +60,7 @@ fn reason_name(reason: Reason) -> &'static str {
         Reason::HunkCapExceeded => "hunk_cap_exceeded",
         Reason::DiffBudgetExceeded => "diff_budget_exceeded",
         Reason::BadObject => "bad_object",
+        Reason::DiffWorkExceeded => "diff_work_exceeded",
     }
 }
 
@@ -199,11 +205,29 @@ type PairKey = (Option<String>, Option<String>);
 ///   is charged, so a rendering that is longer than its estimate (escapes
 ///   grow a line) can overshoot by at most one file.
 /// * A pair is diffed once.
+///
+/// They have a second bound, on the work and not on the output (R36): the
+/// lines the plain diffs read, old plus new, against
+/// `Options::max_total_diff_lines`. A diff is cheap or dear by its input, and a
+/// file can read a million lines and print ten. The lines of a pair are counted
+/// after its blobs are read and before the diff runs, by newline bytes, and a
+/// pair seen again is charged again, as the bytes are, from the count of its
+/// first reading and before anything is read. A file left out is marked and
+/// counted as not shown, like the byte bound's.
 #[derive(Default)]
 struct Plain {
     used: u64,
-    /// For each pair shown: its hunks and the bytes its rendering took.
-    pairs: HashMap<PairKey, (Rc<Vec<LineHunk>>, u64)>,
+    lines_used: u64,
+    /// For each pair shown: its hunks, the bytes its rendering took, and the
+    /// lines of the two blobs.
+    pairs: HashMap<PairKey, (Rc<Vec<LineHunk>>, u64, u64)>,
+}
+
+/// The two blobs of a file with hunks, kept between the validation pass and
+/// the stream pass (R37).
+struct Held {
+    old: Vec<u8>,
+    new: Vec<u8>,
 }
 
 /// The oid of one side for a `#` line, escaped.
@@ -249,7 +273,8 @@ fn push_sizes(buf: &mut String, repo: &Repo, file: &ModelFile) -> usize {
 ///   kind its mode says, so there is no size or text to show (R34). The modes
 ///   are in the notes above.
 /// * `binary`: `Binary files differ`.
-/// * `symlink`, `lfs_pointer`, `hunk_cap_exceeded`, `diff_budget_exceeded`:
+/// * `symlink`, `lfs_pointer`, `hunk_cap_exceeded`, `diff_budget_exceeded`,
+///   `diff_work_exceeded`:
 ///   both blobs through the capped reader and a line diff, marked with
 ///   `# not analyzed: <reason>, plain diff`. A symlink's blob is its target,
 ///   shown as a text line. A blob over the cap or unreadable is a marked
@@ -302,12 +327,13 @@ fn push_degraded(
         Reason::Symlink
         | Reason::LfsPointer
         | Reason::HunkCapExceeded
-        | Reason::DiffBudgetExceeded => {}
+        | Reason::DiffBudgetExceeded
+        | Reason::DiffWorkExceeded => {}
     }
     let key = (file.old_oid.clone(), file.new_oid.clone());
     // Decide before any read. A header that cannot be read is a read failure.
     let cost = match plain.pairs.get(&key) {
-        Some((_, rendered)) => *rendered,
+        Some((_, rendered, _)) => *rendered,
         None => {
             let mut total: u64 = 0;
             for oid in [&file.old_oid, &file.new_oid].into_iter().flatten() {
@@ -337,12 +363,23 @@ fn push_degraded(
         // Not shown, like a read failure: the run says so and exits nonzero.
         return Ok(1);
     }
+    // A pair seen again has its line count already: decide before any read.
+    let seen_lines = plain.pairs.get(&key).map(|(_, _, lines)| *lines);
+    if seen_lines.is_some_and(|lines| over_work(plain, lines, opts)) {
+        return Ok(skipped_for_work(buf, repo, file, name));
+    }
     let (old, new) = match (read(file.old_oid.as_deref()), read(file.new_oid.as_deref())) {
         (Ok(old), Ok(new)) => (old, new),
         (Err(e), _) | (_, Err(e)) => return Ok(unavailable(buf, name, &e)),
     };
+    // A new pair is counted after its blobs are read and before it is diffed.
+    let lines = seen_lines.unwrap_or_else(|| line_count(&old).saturating_add(line_count(&new)));
+    if seen_lines.is_none() && over_work(plain, lines, opts) {
+        return Ok(skipped_for_work(buf, repo, file, name));
+    }
+    plain.lines_used = plain.lines_used.saturating_add(lines);
     let hunks = match plain.pairs.get(&key) {
-        Some((done, _)) => Rc::clone(done),
+        Some((done, _, _)) => Rc::clone(done),
         None => Rc::new(diff_lines(&old, &new)),
     };
     let before = buf.len();
@@ -353,8 +390,25 @@ fn push_degraded(
     }
     let rendered = (buf.len() - before) as u64;
     plain.used = plain.used.saturating_add(rendered);
-    plain.pairs.entry(key).or_insert((hunks, rendered));
+    plain.pairs.entry(key).or_insert((hunks, rendered, lines));
     Ok(0)
+}
+
+/// Whether charging `lines` more would pass the line bound of the plain diffs.
+fn over_work(plain: &Plain, lines: u64, opts: &Options) -> bool {
+    plain.lines_used.saturating_add(lines) > opts.max_total_diff_lines
+}
+
+/// The marker for a plain diff left out because the line bound is spent. Like
+/// the byte bound's: the blobs are named, the file counts as not shown, and the
+/// run exits 2.
+fn skipped_for_work(buf: &mut String, repo: &Repo, file: &ModelFile, name: &str) -> usize {
+    push(
+        buf,
+        &format!("# not analyzed: {name}, plain diff skipped: the diff work budget is spent"),
+    );
+    push_sizes(buf, repo, file);
+    1
 }
 
 /// The line for a file whose plain diff could not be read. It counts as not
@@ -416,38 +470,80 @@ fn render_with(
 
     // First pass, before the first byte is written: everything that can be
     // wrong with the model or the blobs it names, so that stdout stays empty
-    // on these failures. A blob is read, its line count taken and the bytes
-    // dropped, so memory is one file at a time.
-    for (file, hunks) in model.files.iter().zip(&by_file) {
+    // on these failures (R30). The bytes of a file with hunks are kept for the
+    // stream pass, so each blob is read once by raw (R37, #20).
+    //
+    // What is kept is bounded by `max_total_diff_bytes`. The model admitted the
+    // blobs of the files with hunks under that same budget (a pair is counted
+    // once), so for a model from `build_model` everything fits. A file that
+    // would pass it is validated and dropped, and read again when it is
+    // streamed, as before: a model that did not come from the engine cannot
+    // make this pass hold more. A pair that several paths share is read and
+    // kept once.
+    let mut held: Vec<Option<Rc<Held>>> = vec![None; model.files.len()];
+    let mut kept_bytes: u64 = 0;
+    let mut by_pair: HashMap<PairKey, Rc<Held>> = HashMap::new();
+    for ((file, hunks), slot) in model.files.iter().zip(&by_file).zip(held.iter_mut()) {
         path_text(file.old_path_bytes_hex.as_deref())?;
         path_text(file.new_path_bytes_hex.as_deref())?;
         if hunks.iter().all(|h| is_zero(h)) {
             continue;
         }
         let line_hunks: Vec<LineHunk> = hunks.iter().map(|h| line_hunk(h)).collect();
-        let old_lines = split_lines(&read(file.old_oid.as_deref())?).len();
-        let new_lines = split_lines(&read(file.new_oid.as_deref())?).len();
+        let key = (file.old_oid.clone(), file.new_oid.clone());
+        let (pair, is_new) = match by_pair.get(&key) {
+            Some(pair) => (Rc::clone(pair), false),
+            None => {
+                let old = read(file.old_oid.as_deref())?;
+                let new = read(file.new_oid.as_deref())?;
+                (Rc::new(Held { old, new }), true)
+            }
+        };
+        let old_lines = split_lines(&pair.old).len();
+        let new_lines = split_lines(&pair.new).len();
         validate_hunks(old_lines, new_lines, &line_hunks).map_err(|e| {
             model_error(&format!(
                 "a hunk lies outside its blob ({})",
                 e.problem.code()
             ))
         })?;
+        if !is_new {
+            *slot = Some(pair);
+            continue;
+        }
+        let size = (pair.old.len() as u64).saturating_add(pair.new.len() as u64);
+        if kept_bytes.saturating_add(size) <= opts.max_total_diff_bytes {
+            kept_bytes += size;
+            by_pair.insert(key, Rc::clone(&pair));
+            *slot = Some(pair);
+        }
     }
+    drop(by_pair);
 
-    // Second pass: one file at a time through the writer. Once output has
-    // started, a read that fails now (the blob went away between the passes)
-    // cannot be reported as a failure of the whole run with empty stdout: the
-    // file prints `# not shown: <error>`, the later files still print, and the
-    // count comes back so that the command exits 2. Nothing is cut short
-    // without a mark.
+    // Second pass: one file at a time through the writer. A file with hunks
+    // streams from the bytes the first pass kept, so its blobs cannot go away
+    // between the passes (R37). Once output has started, a read that fails now
+    // (a plain diff, which reads here, or a file past the kept bound) cannot be
+    // reported as a failure of the whole run with empty stdout: the file prints
+    // `# not shown: <error>` or a plain diff marked unavailable, the later
+    // files still print, and the count comes back so that the command exits 2.
+    // Nothing is cut short without a mark.
     let reasons = reasons_by_file(model);
     let mut plain = Plain::default();
     let mut missing = 0;
-    for ((file, hunks), reasons) in model.files.iter().zip(&by_file).zip(&reasons) {
+    for (((file, hunks), reasons), slot) in model
+        .files
+        .iter()
+        .zip(&by_file)
+        .zip(&reasons)
+        .zip(held.iter_mut())
+    {
         let mut chunk = String::new();
+        // Taken, so the bytes are freed once the last file that shares them is
+        // written.
+        let kept = slot.take();
         match file_chunk(
-            &mut chunk, &repo, file, hunks, reasons, opts, &read, &mut plain,
+            &mut chunk, &repo, file, hunks, reasons, opts, &read, &mut plain, kept,
         ) {
             Ok(unshown) => missing += unshown,
             Err(e) => {
@@ -498,6 +594,7 @@ fn file_chunk(
     opts: &Options,
     read: ReadSide,
     plain: &mut Plain,
+    kept: Option<Rc<Held>>,
 ) -> Result<usize, Error> {
     let old = path_text(file.old_path_bytes_hex.as_deref())?;
     let new = path_text(file.new_path_bytes_hex.as_deref())?;
@@ -536,9 +633,18 @@ fn file_chunk(
             }
         };
     }
-    let old_bytes = read(file.old_oid.as_deref())?;
-    let new_bytes = read(file.new_oid.as_deref())?;
-    let (old_lines, new_lines) = (split_lines(&old_bytes), split_lines(&new_bytes));
+    // The bytes the validation pass kept, else (a file past the kept bound)
+    // read now.
+    let (old_bytes, new_bytes);
+    let (old_bytes, new_bytes): (&[u8], &[u8]) = match &kept {
+        Some(held) => (&held.old, &held.new),
+        None => {
+            old_bytes = read(file.old_oid.as_deref())?;
+            new_bytes = read(file.new_oid.as_deref())?;
+            (&old_bytes, &new_bytes)
+        }
+    };
+    let (old_lines, new_lines) = (split_lines(old_bytes), split_lines(new_bytes));
     for h in hunks {
         push_hunk(buf, &old_lines, &new_lines, &line_hunk(h))?;
     }
@@ -957,8 +1063,16 @@ mod tests {
             }
             repo.read_blob_capped(hex, cap)
         };
+        // R37: a file with hunks is streamed from the bytes validation kept, so
+        // this read is never made. A raw budget of 1 byte keeps nothing, and
+        // the stream pass reads the blobs again, the one path left where a read
+        // can fail after output started.
+        let unkept = Options {
+            max_total_diff_bytes: 1,
+            ..Options::default()
+        };
         let mut out = Chunks::default();
-        render_with(s.repo.path(), &model, &opts, &mut out, &read)
+        render_with(s.repo.path(), &model, &unkept, &mut out, &read)
             .unwrap_or_else(|_| panic!("render failed"));
         let text: String = out
             .0
@@ -989,8 +1103,16 @@ mod tests {
             }
             repo.read_blob_capped(hex, cap)
         };
+        // R37: a file with hunks is streamed from the bytes validation kept, so
+        // this read is never made. A raw budget of 1 byte keeps nothing, and
+        // the stream pass reads the blobs again, the one path left where a read
+        // can fail after output started.
+        let unkept = Options {
+            max_total_diff_bytes: 1,
+            ..Options::default()
+        };
         let mut out = Chunks::default();
-        render_with(s.repo.path(), &model, &opts, &mut out, &read)
+        render_with(s.repo.path(), &model, &unkept, &mut out, &read)
             .unwrap_or_else(|_| panic!("render failed"));
         let text: String = out
             .0
@@ -1027,8 +1149,16 @@ mod tests {
             }
             repo.read_blob_capped(hex, cap)
         };
+        // R37: a file with hunks is streamed from the bytes validation kept, so
+        // this read is never made. A raw budget of 1 byte keeps nothing, and
+        // the stream pass reads the blobs again, the one path left where a read
+        // can fail after output started.
+        let unkept = Options {
+            max_total_diff_bytes: 1,
+            ..Options::default()
+        };
         let mut out = Chunks::default();
-        let missing = render_with(s.repo.path(), &model, &opts, &mut out, &read)
+        let missing = render_with(s.repo.path(), &model, &unkept, &mut out, &read)
             .unwrap_or_else(|_| panic!("render failed"));
         let text: String = out
             .0
@@ -1042,6 +1172,152 @@ mod tests {
         );
         assert!(text.contains("--- a/f4.txt\n"), "{text}");
         assert!(text.contains("+file4 EDITED 25\n"), "{text}");
+    }
+
+    // ---- R37: a blob of a file with hunks is read once by raw's own passes ----
+
+    /// Renders with a read seam that counts the reads of each blob id. Returns
+    /// the text, the count of files not shown, and the reads.
+    fn render_counting(
+        s: &Scenario,
+        model: &Model,
+        opts: &Options,
+        fail_after: Option<(&str, usize)>,
+    ) -> (String, usize, std::collections::BTreeMap<String, usize>) {
+        let reads = std::cell::RefCell::new(std::collections::BTreeMap::<String, usize>::new());
+        let read = |repo: &Repo, hex: &str, cap: u64| {
+            let n = {
+                let mut reads = reads.borrow_mut();
+                let n = reads.entry(hex.to_owned()).or_insert(0);
+                *n += 1;
+                *n
+            };
+            match fail_after {
+                Some((victim, after)) if victim == hex && n > after => {
+                    Err(Error::Git("object vanished".into()))
+                }
+                _ => repo.read_blob_capped(hex, cap),
+            }
+        };
+        let mut out = Chunks::default();
+        let missing = render_with(s.repo.path(), model, opts, &mut out, &read)
+            .unwrap_or_else(|_| panic!("render failed"));
+        let text: String = out
+            .0
+            .iter()
+            .map(|c| String::from_utf8_lossy(c).into_owned())
+            .collect();
+        (text, missing, reads.into_inner())
+    }
+
+    #[test]
+    fn each_blob_of_a_file_with_hunks_is_read_once() {
+        // Validation reads a file's blobs and streaming used to read them
+        // again (#20). The bytes are kept between the two passes, so each blob
+        // is read once by raw. The model's own read is another, not counted here.
+        let s = four_files();
+        let opts = Options::default();
+        let model = model_of(&s, &opts);
+        let (text, missing, reads) = render_counting(&s, &model, &opts, None);
+        assert_eq!(missing, 0, "{text}");
+        assert_eq!(reads.len(), 8, "{reads:?}");
+        for (oid, n) in &reads {
+            assert_eq!(*n, 1, "{oid} was read {n} times");
+        }
+        assert_eq!(text, raw_of(&s, &opts), "the output is the same");
+    }
+
+    #[test]
+    fn a_blob_that_vanishes_after_validation_is_not_read_again() {
+        // R37: a file with hunks streams from the bytes validation read, so a
+        // blob that goes away between the passes cannot fail it. The plain-diff
+        // path, which reads at stream time, can still fail and is marked.
+        let s = four_files();
+        let opts = Options::default();
+        let model = model_of(&s, &opts);
+        let victim = model.files[1].new_oid.clone().unwrap();
+        let (text, missing, reads) = render_counting(&s, &model, &opts, Some((&victim, 1)));
+        assert_eq!(missing, 0, "{text}");
+        assert_eq!(reads[&victim], 1);
+        assert!(!text.contains("# not shown"), "{text}");
+        assert!(text.contains("+file2 EDITED 15\n"), "{text}");
+    }
+
+    #[test]
+    fn paths_that_share_a_pair_with_hunks_read_it_once() {
+        let text = |edit: bool| -> Vec<u8> {
+            (0..30)
+                .map(|i| {
+                    if edit && i == 15 {
+                        format!("same EDITED {i}\n")
+                    } else {
+                        format!("same line {i}\n")
+                    }
+                })
+                .collect::<String>()
+                .into_bytes()
+        };
+        let mut repo = RepoBuilder::new();
+        for p in ["a.txt", "b.txt", "c.txt"] {
+            repo.write(p, &text(false));
+        }
+        let base = repo.commit("base");
+        for p in ["a.txt", "b.txt", "c.txt"] {
+            repo.write(p, &text(true));
+        }
+        let head = repo.commit("head");
+        let s = Scenario { repo, base, head };
+        let opts = Options::default();
+        let model = model_of(&s, &opts);
+        let (text, missing, reads) = render_counting(&s, &model, &opts, None);
+        assert_eq!(missing, 0, "{text}");
+        assert_eq!(reads.len(), 2, "{reads:?}");
+        assert!(reads.values().all(|n| *n == 1), "{reads:?}");
+        assert_eq!(text.matches("+same EDITED 15\n").count(), 3, "{text}");
+    }
+
+    #[test]
+    fn the_kept_bytes_are_bounded_by_the_diff_budget_and_the_rest_are_read_again() {
+        // The bytes kept between the passes never pass `max_total_diff_bytes`:
+        // the model admits no more, and a model that held more would not be
+        // kept in memory. A file that does not fit is read again at stream
+        // time, as before, and the output does not change.
+        let s = four_files();
+        let model = model_of(&s, &Options::default());
+        let repo = Repo::open(s.repo.path()).unwrap();
+        let one_file: u64 = [&model.files[0].old_oid, &model.files[0].new_oid]
+            .into_iter()
+            .flatten()
+            .map(|oid| repo.blob_size_by_hex(oid).unwrap())
+            .sum();
+        let small = Options {
+            max_total_diff_bytes: one_file + one_file / 2,
+            ..Options::default()
+        };
+        let (text, missing, reads) = render_counting(&s, &model, &small, None);
+        assert_eq!(missing, 0, "{text}");
+        let once = reads.values().filter(|n| **n == 1).count();
+        let twice = reads.values().filter(|n| **n == 2).count();
+        assert_eq!((once, twice), (2, 6), "{reads:?}");
+        assert_eq!(
+            text,
+            raw_of(&s, &Options::default()),
+            "the output is the same"
+        );
+    }
+
+    #[test]
+    fn a_plain_diff_reads_each_blob_once_at_stream_time() {
+        let s = four_files();
+        let opts = Options {
+            max_hunks: 0,
+            ..Options::default()
+        };
+        let model = model_of(&s, &opts);
+        let (text, missing, reads) = render_counting(&s, &model, &opts, None);
+        assert_eq!(missing, 0, "{text}");
+        assert_eq!(reads.len(), 8, "{reads:?}");
+        assert!(reads.values().all(|n| *n == 1), "{reads:?}");
     }
 
     /// A model of `n` files with no line changes and one `non_utf8` note each.
@@ -1228,6 +1504,98 @@ mod tests {
         let mut got = reads.borrow().clone();
         got.sort();
         assert_eq!(got, want, "only the one shown file is read");
+    }
+
+    #[test]
+    fn a_file_degraded_by_the_line_bound_shows_its_changes() {
+        let s = four_files();
+        // 60 lines a pair: one fits the model's bound, the other three degrade.
+        let opts = Options {
+            max_total_diff_lines: 100,
+            ..Options::default()
+        };
+        let model = model_of(&s, &opts);
+        let (text, missing) = render_text(&s, &model, &Options::default());
+        assert_eq!(missing, 0, "{text}");
+        assert_eq!(
+            text.matches("# not analyzed: diff_work_exceeded, plain diff\n")
+                .count(),
+            3,
+            "{text}"
+        );
+        assert!(text.contains("+file2 EDITED 15\n"), "{text}");
+        assert!(text.contains("+file4 EDITED 15\n"), "{text}");
+    }
+
+    #[test]
+    fn the_plain_diff_has_its_own_line_bound() {
+        // R36: every file is degraded (no hunks allowed) and the plain diffs
+        // may read 100 lines: one file is 60, so the second would pass it. The
+        // others are skipped and marked, counted as not shown, and still name
+        // their blobs.
+        let s = four_files();
+        let model_opts = Options {
+            max_hunks: 0,
+            ..Options::default()
+        };
+        let model = model_of(&s, &model_opts);
+        assert_eq!(model.not_analyzed.len(), 4);
+        let raw_opts = Options {
+            max_total_diff_lines: 100,
+            ..Options::default()
+        };
+        let (text, missing) = render_text(&s, &model, &raw_opts);
+        assert_eq!(missing, 3, "{text}");
+        assert_eq!(
+            text.matches("hunk_cap_exceeded, plain diff\n").count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("hunk_cap_exceeded, plain diff skipped: the diff work budget is spent\n")
+                .count(),
+            3,
+            "{text}"
+        );
+        assert!(text.contains("+file1 EDITED 5\n"), "{text}");
+        assert!(!text.contains("+file2 EDITED"), "{text}");
+        assert_eq!(text.matches("\n# old ").count(), 3, "{text}");
+    }
+
+    #[test]
+    fn paths_that_share_a_pair_are_charged_the_lines_for_every_rendering() {
+        // Like R32 for bytes: five paths, one blob pair of 2 lines. A bound of
+        // 5 shows two renderings (2, then 4). The others are skipped, marked
+        // and counted as not shown. A cache hit costs what it prints.
+        let s = shared_pair(5);
+        let opts = Options {
+            max_total_diff_lines: 5,
+            ..Options::default()
+        };
+        let model = model_of(&s, &Options::default());
+        let (text, missing) = render_text(&s, &model, &opts);
+        assert_eq!(missing, 3, "{text}");
+        assert_eq!(text.matches("symlink, plain diff\n").count(), 2, "{text}");
+        assert_eq!(
+            text.matches("symlink, plain diff skipped: the diff work budget is spent\n")
+                .count(),
+            3,
+            "{text}"
+        );
+        assert_eq!(text.matches("\n# old ").count(), 3, "{text}");
+    }
+
+    #[test]
+    fn a_bound_that_fits_every_rendering_shows_them_all() {
+        let s = shared_pair(5);
+        let opts = Options {
+            max_total_diff_lines: 10,
+            ..Options::default()
+        };
+        let model = model_of(&s, &Options::default());
+        let (text, missing) = render_text(&s, &model, &opts);
+        assert_eq!(missing, 0, "{text}");
+        assert_eq!(text.matches("-../old\n").count(), 5, "{text}");
     }
 
     /// `old.bin` becomes `new.bin` with the same bytes.

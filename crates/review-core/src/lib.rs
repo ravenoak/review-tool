@@ -19,7 +19,8 @@ pub use id::{
     line_file_identity,
 };
 pub use linediff::{
-    HunkError, HunkProblem, LineHunk, apply_hunks, diff_lines, split_lines, validate_hunks,
+    HunkError, HunkProblem, LineHunk, apply_hunks, diff_lines, line_count, split_lines,
+    validate_hunks,
 };
 pub use model::{Model, analyzer_version, build_model};
 pub use options::Options;
