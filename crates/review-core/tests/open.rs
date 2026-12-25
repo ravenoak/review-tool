@@ -102,7 +102,7 @@ fn nothing_is_executed() {
 
 #[test]
 fn replace_refs_are_off() {
-    let mut scenario = replace_ref();
+    let scenario = replace_ref();
     let path = scenario.repo.path().to_path_buf();
     let original = scenario
         .repo
@@ -285,7 +285,7 @@ fn unresolvable_and_non_commit_specs_are_usage_errors() {
 
 #[test]
 fn annotated_tag_peels_to_commit() {
-    let mut scenario = annotated_tag();
+    let scenario = annotated_tag();
     // The tag is a tag object, not the commit.
     let tag_object = scenario.repo.git(&["rev-parse", "v1"]);
     assert_ne!(tag_object.trim(), scenario.head, "v1 is not annotated");
@@ -329,7 +329,7 @@ fn unrelated_histories_error() {
 
 #[test]
 fn read_at_returns_oid_and_bytes() {
-    let mut scenario = annotated_tag();
+    let scenario = annotated_tag();
     let blob = scenario.repo.git(&["rev-parse", "HEAD:dir/b.txt"]);
     let repo = open(scenario.repo.path());
     let head = oid(&scenario.head);
@@ -469,7 +469,7 @@ fn find_file_tells_the_kinds_apart() {
 
 #[test]
 fn blob_size_and_read_blob_agree_with_the_bytes() {
-    let mut scenario = annotated_tag();
+    let scenario = annotated_tag();
     let blob = oid(scenario.repo.git(&["rev-parse", "HEAD:dir/b.txt"]).trim());
     let repo = open(scenario.repo.path());
     assert_eq!(repo.blob_size(blob).unwrap(), 4);
@@ -482,7 +482,7 @@ fn blob_size_and_read_blob_agree_with_the_bytes() {
 
 #[test]
 fn read_blob_capped_reads_by_hex_within_the_cap() {
-    let mut scenario = annotated_tag();
+    let scenario = annotated_tag();
     let hex = scenario.repo.git(&["rev-parse", "HEAD:dir/b.txt"]);
     let hex = hex.trim();
     let repo = open(scenario.repo.path());
@@ -495,7 +495,7 @@ fn read_blob_capped_reads_by_hex_within_the_cap() {
 
 #[test]
 fn read_blob_capped_rejects_anything_but_a_full_lowercase_id() {
-    let mut scenario = annotated_tag();
+    let scenario = annotated_tag();
     let hex = scenario.repo.git(&["rev-parse", "HEAD:dir/b.txt"]);
     let hex = hex.trim();
     let repo = open(scenario.repo.path());

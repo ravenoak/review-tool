@@ -522,7 +522,7 @@ fn oids(model: &serde_json::Value) -> (String, String, String, Vec<String>) {
 
 #[test]
 fn rules_line_on_stderr() {
-    let mut s = stack();
+    let s = stack();
     let trunk = s.repo.git(&["rev-parse", "trunk"]).trim().to_owned();
 
     for (extra, how) in [
@@ -836,7 +836,7 @@ fn check_counts_the_files_not_analyzed() {
 /// header still decodes) fails only when `raw` reads it for the plain diff.
 #[test]
 fn raw_exits_2_when_a_file_could_not_be_shown() {
-    let mut s = symlink_added();
+    let s = symlink_added();
     let oid = s.repo.git(&["rev-parse", "HEAD:link"]).trim().to_owned();
     let object = s
         .repo

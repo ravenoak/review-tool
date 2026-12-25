@@ -121,7 +121,7 @@ impl RepoBuilder {
     }
 
     fn init(path: PathBuf, guard: Option<tempfile::TempDir>, init_args: &[&str]) -> Self {
-        let mut repo = Self {
+        let repo = Self {
             path,
             guard,
             commits: 0,
@@ -168,7 +168,7 @@ impl RepoBuilder {
 
     /// Runs git in the repository and returns stdout. It does not advance
     /// the commit clock: use `commit` for that.
-    pub fn git<S: AsRef<OsStr>>(&mut self, args: &[S]) -> String {
+    pub fn git<S: AsRef<OsStr>>(&self, args: &[S]) -> String {
         run(scrubbed_git(self.path(), self.commits), args)
     }
 

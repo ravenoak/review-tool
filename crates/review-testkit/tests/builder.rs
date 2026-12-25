@@ -409,11 +409,11 @@ fn refused_and_format_scenarios_are_built() {
     assert!(shallow.repo.path().join(".git/shallow").is_file());
     assert_eq!(shallow.base, shallow.head);
 
-    let mut sha = sha256();
+    let sha = sha256();
     assert_eq!(sha.head.len(), 64);
     assert_eq!(sha.repo.git(&["rev-parse", "HEAD"]).trim(), sha.head);
 
-    let mut reft = reftable();
+    let reft = reftable();
     assert!(reft.repo.path().join(".git/reftable").is_dir());
     assert_eq!(reft.repo.git(&["rev-parse", "HEAD"]).trim(), reft.head);
 }

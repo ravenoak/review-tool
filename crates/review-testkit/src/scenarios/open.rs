@@ -100,7 +100,7 @@ pub fn shallow() -> Scenario {
     source.write("a.txt", b"three\n");
     let tip = source.commit("third");
 
-    let mut repo = RepoBuilder::new();
+    let repo = RepoBuilder::new();
     let url = format!("file://{}", source.path().display());
     repo.git(&[
         "fetch",
@@ -180,7 +180,7 @@ fn hex(bytes: &[u8]) -> String {
 /// patched by plain file write as the last step, with no git call after it
 /// (R11). Git itself ignores nothing here: only the cache is wrong.
 pub fn lying_commit_graph() -> Scenario {
-    let mut scenario = diverged();
+    let scenario = diverged();
     scenario.repo.git(&["commit-graph", "write", "--reachable"]);
     let file = scenario.repo.path().join(".git/objects/info/commit-graph");
     let mut data = fs::read(&file).expect("cannot read the commit-graph");

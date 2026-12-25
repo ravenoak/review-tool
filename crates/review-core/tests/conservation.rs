@@ -276,7 +276,7 @@ fn recorded_revisions_are_used_not_refs() {
 
     // Move both refs. A build by name now gives a different model, and the
     // check still passes against the revisions the model recorded.
-    let mut s = s;
+    let s = s;
     s.repo.git(&["update-ref", "refs/heads/feature", &base]);
     let moved = build(&s);
     assert!(moved.files.is_empty());
@@ -1085,7 +1085,7 @@ fn edited_oid_of_a_text_file_is_caught() {
 #[test]
 fn an_oid_that_is_not_a_blob_is_caught() {
     // Needs ids of objects of the repository: a tree and a commit.
-    let mut s = fixture();
+    let s = fixture();
     let tree = s.repo.git(&["rev-parse", "HEAD^{tree}"]).trim().to_owned();
     let m0 = build(&s);
     let i = file_idx(&m0, "a.txt");
