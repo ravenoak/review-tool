@@ -1059,7 +1059,10 @@ fn a_diff_budget_claim_on_a_file_that_was_analyzed_is_caught() {
     use review_core::model::{NotAnalyzed, Reason};
     // The claim cannot be derived from one file (it depends on the files
     // before it), so it passes the per-file check and the recompute refuses it:
-    // with the options the check runs under, the engine finds line hunks.
+    // with the options the check runs under, the engine finds line hunks. A file
+    // that has later files with line hunks in the order is caught earlier, by
+    // the order of the budget (F5, `hunk_after_budget`); gone.txt is the last
+    // text file that changes, and only the recompute can tell.
     for path in ["gone.txt", "added.txt", "b.txt"] {
         let m = tampered(|m| {
             make_zero_line(m, path);
@@ -1069,7 +1072,12 @@ fn a_diff_budget_claim_on_a_file_that_was_analyzed_is_caught() {
             });
             m.not_analyzed.sort_by(|a, b| a.path.cmp(&b.path));
         });
-        assert_caught(&m, "recompute");
+        let expected = if path == "gone.txt" {
+            "recompute"
+        } else {
+            "hunk_after_budget"
+        };
+        assert_caught(&m, expected);
     }
 }
 
@@ -1077,7 +1085,8 @@ fn a_diff_budget_claim_on_a_file_that_was_analyzed_is_caught() {
 fn a_diff_budget_claim_does_not_stand_in_for_the_real_reason() {
     use review_core::model::{NotAnalyzed, Reason};
     // blob.bin is binary. A model that says the budget was spent instead is a
-    // different model from the one the engine builds.
+    // different model from the one the engine builds. Later files (gone.txt)
+    // have line hunks, so the order of the budget catches it first (F5).
     let m = tampered(|m| {
         for n in &mut m.not_analyzed {
             if n.path == "blob.bin" {
@@ -1088,7 +1097,7 @@ fn a_diff_budget_claim_does_not_stand_in_for_the_real_reason() {
             }
         }
     });
-    assert_caught(&m, "recompute");
+    assert_caught(&m, "hunk_after_budget");
 }
 
 #[test]

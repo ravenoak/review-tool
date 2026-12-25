@@ -79,7 +79,10 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 ///    symlink, submodule, bad-object, over-cap, binary or LFS-pointer file, or a claimed
 ///    `hunk_cap_exceeded` or `diff_budget_exceeded`. After a file that claims
 ///    `hunk_cap_exceeded`, a file with line hunks is `hunk_after_cap` and a
-///    changed text file with none that does not claim it is `cap_missing`. A
+///    changed text file with none that does not claim it is `cap_missing`. After
+///    a file that claims `diff_budget_exceeded` (the cap not spent first), a file
+///    with line hunks is `hunk_after_budget` and a changed text file with none
+///    that does not claim the budget is `budget_missing`. A
 ///    file with line hunks:
 ///    `special_file`, `blob_oid`, `blob_unreadable`, `blob_too_large`, the
 ///    hunk problems of `validate_hunks` (`hunk_empty`, `hunk_range`,
@@ -368,8 +371,12 @@ fn check_files(repo: &Repo, model: &Model, opts: &Options, modes: &Sides) -> Res
         hunk_cap: claimed(model, |r| r == Reason::HunkCapExceeded),
         diff_budget: claimed(model, |r| r == Reason::DiffBudgetExceeded),
     };
-    // An earlier file claims the hunk cap.
+    // An earlier file claims the hunk cap, or, if it is not spent, the diff
+    // budget. The engine can spend only one of them: once the cap is spent
+    // nothing is diffed and the budget cannot be, and once the budget is spent
+    // nothing is diffed and the cap cannot be.
     let mut cap_spent = false;
+    let mut budget_spent = false;
     let mut cache = Cache::default();
     let mut start = 0;
     while let Some(first) = model.hunks.get(start) {
@@ -388,15 +395,25 @@ fn check_files(repo: &Repo, model: &Model, opts: &Options, modes: &Sides) -> Res
         // A file with no line hunks has its one zero-line hunk (step 1) and
         // nothing to rebuild, but it must really have no line changes.
         if group.iter().all(is_zero) {
-            check_no_line_changes(repo, f, file, opts, &claims, cap_spent, &mut cache)?;
+            let spent = Spent {
+                cap: cap_spent,
+                budget: budget_spent,
+            };
+            check_no_line_changes(repo, f, file, opts, &claims, spent, &mut cache)?;
         } else {
             if cap_spent {
                 return Err(fail("hunk_after_cap", format!("file {file}")));
             }
+            if budget_spent {
+                return Err(fail("hunk_after_budget", format!("file {file}")));
+            }
             check_file(repo, f, group, file, opts, &mut cache)?;
         }
-        if !cap_spent && !claims.hunk_cap.is_empty() {
+        if !cap_spent && !budget_spent && !claims.hunk_cap.is_empty() {
             cap_spent = claims.hunk_cap.contains(shown_path(f, file)?.as_str());
+        }
+        if !cap_spent && !budget_spent && !claims.diff_budget.is_empty() {
+            budget_spent = claims.diff_budget.contains(shown_path(f, file)?.as_str());
         }
     }
     Ok(())
@@ -465,13 +482,20 @@ fn check_sides(f: &ModelFile, file: usize, sides: &Sides) -> Result<(), Error> {
 /// reasons that cannot be derived are `hunk_cap_exceeded` and
 /// `diff_budget_exceeded`, which are read from the model and checked by the
 /// recompute.
+/// Which of the two bounds an earlier file in the model has claimed.
+#[derive(Clone, Copy)]
+struct Spent {
+    cap: bool,
+    budget: bool,
+}
+
 fn check_no_line_changes(
     repo: &Repo,
     f: &ModelFile,
     file: usize,
     opts: &Options,
     claims: &Claims,
-    cap_spent: bool,
+    spent: Spent,
     cache: &mut Cache,
 ) -> Result<(), Error> {
     // An entry that lies about its object (R34) has nothing to read. It is
@@ -516,17 +540,21 @@ fn check_no_line_changes(
         return Ok(());
     }
     // Text that differs, with no line hunk: only a spent hunk cap or a spent
-    // diff budget allows it. After the cap is spent it must be the cap.
+    // diff budget allows it. After the cap is spent it must be the cap, and
+    // after the budget is spent it must be the budget, as the engine gives them.
     let shown = shown_path(f, file)?;
     let capped = claims.hunk_cap.contains(shown.as_str());
-    if capped || (!cap_spent && claims.diff_budget.contains(shown.as_str())) {
+    let budgeted = claims.diff_budget.contains(shown.as_str());
+    let (excused, code) = if spent.cap {
+        (capped, "cap_missing")
+    } else if spent.budget {
+        (budgeted, "budget_missing")
+    } else {
+        (capped || budgeted, "zero_line_changed")
+    };
+    if excused {
         return Ok(());
     }
-    let code = if cap_spent {
-        "cap_missing"
-    } else {
-        "zero_line_changed"
-    };
     Err(fail(code, format!("file {file}")))
 }
 
