@@ -9,7 +9,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
-use crate::changes::{mode_kind, validate};
+use crate::changes::{entry_lies, mode_kind, validate};
 use crate::linediff::{LineHunk, lines};
 use crate::model::{ModelFile, ModelHunk, Reason, is_binary, is_lfs_pointer};
 use crate::repo::is_full_oid_hex;
@@ -73,7 +73,7 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 ///    without rename tracking lists).
 /// 3. Per file, from the blobs named by the model. A file with one zero-line
 ///    hunk must have no line changes (`zero_line_changed`): equal bytes, or a
-///    symlink, submodule, over-cap, binary or LFS-pointer file, or a claimed
+///    symlink, submodule, bad-object, over-cap, binary or LFS-pointer file, or a claimed
 ///    `hunk_cap_exceeded` or `diff_budget_exceeded`. A file with line hunks:
 ///    `special_file`, `blob_oid`, `blob_unreadable`, `blob_too_large`, the
 ///    hunk problems of `validate_hunks` (`hunk_empty`, `hunk_range`,
@@ -219,6 +219,43 @@ fn check_paths(repo: &Repo, model: &Model) -> Result<(), Error> {
     Ok(())
 }
 
+/// The object id a model names for one side of a file, if it names one. An id
+/// that is not a full lowercase id for the repository's hash is `blob_oid`.
+fn parse_oid(
+    repo: &Repo,
+    oid: &Option<String>,
+    file: usize,
+) -> Result<Option<gix::ObjectId>, Error> {
+    let Some(hex) = oid else {
+        return Ok(None);
+    };
+    is_full_oid_hex(hex, repo.hex_len())
+        .then(|| gix::ObjectId::from_hex(hex.as_bytes()).ok())
+        .flatten()
+        .map(Some)
+        .ok_or_else(|| fail("blob_oid", format!("file {file}")))
+}
+
+/// Whether the tree entry of one side of a file lies about its object (R34):
+/// the mode names a kind of object and the repository holds another. Decided
+/// from the object header, the same fact the engine uses and no claim of the
+/// model, and nothing is read. A mode that does not parse is not a lie here,
+/// and the recompute rejects the model. A missing object is `blob_unreadable`.
+fn side_lies(
+    repo: &Repo,
+    mode: &Option<String>,
+    oid: &Option<String>,
+    file: usize,
+) -> Result<bool, Error> {
+    let Some(mode) = mode.as_deref().and_then(|m| u16::from_str_radix(m, 8).ok()) else {
+        return Ok(false);
+    };
+    let Some(id) = parse_oid(repo, oid, file)? else {
+        return Ok(false);
+    };
+    entry_lies(repo, mode, id).map_err(|_| fail("blob_unreadable", format!("file {file}")))
+}
+
 /// The blob a model names, if it names one: its id and its size from the
 /// object header. A missing object, or one that is not a blob, is an
 /// `Error::Git` there: the model named it, so the model is what is wrong.
@@ -227,13 +264,9 @@ fn side_size(
     oid: &Option<String>,
     file: usize,
 ) -> Result<Option<(gix::ObjectId, u64)>, Error> {
-    let Some(hex) = oid else {
+    let Some(id) = parse_oid(repo, oid, file)? else {
         return Ok(None);
     };
-    let id = is_full_oid_hex(hex, repo.hex_len())
-        .then(|| gix::ObjectId::from_hex(hex.as_bytes()).ok())
-        .flatten()
-        .ok_or_else(|| fail("blob_oid", format!("file {file}")))?;
     let size = repo
         .blob_size(id)
         .map_err(|_| fail("blob_unreadable", format!("file {file}")))?;
@@ -318,7 +351,8 @@ fn check_files(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> 
 /// A file whose one hunk has no lines must not hide a change. It passes if the
 /// two sides hold the same bytes (a pure rename, a mode change, an added empty
 /// file), or if the engine would not have line-diffed it: a symlink or a
-/// submodule, a blob over `max_blob_bytes`, a binary file or an LFS pointer.
+/// submodule, an entry that lies about its object (`bad_object`, R34), a blob
+/// over `max_blob_bytes`, a binary file or an LFS pointer.
 /// Each of those is derived here from the modes and the blobs, with the
 /// engine's own rules and order, and not taken from `not_analyzed`. The one
 /// reasons that cannot be derived are `hunk_cap_exceeded` and
@@ -332,6 +366,13 @@ fn check_no_line_changes(
     capped: &HashSet<&str>,
 ) -> Result<(), Error> {
     if is_special(f) {
+        return Ok(());
+    }
+    // An entry that lies about its object (R34) has nothing to read. It is
+    // found here from the repository, and not from the model's `not_analyzed`.
+    if side_lies(repo, &f.old_mode, &f.old_oid, file)?
+        || side_lies(repo, &f.new_mode, &f.new_oid, file)?
+    {
         return Ok(());
     }
     let (old_size, new_size) = (
