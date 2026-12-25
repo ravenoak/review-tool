@@ -1,6 +1,7 @@
 //! Core of review-tool: the conserved, deterministic review model.
 
 pub mod changes;
+mod config;
 pub mod error;
 pub mod id;
 pub mod linediff;
@@ -13,6 +14,7 @@ mod text_tables;
 pub mod verify;
 
 pub use changes::{DiffStats, FileChange, Status, changed_paths, file_changes};
+pub use config::{ConfigError, RuleSet, Tier};
 pub use error::Error;
 pub use id::{
     assign_ids, empty_hunk_file_identity, file_fingerprints, hunk_fingerprint, hunk_id,
