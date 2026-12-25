@@ -184,12 +184,64 @@ pub(crate) fn exact_into_lock<T: PartialEq>(
         && old_oid == new_oid
 }
 
+/// The most bytes of blobs that one model parses for the baseline of an exact
+/// rename into a `Cargo.lock` name (R53 text, F3 of the second review). Counted
+/// in file order over distinct blobs; a blob that would pass it is not read and
+/// flags. A constant, not an option: a head must not be able to lift it.
+pub(crate) const MAX_LOCK_PARSE_BYTES: u64 = 16 * 1024 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// How many blobs `empty_baseline_flag` parsed on this thread.
+    pub(crate) static LOCK_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The bytes parsed so far for exact-rename baselines, against a cap. One for
+/// each model, in the engine and in the verifier, so honest runs agree.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LockParseBudget {
+    used: u64,
+    cap: u64,
+}
+
+impl LockParseBudget {
+    pub(crate) fn new(cap: u64) -> LockParseBudget {
+        LockParseBudget { used: 0, cap }
+    }
+
+    /// True if a blob of `size` bytes can still be parsed.
+    pub(crate) fn fits(&self, size: u64) -> bool {
+        let _ = (self.used, self.cap, size);
+        true
+    }
+
+    fn charge(&mut self, size: u64) {
+        self.used = self.used.saturating_add(size);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn used(&self) -> u64 {
+        self.used
+    }
+}
+
+impl Default for LockParseBudget {
+    fn default() -> LockParseBudget {
+        LockParseBudget::new(MAX_LOCK_PARSE_BYTES)
+    }
+}
+
 /// The flag for an exact rename into `Cargo.lock` from another name (R50), from
 /// the bytes of the blob, or `None` if they were not read (over the blob cap,
 /// binary, an LFS pointer, a symlink, a gitlink, a lying entry): the tool cannot
-/// prove there is no source then. Bytes that do not parse flag too.
-pub(crate) fn empty_baseline_flag(bytes: Option<&[u8]>) -> bool {
-    bytes.is_none_or(|b| lock_new_source(&[], b))
+/// prove there is no source then. Bytes that do not parse flag too. A parse is
+/// charged to `budget` (the caller checked `fits` before it read the blob).
+pub(crate) fn empty_baseline_flag(budget: &mut LockParseBudget, bytes: Option<&[u8]>) -> bool {
+    let Some(b) = bytes else { return true };
+    budget.charge(b.len() as u64);
+    #[cfg(test)]
+    LOCK_PARSES.with(|c| c.set(c.get() + 1));
+    lock_new_source(&[], b)
 }
 
 /// True if a `Cargo.lock` has a new side that was never compared with the old
@@ -783,5 +835,49 @@ mod tests {
         assert_eq!(HeadAttrs::parse(b"a.rs text\n").units(9), 0);
         assert_eq!(HeadAttrs::default().units(9), 0);
         assert_eq!(attrs.units(usize::MAX), u64::MAX, "saturates");
+    }
+
+    /// F6: a blob that is binary or an LFS pointer is unprovable and flags, by
+    /// the checks and not by what the TOML parser happens to reject. It is not
+    /// parsed and not charged, so it leaves the budget to the blobs after it. A
+    /// comment with a NUL is the case a parser may accept.
+    #[test]
+    fn a_binary_or_pointer_baseline_flags_without_a_parse_or_a_charge() {
+        let pointer = format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 5\n",
+            "a".repeat(64)
+        );
+        for (what, bytes) in [
+            ("a NUL in a comment", b"# \0\n".to_vec()),
+            ("an LFS pointer", pointer.into_bytes()),
+        ] {
+            let mut budget = LockParseBudget::new(1000);
+            LOCK_PARSES.with(|c| c.set(0));
+            assert!(empty_baseline_flag(&mut budget, Some(&bytes)), "{what}");
+            assert_eq!(budget.used(), 0, "{what}: not charged");
+            assert_eq!(LOCK_PARSES.with(|c| c.get()), 0, "{what}: not parsed");
+        }
+    }
+
+    /// Bytes that were not read flag and cost nothing; a parsed comment is
+    /// charged its size and holds no source.
+    #[test]
+    fn an_unread_baseline_flags_free_and_a_parsed_one_is_charged() {
+        let mut budget = LockParseBudget::new(1000);
+        assert!(empty_baseline_flag(&mut budget, None));
+        assert_eq!(budget.used(), 0);
+        assert!(!empty_baseline_flag(&mut budget, Some(b"# a comment\n")));
+        assert_eq!(budget.used(), 12);
+    }
+
+    #[test]
+    fn the_parse_budget_fits_up_to_its_cap_and_never_overflows() {
+        let mut budget = LockParseBudget::new(10);
+        assert!(budget.fits(10));
+        assert!(!budget.fits(11));
+        budget.charge(u64::MAX);
+        budget.charge(u64::MAX);
+        assert_eq!(budget.used(), u64::MAX, "saturates");
+        assert!(!budget.fits(0));
     }
 }

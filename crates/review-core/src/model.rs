@@ -232,6 +232,8 @@ pub(crate) mod rules;
 mod version;
 
 pub use builder::build_model;
+#[cfg(test)]
+pub(crate) use builder::build_model_with_lock_cap;
 pub use classify::Flag;
 pub(crate) use not_analyzed::{is_binary, is_lfs_pointer};
 pub use version::analyzer_version;

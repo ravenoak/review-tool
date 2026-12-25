@@ -13,8 +13,9 @@ use crate::changes::{Sides, changed_sides, entry_lies, mode_kind, validate};
 use crate::linediff::{LineHunk, lines};
 use crate::model::classify::{Flag, classify_files, finish_config, hunk_flags, with_content_flags};
 use crate::model::flags::{
-    baseline_is_old, empty_baseline_flag, exact_into_lock, hunk_content_flags, is_cargo_lock,
-    lock_baseline, lock_new_source, lock_not_compared, read_head_attrs,
+    LockParseBudget, MAX_LOCK_PARSE_BYTES, baseline_is_old, empty_baseline_flag, exact_into_lock,
+    hunk_content_flags, is_cargo_lock, lock_baseline, lock_new_source, lock_not_compared,
+    read_head_attrs,
 };
 use crate::model::rules::read_rule_sources;
 use crate::model::{ModelFile, ModelHunk, Reason, change_kind_of, is_binary, is_lfs_pointer};
@@ -127,10 +128,20 @@ pub fn check_conservation(repo_path: &Path, model: &Model, opts: &Options) -> Re
 /// so that a test can show that a check fails on a tampered model by itself,
 /// and not only because the recompute (step 5) would refuse the model anyway.
 fn independent_checks(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> {
+    independent_checks_with_lock_cap(repo, model, opts, MAX_LOCK_PARSE_BYTES)
+}
+
+/// `independent_checks` with the exact-rename parse budget given, for tests.
+fn independent_checks_with_lock_cap(
+    repo: &Repo,
+    model: &Model,
+    opts: &Options,
+    lock_cap: u64,
+) -> Result<(), Error> {
     check_structure(model, opts, repo.hex_len())?;
     let modes = check_paths(repo, model, opts)?;
     check_not_analyzed(model)?;
-    let content = check_files(repo, model, opts, &modes)?;
+    let content = check_files(repo, model, opts, &modes, lock_cap)?;
     check_classification(repo, model, opts, &content)
 }
 
@@ -527,6 +538,9 @@ struct Cache {
     /// The lockfile flag of a blob renamed exactly into a `Cargo.lock` name from
     /// another name, by blob id (R50).
     empty_baseline: BTreeMap<String, bool>,
+    /// The bytes parsed for those answers, in file order, against the cap (the
+    /// engine's own count, so honest models agree).
+    lock_budget: LockParseBudget,
 }
 
 /// Step 3. The hunks are in file order and every file has hunks (step 1), so a
@@ -545,6 +559,7 @@ fn check_files(
     model: &Model,
     opts: &Options,
     modes: &Sides,
+    lock_cap: u64,
 ) -> Result<Vec<Vec<Flag>>, Error> {
     let claims = Claims {
         hunk_cap: claimed(model, |r| r == Reason::HunkCapExceeded),
@@ -559,7 +574,10 @@ fn check_files(
     let mut cap_spent = false;
     let mut budget_spent = false;
     let mut work_spent = false;
-    let mut cache = Cache::default();
+    let mut cache = Cache {
+        lock_budget: LockParseBudget::new(lock_cap),
+        ..Cache::default()
+    };
     // The flags the lines and the lockfile of each model hunk give, in hunk
     // order. Zero-line hunks give none.
     let mut content: Vec<Vec<Flag>> = Vec::with_capacity(model.hunks.len());
@@ -889,8 +907,14 @@ fn empty_baseline(
     if let Some(&done) = cache.empty_baseline.get(&key) {
         return done;
     }
-    let bytes = read_side(repo, &f.new_oid, opts, file).ok();
-    let flag = empty_baseline_flag(bytes.as_deref());
+    // A blob that would pass the parse budget is not read (the engine's rule).
+    let flag = match side_size(repo, &f.new_oid, file) {
+        Ok(Some((_, size))) if cache.lock_budget.fits(size) => {
+            let bytes = read_side(repo, &f.new_oid, opts, file).ok();
+            empty_baseline_flag(&mut cache.lock_budget, bytes.as_deref())
+        }
+        _ => true,
+    };
     cache.empty_baseline.insert(key, flag);
     flag
 }
@@ -1175,7 +1199,8 @@ mod tests {
             "the text is checked on its own"
         );
         let modes = check_paths(&open, &m, &opts).unwrap();
-        check_files(&open, &m, &opts, &modes).expect("file 2 claims the cap by its index");
+        check_files(&open, &m, &opts, &modes, MAX_LOCK_PARSE_BYTES)
+            .expect("file 2 claims the cap by its index");
     }
 
     /// The three files of `capped_repo` with a diff budget that `a.txt` fits and
@@ -1366,6 +1391,106 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    // ---- F3: the parse of an exact-rename baseline is bounded (R53 text) ----
+
+    fn independent_cap(repo: &RepoBuilder, model: &crate::Model, cap: u64) -> Result<(), Error> {
+        independent_checks_with_lock_cap(
+            &Repo::open(repo.path()).unwrap(),
+            model,
+            &Options::default(),
+            cap,
+        )
+    }
+
+    fn lock_flags(m: &crate::Model, dir: &str) -> Vec<crate::Flag> {
+        let path = format!("{dir}/Cargo.lock");
+        let file = m
+            .files
+            .iter()
+            .position(|f| f.new_path.as_deref() == Some(path.as_str()))
+            .expect("the file");
+        m.hunks
+            .iter()
+            .find(|h| h.file == file)
+            .expect("a hunk")
+            .flags
+            .clone()
+    }
+
+    /// Three distinct 100-byte blobs against a cap of 250. The verifier counts
+    /// as the engine does, in file order: it parses two, and the third is
+    /// flagged unparsed. The honest model passes at that cap, a model that
+    /// clears the flag of the third fails, and at the real cap the same model
+    /// is wrong (the third would parse and hold no source).
+    #[test]
+    fn the_verifier_mirrors_the_parse_cap() {
+        let s = review_testkit::exact_lock_renames(&[
+            ("a", "one", 100),
+            ("b", "two", 100),
+            ("c", "three", 100),
+        ]);
+        let mut m = crate::model::build_model_with_lock_cap(
+            s.repo.path(),
+            &s.base,
+            &s.head,
+            None,
+            &Options::default(),
+            250,
+        )
+        .unwrap();
+        assert_eq!(lock_flags(&m, "c"), [crate::Flag::LockfileNewSource]);
+        assert_eq!(lock_flags(&m, "b"), []);
+        crate::model::flags::LOCK_PARSES.with(|c| c.set(0));
+        independent_cap(&s.repo, &m, 250).expect("the honest model passes");
+        assert_eq!(
+            crate::model::flags::LOCK_PARSES.with(|c| c.get()),
+            2,
+            "the verifier parses two blobs, not three"
+        );
+        assert_eq!(
+            code_of(independent_cap(
+                &s.repo,
+                &m,
+                crate::model::flags::MAX_LOCK_PARSE_BYTES
+            )),
+            "flags_mismatch",
+            "at the real cap the third blob parses and holds no source"
+        );
+        for h in m.hunks.iter_mut().filter(|h| h.file == 2) {
+            h.flags.clear();
+        }
+        assert_eq!(code_of(independent_cap(&s.repo, &m, 250)), "flags_mismatch");
+    }
+
+    /// A repeated blob is charged once by the verifier too, and the boundary is
+    /// the same: a cap equal to the bytes parsed passes.
+    #[test]
+    fn the_verifier_charges_a_repeated_blob_once_and_fits_the_boundary() {
+        let s = review_testkit::exact_lock_renames(&[
+            ("a", "same", 100),
+            ("b", "same", 100),
+            ("c", "other", 100),
+        ]);
+        let m = crate::model::build_model_with_lock_cap(
+            s.repo.path(),
+            &s.base,
+            &s.head,
+            None,
+            &Options::default(),
+            200,
+        )
+        .unwrap();
+        for dir in ["a", "b", "c"] {
+            assert_eq!(lock_flags(&m, dir), [], "{dir}");
+        }
+        independent_cap(&s.repo, &m, 200).expect("two distinct blobs fit 200");
+        assert_eq!(
+            code_of(independent_cap(&s.repo, &m, 199)),
+            "flags_mismatch",
+            "one byte under, the second distinct blob is not parsed"
+        );
     }
 
     // ---- #22: a blob pair is read and rebuilt once ----

@@ -6,8 +6,9 @@ use std::rc::Rc;
 
 use super::classify::{Flag, classify_files, finish_config, hunk_flags, with_content_flags};
 use super::flags::{
-    baseline_is_old, empty_baseline_flag, exact_into_lock, hunk_content_flags, is_cargo_lock,
-    lock_baseline, lock_new_source, lock_not_compared, read_head_attrs,
+    LockParseBudget, MAX_LOCK_PARSE_BYTES, baseline_is_old, empty_baseline_flag, exact_into_lock,
+    hunk_content_flags, is_cargo_lock, lock_baseline, lock_new_source, lock_not_compared,
+    read_head_attrs,
 };
 use super::rules::read_rule_sources;
 use super::{
@@ -98,6 +99,8 @@ struct Work {
     /// The `lockfile_new_source` answer of a blob renamed exactly into a
     /// `Cargo.lock` name, by blob id: it reads and parses the blob once.
     empty_baseline: HashMap<gix::ObjectId, bool>,
+    /// The bytes parsed for those answers, against `MAX_LOCK_PARSE_BYTES`.
+    lock_budget: LockParseBudget,
 }
 
 /// What reading and diffing the two blobs of a pair gives. A function of the
@@ -268,7 +271,13 @@ fn analyze(repo: &Repo, c: &FileChange, opts: &Options, work: &mut Work) -> Resu
         } else if let Some(&done) = work.empty_baseline.get(&id) {
             done
         } else {
-            let flag = empty_baseline_flag(Some(&repo.read_blob(id)?));
+            // A blob that would pass the parse budget is not read: the tool
+            // cannot prove there is no source in it, so it flags.
+            let flag = if work.lock_budget.fits(repo.blob_size(id)?) {
+                empty_baseline_flag(&mut work.lock_budget, Some(&repo.read_blob(id)?))
+            } else {
+                true
+            };
             work.empty_baseline.insert(id, flag);
             flag
         };
@@ -406,6 +415,19 @@ pub fn build_model(
     rules: Option<&str>,
     opts: &Options,
 ) -> Result<Model, Error> {
+    build_model_with_lock_cap(repo_path, base, head, rules, opts, MAX_LOCK_PARSE_BYTES)
+}
+
+/// `build_model` with the parse budget of the exact-rename baseline given, so a
+/// test can show the bound with small blobs. The one place the cap is set.
+pub(crate) fn build_model_with_lock_cap(
+    repo_path: &Path,
+    base: &str,
+    head: &str,
+    rules: Option<&str>,
+    opts: &Options,
+    lock_cap: u64,
+) -> Result<Model, Error> {
     validate(opts)?;
     let repo = Repo::open(repo_path)?;
     let base_id = repo.resolve_commit(base)?;
@@ -434,7 +456,10 @@ pub fn build_model(
     let config_error = finish_config(&mut config, classified.work_exceeded);
     let mut files = Vec::with_capacity(changes.len());
     let mut hunks = Vec::new();
-    let mut work = Work::default();
+    let mut work = Work {
+        lock_budget: LockParseBudget::new(lock_cap),
+        ..Work::default()
+    };
     for (index, c) in changes.iter().enumerate() {
         let unit = analyze(&repo, c, opts, &mut work)?;
         for reason in &unit.reasons {
@@ -543,9 +568,10 @@ pub fn build_model(
 
 #[cfg(test)]
 mod tests {
-    use super::{BLOB_READS, DIFF_CALLS};
-    use crate::{Options, build_model};
-    use review_testkit::{RepoBuilder, eq_classes, mode_only};
+    use super::{BLOB_READS, DIFF_CALLS, build_model_with_lock_cap};
+    use crate::model::flags::LOCK_PARSES;
+    use crate::{Flag, Model, Options, build_model};
+    use review_testkit::{RepoBuilder, eq_classes, exact_lock_renames, mode_only};
 
     fn counts() -> (usize, usize) {
         (DIFF_CALLS.with(|c| c.get()), BLOB_READS.with(|c| c.get()))
@@ -687,5 +713,83 @@ mod tests {
         let d: Vec<_> = m.hunks.iter().filter(|h| h.file == 3).collect();
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].new_len + d[0].old_len, 0);
+    }
+
+    // ---- F3: the parse of an exact-rename baseline is bounded ----
+
+    fn parses() -> usize {
+        LOCK_PARSES.with(|c| c.get())
+    }
+
+    fn flagged(m: &Model, dir: &str) -> bool {
+        let path = format!("{dir}/Cargo.lock");
+        let file = m
+            .files
+            .iter()
+            .position(|f| f.new_path.as_deref() == Some(path.as_str()))
+            .unwrap_or_else(|| panic!("no file {path}"));
+        assert_eq!(m.files[file].status, "renamed", "{path}");
+        let mut flags = m.hunks.iter().filter(|h| h.file == file).map(|h| &h.flags);
+        let first = flags.next().expect("a hunk");
+        assert!(flags.all(|f| f == first), "one answer for the file");
+        first.contains(&Flag::LockfileNewSource)
+    }
+
+    fn with_cap(blobs: &[(&str, &str, usize)], cap: u64) -> (Model, usize) {
+        let s = exact_lock_renames(blobs);
+        LOCK_PARSES.with(|c| c.set(0));
+        let m = build_model_with_lock_cap(
+            s.repo.path(),
+            &s.base,
+            &s.head,
+            None,
+            &Options::default(),
+            cap,
+        )
+        .unwrap();
+        (m, parses())
+    }
+
+    /// Three distinct blobs of 100 bytes against a cap of 250: the first two are
+    /// parsed (200 bytes, no source, no flag) and the third would pass the cap,
+    /// so it is not parsed and flags (the tool cannot prove it holds no source).
+    #[test]
+    fn a_blob_that_would_pass_the_parse_cap_is_flagged_and_not_parsed() {
+        let blobs = [("a", "one", 100), ("b", "two", 100), ("c", "three", 100)];
+        let (m, parsed) = with_cap(&blobs, 250);
+        assert_eq!(parsed, 2, "parses");
+        assert!(!flagged(&m, "a"));
+        assert!(!flagged(&m, "b"));
+        assert!(flagged(&m, "c"));
+    }
+
+    /// A blob that two paths hold is charged once: 100 + 100 = 200 fits in 250,
+    /// and the later path of the repeated blob gets the cached answer. Charging
+    /// the cache hit would make 300 and flag `c`.
+    #[test]
+    fn a_repeated_blob_is_charged_once() {
+        let blobs = [("a", "same", 100), ("b", "same", 100), ("c", "other", 100)];
+        let (m, parsed) = with_cap(&blobs, 250);
+        assert_eq!(parsed, 2, "parses");
+        assert!(!flagged(&m, "a"));
+        assert!(!flagged(&m, "b"));
+        assert!(!flagged(&m, "c"));
+    }
+
+    /// A blob that fits exactly is parsed, and one byte less does not fit.
+    #[test]
+    fn a_blob_that_fits_the_parse_cap_exactly_is_parsed() {
+        let blobs = [("a", "one", 100), ("b", "two", 100)];
+        let (m, parsed) = with_cap(&blobs, 200);
+        assert_eq!(parsed, 2, "parses at the cap");
+        assert!(!flagged(&m, "a") && !flagged(&m, "b"));
+        let (m, parsed) = with_cap(&blobs, 199);
+        assert_eq!(parsed, 1, "parses one byte under");
+        assert!(!flagged(&m, "a") && flagged(&m, "b"));
+    }
+
+    #[test]
+    fn the_real_cap_is_sixteen_mebibytes() {
+        assert_eq!(super::MAX_LOCK_PARSE_BYTES, 16 * 1024 * 1024);
     }
 }

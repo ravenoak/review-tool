@@ -548,3 +548,32 @@ pub fn lockfile_baseline() -> Scenario {
     let head = commit_index(&mut repo, "move and change lockfiles");
     Scenario { repo, base, head }
 }
+
+/// Exact renames from a non-lock name into a `Cargo.lock` name, one for each
+/// entry of `blobs`: `(directory, tag, size)`. `old/<directory>.txt` becomes
+/// `<directory>/Cargo.lock`, and the blob is `size` bytes of TOML comment, so
+/// it parses and holds no source. Two entries with one `tag` and one `size`
+/// share a blob. Builds the parse-budget tests of R53 (F3 of the second review)
+/// with blobs far under the real cap.
+pub fn exact_lock_renames(blobs: &[(&str, &str, usize)]) -> Scenario {
+    let blob = |tag: &str, size: usize| -> Vec<u8> {
+        let mut text = format!("# {tag} ");
+        while text.len() + 1 < size {
+            text.push('x');
+        }
+        text.push('\n');
+        assert_eq!(text.len(), size, "size {size} is too small for tag {tag}");
+        text.into_bytes()
+    };
+    let mut repo = RepoBuilder::new();
+    for (dir, tag, size) in blobs {
+        repo.write(format!("old/{dir}.txt"), &blob(tag, *size));
+    }
+    let base = repo.commit("base");
+    for (dir, tag, size) in blobs {
+        repo.remove(format!("old/{dir}.txt"));
+        repo.write(format!("{dir}/Cargo.lock"), &blob(tag, *size));
+    }
+    let head = repo.commit("move the files into lockfile names");
+    Scenario { repo, base, head }
+}
