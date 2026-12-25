@@ -63,8 +63,8 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 ///
 /// 1. Structure, which reads nothing from the repository (it is opened first
 ///    only to learn how long an object id is for its hash):
-///    `rules_oids` (not exactly one rules commit in M0b), `revision_format`
-///    (a revision that is not a full lowercase object id), `hunk_count` (more
+///    `rules_oids` (no rules commit, more than three, or a repeat, R41), `revision_format`
+///    (a revision, merge base or rules oid that is not a full lowercase object id), `hunk_count` (more
 ///    line hunks than `max_hunks`; zero-line hunks are not counted, R27),
 ///    `hunk_file_range`, `hunk_order` (not sorted by file and start),
 ///    `hunk_missing` (a file with no hunk), `hunk_zero_mix` (a zero-line hunk
@@ -125,16 +125,21 @@ fn independent_checks(repo: &Repo, model: &Model, opts: &Options) -> Result<(), 
 
 /// Step 1. Linear in the size of the model, which is in memory already.
 fn check_structure(model: &Model, opts: &Options, hex_len: usize) -> Result<(), Error> {
-    if model.rules.oids.len() != 1 {
-        return Err(fail("rules_oids", model.rules.oids.len()));
+    // The rules commit, the merge base and, when explicit, `base`: at most
+    // three, without repeats (R41). Which ones they are is the recompute's.
+    let oids = &model.rules.oids;
+    if oids.is_empty()
+        || oids.len() > 3
+        || oids.iter().enumerate().any(|(i, o)| oids[..i].contains(o))
+    {
+        return Err(fail("rules_oids", oids.len()));
     }
     let mut revisions = vec![
         ("base", &model.revisions.base),
         ("head", &model.revisions.head),
+        ("merge_base", &model.revisions.merge_base),
     ];
-    if model.rules.explicit {
-        revisions.push(("rules", &model.rules.oids[0]));
-    }
+    revisions.extend(oids.iter().map(|o| ("rules", o)));
     for (name, rev) in revisions {
         if !is_full_oid_hex(rev, hex_len) {
             return Err(fail("revision_format", name));

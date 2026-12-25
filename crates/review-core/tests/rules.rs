@@ -57,11 +57,17 @@ fn rules_oids_have_no_repeats_when_the_commits_coincide() {
 #[test]
 fn bad_config_at_the_rules_commit_sets_error_and_uses_builtins() {
     for code in BAD_CONFIG_CODES {
-        let s = bad_config(code);
+        let mut s = bad_config(code);
+        let spec = format!("{}:.review-tool/config.toml", s.base);
+        let blob = rev(&mut s, &spec);
         let m = model(&s, None);
         assert_eq!(m.config.error.as_deref(), Some(code), "{code}");
         assert_eq!(m.config.source, "builtin", "{code}: built-ins apply");
-        assert!(m.config.oid.is_some(), "{code}: the file is still named");
+        assert_eq!(
+            m.config.oid.as_deref(),
+            Some(blob.as_str()),
+            "{code}: the rejected file is named"
+        );
         assert_eq!(m.config.reason, None, "{code}");
         let json: serde_json::Value = serde_json::from_str(&m.to_json()).unwrap();
         assert_eq!(json["config"]["error"], code, "{code}");
@@ -76,8 +82,12 @@ fn no_error_field_when_the_config_is_fine() {
         let json: serde_json::Value = serde_json::from_str(&m.to_json()).unwrap();
         assert!(json["config"].get("error").is_none(), "{json}");
     }
-    let m = model(&governance_and_config_change(), None);
+    let mut s = governance_and_config_change();
+    let spec = format!("{}:.review-tool/config.toml", s.base);
+    let blob = rev(&mut s, &spec);
+    let m = model(&s, None);
     assert_eq!(m.config.source, "rules");
+    assert_eq!(m.config.oid.as_deref(), Some(blob.as_str()));
 }
 
 /// The decision: only the rules commit's config sets `config.error`. A bad

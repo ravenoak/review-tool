@@ -812,7 +812,9 @@ fn rules_line_on_stderr() {
         assert_eq!(model_out.code, Some(0), "{}", model_out.stderr_text());
         let model: serde_json::Value = serde_json::from_slice(&model_out.stdout).expect("JSON");
         let (base, head, merge_base, rules) = oids(&model);
-        assert_eq!(rules.len(), 1);
+        // R41: the rules commit, then the merge base (which is `base` here, so
+        // without --rules it is not repeated).
+        assert_eq!(rules.len(), if how == "explicit" { 2 } else { 1 });
         let want = format!(
             "base={base} head={head} merge_base={merge_base} rules={} ({how})\n",
             rules.join(",")
@@ -821,6 +823,7 @@ fn rules_line_on_stderr() {
         if how == "explicit" {
             assert_eq!(rules[0], trunk, "--rules names the trunk");
             assert_ne!(rules[0], base);
+            assert_eq!(rules[1], merge_base);
         } else {
             assert_eq!(rules[0], base, "the rules default to --base");
         }

@@ -1,7 +1,9 @@
 //! Reads the rule sources of a model: the rules commit's config and, for the
 //! union, the merge base's and the `base` commit's (ADR 0010, ADR 0020, R41).
 //!
-//! STUB (RED): reads the rules commit only and applies no parsing.
+//! Config in `head` and in the work tree is never consulted: only the trees of
+//! the source commits are (I4). The verifier calls the same function, so the
+//! rules it checks against are the ones the engine used.
 
 use super::{CONFIG_PATH, Config, Reason};
 use crate::{Error, Found, Options, Repo, RuleSet};
@@ -17,15 +19,66 @@ pub(crate) struct RuleSources {
     pub config: Config,
 }
 
-/// STUB: the M0b behavior. One oid, built-in rules, the config's blob id.
+/// What one commit holds at the config path.
+enum ConfigFile {
+    /// No regular file there. A path that runs through a symlink, a gitlink or
+    /// a file, an entry that is a directory, a symlink or a submodule: all "no
+    /// config". Nothing is followed and nothing is executed.
+    Absent,
+    /// A regular file over `max_blob_bytes`. It is not read (R26).
+    TooLarge,
+    /// A regular file within the cap: its blob id and bytes.
+    Bytes(gix::ObjectId, Vec<u8>),
+}
+
+/// Reads the config file of one commit with the `max_blob_bytes` cap. The one
+/// reader for the rules commit and for the other sources. A tree that lies
+/// about an object on the way is an `Error::Git` (R34), never "no config".
+fn read_config_file(
+    repo: &Repo,
+    commit: gix::ObjectId,
+    opts: &Options,
+) -> Result<ConfigFile, Error> {
+    match repo.find_file(commit, CONFIG_PATH)? {
+        Found::File(oid) => {
+            if repo.blob_size(oid)? > opts.max_blob_bytes {
+                Ok(ConfigFile::TooLarge)
+            } else {
+                Ok(ConfigFile::Bytes(oid, repo.read_blob(oid)?))
+            }
+        }
+        Found::Missing | Found::NotAFile(_) => Ok(ConfigFile::Absent),
+    }
+}
+
+/// Reads the rule sources (R41, R42).
+///
+/// * `oids` is `rules`, `merge_base`, and `base` when `explicit`, without
+///   repeats, in that order.
+/// * The rules commit's config gives the full rule set. If it is unusable
+///   (`ConfigError`) the built-ins apply, `config.error` carries the code, and
+///   `config.source` is `builtin` (the file's oid is still recorded). Over
+///   `max_blob_bytes` it is `config.reason = too_large` (R26).
+/// * The merge base and `base` add the `t0` globs of their configs only. An
+///   absent, oversized or unusable one adds nothing and sets no error.
+/// * A source whose config path lies about an object is an error for any of
+///   the three commits: fail closed.
 pub(crate) fn read_rule_sources(
     repo: &Repo,
     rules: gix::ObjectId,
-    _base: gix::ObjectId,
-    _merge_base: gix::ObjectId,
-    _explicit: bool,
+    base: gix::ObjectId,
+    merge_base: gix::ObjectId,
+    explicit: bool,
     opts: &Options,
 ) -> Result<RuleSources, Error> {
+    let mut oids = vec![rules];
+    let others = [Some(merge_base), explicit.then_some(base)];
+    for oid in others.into_iter().flatten() {
+        if !oids.contains(&oid) {
+            oids.push(oid);
+        }
+    }
+
     let mut config = Config {
         source: "builtin".to_owned(),
         path: CONFIG_PATH.to_owned(),
@@ -33,17 +86,31 @@ pub(crate) fn read_rule_sources(
         reason: None,
         error: None,
     };
-    if let Found::File(oid) = repo.find_file(rules, CONFIG_PATH)? {
-        if repo.blob_size(oid)? > opts.max_blob_bytes {
-            config.reason = Some(Reason::TooLarge);
-        } else {
-            config.source = "rules".to_owned();
+    let mut set = RuleSet::builtin().clone();
+    match read_config_file(repo, rules, opts)? {
+        ConfigFile::Absent => {}
+        ConfigFile::TooLarge => config.reason = Some(Reason::TooLarge),
+        ConfigFile::Bytes(oid, bytes) => {
             config.oid = Some(oid.to_string());
+            match RuleSet::parse(&bytes) {
+                Ok(parsed) => {
+                    config.source = "rules".to_owned();
+                    set = parsed;
+                }
+                Err(e) => config.error = Some(e.code().to_owned()),
+            }
+        }
+    }
+    for commit in &oids[1..] {
+        if let ConfigFile::Bytes(_, bytes) = read_config_file(repo, *commit, opts)?
+            && let Ok(extra) = RuleSet::parse(&bytes)
+        {
+            set.union_t0(&extra);
         }
     }
     Ok(RuleSources {
-        oids: vec![rules],
-        rules: RuleSet::builtin().clone(),
+        oids,
+        rules: set,
         config,
     })
 }

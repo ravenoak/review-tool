@@ -327,7 +327,14 @@ fn explicit_rules_model_conserves() {
     )
     .expect("build");
     assert!(explicit.rules.explicit);
-    assert_eq!(explicit.rules.oids, vec![s.head.clone()]);
+    // R41: the rules commit, then the merge base, then `base` (without repeats).
+    let mut expected = vec![s.head.clone()];
+    for oid in [&explicit.revisions.merge_base, &s.base] {
+        if !expected.contains(oid) {
+            expected.push(oid.clone());
+        }
+    }
+    assert_eq!(explicit.rules.oids, expected);
     check(s, &explicit).expect("conserves");
     // Claiming the rules were not explicit changes the recompute.
     let mut lie = explicit.clone();
