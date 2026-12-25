@@ -947,23 +947,66 @@ mod positive_control {
         assert!(!p.sentinel.exists(), "git ran the .gitmodules command");
     }
 
-    // `uploadpack.packObjectsHook` is armed, and no test here fires it. git
-    // reads that key only from protected config (system, global, command
-    // line), never from a repository, so there is nothing to show live. The
-    // key stays in the fixture so the list matches the spec.
+    // `uploadpack.packObjectsHook` is protected config: git reads it from the
+    // command line, the global and the system config, and ignores it in a
+    // repository's own config. A clone over `file://` runs `upload-pack` on the
+    // source, which is where git looks for the key. The client's own `-c` does
+    // not reach it (a local transport unsets `GIT_CONFIG_PARAMETERS`), so the
+    // positive clone sets the key on the `--upload-pack` command line instead.
+    // The negative clone has the key only in the source repository's config and
+    // does not fire. The negative clone must succeed, or "no sentinel" would
+    // only mean "the clone failed".
     #[test]
-    fn pack_objects_hook_is_ignored_in_repo_config() {
+    fn pack_objects_hook_fires_from_the_command_line_and_not_from_repo_config() {
         let s = poisoned();
         let p = poisoned_paths(&s);
-        let config = fs::read_to_string(p.repo.join(".git/config")).unwrap();
-        assert!(config.to_lowercase().contains("packobjectshook"));
-        // Ask git what it sees through a protected-only read: it does not.
+        let work = lab(&s, "lab-hook", arm(&["packobjectshook"]));
+        let config = fs::read_to_string(work.join(".git/config")).unwrap();
+        let hook = config
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("packObjectsHook = "))
+            .unwrap_or_else(|| panic!("no packObjectsHook in the lab config:\n{config}"))
+            .to_owned();
+        let url = format!("file://{}", work.display());
+        assert!(!p.sentinel.exists());
+
+        // Key in the repo config only: the clone works and nothing runs.
         let out = git(
-            &p.repo,
-            &["config", "--system", "--get", "uploadpack.packobjectshook"],
+            &p.root,
+            &["clone", "--quiet", &url, "clone-repo-config"],
             b"",
         );
-        assert!(!out.status.success());
-        assert!(!p.sentinel.exists());
+        assert!(
+            out.status.success(),
+            "clone failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(p.root.join("clone-repo-config/.git").is_dir());
+        assert!(
+            !p.sentinel.exists(),
+            "git ran uploadpack.packObjectsHook from repo config"
+        );
+
+        // The same clone with the key on the command line: the hook runs.
+        // The fixture's root path holds only letters, digits and `/._-`, so the
+        // hook needs no quoting.
+        let upload_pack = format!("git -c uploadpack.packObjectsHook={hook} upload-pack");
+        git(
+            &p.root,
+            &[
+                "clone",
+                "--quiet",
+                "--upload-pack",
+                &upload_pack,
+                &url,
+                "clone-command-line",
+            ],
+            b"",
+        );
+        assert!(
+            p.sentinel.exists(),
+            "uploadpack.packObjectsHook did not fire from the command line: the control is inert"
+        );
+        fs::remove_file(&p.sentinel).unwrap();
     }
 }
