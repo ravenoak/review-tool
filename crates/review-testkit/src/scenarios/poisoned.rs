@@ -84,7 +84,10 @@ pub fn poisoned() -> Scenario {
 /// `payload.sh`, `hooks/`, `poison.inc`, `repo/`, and `SENTINEL` only if
 /// something ran the payload. `repo/` has two commits. The history holds a
 /// `.gitattributes` with `* diff=evil filter=evil -diff`, a `.gitmodules` with
-/// an `ext::` URL and a gitlink. A replace ref swaps one head blob. As the
+/// an `ext::` URL and a gitlink. The URL is `ext::../payload.sh`, relative to
+/// the repository, so no commit holds a path of the build directory and the
+/// commit ids are the same in every directory (#10). Git runs it from the work
+/// tree, where `..` is `root`. A replace ref swaps one head blob. As the
 /// very last step the repo config is armed, by a plain file write, and no git
 /// runs after it (R11). All commit ids are resolved before that.
 ///
@@ -139,7 +142,8 @@ pub fn poisoned_in(root: &Path) -> Result<Scenario, String> {
     repo.write("b.py", b"x = 1\n");
     repo.write(
         ".gitmodules",
-        format!("[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = ext::{p}\n").as_bytes(),
+        format!("[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = ext::../{POISONED_PAYLOAD}\n")
+            .as_bytes(),
     );
     repo.git(&["add", "--all"]);
     stage_entry(&mut repo, "160000", GITLINK_OID, b"vendor/lib");
