@@ -73,8 +73,8 @@ expression: redact(out.stdout_text())
   ],
   "hunks": [
     {
-      "id": "6ef7945a4896fe7a33db2f2a2bd99cfcaf3e67d128ba4389d5635d5323ed7f20",
-      "fingerprint": "20a989b4b18407f58f1e42340e49b08e8e0998d0c91420024820cf7065987f63",
+      "id": "f60a6574d48340e7875493b803d276899bd4a8a895e884f725841e5ffbf7d353",
+      "fingerprint": "ab0ac0494a5c2b380ac856604775ecb0c0761b2fd667f9db088783d33473f738",
       "file": 0,
       "old_start": 0,
       "old_len": 0,
@@ -106,8 +106,8 @@ expression: redact(out.stdout_text())
       "content_kind": "code"
     },
     {
-      "id": "7af3db915559bac1099adc3cf3bb74b67a70e5724d57c8e6978c2f6d9473d7a6",
-      "fingerprint": "6c6ae73022266651d35337d78f746f9a862ddc1fc6524de2fad46e7d74b8e814",
+      "id": "28e15644d6130bb7d209652db9cf14d2b6afd703463609862e476b4d9367d393",
+      "fingerprint": "0400bd56ac4c12e38e59ca399daf457a4a813aab9cca1efc80fcd1590ec0073f",
       "file": 3,
       "old_start": 0,
       "old_len": 0,

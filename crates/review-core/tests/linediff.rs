@@ -722,16 +722,35 @@ fn line_hunk_identity_excludes_oids() {
     assert_eq!(line_file_identity(None, Some(0o100644)), b":100644");
     assert_eq!(line_file_identity(Some(0o100644), None), b"100644:");
     assert_eq!(line_file_identity(None, None), b":");
-    // The zero-line helper adds the oids.
+    // The zero-line helper adds the oids, length-framed (#13): the modes text
+    // with a u64 length, then per oid a presence byte, a u64 length and the text.
+    let framed = |modes: &str, oids: [Option<&str>; 2]| {
+        let mut want = (modes.len() as u64).to_le_bytes().to_vec();
+        want.extend_from_slice(modes.as_bytes());
+        for oid in oids {
+            match oid {
+                None => want.push(0),
+                Some(o) => {
+                    want.push(1);
+                    want.extend_from_slice(&(o.len() as u64).to_le_bytes());
+                    want.extend_from_slice(o.as_bytes());
+                }
+            }
+        }
+        want
+    };
     assert_eq!(
         empty_hunk_file_identity(Some(0o100644), Some(0o100755), Some("aa"), Some("bb")),
-        b"100644:100755:aa:bb"
+        framed("100644:100755", [Some("aa"), Some("bb")])
     );
     assert_eq!(
         empty_hunk_file_identity(None, Some(0o120000), None, Some("bb")),
-        b":120000::bb"
+        framed(":120000", [None, Some("bb")])
     );
-    assert_eq!(empty_hunk_file_identity(None, None, None, None), b":::");
+    assert_eq!(
+        empty_hunk_file_identity(None, None, None, None),
+        framed(":", [None, None])
+    );
     // Two different oid strings give different zero-line identities.
     assert_ne!(
         empty_hunk_file_identity(Some(0o100644), Some(0o100644), Some("aa"), Some("bb")),
