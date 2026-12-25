@@ -81,7 +81,7 @@ expression: redact(out.stdout_text())
       "new_start": 3,
       "new_len": 1,
       "change_kind": "edit",
-      "content_kind": "code",
+      "content_kind": "governance",
       "tier": "t0",
       "flags": [
         "rules_changed"
@@ -96,7 +96,7 @@ expression: redact(out.stdout_text())
       "new_start": 1,
       "new_len": 1,
       "change_kind": "edit",
-      "content_kind": "code",
+      "content_kind": "governance",
       "tier": "t0",
       "flags": []
     },

@@ -53,7 +53,7 @@ pub(crate) struct Classified {
 /// with the characters that fold to ASCII mapped (none of them is in the name
 /// today, so the map changes nothing now).
 /// Leading slashes are ignored, as the matcher ignores them.
-fn is_rules_path(path: &[u8]) -> bool {
+pub(crate) fn is_rules_path(path: &[u8]) -> bool {
     let start = path.iter().take_while(|&&b| b == b'/').count();
     let path = &path[start..];
     // The spelling a filesystem may fold to ASCII is tried too (F1).
@@ -86,30 +86,35 @@ fn classify_file(
     // The new path names the file's content kind, the old one only if it is
     // deleted (R46).
     let kind_path = new.or(old).unwrap_or_default();
-    if paths.into_iter().flatten().any(is_rules_path) {
-        return FileClass {
-            tier: Tier::T0,
-            rules_changed: true,
-            content_kind: content_kind(rules, kind_path),
-        };
-    }
-    let mut tier: Option<Tier> = None;
-    for path in paths.into_iter().flatten() {
-        let t = rules.tier_of_metered(path, meter);
-        if meter.spent() {
-            // This file and every later one: the top tier (R44).
-            return FileClass {
-                tier: Tier::T0,
-                rules_changed: false,
-                content_kind: builtin_kind(kind_path),
-            };
+    // The file is `t0` and every later file is too, with the content kind of
+    // the built-in rules alone (R44, ADR 0021).
+    let spent = |rules_changed| FileClass {
+        tier: Tier::T0,
+        rules_changed,
+        content_kind: builtin_kind(kind_path),
+    };
+    let rules_changed = paths.into_iter().flatten().any(is_rules_path);
+    let mut tier = Tier::T0;
+    if !rules_changed {
+        let mut best: Option<Tier> = None;
+        for path in paths.into_iter().flatten() {
+            let t = rules.tier_of_metered(path, meter);
+            if meter.spent() {
+                return spent(false);
+            }
+            // `min` is the higher tier: T0 < T3.
+            best = Some(best.map_or(t, |u| u.min(t)));
         }
-        // `min` is the higher tier: T0 < T3.
-        tier = Some(tier.map_or(t, |u| u.min(t)));
+        tier = best.unwrap_or(Tier::T2);
+    }
+    // The generated globs and `[[governs]]` docs of the config are charged for
+    // the path that names the kind, after the tier globs (R44, ADR 0021).
+    if !meter.charge(rules.generated_units(kind_path.len())) {
+        return spent(rules_changed);
     }
     FileClass {
-        tier: tier.unwrap_or(Tier::T2),
-        rules_changed: false,
+        tier,
+        rules_changed,
         content_kind: content_kind(rules, kind_path),
     }
 }

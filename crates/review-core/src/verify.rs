@@ -101,8 +101,8 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 ///    that passed `validate_hunks`.
 /// 5. The rule sources, `config.error`, and the tier and flags of each hunk,
 ///    recomputed from the model's own paths with the function the engine uses
-///    (R40 to R44): `rules_oids`, `config_error_mismatch`, `tier_mismatch`,
-///    `flags_mismatch`.
+///    (R40 to R46): `rules_oids`, `config_error_mismatch`, `tier_mismatch`,
+///    `content_kind_mismatch`, `flags_mismatch`.
 /// 6. `recompute`: `build_model` over the revisions the model records (not
 ///    ref names) must give a model equal to this one. This catches everything
 ///    the checks above cannot see: fingerprints, ids, modes, oids of files
@@ -137,7 +137,8 @@ fn independent_checks(repo: &Repo, model: &Model, opts: &Options) -> Result<(), 
 /// hide attention (P4). `config.error` is the rules commit's own error, or
 /// `glob_work_exceeded` if the meter, run over the model's files in their
 /// order, is spent. Codes: `rules_oids` (the list is not the one the commits
-/// and `--rules` give), `config_error_mismatch`, `tier_mismatch` and
+/// and `--rules` give), `config_error_mismatch`, `tier_mismatch`,
+/// `content_kind_mismatch` (the kind of the path that names the file, R46) and
 /// `flags_mismatch`.
 ///
 /// The commits are resolved from the recorded revisions and the merge base is
@@ -190,6 +191,9 @@ fn check_classification(repo: &Repo, model: &Model, opts: &Options) -> Result<()
         };
         if h.tier != file.tier {
             return Err(fail("tier_mismatch", format!("hunk {i}")));
+        }
+        if h.content_kind != file.content_kind {
+            return Err(fail("content_kind_mismatch", format!("hunk {i}")));
         }
         if h.flags != hunk_flags(file, config_error) {
             return Err(fail("flags_mismatch", format!("hunk {i}")));
