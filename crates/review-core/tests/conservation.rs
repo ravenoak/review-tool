@@ -1789,7 +1789,7 @@ fn a_forged_marker_or_lockfile_flag_fails() {
     let mut m = build(&s);
     hunk_of(&mut m, "same_sources/Cargo.lock").flags = vec![Flag::LockfileNewSource];
     assert_eq!(code_of(check(&s, &m)), "flags_mismatch");
-    // The unparsable sides are flagged by the verifier too (ruling on R49):
+    // The unparsable sides are flagged by the verifier too (ruling on R50):
     // clearing the flag hides a possible new source, so it fails.
     check(&s, &build(&s)).expect("the honest model passes");
     for path in [

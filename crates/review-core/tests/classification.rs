@@ -896,7 +896,7 @@ fn lockfile_same_sources_is_not_flagged() {
 
 /// A lockfile whose new side does not parse is flagged: the tool cannot prove
 /// there is no new source, and a head must not be able to hide one by making
-/// the file unparsable (R49 as ruled). The kind and the tier stay, and the
+/// the file unparsable (R50 as ruled). The kind and the tier stay, and the
 /// model is built. This replaces the plan's `lockfile_parse_error_flags_nothing`
 /// by ruling.
 #[test]

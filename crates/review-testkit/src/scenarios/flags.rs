@@ -77,7 +77,7 @@ fn cargo_lock(packages: &[(&str, &str, Option<&str>)]) -> Vec<u8> {
 /// * `same_sources`: a version bump from the same registry. Not flagged.
 /// * `path_package`: head adds a package with no `source`. Not flagged.
 /// * `broken`: head is not TOML (base is). Flagged: the tool cannot prove there
-///   is no new source (R49 as ruled in M1.2). Still listed as a lockfile.
+///   is no new source (R50 as ruled in M1.2). Still listed as a lockfile.
 /// * `old_broken`: base is not TOML, head holds a registry source. Flagged.
 /// * `old_broken_no_source`: base is not TOML, head holds a package with no
 ///   source. Not flagged.

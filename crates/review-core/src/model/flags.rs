@@ -141,7 +141,7 @@ fn lock_sources(bytes: &[u8]) -> Option<BTreeSet<String>> {
 }
 
 /// True if the tool cannot prove that the new `Cargo.lock` has no `source` the
-/// old one lacks (R49 as ruled; a head must not hide a source by making the
+/// old one lacks (R50 as ruled; a head must not hide a source by making the
 /// file unparsable):
 /// - `new` does not parse: true;
 /// - `old` does not parse: every source of `new` is new, so true if `new` has
@@ -492,7 +492,7 @@ mod tests {
         assert!(!lock_new_source(&a, b"package = 3\n"));
         assert!(!lock_new_source(&a, b"package = [1, 2]\n"));
         // The tool cannot prove there is no new source when a side does not
-        // parse (ruling on R49): an unparsable new side flags, an unparsable old
+        // parse (ruling on R50): an unparsable new side flags, an unparsable old
         // side makes every source of the new side new, and both flags.
         assert!(lock_new_source(&a, b"[[package\n"));
         assert!(lock_new_source(&a, b"\xff\xfe not toml"));
