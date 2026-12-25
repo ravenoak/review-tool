@@ -221,26 +221,51 @@ fn repo_with_17_mib_blob() -> (RepoBuilder, String, u64) {
     (repo, hex, size)
 }
 
-/// At reduced trust gix limits every object allocation to 16 MiB, so reading a
-/// blob over that failed although our own cap allows it (#45). The cap is what
-/// bounds a read, so `hardened_options` turns gix's limit off.
+/// At reduced trust gix limits every object allocation to 16 MiB (#45). That
+/// is deliberate and stays: `max_blob_bytes` bounds blob reads from the object
+/// header, but nothing of ours bounds a commit or a tree, so gix's limit is
+/// the only defense for those in a repository owned by another user. Turning
+/// it off (`gitoxide.objects.allocLimitIfReducedTrust=0`) was tried and
+/// dropped. The price: a raised `max_blob_bytes` cannot read a blob over 16 MiB
+/// at reduced trust. It fails with a bounded `Error::Git`, with no big
+/// allocation and no panic. Known and accepted. No CLI flag raises the cap.
 #[test]
-fn reduced_trust_reads_a_blob_over_gix_default_limit_within_our_cap() {
+fn reduced_trust_keeps_gix_allocation_limit_for_big_objects() {
     let (repo, hex, size) = repo_with_17_mib_blob();
     let reduced = Repo::open_enforcing_trust(repo.path(), gix::sec::Trust::Reduced).expect("open");
-    let bytes = reduced
-        .read_blob_capped(&hex, size)
-        .unwrap_or_else(|e| panic!("a blob within our cap was refused at reduced trust: {e}"));
-    assert_eq!(u64::try_from(bytes.len()).unwrap(), size);
-    // The same blob at full trust, as the control: the fixture is readable.
-    let full = open(repo.path());
+    // Not `expect_err`: on success its message would print the whole blob.
+    match reduced.read_blob_capped(&hex, size) {
+        Err(Error::Git(message)) => assert!(message.len() < 2048, "unbounded: {message}"),
+        Err(other) => panic!("expected Error::Git, got {other:?}"),
+        Ok(bytes) => panic!(
+            "gix's reduced-trust limit was lifted: read {} bytes, and trees and commits \
+             would be unbounded too",
+            bytes.len()
+        ),
+    }
+    // Control: the same blob at full trust reads, so the fixture is sound and
+    // the refusal above comes from the trust level and nothing else.
+    let full = Repo::open_enforcing_trust(repo.path(), gix::sec::Trust::Full).expect("open");
     assert_eq!(
-        full.read_blob_capped(&hex, size).unwrap().len(),
-        bytes.len()
+        u64::try_from(full.read_blob_capped(&hex, size).unwrap().len()).unwrap(),
+        size
     );
 }
 
-/// Turning gix's limit off must leave our cap as the bound, at every trust.
+/// A normal-size blob still reads at reduced trust.
+#[test]
+fn reduced_trust_reads_a_small_blob() {
+    let scenario = annotated_tag();
+    let hex = scenario.repo.git(&["rev-parse", "HEAD:dir/b.txt"]);
+    let reduced =
+        Repo::open_enforcing_trust(scenario.repo.path(), gix::sec::Trust::Reduced).expect("open");
+    assert_eq!(
+        reduced.read_blob_capped(hex.trim(), READ_CAP).unwrap(),
+        b"two\n"
+    );
+}
+
+/// Our cap bounds a read at every trust level.
 #[test]
 fn reduced_trust_still_refuses_a_blob_over_our_cap() {
     let (repo, hex, size) = repo_with_17_mib_blob();
