@@ -263,6 +263,73 @@ mod tests {
         assert_eq!(escape_text(&[b'a', 0xe2, 0x82]), "a\\xe2\\x82");
     }
 
+    /// The C1 range ends at U+009F and the next code point, U+00A0, is a space
+    /// separator that the escape table holds: all three sit side by side, and
+    /// U+007F (DEL) and U+00A1 on either end are the neighbours (#7).
+    #[test]
+    fn the_edges_around_c1_and_the_first_table_entry() {
+        assert_eq!(escape_text("\u{7f}".as_bytes()), "\\x7f");
+        assert_eq!(
+            escape_text("\u{80}\u{9f}\u{a0}".as_bytes()),
+            "\\u{80}\\u{9f}\\u{a0}"
+        );
+        assert_eq!(escape_text("\u{a1}".as_bytes()), "\u{a1}");
+    }
+
+    /// Every proper prefix of a multi-byte sequence is escaped byte by byte,
+    /// at the end of the text and before more text.
+    #[test]
+    fn every_truncated_sequence_is_escaped_bytewise() {
+        for text in ["\u{e9}", "\u{20ac}", "\u{1f600}"] {
+            let bytes = text.as_bytes();
+            for cut in 1..bytes.len() {
+                let expected: String = bytes[..cut].iter().map(|b| format!("\\x{b:02x}")).collect();
+                assert_eq!(
+                    escape_text(&bytes[..cut]),
+                    expected,
+                    "{text:?} cut at {cut}"
+                );
+                let mut more = bytes[..cut].to_vec();
+                more.extend_from_slice(b"ok");
+                assert_eq!(
+                    escape_text(&more),
+                    format!("{expected}ok"),
+                    "{text:?} then text"
+                );
+            }
+        }
+    }
+
+    /// Bytes that are never valid UTF-8, or valid only as part of a longer
+    /// form: an overlong NUL, a surrogate, a code point above U+10FFFF, a stray
+    /// continuation and the bytes 0xF8 to 0xFF. Each is escaped byte by byte,
+    /// and valid text after it is kept.
+    #[test]
+    fn invalid_sequences_are_bytewise_and_valid_text_after_them_survives() {
+        let cases: [(&[u8], &str); 5] = [
+            (b"\xc0\x80", "\\xc0\\x80"),
+            (b"\xed\xa0\x80", "\\xed\\xa0\\x80"),
+            (b"\xf4\x90\x80\x80", "\\xf4\\x90\\x80\\x80"),
+            (b"\x80", "\\x80"),
+            (b"\xf8\xff", "\\xf8\\xff"),
+        ];
+        for (bytes, expected) in cases {
+            assert_eq!(escape_text(bytes), expected, "{bytes:x?}");
+            let mut after = bytes.to_vec();
+            after.extend_from_slice("\u{e9}\u{200b}z".as_bytes());
+            assert_eq!(
+                escape_text(&after),
+                format!("{expected}\u{e9}\\u{{200b}}z"),
+                "{bytes:x?} then valid text"
+            );
+        }
+        // Valid text, a bad byte, valid text, a truncated tail.
+        assert_eq!(
+            escape_text(b"a\xc3\xa9\xffb\xe2\x82"),
+            "a\u{e9}\\xffb\\xe2\\x82"
+        );
+    }
+
     #[test]
     fn invalid_byte_then_valid_text() {
         assert_eq!(escape_text(&[0xff, b'a', b'b']), "\\xffab");
