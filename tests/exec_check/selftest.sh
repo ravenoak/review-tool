@@ -9,7 +9,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 . "$here/lib.sh"
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT INT TERM
+exec_check_traps
 
 fail=0
 # expect_count NAME EXPECTED  (the log is on stdin)
