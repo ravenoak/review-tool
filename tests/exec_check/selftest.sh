@@ -173,7 +173,7 @@ for sig in INT:130 TERM:143; do
   mkdir "$mark"
   got=0
   sh -c '. "$1"; tmp=$(mktemp -d); echo "$tmp" > "$2/tmp"; exec_check_traps
-         kill -"$3" $$; sleep 1; echo survived > "$2/survived"' \
+         kill -s "$3" $$; sleep 1; echo survived > "$2/survived"' \
     sh "$here/lib.sh" "$mark" "$name" >/dev/null 2>&1 || got=$?
   if [ "$got" != "$want" ]; then
     echo "selftest FAIL: $name: exit status $got, expected $want" >&2

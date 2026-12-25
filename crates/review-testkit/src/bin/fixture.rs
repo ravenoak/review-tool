@@ -33,7 +33,8 @@ fn run(args: &[OsString]) -> Result<String, String> {
         return Err(format!("{dir:?} looks like an option. {USAGE}"));
     }
     let dir = Path::new(dir);
-    let existed = dir.exists();
+    // `symlink_metadata`, so a dangling link counts as something that exists.
+    let existed = fs::symlink_metadata(dir).is_ok();
     let ours = is_missing_or_empty(dir);
     // The builder panics on a missing git or a failed mkdir: a fixture that
     // cannot be built is a test bug there, and a plain error here.
@@ -56,7 +57,8 @@ fn run(args: &[OsString]) -> Result<String, String> {
 fn is_missing_or_empty(dir: &Path) -> bool {
     match fs::read_dir(dir) {
         Ok(mut entries) => entries.next().is_none(),
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        // A dangling symlink also reads as NotFound. It is not ours.
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound && fs::symlink_metadata(dir).is_err(),
     }
 }
 

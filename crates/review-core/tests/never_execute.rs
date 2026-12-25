@@ -512,6 +512,19 @@ mod positive_control {
         fs::write(work.join("a.py"), b"def f():\n    return 4\n").unwrap();
         git(work, &["commit", "--quiet", "-a", "-m", "mine"], b"");
         git(work, &["merge", "--no-edit", "other"], b"");
+        // The merge must have run: it stopped on a conflict (no driver), or a
+        // driver that exits 0 let it commit a merge. Without this, a failed
+        // checkout would make every negative control pass for nothing (review F3).
+        let conflicted = work.join(".git/MERGE_HEAD").exists();
+        let parents = git(work, &["rev-list", "--parents", "-n1", "HEAD"], b"");
+        let merged = String::from_utf8_lossy(&parents.stdout)
+            .split_whitespace()
+            .count()
+            == 3;
+        assert!(
+            conflicted || merged,
+            "the merge neither conflicted nor committed, so no driver was asked"
+        );
     }
 
     // merge driver: both sides change `a.py`, which `info/attributes` assigns

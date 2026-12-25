@@ -190,8 +190,7 @@ pub fn poisoned_in(root: &Path) -> Result<Scenario, String> {
     // line in the work tree no other vector could be shown live.
     repo.write(
         ".gitmodules",
-        format!("[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = ext::{p}\n")
-            .as_bytes(),
+        format!("[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = ext::{p}\n").as_bytes(),
     );
     // The work tree `.gitattributes` differs from the committed one.
     repo.write(
@@ -257,11 +256,14 @@ pub fn poisoned_in(root: &Path) -> Result<Scenario, String> {
     // Keys that only the repo config holds. A `remote.*.url` must not sit in a
     // file that a `hasconfig:remote.*.url:` include reads: git refuses that.
     let config_only: Vec<(String, &str, String)> = vec![
-        // A local remote with an upload-pack program: `ls-remote` runs it.
+        // A local remote with an upload-pack program: `ls-remote` runs it. The
+        // URL names no repository, so if git ever ignored the key, the real
+        // `git-upload-pack` would find nothing and would not read the trap
+        // (R11, review F2).
         (
             "remote \"evil\"".into(),
             "url",
-            root.join(POISONED_REPO_DIR).display().to_string(),
+            root.join("no-such-repository").display().to_string(),
         ),
         ("remote \"evil\"".into(), "uploadpack", p.clone()),
         // The URL that the `hasconfig` include below matches.
