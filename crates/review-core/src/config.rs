@@ -397,3 +397,32 @@ fn compile(text: &str) -> Result<Pattern, ConfigError> {
     // text is kept exactly.
     Pattern::from_bytes_without_negation(text.as_bytes()).ok_or(ConfigError::InvalidGlob)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The running total is checked, not wrapped: a meter close to `u64::MAX`
+    /// trips on a charge that would wrap it back under the budget (R44).
+    #[test]
+    fn the_meter_total_does_not_wrap() {
+        let rules = RuleSet::builtin();
+        let charge = rules.work_units(10);
+        assert!(charge > 1);
+        let mut meter = WorkMeter::new(u64::MAX);
+        meter.used = u64::MAX - (charge - 1);
+        assert_eq!(rules.tier_of_metered(b"0123456789", &mut meter), Tier::T0);
+        assert!(meter.spent());
+        assert_eq!(
+            meter.used,
+            u64::MAX - (charge - 1),
+            "a refused charge is not counted"
+        );
+        // One unit of room less than the charge is the exact boundary: it fits.
+        let mut meter = WorkMeter::new(u64::MAX);
+        meter.used = u64::MAX - charge;
+        assert_eq!(rules.tier_of_metered(b"0123456789", &mut meter), Tier::T2);
+        assert!(!meter.spent());
+        assert_eq!(meter.used, u64::MAX);
+    }
+}
