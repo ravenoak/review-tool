@@ -20,8 +20,9 @@ use proptest::prelude::*;
 use proptest::test_runner::{Config, FileFailurePersistence, TestRunner};
 use review_core::model::{Model, ModelHunk};
 use review_core::{
-    ContentKind, Error, Flag, Options, Repo, Tier, assign_ids, build_model, changed_paths,
-    check_conservation, empty_hunk_file_identity, file_fingerprints, line_file_identity,
+    ChangeKind, ContentKind, Error, Flag, Options, Repo, Tier, assign_ids, build_model,
+    changed_paths, check_conservation, empty_hunk_file_identity, file_fingerprints,
+    line_file_identity,
 };
 use review_testkit::{
     RepoBuilder, Scenario, git_changed_paths, git_safe_scenarios, hostile_tree_diff, many_renames,
@@ -918,7 +919,7 @@ fn make_zero_line(m: &mut Model, path: &str) {
             old_len: 0,
             new_start: 0,
             new_len: 0,
-            change_kind: "edit".into(),
+            change_kind: review_core::ChangeKind::Edit,
             content_kind,
             tier,
             flags,
@@ -1297,7 +1298,7 @@ fn any_other_edit_is_caught_by_the_recompute() {
             m.not_analyzed[0].reason = review_core::model::Reason::Symlink
         }),
         ("files", |m| m.files[0].status = "added".into()),
-        ("hunks", |m| m.hunks[0].change_kind = "move".into()),
+        ("hunks", |m| m.hunks[0].fingerprint.push('0')),
     ];
     for (section, edit) in edits {
         let m = tampered(edit);
@@ -1709,4 +1710,27 @@ fn the_verifier_agrees_on_the_content_kind_of_a_spent_budget() {
         hunk_of(&mut honest.clone(), "gen/a.json").content_kind,
         ContentKind::Generated
     );
+}
+
+// ---- change kind (ADR 0011) ----
+
+#[test]
+fn tampered_change_kind_fails() {
+    // A renamed file called an edit, and an edited file called renamed.
+    let s = review_testkit::rename_pure();
+    let m = build(&s);
+    assert_eq!(m.hunks[0].change_kind, ChangeKind::Renamed);
+    check(&s, &m).expect("the honest model passes");
+    let mut lie = m.clone();
+    lie.hunks[0].change_kind = ChangeKind::Edit;
+    assert_eq!(code_of(check(&s, &lie)), "change_kind_mismatch");
+    let s = governed();
+    let mut m = build(&s);
+    hunk_of(&mut m, "src/b.rs").change_kind = ChangeKind::Renamed;
+    assert_eq!(code_of(check(&s, &m)), "change_kind_mismatch");
+    // A fuzzy rename's line hunks are edits.
+    let s = review_testkit::rename_edit();
+    let mut m = build(&s);
+    m.hunks[0].change_kind = ChangeKind::Renamed;
+    assert_eq!(code_of(check(&s, &m)), "change_kind_mismatch");
 }

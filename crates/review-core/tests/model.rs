@@ -1222,12 +1222,12 @@ fn invalid_options_are_a_usage_error_before_anything_opens() {
 
 #[test]
 fn every_hunk_has_kinds_and_ids() {
-    use review_core::ContentKind;
+    use review_core::{ChangeKind, ContentKind};
     for (name, m) in models() {
         for h in &m.hunks {
-            assert_eq!(h.change_kind, "edit", "{name}");
-            // The content kind follows the path (`classification.rs` owns the
-            // rules): these fixtures hold plain text, prose and code names.
+            // The kinds follow the paths (`classification.rs` owns the rules):
+            // these fixtures hold plain text, prose and code names, and the
+            // only change kind other than an edit is a pure rename (no lines).
             let file = &m.files[h.file];
             let path = file.new_path.as_deref().or(file.old_path.as_deref());
             let path = path.expect("a path");
@@ -1239,6 +1239,10 @@ fn every_hunk_has_kinds_and_ids() {
                 ContentKind::Code
             };
             assert_eq!(h.content_kind, want, "{name}: {path}");
+            let pure_rename = file.status == "renamed" && file.old_oid == file.new_oid;
+            if h.change_kind == ChangeKind::Renamed {
+                assert!(pure_rename, "{name}: {path}");
+            }
             assert!(is_hex64(&h.id) && is_hex64(&h.fingerprint), "{name}: {h:?}");
         }
         assert_eq!(m.schema_version, 0);

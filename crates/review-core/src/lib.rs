@@ -24,7 +24,7 @@ pub use linediff::{
     HunkError, HunkProblem, LineHunk, apply_hunks, diff_lines, line_count, split_lines,
     validate_hunks,
 };
-pub use model::{ContentKind, Flag, Model, analyzer_version, build_model};
+pub use model::{ChangeKind, ContentKind, Flag, Model, analyzer_version, build_model};
 pub use options::Options;
 pub use repo::{Found, Repo};
 pub use text::{escape_controls, escape_text, is_combining_mark};

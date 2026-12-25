@@ -8,7 +8,7 @@ use super::classify::{classify_files, finish_config, hunk_flags};
 use super::rules::read_rule_sources;
 use super::{
     Model, ModelFile, ModelHunk, NotAnalyzed, Reason, Revisions, Rules, SCHEMA_VERSION,
-    analyzer_version, is_binary, is_lfs_pointer,
+    analyzer_version, change_kind_of, is_binary, is_lfs_pointer,
 };
 use crate::changes::{entry_lies, mode_kind, validate};
 use crate::linediff::LineHunk;
@@ -368,8 +368,10 @@ pub fn build_model(
             not_analyzed.push((display_path(c).to_vec(), Reason::RenameLimitExceeded, index));
         }
 
+        let file = model_file(c);
+        let zero_line = unit.hunks.is_empty();
         let modes = (c.old_mode.map(u32::from), c.new_mode.map(u32::from));
-        let (line_hunks, identity, old, new) = if unit.hunks.is_empty() {
+        let (line_hunks, identity, old, new) = if zero_line {
             // No lines: the oids tell the versions apart (R5), and the
             // fingerprint reads no content.
             let identity = empty_hunk_file_identity(
@@ -407,13 +409,13 @@ pub fn build_model(
                 old_len: h.old_len,
                 new_start: h.new_start,
                 new_len: h.new_len,
-                change_kind: "edit".to_owned(),
+                change_kind: change_kind_of(&file, zero_line),
                 content_kind: classified.files[index].content_kind,
                 tier: classified.files[index].tier,
                 flags: hunk_flags(&classified.files[index], config_error),
             });
         }
-        files.push(model_file(c));
+        files.push(file);
     }
 
     // By raw path bytes, then reason, without repeats. A path belongs to one

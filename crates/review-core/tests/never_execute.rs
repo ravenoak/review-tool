@@ -103,7 +103,11 @@ fn poisoned_repo_still_models_correctly() {
         .map(|n| (n.path.as_str(), n.reason))
         .collect();
     assert_eq!(reasons, [("vendor/lib", Reason::Submodule)]);
-    assert!(m.hunks.iter().all(|h| h.change_kind == "edit"));
+    assert!(
+        m.hunks
+            .iter()
+            .all(|h| h.change_kind == review_core::ChangeKind::Edit)
+    );
     // The names that look like config or prose are labeled by the path alone.
     let kind = |path: &str| hunks_of(&m, path)[0].content_kind;
     assert_eq!(kind("README.md"), review_core::ContentKind::Prose);

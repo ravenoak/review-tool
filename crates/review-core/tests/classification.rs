@@ -2,7 +2,7 @@
 
 use review_core::model::{Model, ModelHunk};
 use review_core::{
-    ContentKind, Error, Flag, GLOB_WORK_EXCEEDED, Options, RuleSet, Tier, build_model,
+    ChangeKind, ContentKind, Error, Flag, GLOB_WORK_EXCEEDED, Options, RuleSet, Tier, build_model,
 };
 use review_testkit::{
     GOVERNANCE_CONFIG_AT_BASE, RepoBuilder, Scenario, bad_config, governance_and_config_change,
@@ -604,4 +604,131 @@ fn a_spent_budget_gives_the_later_files_built_in_content_kinds() {
     assert_eq!(kind_of(&m, "zz/AGENTS.md"), ContentKind::Governance);
     // Every later file is t0 with the flag, whatever its kind.
     assert!(m.hunks.iter().all(|h| h.flags.contains(&Flag::ConfigError)));
+}
+
+// ---- change kind (ADR 0011) ----
+
+fn change_kinds(m: &Model, path: &str) -> Vec<ChangeKind> {
+    hunks_of(m, path).iter().map(|h| h.change_kind).collect()
+}
+
+fn is_zero_line(h: &ModelHunk) -> bool {
+    (h.old_start, h.old_len, h.new_start, h.new_len) == (0, 0, 0, 0)
+}
+
+/// A hunk with no lines of a file that is a 100 percent rename with an
+/// unchanged mode is `renamed`. The file may be text, binary, an LFS pointer or
+/// text that is not UTF-8: the ids are the same on both sides.
+#[test]
+fn exact_rename_is_renamed() {
+    let s = review_testkit::rename_pure();
+    let m = build(&s);
+    assert_eq!(m.files[0].status, "renamed");
+    assert_eq!(m.files[0].similarity_percent, Some(100));
+    let hunks = hunks_of(&m, "renamed_a.txt");
+    assert_eq!(hunks.len(), 1);
+    assert!(is_zero_line(hunks[0]));
+    assert_eq!(hunks[0].change_kind, ChangeKind::Renamed);
+    // Other content classes of an exact rename.
+    let m = build(&review_testkit::eq_classes());
+    for path in [
+        "bin_new.dat",
+        "ptr_new.dat",
+        "latin_new.txt",
+        "text_new.txt",
+        "big_new.txt",
+    ] {
+        let file = m
+            .files
+            .iter()
+            .find(|f| f.new_path.as_deref() == Some(path))
+            .unwrap_or_else(|| panic!("{path}"));
+        assert_eq!(file.status, "renamed", "{path}");
+        assert_eq!(change_kinds(&m, path), [ChangeKind::Renamed], "{path}");
+    }
+    // A mode change alone, with no rename, is an edit.
+    assert_eq!(change_kinds(&m, "mode_txt.sh"), [ChangeKind::Edit]);
+    assert_eq!(change_kinds(&m, "mode_bin.dat"), [ChangeKind::Edit]);
+}
+
+/// A rename that also changes the mode is not collapsible (ADR 0011), so its
+/// hunk is an edit.
+#[test]
+fn rename_with_mode_change_is_edit() {
+    let mut repo = RepoBuilder::new();
+    let text: String = (0..12).map(|i| format!("script line {i}\n")).collect();
+    repo.write("tools/old.sh", text.as_bytes());
+    let base = repo.commit("base");
+    repo.remove("tools/old.sh");
+    repo.write("tools/new.sh", text.as_bytes());
+    repo.chmod_x("tools/new.sh");
+    let head = repo.commit("rename and chmod");
+    let m = build(&Scenario { repo, base, head });
+    let file = &m.files[0];
+    assert_eq!(file.status, "renamed", "{file:?}");
+    assert_ne!(file.old_mode, file.new_mode);
+    let hunks = hunks_of(&m, "tools/new.sh");
+    assert!(is_zero_line(hunks[0]));
+    assert_eq!(change_kinds(&m, "tools/new.sh"), [ChangeKind::Edit]);
+}
+
+/// A rename with edits keeps its line hunks, and they are edits.
+#[test]
+fn fuzzy_rename_keeps_line_hunks_as_edit() {
+    let m = build(&review_testkit::rename_edit());
+    assert_eq!(m.files[0].status, "renamed");
+    assert!(m.files[0].similarity_percent.is_some_and(|p| p < 100));
+    let kinds = change_kinds(&m, "b2.txt");
+    assert!(!kinds.is_empty());
+    assert!(hunks_of(&m, "b2.txt").iter().all(|h| !is_zero_line(h)));
+    assert!(kinds.iter().all(|k| *k == ChangeKind::Edit), "{kinds:?}");
+}
+
+/// A fuzzy rename whose zero-line hunk comes from the kind of the file (a binary
+/// one: its blobs differ, so nothing is collapsible) is an edit.
+#[test]
+fn a_fuzzy_rename_with_no_line_hunks_is_edit() {
+    let mut repo = RepoBuilder::new();
+    let blob = |tweak: bool| -> Vec<u8> {
+        let mut b = vec![0u8];
+        for i in 0..4000u32 {
+            b.push((i % 251) as u8 + 1);
+        }
+        if tweak {
+            for i in (0..4000).step_by(400) {
+                b[i + 1] = 255;
+            }
+        }
+        b
+    };
+    repo.write("assets/old.bin", &blob(false));
+    let base = repo.commit("base");
+    repo.remove("assets/old.bin");
+    repo.write("assets/new.bin", &blob(true));
+    let head = repo.commit("rename and tweak a binary");
+    let m = build(&Scenario { repo, base, head });
+    let file = &m.files[0];
+    assert_eq!(file.status, "renamed", "{file:?}");
+    assert!(file.similarity_percent.is_some_and(|p| p < 100), "{file:?}");
+    let hunks = hunks_of(&m, "assets/new.bin");
+    assert!(is_zero_line(hunks[0]), "a binary file has no line hunks");
+    assert_eq!(change_kinds(&m, "assets/new.bin"), [ChangeKind::Edit]);
+}
+
+/// ADR 0011: a top-tier or flagged hunk never collapses. M1 has no collapse
+/// field, so `renamed` is a label: the hunk of a rename into `.claude/` is in the
+/// model, at `t0`, with the kind `renamed`.
+#[test]
+fn renamed_t0_hunk_is_still_listed() {
+    let m = build(&rename("src/x.rs", ".claude/x.rs"));
+    let hunks = hunks_of(&m, ".claude/x.rs");
+    assert_eq!(hunks.len(), 1);
+    assert_eq!(hunks[0].tier, Tier::T0);
+    assert_eq!(hunks[0].change_kind, ChangeKind::Renamed);
+    // And a rename into the rules directory, which is also flagged.
+    let m = build(&rename("elsewhere/new.toml", ".review-tool/new.toml"));
+    let hunks = hunks_of(&m, ".review-tool/new.toml");
+    assert_eq!(hunks[0].change_kind, ChangeKind::Renamed);
+    assert_eq!(hunks[0].flags, [Flag::RulesChanged]);
+    assert_eq!(hunks[0].tier, Tier::T0);
 }
