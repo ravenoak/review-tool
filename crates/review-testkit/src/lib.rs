@@ -38,11 +38,12 @@ pub use scenarios::{
     generated_markers, governance_and_config_change, hostile_config_at_explicit_base,
     hostile_config_at_merge_base, hostile_config_entry, hostile_config_parent, hostile_dir_modes,
     hostile_tree, hostile_tree_diff, hostile_tree_swap, identical, large_blob, lfs_pointer,
-    lockfile_new_source, long_path, lying_commit_graph, lying_dir_modifications, many_renames,
-    mode_and_edit, mode_only, mode_spellings, non_utf8, odd_modes, odd_paths, poisoned,
-    poisoned_in, poisoned_paths, raw_byte_path, reftable, rename_edit, rename_pure, replace_ref,
-    rules_union, sha256, shallow, shared_blob_pair, stack, submodule_added, symlink_added,
-    unrelated, with_alternates, with_grafts,
+    lockfile_and_generated, lockfile_new_source, long_path, lying_commit_graph,
+    lying_dir_modifications, many_renames, mechanical_group_with_deviant, mode_and_edit, mode_only,
+    mode_spellings, non_utf8, odd_modes, odd_paths, poisoned, poisoned_in, poisoned_paths,
+    raw_byte_path, reftable, rename_edit, rename_pure, replace_ref, rules_union, sha256, shallow,
+    shared_blob_pair, stack, submodule_added, symlink_added, unrelated, whitespace_changes,
+    with_alternates, with_grafts,
 };
 
 const AUTHOR_NAME: &str = "Fixture Author";
@@ -297,6 +298,12 @@ pub fn openable_scenarios() -> Vec<(&'static str, Scenario)> {
         ("bidi_added_line", bidi_added_line()),
         ("lockfile_new_source", lockfile_new_source()),
         ("generated_markers", generated_markers()),
+        ("whitespace_changes", whitespace_changes()),
+        ("lockfile_and_generated", lockfile_and_generated()),
+        (
+            "mechanical_group_with_deviant",
+            mechanical_group_with_deviant(),
+        ),
     ]
 }
 
@@ -385,6 +392,12 @@ pub fn git_safe_scenarios() -> Vec<(&'static str, Scenario)> {
         ("bidi_added_line", bidi_added_line()),
         ("lockfile_new_source", lockfile_new_source()),
         ("generated_markers", generated_markers()),
+        ("whitespace_changes", whitespace_changes()),
+        ("lockfile_and_generated", lockfile_and_generated()),
+        (
+            "mechanical_group_with_deviant",
+            mechanical_group_with_deviant(),
+        ),
     ]
 }
 

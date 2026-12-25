@@ -1236,8 +1236,11 @@ fn every_hunk_has_kinds_and_ids() {
                 || path == "AGENTS.md"
             {
                 ContentKind::Governance
-            } else if path.ends_with("Cargo.lock") {
+            } else if path.ends_with("Cargo.lock") || path.ends_with("package-lock.json") {
                 ContentKind::Lockfile
+            } else if *name == "lockfile_and_generated" && path.starts_with("gen/") {
+                // The only scenario whose config has a `generated` glob.
+                ContentKind::Generated
             } else if path.ends_with(".txt") || path.ends_with(".md") {
                 ContentKind::Prose
             } else {
