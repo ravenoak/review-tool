@@ -549,31 +549,59 @@ pub fn lockfile_baseline() -> Scenario {
     Scenario { repo, base, head }
 }
 
+/// `size` bytes of TOML comment starting `# tag`: it parses and holds no source.
+/// Two blobs with one `tag` and one `size` are one blob.
+pub fn lock_comment_blob(tag: &str, size: usize) -> Vec<u8> {
+    let mut text = format!("# {tag} ");
+    while text.len() + 1 < size {
+        text.push('x');
+    }
+    text.push('\n');
+    assert_eq!(text.len(), size, "size {size} is too small for tag {tag}");
+    text.into_bytes()
+}
+
+/// `size` bytes that start like a comment and hold a NUL, so the tool calls them
+/// binary: the shape that a TOML parser may still accept.
+pub fn lock_binary_blob(tag: &str, size: usize) -> Vec<u8> {
+    let mut bytes = lock_comment_blob(tag, size);
+    bytes[2] = 0;
+    bytes
+}
+
+/// A canonical Git LFS pointer whose object id depends on `tag` (at most 32
+/// ASCII characters), so two tags are two blobs.
+pub fn lock_pointer_blob(tag: &str) -> Vec<u8> {
+    assert!(tag.len() <= 32, "tag {tag} is too long");
+    let hex: String = tag.bytes().map(|b| format!("{b:02x}")).collect();
+    format!("version https://git-lfs.github.com/spec/v1\noid sha256:{hex:0>64}\nsize 5\n")
+        .into_bytes()
+}
+
 /// Exact renames from a non-lock name into a `Cargo.lock` name, one for each
-/// entry of `blobs`: `(directory, tag, size)`. `old/<directory>.txt` becomes
-/// `<directory>/Cargo.lock`, and the blob is `size` bytes of TOML comment, so
-/// it parses and holds no source. Two entries with one `tag` and one `size`
-/// share a blob. Builds the parse-budget tests of R53 (F3 of the second review)
-/// with blobs far under the real cap.
-pub fn exact_lock_renames(blobs: &[(&str, &str, usize)]) -> Scenario {
-    let blob = |tag: &str, size: usize| -> Vec<u8> {
-        let mut text = format!("# {tag} ");
-        while text.len() + 1 < size {
-            text.push('x');
-        }
-        text.push('\n');
-        assert_eq!(text.len(), size, "size {size} is too small for tag {tag}");
-        text.into_bytes()
-    };
+/// entry of `blobs`: `(directory, bytes)`. `old/<directory>.txt` becomes
+/// `<directory>/Cargo.lock`. Two entries with equal bytes share a blob. Builds
+/// the baseline-budget tests of R53 (F3 of the second review) with blobs far
+/// under the real cap.
+pub fn exact_renames_into_lock_names(blobs: &[(&str, Vec<u8>)]) -> Scenario {
     let mut repo = RepoBuilder::new();
-    for (dir, tag, size) in blobs {
-        repo.write(format!("old/{dir}.txt"), &blob(tag, *size));
+    for (dir, bytes) in blobs {
+        repo.write(format!("old/{dir}.txt"), bytes);
     }
     let base = repo.commit("base");
-    for (dir, tag, size) in blobs {
+    for (dir, bytes) in blobs {
         repo.remove(format!("old/{dir}.txt"));
-        repo.write(format!("{dir}/Cargo.lock"), &blob(tag, *size));
+        repo.write(format!("{dir}/Cargo.lock"), bytes);
     }
     let head = repo.commit("move the files into lockfile names");
     Scenario { repo, base, head }
+}
+
+/// `exact_renames_into_lock_names` with comment blobs: `(directory, tag, size)`.
+pub fn exact_lock_renames(blobs: &[(&str, &str, usize)]) -> Scenario {
+    let blobs: Vec<(&str, Vec<u8>)> = blobs
+        .iter()
+        .map(|(dir, tag, size)| (*dir, lock_comment_blob(tag, *size)))
+        .collect();
+    exact_renames_into_lock_names(&blobs)
 }

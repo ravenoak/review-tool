@@ -6,9 +6,9 @@ use std::rc::Rc;
 
 use super::classify::{Flag, classify_files, finish_config, hunk_flags, with_content_flags};
 use super::flags::{
-    LockParseBudget, MAX_LOCK_PARSE_BYTES, baseline_is_old, empty_baseline_flag, exact_into_lock,
-    hunk_content_flags, is_cargo_lock, lock_baseline, lock_new_source, lock_not_compared,
-    read_head_attrs,
+    LockBaselineBudget, MAX_LOCK_BASELINE_BYTES, baseline_is_old, empty_baseline_flag,
+    exact_into_lock, hunk_content_flags, is_cargo_lock, lock_baseline, lock_new_source,
+    lock_not_compared, read_head_attrs,
 };
 use super::rules::read_rule_sources;
 use super::{
@@ -99,8 +99,8 @@ struct Work {
     /// The `lockfile_new_source` answer of a blob renamed exactly into a
     /// `Cargo.lock` name, by blob id: it reads and parses the blob once.
     empty_baseline: HashMap<gix::ObjectId, bool>,
-    /// The bytes parsed for those answers, against `MAX_LOCK_PARSE_BYTES`.
-    lock_budget: LockParseBudget,
+    /// The bytes parsed for those answers, against `MAX_LOCK_BASELINE_BYTES`.
+    lock_budget: LockBaselineBudget,
 }
 
 /// What reading and diffing the two blobs of a pair gives. A function of the
@@ -415,7 +415,7 @@ pub fn build_model(
     rules: Option<&str>,
     opts: &Options,
 ) -> Result<Model, Error> {
-    build_model_with_lock_cap(repo_path, base, head, rules, opts, MAX_LOCK_PARSE_BYTES)
+    build_model_with_lock_cap(repo_path, base, head, rules, opts, MAX_LOCK_BASELINE_BYTES)
 }
 
 /// `build_model` with the parse budget of the exact-rename baseline given, so a
@@ -457,7 +457,7 @@ pub(crate) fn build_model_with_lock_cap(
     let mut files = Vec::with_capacity(changes.len());
     let mut hunks = Vec::new();
     let mut work = Work {
-        lock_budget: LockParseBudget::new(lock_cap),
+        lock_budget: LockBaselineBudget::new(lock_cap),
         ..Work::default()
     };
     for (index, c) in changes.iter().enumerate() {
@@ -569,9 +569,12 @@ pub(crate) fn build_model_with_lock_cap(
 #[cfg(test)]
 mod tests {
     use super::{BLOB_READS, DIFF_CALLS, build_model_with_lock_cap};
-    use crate::model::flags::LOCK_PARSES;
+    use crate::model::flags::{LOCK_PARSES, LOCK_READS};
     use crate::{Flag, Model, Options, build_model};
-    use review_testkit::{RepoBuilder, eq_classes, exact_lock_renames, mode_only};
+    use review_testkit::{
+        RepoBuilder, eq_classes, exact_lock_renames, exact_renames_into_lock_names,
+        lock_binary_blob, lock_comment_blob, lock_pointer_blob, mode_only,
+    };
 
     fn counts() -> (usize, usize) {
         (DIFF_CALLS.with(|c| c.get()), BLOB_READS.with(|c| c.get()))
@@ -788,8 +791,62 @@ mod tests {
         assert!(!flagged(&m, "a") && flagged(&m, "b"));
     }
 
+    fn with_cap_bytes(blobs: &[(&str, Vec<u8>)], cap: u64) -> (Model, usize, usize) {
+        let s = exact_renames_into_lock_names(blobs);
+        LOCK_PARSES.with(|c| c.set(0));
+        LOCK_READS.with(|c| c.set(0));
+        let m = build_model_with_lock_cap(
+            s.repo.path(),
+            &s.base,
+            &s.head,
+            None,
+            &Options::default(),
+            cap,
+        )
+        .unwrap();
+        (m, LOCK_READS.with(|c| c.get()), parses())
+    }
+
+    /// Reading and scanning a blob is work, so a binary blob and an LFS pointer
+    /// are charged to the budget like a blob that parses, and not parsed. A
+    /// binary blob of 100 bytes against a cap of 150 leaves 50: the text blob
+    /// after it would pass the cap, so it is not read and flags. (Charged only on
+    /// a parse, the text blob would parse, hold no source and not flag.)
+    #[test]
+    fn a_binary_blob_is_charged_and_leaves_less_for_the_next() {
+        let blobs = [
+            ("a", lock_binary_blob("bin", 100)),
+            ("b", lock_comment_blob("txt", 100)),
+        ];
+        let (m, reads, parsed) = with_cap_bytes(&blobs, 150);
+        assert!(flagged(&m, "a"), "binary is unprovable");
+        assert!(flagged(&m, "b"), "past the cap, not read");
+        assert_eq!((reads, parsed), (1, 0), "reads, parses");
+    }
+
+    /// The same for a pointer, and a third blob over the cap is not read (the
+    /// read counter) and flags. Nothing is parsed up to there. With a cap that
+    /// fits all three, the third is read and parsed and does not flag.
+    #[test]
+    fn a_pointer_and_a_binary_blob_are_charged_and_a_third_over_the_cap_is_not_read() {
+        let pointer = lock_pointer_blob("ptr");
+        let blobs = [
+            ("a", lock_binary_blob("bin", 100)),
+            ("b", pointer.clone()),
+            ("c", lock_comment_blob("txt", 100)),
+        ];
+        let fits_two = 100 + pointer.len() as u64;
+        let (m, reads, parsed) = with_cap_bytes(&blobs, fits_two + 99);
+        assert!(flagged(&m, "a") && flagged(&m, "b") && flagged(&m, "c"));
+        assert_eq!((reads, parsed), (2, 0), "the third is not read");
+        let (m, reads, parsed) = with_cap_bytes(&blobs, fits_two + 100);
+        assert!(flagged(&m, "a") && flagged(&m, "b"));
+        assert!(!flagged(&m, "c"), "it fits and holds no source");
+        assert_eq!((reads, parsed), (3, 1), "all read, one parsed");
+    }
+
     #[test]
     fn the_real_cap_is_sixteen_mebibytes() {
-        assert_eq!(super::MAX_LOCK_PARSE_BYTES, 16 * 1024 * 1024);
+        assert_eq!(super::MAX_LOCK_BASELINE_BYTES, 16 * 1024 * 1024);
     }
 }

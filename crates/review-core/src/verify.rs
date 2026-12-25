@@ -13,9 +13,9 @@ use crate::changes::{Sides, changed_sides, entry_lies, mode_kind, validate};
 use crate::linediff::{LineHunk, lines};
 use crate::model::classify::{Flag, classify_files, finish_config, hunk_flags, with_content_flags};
 use crate::model::flags::{
-    LockParseBudget, MAX_LOCK_PARSE_BYTES, baseline_is_old, empty_baseline_flag, exact_into_lock,
-    hunk_content_flags, is_cargo_lock, lock_baseline, lock_new_source, lock_not_compared,
-    read_head_attrs,
+    LockBaselineBudget, MAX_LOCK_BASELINE_BYTES, baseline_is_old, empty_baseline_flag,
+    exact_into_lock, hunk_content_flags, is_cargo_lock, lock_baseline, lock_new_source,
+    lock_not_compared, read_head_attrs,
 };
 use crate::model::rules::read_rule_sources;
 use crate::model::{ModelFile, ModelHunk, Reason, change_kind_of, is_binary, is_lfs_pointer};
@@ -128,7 +128,7 @@ pub fn check_conservation(repo_path: &Path, model: &Model, opts: &Options) -> Re
 /// so that a test can show that a check fails on a tampered model by itself,
 /// and not only because the recompute (step 5) would refuse the model anyway.
 fn independent_checks(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> {
-    independent_checks_with_lock_cap(repo, model, opts, MAX_LOCK_PARSE_BYTES)
+    independent_checks_with_lock_cap(repo, model, opts, MAX_LOCK_BASELINE_BYTES)
 }
 
 /// `independent_checks` with the exact-rename parse budget given, for tests.
@@ -540,7 +540,7 @@ struct Cache {
     empty_baseline: BTreeMap<String, bool>,
     /// The bytes parsed for those answers, in file order, against the cap (the
     /// engine's own count, so honest models agree).
-    lock_budget: LockParseBudget,
+    lock_budget: LockBaselineBudget,
 }
 
 /// Step 3. The hunks are in file order and every file has hunks (step 1), so a
@@ -575,7 +575,7 @@ fn check_files(
     let mut budget_spent = false;
     let mut work_spent = false;
     let mut cache = Cache {
-        lock_budget: LockParseBudget::new(lock_cap),
+        lock_budget: LockBaselineBudget::new(lock_cap),
         ..Cache::default()
     };
     // The flags the lines and the lockfile of each model hunk give, in hunk
@@ -1199,7 +1199,7 @@ mod tests {
             "the text is checked on its own"
         );
         let modes = check_paths(&open, &m, &opts).unwrap();
-        check_files(&open, &m, &opts, &modes, MAX_LOCK_PARSE_BYTES)
+        check_files(&open, &m, &opts, &modes, MAX_LOCK_BASELINE_BYTES)
             .expect("file 2 claims the cap by its index");
     }
 
@@ -1453,7 +1453,7 @@ mod tests {
             code_of(independent_cap(
                 &s.repo,
                 &m,
-                crate::model::flags::MAX_LOCK_PARSE_BYTES
+                crate::model::flags::MAX_LOCK_BASELINE_BYTES
             )),
             "flags_mismatch",
             "at the real cap the third blob parses and holds no source"
@@ -1462,6 +1462,47 @@ mod tests {
             h.flags.clear();
         }
         assert_eq!(code_of(independent_cap(&s.repo, &m, 250)), "flags_mismatch");
+    }
+
+    /// The verifier charges a binary blob and a pointer as the engine does (read,
+    /// not parsed), in file order, and does not read a third blob over the cap.
+    #[test]
+    fn the_verifier_charges_binary_and_pointer_blobs_and_does_not_read_past_the_cap() {
+        use crate::model::flags::{LOCK_PARSES, LOCK_READS};
+        let pointer = review_testkit::lock_pointer_blob("ptr");
+        let s = review_testkit::exact_renames_into_lock_names(&[
+            ("a", review_testkit::lock_binary_blob("bin", 100)),
+            ("b", pointer.clone()),
+            ("c", review_testkit::lock_comment_blob("txt", 100)),
+        ]);
+        let cap = 100 + pointer.len() as u64 + 99;
+        let m = crate::model::build_model_with_lock_cap(
+            s.repo.path(),
+            &s.base,
+            &s.head,
+            None,
+            &Options::default(),
+            cap,
+        )
+        .unwrap();
+        for dir in ["a", "b", "c"] {
+            assert_eq!(
+                lock_flags(&m, dir),
+                [crate::Flag::LockfileNewSource],
+                "{dir}"
+            );
+        }
+        LOCK_READS.with(|c| c.set(0));
+        LOCK_PARSES.with(|c| c.set(0));
+        independent_cap(&s.repo, &m, cap).expect("the honest model passes");
+        assert_eq!(LOCK_READS.with(|c| c.get()), 2, "the third is not read");
+        assert_eq!(LOCK_PARSES.with(|c| c.get()), 0, "nothing is parsed");
+        // One more byte of cap and the third blob is read and parses clean: the
+        // model above is then wrong about it.
+        assert_eq!(
+            code_of(independent_cap(&s.repo, &m, cap + 1)),
+            "flags_mismatch"
+        );
     }
 
     /// A repeated blob is charged once by the verifier too, and the boundary is
