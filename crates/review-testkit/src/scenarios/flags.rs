@@ -310,7 +310,7 @@ pub fn mechanical_group_with_deviant() -> Scenario {
         format!("fn site_{n}() {{\n{call}}}\n")
     };
     for n in 0..12 {
-        repo.write(&format!("calls/c{n:02}.rs"), file(n, false).as_bytes());
+        repo.write(format!("calls/c{n:02}.rs"), file(n, false).as_bytes());
     }
     repo.write(
         "calls/c12.rs",
@@ -319,7 +319,7 @@ pub fn mechanical_group_with_deviant() -> Scenario {
     repo.write("calls/other.rs", b"fn other() {\n    size(1);\n}\n");
     let base = repo.commit("base");
     for n in 0..12 {
-        repo.write(&format!("calls/c{n:02}.rs"), file(n, true).as_bytes());
+        repo.write(format!("calls/c{n:02}.rs"), file(n, true).as_bytes());
     }
     repo.write(
         "calls/c12.rs",
