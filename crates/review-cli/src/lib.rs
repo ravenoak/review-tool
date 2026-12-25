@@ -194,14 +194,15 @@ fn program_name(argv0: Option<&OsStr>) -> &'static str {
 /// control character, or `None`. clap echoes an argument it rejects, and a line
 /// feed in it would forge a line. The argument in the message is escaped and
 /// cut, so the message is one line. A byte that is not UTF-8 is not a control
-/// character, but C0, DEL and C1 are.
+/// character, but C0, DEL and C1 are, also in an argument that is not valid
+/// UTF-8 as a whole (it is read lossily).
 fn control_character_in(args: &[OsString]) -> Option<String> {
     /// The most bytes of an argument that the message repeats.
     const SHOWN_BYTES: usize = 200;
     let has_control = |arg: &OsStr| {
         let bytes = arg.as_encoded_bytes();
         bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
-            || std::str::from_utf8(bytes).is_ok_and(|t| t.chars().any(char::is_control))
+            || String::from_utf8_lossy(bytes).chars().any(char::is_control)
     };
     let (i, arg) = args
         .iter()

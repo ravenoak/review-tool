@@ -15,7 +15,11 @@ use review_core::{escape_controls, escape_text, is_combining_mark};
 ///
 /// A tab is a control character, so `escape_text` writes it as `\x09`.
 pub fn show(bytes: &[u8]) -> String {
-    let text = escape_text(bytes);
+    escape_leading_mark(escape_text(bytes))
+}
+
+/// A combining mark at the very start of `text` is written as `\u{hex}`.
+fn escape_leading_mark(text: String) -> String {
     match text.chars().next() {
         Some(c) if is_combining_mark(c) => {
             format!("\\u{{{:x}}}{}", c as u32, &text[c.len_utf8()..])
@@ -45,9 +49,10 @@ pub fn report(w: &mut dyn Write, first_prefix: &str, text: &str) {
 /// Text from core, which has escaped it already (I3): a backslash that starts
 /// an escape is not escaped again, so `\x1b` stays `\x1b`. As a backstop, a raw
 /// control or invisible character that core let through is escaped once (a line
-/// feed too, so the text stays one line).
+/// feed too, so the text stays one line). It is printed behind a prefix, so a
+/// combining mark at its start is escaped as in `show`.
 pub fn core_text(text: &str) -> String {
-    escape_controls(text.as_bytes())
+    escape_leading_mark(escape_controls(text.as_bytes()))
 }
 
 /// Like `report`, for a message from core: one line, behind `prefix`, shown by
