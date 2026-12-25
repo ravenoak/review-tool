@@ -25,6 +25,7 @@ Ideas parked on purpose (P2). Nothing here is scheduled. Move an item into scope
 - Team use: shared review state and merge. Store IDs are already globally unique (ADR 0013).
 - Measuring whether cohort ordering improves what reviewers find. The research shows position bias, but outcome gains are unproven.
 - Measuring static test-link precision on a labeled sample.
+- Fuzzy renames of files over the blob cap (1 MiB). Today such a pair shows as a deletion and an addition, both `too_large`, so nothing is hidden (R29). A search that scores a bounded prefix could pair them. Closed as not planned (issue #21).
 - Co-change history as a third test-link tier. It needs a defined history window, because the result would otherwise depend on clone depth.
 
 ## Found during M0b

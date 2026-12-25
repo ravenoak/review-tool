@@ -40,6 +40,7 @@ Swap to `git2` behind the same internal module. libgit2 ignores textconv and fil
 ## Update
 Updated: 2026-12-19, M0b. Where the shipped code differs from the text above:
 - **More refusals.** `Repo::open` also refuses a repo with `info/grafts` and a repo that uses the reftable ref format, both as usage errors (exit 2). gix ignores grafts today, and the refusal pins that against a gix upgrade. A sha256 repo cannot be opened: the gix build has only `sha1`, so the open fails with `Error::Git` (exit 2) and nothing is misread. The linked-worktree layout is checked on gix's own common dir after the open.
+- **sha256 and reftable stay refused.** Decided 2026-12-24 (issue #31): neither is supported through v0. Supporting sha256 needs the gix `sha256` feature and a second object-id width in the model and in ADR 0013's ids. Reftable needs a gix ref backend that is not in the build. Nobody reviews such repositories yet (P2). The refusal tests stay. Reopen on a real need, with a new ADR.
 - **Commit graph off.** The open also sets `core.commitGraph=false`. A commit-graph file is data the reviewed repo controls, and a forged one moved the merge base with no error. A test plants one.
 - **Escaped errors.** Every error text that can carry repository bytes goes through `escape_text`, clipped to a fixed length.
 - **Direct gix crates.** `gix-filter` and `gix-worktree` are named dependencies of `review-core`, only to build the attribute-free blob platform by hand.
