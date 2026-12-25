@@ -7,7 +7,7 @@ pub mod linediff;
 pub mod model;
 pub mod options;
 pub mod repo;
-pub mod text;
+mod text;
 #[rustfmt::skip]
 mod text_tables;
 pub mod verify;
