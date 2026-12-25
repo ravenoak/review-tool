@@ -347,12 +347,7 @@ fn init_uses_no_host_template() {
 
 #[test]
 fn unicode_names_are_not_normalized() {
-    // macOS git precomposes names (NFD to NFC) unless told not to. Elsewhere
-    // git keeps the bytes as they are, so there is nothing to show.
-    if !cfg!(target_os = "macos") {
-        eprintln!("unicode_names_are_not_normalized: skipped, it only means something on macOS");
-        return;
-    }
+    // macOS git precomposes names (NFD to NFC) unless told not to.
     let nfd = "e\u{301}.txt";
     let mut repo = RepoBuilder::new();
     repo.write(nfd, b"1\n");
