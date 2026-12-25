@@ -61,6 +61,19 @@ pub fn report_escaped(w: &mut dyn Write, prefix: &str, text: &str) {
 mod tests {
     use super::*;
 
+    /// A message of core is printed behind a prefix (`error: `, `# not shown: `),
+    /// so a combining mark that starts it would be drawn on the prefix, as for
+    /// any other text (F3). One in the middle is left alone.
+    #[test]
+    fn core_text_escapes_a_leading_combining_mark_only() {
+        assert_eq!(core_text("\u{301}abc"), "\\u{301}abc");
+        assert_eq!(core_text("a\u{301}"), "a\u{301}");
+        assert_eq!(core_text("cannot use \\x1b"), "cannot use \\x1b");
+        let mut out = Vec::new();
+        report_escaped(&mut out, "error: ", "\u{20dd}x");
+        assert_eq!(String::from_utf8(out).unwrap(), "error: \\u{20dd}x\n");
+    }
+
     #[test]
     fn plain_text_is_unchanged() {
         assert_eq!(show(b"plain text"), "plain text");

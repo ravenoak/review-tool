@@ -727,6 +727,25 @@ fn a_control_character_in_an_argument_is_refused_in_one_line() {
     assert!(!out.stderr_text().contains("control character"));
 }
 
+/// The control-character check reads the argument as lossy UTF-8, so a C1
+/// control next to a byte that is not UTF-8 is still found (F2).
+#[test]
+fn a_c1_control_next_to_invalid_utf8_is_refused() {
+    let bytes = |b: &[u8]| OsStr::from_bytes(b).to_owned();
+    for (what, arg) in [
+        ("c1 then invalid", &b"--base=/x\xc2\x9b\xff"[..]),
+        ("invalid then c1", &b"--base=\xff\xc2\x85y"[..]),
+    ] {
+        let out = assert_usage_error(what, &["model".into(), bytes(arg)]);
+        let text = out.stderr_text();
+        assert_eq!(text.lines().count(), 1, "{what}: {text:?}");
+        assert!(text.contains("control character"), "{what}: {text:?}");
+    }
+    // Invalid UTF-8 alone is not a control character: clap sees it.
+    let out = run(&["model".into(), bytes(b"--base=\xff")]);
+    assert!(!out.stderr_text().contains("control character"));
+}
+
 /// Every subcommand's help has the exit-code table and the note that each
 /// revision is resolved once (#24). So has `--version`, which names the program.
 #[test]
