@@ -312,6 +312,44 @@ mod tests {
         assert!(!err.contains("git:"), "{err}");
     }
 
+    /// A failed write of the data is never blamed on git, whichever command
+    /// wrote it (#24). A closed pipe stays quiet, with exit 2.
+    #[test]
+    fn a_failed_write_has_neutral_wording_for_every_command() {
+        let s = rename_edit();
+        for cmd in ["model", "raw", "check"] {
+            for (kind, quiet) in [
+                (std::io::ErrorKind::BrokenPipe, true),
+                (std::io::ErrorKind::PermissionDenied, false),
+            ] {
+                let args: Vec<OsString> = [
+                    cmd.as_ref(),
+                    "--repo".as_ref(),
+                    s.repo.path().as_os_str(),
+                    "--base".as_ref(),
+                    s.base.as_ref(),
+                    "--head".as_ref(),
+                    s.head.as_ref(),
+                ]
+                .iter()
+                .map(|a: &&std::ffi::OsStr| (*a).to_owned())
+                .collect();
+                let args = [vec![OsString::from("review-tool")], args].concat();
+                let ok = |_: &Path, _: &Model, _: &Options| -> Result<(), Error> { Ok(()) };
+                let mut err = Vec::new();
+                let code = run_with(args, &mut Broken(kind), &mut err, &ok);
+                let err = String::from_utf8(err).expect("stderr is UTF-8");
+                assert_eq!(code, 2, "{cmd} {kind:?}: {err}");
+                assert!(!err.contains("git:"), "{cmd} {kind:?}: {err}");
+                assert_eq!(
+                    err.contains("error: cannot write the output"),
+                    !quiet,
+                    "{cmd} {kind:?}: {err}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_raw_run_that_could_not_show_every_file_exits_2_with_a_message() {
         assert!(finish_raw(0).is_ok());
