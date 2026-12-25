@@ -176,9 +176,10 @@ fn check_classification(repo: &Repo, model: &Model, opts: &Options) -> Result<()
     let mut config = sources.config;
     let config_error = finish_config(&mut config, classified.work_exceeded);
     if model.config.error != config.error {
+        // The message names the computed error, never the model's own text.
         return Err(fail(
             "config_error_mismatch",
-            format!("{:?}", model.config.error),
+            format!("expected {}", config.error.as_deref().unwrap_or("none")),
         ));
     }
     for (i, h) in model.hunks.iter().enumerate() {
