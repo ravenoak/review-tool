@@ -149,9 +149,10 @@ fn check_classification(repo: &Repo, model: &Model, opts: &Options) -> Result<()
     let merge_base = repo.merge_base(base, head)?;
     // Only an explicit rules commit is taken from the model (R6); the others
     // come from the repository.
-    let rules = match model.rules.explicit {
-        true => repo.resolve_commit(&model.rules.oids[0])?,
-        false => base,
+    let rules = if model.rules.explicit {
+        repo.resolve_commit(&model.rules.oids[0])?
+    } else {
+        base
     };
     let sources = read_rule_sources(repo, rules, base, merge_base, model.rules.explicit, opts)?;
     let expected: Vec<String> = sources.oids.iter().map(|o| o.to_string()).collect();
