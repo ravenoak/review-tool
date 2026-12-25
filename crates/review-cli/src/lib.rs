@@ -309,6 +309,52 @@ mod tests {
         );
     }
 
+    /// A backstop for I3: if core ever let a raw control or invisible character
+    /// into a message, the CLI escapes it once (not the backslash). Raw ESC, a
+    /// raw line feed and a raw U+202E must not reach stderr, and the line feed
+    /// must not forge a line.
+    #[test]
+    fn raw_control_characters_in_a_core_error_are_escaped_once() {
+        let s = rename_edit();
+        let args: Vec<OsString> = [
+            "review-tool".as_ref(),
+            "check".as_ref(),
+            "--repo".as_ref(),
+            s.repo.path().as_os_str(),
+            "--base".as_ref(),
+            s.base.as_ref(),
+            "--head".as_ref(),
+            s.head.as_ref(),
+        ]
+        .iter()
+        .map(|a: &&std::ffi::OsStr| (*a).to_owned())
+        .collect();
+        let failing = |_: &Path, _: &Model, _: &Options| -> Result<(), Error> {
+            Err(Error::Conservation(
+                "a\u{1b}[2J\nerror: forged \u{202e}z and \\x1bb".into(),
+            ))
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_with(args, &mut out, &mut err, &failing);
+        let err = String::from_utf8(err).expect("stderr is UTF-8");
+        assert_eq!(code, 1, "{err}");
+        assert!(
+            !err.contains('\u{1b}') && !err.contains('\u{202e}'),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.lines().count(),
+            2,
+            "provenance and one error line: {err:?}"
+        );
+        assert!(
+            err.ends_with(
+                "error: conservation: a\\x1b[2J\\x0aerror: forged \\u{202e}z and \\x1bb\n"
+            ),
+            "{err:?}"
+        );
+    }
+
     /// A writer that always fails with this kind of error.
     struct Broken(std::io::ErrorKind);
 

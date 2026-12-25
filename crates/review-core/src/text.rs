@@ -93,6 +93,11 @@ pub fn escape_text(bytes: &[u8]) -> String {
     out
 }
 
+/// RED stub: it escapes the backslash too, which is the safe direction.
+pub fn escape_controls(bytes: &[u8]) -> String {
+    escape_text(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,6 +135,30 @@ mod tests {
     #[test]
     fn backslash_is_escaped() {
         assert_eq!(escape_text(b"a\\b"), "a\\\\b");
+    }
+
+    /// `escape_controls` is `escape_text` with the backslash left alone (#18):
+    /// every other character is escaped by the same rule, for every code point.
+    #[test]
+    fn escape_controls_differs_from_escape_text_only_at_the_backslash() {
+        for cp in 0..=0x10_ffffu32 {
+            let Some(c) = char::from_u32(cp) else {
+                continue;
+            };
+            let one = c.to_string();
+            let want = if c == '\\' {
+                one.clone()
+            } else {
+                escape_text(one.as_bytes())
+            };
+            assert_eq!(escape_controls(one.as_bytes()), want, "U+{cp:04X}");
+        }
+        // Text that is escaped already passes unchanged.
+        assert_eq!(escape_controls(b"a\\x1bb \\u{202e}"), "a\\x1bb \\u{202e}");
+        // Raw bytes are escaped once, and invalid UTF-8 too.
+        assert_eq!(escape_controls(b"\x1b\n"), "\\x1b\\x0a");
+        assert_eq!(escape_controls("\u{202e}".as_bytes()), "\\u{202e}");
+        assert_eq!(escape_controls(&[b'a', 0xff]), "a\\xff");
     }
 
     #[test]

@@ -961,6 +961,42 @@ mod tests {
         );
     }
 
+    /// The backstop of I3 for the lines of raw that carry a core message: a raw
+    /// control character is escaped once and cannot forge a line.
+    #[test]
+    fn a_raw_control_character_in_a_core_error_is_escaped_in_a_not_shown_line() {
+        let s = four_files();
+        let opts = Options::default();
+        let model = model_of(&s, &opts);
+        let victim = model.files[1].new_oid.clone().unwrap();
+        let seen = std::cell::Cell::new(0);
+        let read = |repo: &Repo, hex: &str, cap: u64| {
+            if hex == victim {
+                seen.set(seen.get() + 1);
+                if seen.get() > 1 {
+                    return Err(Error::Git("a\u{1b}b\n# forged \u{202e}c".into()));
+                }
+            }
+            repo.read_blob_capped(hex, cap)
+        };
+        let mut out = Chunks::default();
+        render_with(s.repo.path(), &model, &opts, &mut out, &read)
+            .unwrap_or_else(|_| panic!("render failed"));
+        let text: String = out
+            .0
+            .iter()
+            .map(|c| String::from_utf8_lossy(c).into_owned())
+            .collect();
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{202e}'),
+            "{text:?}"
+        );
+        assert!(
+            text.contains("# not shown: git: a\\x1bb\\x0a# forged \\u{202e}c\n"),
+            "{text:?}"
+        );
+    }
+
     #[test]
     fn a_blob_that_cannot_be_read_mid_stream_is_marked_and_the_run_goes_on() {
         // The up-front check read every blob once. A blob that vanishes after

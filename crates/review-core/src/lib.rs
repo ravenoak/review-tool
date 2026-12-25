@@ -24,5 +24,5 @@ pub use linediff::{
 pub use model::{Model, analyzer_version, build_model};
 pub use options::Options;
 pub use repo::{Found, Repo};
-pub use text::{escape_text, is_combining_mark};
+pub use text::{escape_controls, escape_text, is_combining_mark};
 pub use verify::check_conservation;
