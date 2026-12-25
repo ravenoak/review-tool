@@ -742,7 +742,7 @@ fn config_read_from_base() {
     let at_head = rev_parse(&mut s.repo, &format!("{}:{CONFIG_PATH}", s.head));
     assert_ne!(at_base, at_head, "the fixture must weaken the config");
     let m = build(&s);
-    assert_eq!(m.config.source, "base");
+    assert_eq!(m.config.source, "rules");
     assert_eq!(m.config.path, CONFIG_PATH);
     assert_eq!(m.config.oid.as_deref(), Some(at_base.as_str()));
     // The change to the config is itself a changed file.
@@ -772,7 +772,7 @@ fn config_oid_is_recorded() {
     // The same value is in the JSON.
     let json: serde_json::Value = serde_json::from_str(&build(&s).to_json()).unwrap();
     assert_eq!(json["config"]["oid"], at_base);
-    assert_eq!(json["config"]["source"], "base");
+    assert_eq!(json["config"]["source"], "rules");
 }
 
 #[test]
@@ -802,7 +802,7 @@ fn rules_none_reads_config_from_base_not_merge_base() {
     assert_ne!(m.revisions.merge_base, m.revisions.base);
     assert!(!m.rules.explicit);
     assert_eq!(m.rules.oids, std::slice::from_ref(&m.revisions.base));
-    assert_eq!(m.config.source, "base");
+    assert_eq!(m.config.source, "rules");
     assert_eq!(m.config.oid.as_deref(), Some(at_base.as_str()));
     assert_ne!(m.config.oid.as_deref(), Some(at_fork.as_str()));
 }
@@ -824,7 +824,7 @@ fn explicit_rules_win_over_stack_parent() {
     .expect("model");
     assert!(m.rules.explicit);
     assert_eq!(m.rules.oids, [trunk]);
-    assert_eq!(m.config.source, "base");
+    assert_eq!(m.config.source, "rules");
     assert_eq!(m.config.oid.as_deref(), Some(trunk_config.as_str()));
     // The diff itself is still parent..child.
     assert_eq!(m.revisions.base, rev_parse(&mut s.repo, &s.base.clone()));
@@ -865,7 +865,7 @@ fn oversized_config_is_not_read() {
     assert_eq!(json["config"]["reason"], "too_large");
     // With the default cap the same config is read, and `reason` is not in the JSON.
     let m = build(&s);
-    assert_eq!(m.config.source, "base");
+    assert_eq!(m.config.source, "rules");
     assert_eq!(m.config.reason, None);
     assert!(m.not_analyzed.is_empty());
     let json: serde_json::Value = serde_json::from_str(&m.to_json()).unwrap();

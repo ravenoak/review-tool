@@ -1204,7 +1204,7 @@ fn any_other_edit_is_caught_by_the_recompute() {
     let edits: [(&str, Edit); 7] = [
         ("analyzer_version", |m| m.analyzer_version.push('0')),
         ("schema_version", |m| m.schema_version = 1),
-        ("config", |m| m.config.source = "base".into()),
+        ("config", |m| m.config.source = "rules".into()),
         ("not_analyzed", |m| m.not_analyzed.clear()),
         ("not_analyzed", |m| m.not_analyzed[0].path = "x".into()),
         ("files", |m| m.files[0].status = "added".into()),
