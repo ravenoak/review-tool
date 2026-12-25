@@ -94,12 +94,16 @@ pub enum ChangeKind {
 /// percent rename with an unchanged mode: the two blob ids are the same and the
 /// two modes are the same. Every other hunk is `edit`: a rename with edits (its
 /// hunks have lines), a rename that changes the mode, a fuzzy rename's zero-line
-/// hunk (the ids differ), a copy, a type change and any hunk of a file that is
-/// not a rename.
+/// hunk (the ids differ), a copy, a type change, a symlink (R52: its relative
+/// target means something else after a move) and any hunk of a file that is not
+/// a rename.
 pub(crate) fn change_kind_of(file: &ModelFile, zero_line: bool) -> ChangeKind {
     // Equal blob ids make the content equal; the modes are compared as the
     // model states them, and a missing side is no rename.
+    // R52: a symlink's target is a relative path and means something else after
+    // a move, so an exact rename of a symlink is an edit.
     let exact = file.status == "renamed"
+        && file.old_mode.as_deref() != Some("120000")
         && file.old_oid.is_some()
         && file.old_oid == file.new_oid
         && file.old_mode.is_some()
@@ -128,8 +132,9 @@ pub struct ModelHunk {
     /// The tier of the file the hunk belongs to (R40, R43, R44): the higher
     /// tier of its old and new path, computed once per file.
     pub tier: Tier,
-    /// Attention flags (M1.1: `config_error` and `rules_changed`), sorted by
-    /// name and without repeats. They only add attention (P4).
+    /// Attention flags (`bidi`, `claims_generated`, `config_error`, `control`,
+    /// `lockfile_new_source`, `rules_changed`, `zero_width`), sorted by name and
+    /// without repeats. They only add attention (P4).
     pub flags: Vec<Flag>,
 }
 

@@ -21,7 +21,7 @@ use crate::{GLOB_WORK_EXCEEDED, RuleSet, Tier, WorkMeter};
 /// The variants are declared in the order of their JSON names, so the derived
 /// `Ord` is the name order and `flags` sorted by `Ord` is sorted by name.
 /// `flag_declaration_order_is_name_order` pins that. M1.1 emits `ConfigError`
-/// and `RulesChanged`; the others arrive with M1.2.
+/// and `RulesChanged`; M1.2 adds the other five.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Flag {
@@ -70,6 +70,28 @@ fn is_rules_dir(path: &[u8]) -> bool {
         && matches!(path.get(DIR.len()), None | Some(b'/'))
 }
 
+/// The content kind of a file with an old and a new path (R46, R51). The new
+/// path names it (the old one only for a deleted file), except that a rename is
+/// `governance` if either path is: moving `AGENTS.md` to `notes/old.md` must not
+/// file the change under `prose`. `kind` is the function for one path.
+fn file_kind(
+    old: Option<&[u8]>,
+    new: Option<&[u8]>,
+    kind: impl Fn(&[u8]) -> ContentKind,
+) -> ContentKind {
+    let by_new = kind(new.or(old).unwrap_or_default());
+    match (old, new) {
+        (Some(o), Some(n)) if o != n && by_new != ContentKind::Governance => {
+            if kind(o) == ContentKind::Governance {
+                ContentKind::Governance
+            } else {
+                by_new
+            }
+        }
+        _ => by_new,
+    }
+}
+
 /// Tier and `rules_changed` of one file, with the old and new path (R40, R43).
 ///
 /// A file with a path under `.review-tool/` is `t0` and `rules_changed`, and its
@@ -88,14 +110,14 @@ fn classify_file(
         other => [other.0, other.1],
     };
     // The new path names the file's content kind, the old one only if it is
-    // deleted (R46).
+    // deleted (R46), and a rename is governance if either path is (R51).
     let kind_path = new.or(old).unwrap_or_default();
     // The file is `t0` and every later file is too, with the content kind of
     // the built-in rules alone (R44, ADR 0021).
     let spent = |rules_changed| FileClass {
         tier: Tier::T0,
         rules_changed,
-        content_kind: builtin_kind(kind_path),
+        content_kind: file_kind(old, new, builtin_kind),
         claims_generated: false,
     };
     let rules_changed = paths.into_iter().flatten().any(is_rules_path);
@@ -114,14 +136,21 @@ fn classify_file(
     }
     // The generated globs and `[[governs]]` docs of the config, and the claims
     // of the head attributes, are charged for the path that names the kind,
-    // after the tier globs (R44, ADR 0021). A deleted file has no head path.
+    // after the tier globs (R44, ADR 0021). The old path of a rename is charged
+    // for the kind too, once, when it differs (R51). A deleted file has no head
+    // path, so no claims.
     let attrs_units = if new.is_some() {
         attrs.units(kind_path.len())
     } else {
         0
     };
+    let old_kind_units = match (old, new) {
+        (Some(o), Some(n)) if o != n => rules.generated_units(o.len()),
+        _ => 0,
+    };
     let units = rules
         .generated_units(kind_path.len())
+        .saturating_add(old_kind_units)
         .saturating_add(attrs_units);
     if !meter.charge(units) {
         return spent(rules_changed);
@@ -129,7 +158,7 @@ fn classify_file(
     FileClass {
         tier,
         rules_changed,
-        content_kind: content_kind(rules, kind_path),
+        content_kind: file_kind(old, new, |p| content_kind(rules, p)),
         claims_generated: new.is_some_and(|p| attrs.claims(p)),
     }
 }
