@@ -215,6 +215,11 @@ pub(crate) fn validate(opts: &Options) -> Result<(), Error> {
             "max_total_diff_bytes must be above 0: a model needs some bytes to diff".into(),
         ));
     }
+    if opts.max_changed_files == 0 {
+        return Err(Error::Usage(
+            "max_changed_files must be above 0: a limit of 0 would refuse every change".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -243,7 +248,9 @@ fn sort_key(c: &FileChange) -> &[u8] {
 ///
 /// `opts.rename_percentage` must be a number from 0.0 to 1.0 and
 /// `opts.rename_limit` must be above 0 (gix reads 0 as no limit): otherwise
-/// `Error::Usage`.
+/// `Error::Usage`. So must `opts.max_changed_files`, and a change that lists
+/// more entries than it is refused with `Error::Usage` as soon as the walk
+/// passes it, before any list is built (R35).
 ///
 /// Never calls `diff_resource_cache`, `diff_tree_to_tree` or `Tree::changes()`,
 /// which read the index and `.gitattributes`.
@@ -282,7 +289,9 @@ pub fn file_changes(
 /// This is the independent list that tree completeness checks the model's
 /// file units against (ADR 0009): it does not depend on the rename tracker.
 /// It uses the same hardened platform, and never calls `diff_resource_cache`,
-/// `diff_tree_to_tree` or `Tree::changes()`.
+/// `diff_tree_to_tree` or `Tree::changes()`. The same `opts.max_changed_files`
+/// bound applies, counted by the same walk, so the engine and the verifier
+/// refuse the same changes (R35).
 pub fn changed_paths(
     repo: &Repo,
     base: gix::ObjectId,
@@ -467,6 +476,64 @@ fn pair_big_exact(adds: Vec<Big>, dels: Vec<Big>) -> (Vec<FileChange>, Vec<Big>,
     (renames, unpaired, dels.into_iter().flatten().collect())
 }
 
+/// The refusal of R35. Counts only: no path, so nothing from the repository
+/// reaches the text. It gives the limit and not the size of the change: the walk
+/// stops when it passes the limit, so the size is not known.
+fn too_many_changed_files(limit: usize) -> Error {
+    Error::Usage(format!(
+        "more than the limit of {limit} changed files; use git diff for a change this size"
+    ))
+}
+
+/// The tree walk's visitor: the recorder, behind a count that stops the walk
+/// when the number of entries passes `limit` (R35). Everything the walk lists
+/// counts, except a directory whose contents changed (a modification of a tree
+/// by a tree, which lists its children and holds no file of its own): files in
+/// every status, and directories that were added or removed, which can be units
+/// of their own when they lie (R34). A rename is not yet paired here, so it
+/// counts as its deletion and its addition. The entry that passes the limit is
+/// not recorded, so the records never number more than `limit`.
+struct Bounded {
+    recorder: gix_diff::tree::Recorder,
+    limit: usize,
+    seen: usize,
+    over: bool,
+}
+
+impl gix_diff::tree::Visit for Bounded {
+    fn pop_front_tracked_path_and_set_current(&mut self) {
+        self.recorder.pop_front_tracked_path_and_set_current();
+    }
+
+    fn push_back_tracked_path_component(&mut self, component: &gix::bstr::BStr) {
+        self.recorder.push_back_tracked_path_component(component);
+    }
+
+    fn push_path_component(&mut self, component: &gix::bstr::BStr) {
+        self.recorder.push_path_component(component);
+    }
+
+    fn pop_path_component(&mut self) {
+        self.recorder.pop_path_component();
+    }
+
+    fn visit(&mut self, change: visit::Change) -> visit::Action {
+        let directory_changed = matches!(
+            &change,
+            visit::Change::Modification { previous_entry_mode, entry_mode, .. }
+                if previous_entry_mode.is_tree() && entry_mode.is_tree()
+        );
+        if !directory_changed {
+            self.seen = self.seen.saturating_add(1);
+            if self.seen > self.limit {
+                self.over = true;
+                return std::ops::ControlFlow::Break(());
+            }
+        }
+        self.recorder.visit(change)
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// How many records the last tree walk on this thread had kept when it
@@ -521,9 +588,14 @@ fn tree_changes(
         .and_then(|o| o.peel_to_tree())
         .map_err(git_error)?;
 
-    let mut recorder = gix_diff::tree::Recorder::default()
-        .track_location(Some(gix_diff::tree::recorder::Location::Path));
-    gix_diff::tree(
+    let mut walk = Bounded {
+        recorder: gix_diff::tree::Recorder::default()
+            .track_location(Some(gix_diff::tree::recorder::Location::Path)),
+        limit: max_entries,
+        seen: 0,
+        over: false,
+    };
+    let walked = gix_diff::tree(
         gix::objs::TreeRefIter::from_bytes(&lhs.data, lhs.id.kind()),
         gix::objs::TreeRefIter::from_bytes(&rhs.data, rhs.id.kind()),
         gix_diff::tree::State::default(),
@@ -531,12 +603,15 @@ fn tree_changes(
             inner: &git.objects,
             hash: git.object_hash(),
         },
-        &mut recorder,
-    )
-    .map_err(git_error)?;
+        &mut walk,
+    );
     #[cfg(test)]
-    RECORDED.with(|c| c.set(recorder.records.len()));
-    let _ = max_entries;
+    RECORDED.with(|c| c.set(walk.recorder.records.len()));
+    if walk.over {
+        return Err(too_many_changed_files(max_entries));
+    }
+    walked.map_err(git_error)?;
+    let recorder = walk.recorder;
 
     let mut out = Vec::new();
     let mut stats = DiffStats::default();
