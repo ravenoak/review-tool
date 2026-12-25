@@ -13,6 +13,7 @@ use gix::bstr::ByteSlice;
 use gix_glob::Pattern;
 
 use super::classify::Flag;
+use super::not_analyzed::{is_binary, is_lfs_pointer};
 use crate::config::{ascii_fold_map, compile, factor, matches, trim_leading_slashes};
 use crate::linediff::{LineHunk, lines};
 use crate::text::{Hidden, hidden_class};
@@ -211,8 +212,7 @@ impl LockParseBudget {
 
     /// True if a blob of `size` bytes can still be parsed.
     pub(crate) fn fits(&self, size: u64) -> bool {
-        let _ = (self.used, self.cap, size);
-        true
+        self.used.saturating_add(size) <= self.cap
     }
 
     fn charge(&mut self, size: u64) {
@@ -238,6 +238,11 @@ impl Default for LockParseBudget {
 /// charged to `budget` (the caller checked `fits` before it read the blob).
 pub(crate) fn empty_baseline_flag(budget: &mut LockParseBudget, bytes: Option<&[u8]>) -> bool {
     let Some(b) = bytes else { return true };
+    // Binary text and a pointer are not Cargo.lock text: unprovable, so flagged,
+    // whatever the parser would say, and not parsed or charged.
+    if is_binary(b) || is_lfs_pointer(b) {
+        return true;
+    }
     budget.charge(b.len() as u64);
     #[cfg(test)]
     LOCK_PARSES.with(|c| c.set(c.get() + 1));
