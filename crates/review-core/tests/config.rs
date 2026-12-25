@@ -908,3 +908,49 @@ fn a_mapped_path_is_charged_for_both_matchings() {
     assert!(!meter.spent(), "T0 because the mapped path matches");
     assert_eq!(meter.used(), full);
 }
+
+// ---- the shape of a `[[governs]]` doc and paths (M1.5 relies on it) ----
+
+fn governs(doc: &str, paths: &str) -> Result<RuleSet, ConfigError> {
+    parse(&format!(
+        "version = 1\n[[governs]]\ndoc = '{doc}'\npaths = [{paths}]\n"
+    ))
+}
+
+/// `doc` is a repo-relative path. An absolute path, or one with a `..`
+/// component, names nothing in the repository and is `invalid_glob`.
+#[test]
+fn a_governs_doc_is_a_repo_relative_path() {
+    for doc in ["../x.md", "/etc/x.md", "a/../b.md", "a/..", "..", "./../x"] {
+        assert_eq!(
+            governs(doc, "'src/**'").err(),
+            Some(ConfigError::InvalidGlob),
+            "{doc}"
+        );
+    }
+    for doc in [
+        "docs/x.md",
+        "docs/x..y.md",
+        "docs/..x",
+        "..x/a.md",
+        "AGENTS.md",
+    ] {
+        governs(doc, "'src/**'").unwrap_or_else(|e| panic!("{doc}: {e:?}"));
+    }
+}
+
+/// A `..` component in a governed glob can match nothing either. A leading
+/// slash anchors a glob at the root, as everywhere else, so it stays valid.
+#[test]
+fn a_governs_path_has_no_dotdot_component() {
+    for path in ["'../x/**'", "'a/../b'", "'..'"] {
+        assert_eq!(
+            governs("a.md", path).err(),
+            Some(ConfigError::InvalidGlob),
+            "{path}"
+        );
+    }
+    for path in ["'/lib/**'", "'lib/x..y'", "'..x/**'"] {
+        governs("a.md", path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    }
+}
