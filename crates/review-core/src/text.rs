@@ -335,7 +335,13 @@ mod tests {
 
     #[test]
     fn neighbours_of_the_invisible_ranges_are_kept() {
-        for cp in [0xa1, 0x2010, 0x2027, 0x2030, 0x205e, 0x2070, 0xfffc, 0xfffd] {
+        // The last three sit just outside an entry's end: U+00AC under
+        // (0xad, 0xad), U+1D17B over (0x1d173, 0x1d17a), and U+E1000 over the
+        // last range (0xe0000, 0xe0fff), so the last entry has no upper
+        // neighbour that goes unchecked. None is in the table, C1, or C0.
+        for cp in [
+            0xa1, 0x2010, 0x2027, 0x2030, 0x205e, 0x2070, 0xfffc, 0xfffd, 0xac, 0x1d17b, 0xe1000,
+        ] {
             let c = char::from_u32(cp).unwrap();
             assert_eq!(
                 escape_text(c.to_string().as_bytes()),
