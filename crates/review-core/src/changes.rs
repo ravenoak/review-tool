@@ -314,6 +314,8 @@ fn file_name(path: &[u8]) -> &[u8] {
 /// no read: the same id is the same bytes, so this is an exact rename and
 /// needs no size or content (R29). One to one, destinations in path order,
 /// and a source with the same file name wins, like the tracker's exact pass.
+/// Every `Big` is a blob mode (`over_cap`), so there is no class check: the
+/// same blob id with two blob modes is a rename, with or without a chmod.
 /// Returns the renames and the additions and deletions left over.
 fn pair_big_exact(adds: Vec<Big>, dels: Vec<Big>) -> (Vec<FileChange>, Vec<Big>, Vec<Big>) {
     let mut adds = adds;
@@ -329,7 +331,7 @@ fn pair_big_exact(adds: Vec<Big>, dels: Vec<Big>) -> (Vec<FileChange>, Vec<Big>,
         let mut best: Option<(usize, bool)> = None;
         for (i, del) in dels.iter().enumerate() {
             let Some(del) = del else { continue };
-            if del.oid != add.oid || class(del.mode) != class(add.mode) {
+            if del.oid != add.oid {
                 continue;
             }
             let same_name = file_name(&del.path) == file_name(&add.path);
@@ -527,6 +529,13 @@ fn tree_changes(
     }
 
     if let (Some(mut tracker), Some(_)) = (tracker, search) {
+        // `over_cap` is true only for a blob mode (100644, 100755 or any other
+        // mode with the regular-file type bits), so every `Big` is one and a
+        // pair never crosses classes: there is no class check in the pairing.
+        debug_assert!(
+            big_adds.iter().chain(&big_dels).all(|b| b.mode.is_blob()),
+            "a big entry that is not a blob"
+        );
         let (renames, big_adds, big_dels) = pair_big_exact(big_adds, big_dels);
         out.extend(renames);
         // A big file with a possible partner that the search did not look at.
