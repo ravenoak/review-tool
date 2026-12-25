@@ -87,6 +87,8 @@ fn after_help() -> String {
 Each revision is resolved once, to a full object id. The ids, not the names\n\
 you typed, are recorded in the model and printed on stderr as\n\
 \"base=<oid> head=<oid> merge_base=<oid> rules=<oids> (explicit|from --base)\".\n\
+A rules config that exists but is not applied adds \"config: <code> (built-in\n\
+rules apply)\".\n\
 stdout holds only data (the model, the raw diff, the check line), and nothing\n\
 is printed there until the model is complete. `raw` shows a symlink, an LFS\n\
 pointer or a file past a cap as a plain diff marked \"# not analyzed\". Text\n\

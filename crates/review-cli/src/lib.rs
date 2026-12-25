@@ -124,6 +124,11 @@ fn execute(
     };
     let model = build_model(&revs.repo, &revs.base, &revs.head, rules, opts)?;
     report(err, "", &provenance(&model));
+    // A config that exists but is not applied (R42, R44): the rules in force are
+    // the built-in ones, and the reader should not have to find that in the JSON.
+    if let Some(code) = &model.config.error {
+        report(err, "", &format!("config: {code} (built-in rules apply)"));
+    }
     let data = match command {
         Command::Model { .. } => model.to_json(),
         // The hunks come from `build_model`: `raw` only prints them.
