@@ -1,6 +1,6 @@
-# ADR 0018: M0b rulings and later (R0 to R43)
+# ADR 0018: M0b rulings and later (R0 to R44)
 
-Status: Accepted, 2026-12-19 (M0b). R34 to R38 added 2026-12-24 (M0 close-out). R39 to R43 added 2026-12-25 (M1.1).
+Status: Accepted, 2026-12-19 (M0b). R34 to R38 added 2026-12-24 (M0 close-out). R39 to R44 added 2026-12-25 (M1.1).
 
 ## Context
 M0b was built task by task, with an independent review after each task. The plan left some points open and was wrong or silent on others. Each point that review or an automated security scan raised got a numbered ruling, so the same question was not decided twice. Code comments, tests, ADRs 0008 to 0017 and the spec cite these numbers (`R5`, `R27`, and so on). Until now the list lived only in an untracked working file. This ADR is the record. The numbers are stable. Where a ruling is long in its source, this table keeps the decision and the reason.
@@ -59,13 +59,14 @@ Each row is a decision in force. "Undo" says what changes if it is reversed.
 | R41 | `rules.oids` is the rules commit, the merge-base, and the `--base` commit when `--rules` is explicit, in that order, without repeats. Each commit's config is read with the same cap and parser. The rules commit's config gives the full rule set; the other two add `t0` globs only. The model's `config` describes the rules commit's config. | ADR 0010: union only adds attention. A deliberate relaxation on trunk may show extra noise while an older config still lists the glob. | Read the rules commit only. |
 | R42 | A config at the rules commit that is unusable (`parse_error`, `unknown_version`, `unknown_key`, `invalid_glob`, `negated_glob`, `too_many_globs`, or `too_large`) is not applied and the built-ins apply. `config.error` carries the code (absent when fine; `too_large` stays in `config.reason`, R26). Every hunk then has the flag `config_error`. A bad config at the merge-base or `--base` commit adds nothing and sets no error. | Built-ins in place of a broken config change classification unseen, so the model says so on every hunk (P5). A bad extra source cannot add anything, so it adds no noise. | Fail the run on a bad config. |
 | R43 | A hunk whose file has an old or new path under `.review-tool/` has tier `t0` and the flag `rules_changed`. | I4 and ADR 0010: a change to the rules is itself top tier and must not pass as an ordinary change. A rename into or out of the directory counts. | Tier only, no flag. |
+| R44 | `Options.max_glob_work` (default 2^33 = 8,589,934,592, must be above 0) bounds the work of matching tier globs in one model. A glob evaluated against a path costs `(wildcards_in_glob + 1) * (path_len + 1)` units (`*`, `?` and `[` each count, saturating arithmetic), and every glob of the rule set is evaluated for each path, built-ins included. Files are classified in the model's file order, so by path bytes; the old and the new path are both charged (once when they are equal). The charge for a path is made before its globs run. When it would pass the budget (a charge that brings the total to exactly the budget passes), that file and every later file get tier `t0`, every hunk gets the flag `config_error`, and `config.error` is `glob_work_exceeded` (an earlier error is kept). The verifier classifies the model's own paths with the same function and meter in the same order. | Per glob the matcher is polynomial (ADR 0020), but the bounds of R39 do not limit globs times paths times files: 2,048 hostile globs cost 0.25 s (release) for one 4,096-byte path and a change may list 250,000 paths. A counter of input size is deterministic (I5), where a clock would not be. Tier `t0` only adds attention (P4). | Raise the default, or drop the field and the reason. |
 
 Rulings without a number, each recorded in the PR body for M0b:
 - A tree entry in file mode that names a non-blob makes `build_model` fail with `Error::Git`. It does not fall back to builtin rules. Reason: a corrupt object store is an honest failure, and silent builtin rules would change governance unseen. R34 narrows this: it now holds for the config path of the rules commit only. A lying entry in the diff degrades that file.
 - The `exec-check` counts every exec call-start line, failed attempts included, and requires exactly one.
 
 ## Consequences
-The numbers in code and docs resolve. A new ruling is added here in the same PR that cites it. Rulings made after M1.1 continue from R44.
+The numbers in code and docs resolve. A new ruling is added here in the same PR that cites it. Rulings made after M1.1 continue from R45.
 
 ## Undo
 Delete this file and the citations lose their target. Each row names its own undo.
