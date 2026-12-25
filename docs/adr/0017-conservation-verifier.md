@@ -32,10 +32,14 @@ Option 2. The checks run in this order, cheap ones first. Every failure is `Erro
 
 **No `Deserialize` on `Model` in M0b.** `check` takes revisions and builds the model itself, so no model text is parsed. A later `check` that reads a model file must: deny unknown fields, cap the input size before parsing, and require `to_json()` of the parsed model to equal the input bytes.
 
+**`diff_work_exceeded` (R36).** Treated like the budget: a zero-line hunk is accepted for a changed text file when the model claims it, and the recompute checks the claim. The order is checked without it, and is the engine's: the cap, then the byte budget, then the line bound. After the first file that claims `diff_work_exceeded` (neither earlier bound claimed first), no file has line hunks (`hunk_after_work`), and every later changed text file with none claims it (`work_missing`; a claim of the cap or the budget there is a mismatch, because nothing is diffed any more).
+
+**The file limit (R35).** `changed_sides`, the verifier's own tree walk, counts entries with the same visitor as the engine and refuses a change past `max_changed_files` with `Error::Usage` before anything is compared with the model. It is exit 2 and not a conservation failure: no model is wrong, the change is too big to review here.
+
 **The hunk cap (#4).** The cap cannot be derived from one file, because it depends on the files before it, so the claim `hunk_cap_exceeded` is read from the model. What the order of the files says about it is checked. The total of line hunks is within `max_hunks` (`hunk_count`, step 2). After the first file that claims the cap, no file has line hunks (`hunk_after_cap`), and every later changed text file with no line hunks claims the cap too, not the diff budget (`cap_missing`): the engine looks at the cap first. A tampered model is shown to fail each of these checks without the recompute (`independent_checks` in `verify.rs` runs steps 2 to 4 without it, for the tests).
 
 ## Known gaps
-- Which file spends the cap, and the byte count of `diff_budget_exceeded`, need the line diff and the engine's ordered byte count. They are checked by the recompute only.
+- Which file spends the cap, and the byte and line counts of `diff_budget_exceeded` and `diff_work_exceeded`, need the line diff and the engine's ordered counts. They are checked by the recompute only.
 - The reasons of `not_analyzed` are vouched for only by the recompute (its file index and path bytes are checked on their own, #17). A recompute that shares a bug with the engine would pass.
 - The independent checks use reconstruction, so they do not depend on the diff algorithm (ADR 0009). They share the engine's line splitter, and the recompute runs the engine's own line diff.
 

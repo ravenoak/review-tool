@@ -31,7 +31,7 @@ Updated: 2026-12-19, M0b. `analyzer_version` is implemented in `crates/review-co
 **What is hashed.** SHA-256 over eight inputs, in this order, each framed as an 8-byte little-endian length and then its bytes (issue #16 added the last three):
 1. `Cargo.lock` at the workspace root.
 2. `rust-toolchain.toml` at the workspace root.
-3. The options as JSON: `max_blob_bytes`, `max_hunks`, `rename_percentage`, `rename_limit`.
+3. The options as JSON: `max_blob_bytes`, `max_hunks`, `rename_percentage`, `rename_limit`, `max_total_diff_bytes`, `max_total_diff_lines`, `max_changed_files`.
 4. The built-in config: the constant `builtin-0` until M1 has real built-in rules.
 5. The hash `build.rs` computes over every file under `crates/review-core/src/`, by relative path and content, in sorted path order.
 6. `crates/review-core/Cargo.toml`: gix feature flags change behavior and `Cargo.lock` does not record them.
