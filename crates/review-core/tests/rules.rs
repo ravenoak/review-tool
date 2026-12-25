@@ -7,8 +7,8 @@ use review_core::{Error, Flag, Model, Options, Tier, build_model};
 use review_testkit::RepoBuilder;
 use review_testkit::{
     BAD_CONFIG_CODES, Scenario, bad_config, config_in_head_only, config_symlink,
-    governance_and_config_change, hostile_config_entry, hostile_config_parent, rename_pure,
-    rules_union,
+    governance_and_config_change, hostile_config_at_explicit_base, hostile_config_at_merge_base,
+    hostile_config_entry, hostile_config_parent, rename_pure, rules_union,
 };
 
 fn model(s: &Scenario, rules: Option<&str>) -> Model {
@@ -146,6 +146,33 @@ fn a_lying_dir_entry_on_the_config_path_fails_closed() {
             Err(Error::Git(_)) => {}
             other => panic!("expected Error::Git, got {other:?}"),
         }
+    }
+}
+
+/// F5, R41: a lying entry at the config path of the merge base, or of `base`
+/// when `--rules` is explicit, fails closed too, as it does for the rules commit
+/// (R34). An unreadable config must not silently change governance.
+#[test]
+fn a_lying_entry_at_the_merge_base_config_fails_closed() {
+    let s = hostile_config_at_merge_base();
+    match build_model(s.repo.path(), &s.base, &s.head, None, &Options::default()) {
+        Err(Error::Git(m)) => assert!(m.contains("a tree, not a blob"), "{m}"),
+        other => panic!("expected Error::Git, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_lying_entry_at_the_explicit_base_config_fails_closed() {
+    let (s, rules) = hostile_config_at_explicit_base();
+    match build_model(
+        s.repo.path(),
+        &s.base,
+        &s.head,
+        Some(&rules),
+        &Options::default(),
+    ) {
+        Err(Error::Git(m)) => assert!(m.contains("a tree, not a blob"), "{m}"),
+        other => panic!("expected Error::Git, got {other:?}"),
     }
 }
 
