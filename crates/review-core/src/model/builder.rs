@@ -6,7 +6,8 @@ use std::rc::Rc;
 
 use super::classify::{Flag, classify_files, finish_config, hunk_flags, with_content_flags};
 use super::flags::{
-    hunk_content_flags, is_cargo_lock, lock_new_source, lock_not_compared, read_head_attrs,
+    empty_baseline_flag, exact_into_lock, hunk_content_flags, is_cargo_lock, lock_baseline,
+    lock_new_source, lock_not_compared, read_head_attrs,
 };
 use super::rules::read_rule_sources;
 use super::{
@@ -94,6 +95,9 @@ struct Work {
     diff_lines_used: u64,
     work_spent: bool,
     pairs: HashMap<(Option<gix::ObjectId>, Option<gix::ObjectId>), Rc<Pair>>,
+    /// The `lockfile_new_source` answer of a blob renamed exactly into a
+    /// `Cargo.lock` name, by blob id: it reads and parses the blob once.
+    empty_baseline: HashMap<gix::ObjectId, bool>,
 }
 
 /// What reading and diffing the two blobs of a pair gives. A function of the
@@ -115,9 +119,10 @@ struct Diffed {
     /// The flags each hunk gets from its added lines (R48, R49). A function of
     /// the pair, so every path that holds the pair shares it.
     flags: Vec<Vec<Flag>>,
-    /// Whether the new `Cargo.lock` has a source the old lacks (R50), worked
-    /// out once and only for a file named `Cargo.lock`.
-    lock_new_source: std::cell::OnceCell<bool>,
+    /// Whether the new `Cargo.lock` has a source the baseline lacks (R50),
+    /// worked out once for each baseline: `[0]` is none (the old path is not a
+    /// `Cargo.lock` name), `[1]` is the old blob.
+    lock_new_source: [std::cell::OnceCell<bool>; 2],
 }
 
 /// What the engine knows about one file: its bytes (when diffed), its line
@@ -222,7 +227,7 @@ fn pair_for(
                     new: Rc::new(new),
                     hunks,
                     flags,
-                    lock_new_source: std::cell::OnceCell::new(),
+                    lock_new_source: Default::default(),
                 });
             }
         }
@@ -240,6 +245,44 @@ fn pair_for(
 /// same blob (a mode-only change, an exact rename) are read once and classified
 /// like any pair, and never diffed (R30, R33).
 fn analyze(repo: &Repo, c: &FileChange, opts: &Options, work: &mut Work) -> Result<Unit, Error> {
+    let mut unit = analyze_unit(repo, c, opts, work)?;
+    let (old_path, new_path) = (c.old_path.as_deref(), c.new_path.as_deref());
+    if exact_into_lock(old_path, new_path, &c.old_oid, &c.new_oid)
+        && let Some(id) = c.new_oid
+    {
+        // The content is unchanged, so nothing was compared, and the baseline is
+        // empty (R50). A blob the analysis did not read counts as unprovable.
+        let skipped = unit.reasons.iter().any(|r| {
+            matches!(
+                r,
+                Reason::Binary
+                    | Reason::Submodule
+                    | Reason::Symlink
+                    | Reason::TooLarge
+                    | Reason::LfsPointer
+                    | Reason::BadObject
+            )
+        });
+        unit.lock_new_source = if skipped {
+            true
+        } else if let Some(&done) = work.empty_baseline.get(&id) {
+            done
+        } else {
+            let flag = empty_baseline_flag(Some(&repo.read_blob(id)?));
+            work.empty_baseline.insert(id, flag);
+            flag
+        };
+    }
+    Ok(unit)
+}
+
+/// `analyze` without the lockfile answer for a rename into the lockfile's name.
+fn analyze_unit(
+    repo: &Repo,
+    c: &FileChange,
+    opts: &Options,
+    work: &mut Work,
+) -> Result<Unit, Error> {
     use gix::objs::tree::EntryKind::{Commit, Link};
     // An entry that lies about its object is never read (R34). This comes first,
     // before the mode is taken for a submodule or a symlink: the lie is read by
@@ -325,10 +368,15 @@ fn analyze(repo: &Repo, c: &FileChange, opts: &Options, work: &mut Work) -> Resu
     }
     work.hunks_used += diffed.hunks.len();
     let is_lock = c.new_path.as_deref().is_some_and(is_cargo_lock);
+    // The baseline is the old blob only if the old path is a Cargo.lock name too.
+    let old_is_lock = c.old_path.as_deref().is_some_and(is_cargo_lock);
     let lock_new_source = is_lock
-        && *diffed
-            .lock_new_source
-            .get_or_init(|| lock_new_source(&diffed.old, &diffed.new));
+        && *diffed.lock_new_source[usize::from(old_is_lock)].get_or_init(|| {
+            lock_new_source(
+                lock_baseline(c.old_path.as_deref(), &diffed.old),
+                &diffed.new,
+            )
+        });
     Ok(Unit {
         old: Rc::clone(&diffed.old),
         new: Rc::clone(&diffed.new),

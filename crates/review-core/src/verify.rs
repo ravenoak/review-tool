@@ -13,7 +13,8 @@ use crate::changes::{Sides, changed_sides, entry_lies, mode_kind, validate};
 use crate::linediff::{LineHunk, lines};
 use crate::model::classify::{Flag, classify_files, finish_config, hunk_flags, with_content_flags};
 use crate::model::flags::{
-    hunk_content_flags, is_cargo_lock, lock_new_source, lock_not_compared, read_head_attrs,
+    empty_baseline_flag, exact_into_lock, hunk_content_flags, is_cargo_lock, lock_baseline,
+    lock_new_source, lock_not_compared, read_head_attrs,
 };
 use crate::model::rules::read_rule_sources;
 use crate::model::{ModelFile, ModelHunk, Reason, change_kind_of, is_binary, is_lfs_pointer};
@@ -497,14 +498,15 @@ impl Claims {
 /// The ids of the two blobs of a file, either of which may be absent.
 type PairKey = (Option<gix::ObjectId>, Option<gix::ObjectId>);
 
-/// The verified hunks of a blob pair, the content flags of each hunk, and, if a
-/// path named `Cargo.lock` has asked, whether the new text has a source the old
-/// lacks. The flags are a function of the pair and the hunks, so a path that
-/// holds the pair again gets them without a read.
+/// The verified hunks of a blob pair, the content flags of each hunk, and, for
+/// each baseline a path named `Cargo.lock` has asked for, whether the new text
+/// has a source the baseline lacks (`[0]`: no baseline, the old path is not a
+/// `Cargo.lock` name; `[1]`: the old blob). The flags are a function of the pair
+/// and the hunks, so a path that holds the pair again gets them without a read.
 struct Rebuilt {
     hunks: Vec<LineHunk>,
     flags: Vec<Vec<Flag>>,
-    lock_new_source: Option<bool>,
+    lock_new_source: [Option<bool>; 2],
 }
 
 /// What the verifier has worked out for a blob pair in this run (#22). Paths
@@ -522,6 +524,9 @@ struct Cache {
     /// Pairs with no line hunks: whether the bytes alone excuse it (equal,
     /// binary or an LFS pointer), as opposed to changed text.
     excused: BTreeMap<PairKey, bool>,
+    /// The lockfile flag of a blob renamed exactly into a `Cargo.lock` name from
+    /// another name, by blob id (R50).
+    empty_baseline: BTreeMap<String, bool>,
 }
 
 /// Step 3. The hunks are in file order and every file has hunks (step 1), so a
@@ -584,8 +589,16 @@ fn check_files(
             // The lockfile flag of a pair that was not compared comes from the
             // path and the ids alone (R50). Every other content flag needs
             // lines.
-            let new_path = file_paths(f, file)?.1;
-            let flags = if lock_not_compared(new_path.as_deref(), &f.old_oid, &f.new_oid) {
+            let (old_path, new_path) = file_paths(f, file)?;
+            let into_lock = exact_into_lock(
+                old_path.as_deref(),
+                new_path.as_deref(),
+                &f.old_oid,
+                &f.new_oid,
+            );
+            let flags = if lock_not_compared(new_path.as_deref(), &f.old_oid, &f.new_oid)
+                || (into_lock && empty_baseline(repo, f, file, opts, &mut cache))
+            {
                 vec![Flag::LockfileNewSource]
             } else {
                 Vec::new()
@@ -784,17 +797,21 @@ fn check_file(
         parse_oid(repo, &f.old_oid, file)?,
         parse_oid(repo, &f.new_oid, file)?,
     );
-    let is_lock = file_paths(f, file)?.1.as_deref().is_some_and(is_cargo_lock);
+    let (old_path, new_path) = file_paths(f, file)?;
+    let is_lock = new_path.as_deref().is_some_and(is_cargo_lock);
+    // The baseline is the old blob only if the old path is a Cargo.lock name too.
+    let old_is_lock = old_path.as_deref().is_some_and(is_cargo_lock);
+    let slot = usize::from(old_is_lock);
     // The same blobs with the same hunks were rebuilt before. A path named
     // `Cargo.lock` needs the lockfile answer too, and reads again if the entry
     // was made by a path with another name.
     if let Some(done) = cache.rebuilt.get(&key)
         && done.hunks == hunks
-        && (!is_lock || done.lock_new_source.is_some())
+        && (!is_lock || done.lock_new_source[slot].is_some())
     {
         return Ok(with_lock(
             done.flags.clone(),
-            done.lock_new_source.filter(|_| is_lock),
+            done.lock_new_source[slot].filter(|_| is_lock),
         ));
     }
     let old = read_side(repo, &f.old_oid, opts, file)?;
@@ -825,16 +842,50 @@ fn check_file(
         return Err(fail("reconstruct", format!("file {file}, inverse")));
     }
     let flags = hunk_content_flags(&new, &hunks);
-    let lock = is_lock.then(|| lock_new_source(&old, &new));
+    let lock = is_lock.then(|| lock_new_source(lock_baseline(old_path.as_deref(), &old), &new));
+    // Keep the answer of the other baseline, if a path with the other old name
+    // made the entry before.
+    let mut answers = cache
+        .rebuilt
+        .get(&key)
+        .filter(|done| done.hunks == hunks)
+        .map_or([None, None], |done| done.lock_new_source);
+    answers[slot] = lock;
     cache.rebuilt.insert(
         key,
         Rebuilt {
             hunks,
             flags: flags.clone(),
-            lock_new_source: lock,
+            lock_new_source: answers,
         },
     );
     Ok(with_lock(flags, lock))
+}
+
+/// The lockfile flag of a blob renamed exactly into a `Cargo.lock` name (R50),
+/// from the blob. A blob that is not read counts as unprovable and flags: over
+/// the blob cap, a symlink, a gitlink, or an entry the repository cannot read as
+/// a blob. Binary text, an LFS pointer and non-UTF-8 text do not parse, so they
+/// flag too, as the engine's skip reasons do. Cached by blob id.
+fn empty_baseline(
+    repo: &Repo,
+    f: &ModelFile,
+    file: usize,
+    opts: &Options,
+    cache: &mut Cache,
+) -> bool {
+    let key = f.new_oid.clone().unwrap_or_default();
+    if let Some(&done) = cache.empty_baseline.get(&key) {
+        return done;
+    }
+    let bytes = if is_special(f) {
+        None
+    } else {
+        read_side(repo, &f.new_oid, opts, file).ok()
+    };
+    let flag = empty_baseline_flag(bytes.as_deref());
+    cache.empty_baseline.insert(key, flag);
+    flag
 }
 
 /// `flags` with `lockfile_new_source` added to every hunk if the lockfile has a

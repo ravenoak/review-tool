@@ -2064,3 +2064,45 @@ fn a_shared_pair_with_two_old_names_is_checked_for_each_in_either_order() {
         check(&s, &m).unwrap_or_else(|e| panic!("{modified} {renamed}: {e}"));
     }
 }
+
+/// An exact rename into the lockfile's name whose blob the tool does not read
+/// (over the blob cap, a symlink whose target text happens to be TOML) cannot be
+/// proved to hold no source: both flag, and the verifier agrees without reading
+/// the blob as text.
+#[test]
+fn the_verifier_agrees_on_an_unread_exact_rename_into_the_lockfile_name() {
+    let mut repo = RepoBuilder::new();
+    let body: String = (0..30).map(|i| format!("# padding {i:03}\n")).collect();
+    repo.write("vendor/big.toml", format!("version = 3\n{body}").as_bytes());
+    repo.symlink("v/link", "k=1");
+    let base = repo.commit("base");
+    repo.remove("vendor/big.toml");
+    repo.write(
+        "exact/Cargo.lock",
+        format!("version = 3\n{body}").as_bytes(),
+    );
+    repo.remove("v/link");
+    repo.symlink("w/Cargo.lock", "k=1");
+    let head = repo.commit("move");
+    let s = Scenario { repo, base, head };
+    let opts = Options {
+        max_blob_bytes: 100,
+        ..Options::default()
+    };
+    let m = build_with(&s, &opts);
+    check_with(&s, &m, &opts).expect("the honest model passes");
+    for path in ["exact/Cargo.lock", "w/Cargo.lock"] {
+        assert_eq!(
+            hunk_of(&mut m.clone(), path).flags,
+            [Flag::LockfileNewSource],
+            "{path}"
+        );
+        let mut lie = m.clone();
+        hunk_of(&mut lie, path).flags.clear();
+        assert_eq!(
+            code_of(check_with(&s, &lie, &opts)),
+            "flags_mismatch",
+            "{path}"
+        );
+    }
+}

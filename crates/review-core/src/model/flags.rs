@@ -130,6 +130,41 @@ pub(crate) fn is_cargo_lock(path: &[u8]) -> bool {
         || ascii_fold_map(name).is_some_and(|mapped| mapped.eq_ignore_ascii_case(NAME))
 }
 
+/// The baseline `lockfile_new_source` compares the new `Cargo.lock` with: the old
+/// blob only when the old path is also a `Cargo.lock` name (the same folded
+/// matcher), else nothing (R50). A file that held sources under another name and
+/// takes the lockfile's name has every source new to Cargo.
+pub(crate) fn lock_baseline<'a>(old_path: Option<&[u8]>, old: &'a [u8]) -> &'a [u8] {
+    if old_path.is_some_and(is_cargo_lock) {
+        old
+    } else {
+        &[]
+    }
+}
+
+/// True for an exact rename (equal blob ids) into a `Cargo.lock` name from a
+/// path that is not one: the content did not change, so no line was compared, and
+/// the baseline is empty (R50).
+pub(crate) fn exact_into_lock<T: PartialEq>(
+    old_path: Option<&[u8]>,
+    new_path: Option<&[u8]>,
+    old_oid: &Option<T>,
+    new_oid: &Option<T>,
+) -> bool {
+    new_path.is_some_and(is_cargo_lock)
+        && old_path.is_some_and(|p| !is_cargo_lock(p))
+        && old_oid.is_some()
+        && old_oid == new_oid
+}
+
+/// The flag for an exact rename into `Cargo.lock` from another name (R50), from
+/// the bytes of the blob, or `None` if they were not read (over the blob cap,
+/// binary, an LFS pointer, a symlink, a gitlink, a lying entry): the tool cannot
+/// prove there is no source then. Bytes that do not parse flag too.
+pub(crate) fn empty_baseline_flag(bytes: Option<&[u8]>) -> bool {
+    bytes.is_none_or(|b| lock_new_source(&[], b))
+}
+
 /// True if a `Cargo.lock` has a new side that was never compared with the old
 /// one: the pair has no line hunks, the file has a new side, and the blob ids
 /// differ (R50). That happens when the file is over the blob cap, past a diff

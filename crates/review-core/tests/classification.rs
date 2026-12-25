@@ -1597,3 +1597,18 @@ fn an_unreadable_exact_rename_into_cargo_lock_is_flagged() {
     assert_eq!(flags_of(&m, "exact/Cargo.lock"), [Flag::LockfileNewSource]);
     assert_eq!(flags_of(&m, "b/Cargo.lock"), []);
 }
+
+/// A symlink whose target text is valid TOML with no source, renamed exactly into
+/// the lockfile's name, is still unprovable: the tool never reads a symlink as
+/// text (ADR 0008), so it flags.
+#[test]
+fn a_symlink_renamed_exactly_into_the_lockfile_name_is_flagged() {
+    let mut repo = RepoBuilder::new();
+    repo.symlink("v/link", "k=1");
+    let base = repo.commit("base");
+    repo.remove("v/link");
+    repo.symlink("w/Cargo.lock", "k=1");
+    let head = repo.commit("move");
+    let m = build(&Scenario { repo, base, head });
+    assert_eq!(flags_of(&m, "w/Cargo.lock"), [Flag::LockfileNewSource]);
+}
