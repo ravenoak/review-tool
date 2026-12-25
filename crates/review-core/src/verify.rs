@@ -590,4 +590,150 @@ mod tests {
             assert_eq!(calls(), 0, "{name}: apply_hunks ran on tampered hunks");
         }
     }
+
+    // ---- #4: checks that do not lean on the recompute ----
+    //
+    // Each tampered model below is one the recompute would refuse (it differs
+    // from what the engine builds). The tests call `independent_checks`, which
+    // stops before the recompute, so that each shows its own check at work: with
+    // the check removed the tampered model passes.
+
+    fn independent(repo: &RepoBuilder, model: &crate::Model, opts: &Options) -> Result<(), Error> {
+        independent_checks(&Repo::open(repo.path()).unwrap(), model, opts)
+    }
+
+    fn code_of(result: Result<(), Error>) -> String {
+        match result {
+            Err(Error::Conservation(message)) => message.split(' ').next().unwrap().to_owned(),
+            other => panic!("expected a conservation failure, got {other:?}"),
+        }
+    }
+
+    /// Three files of 30 lines, each edited at the given lines (one hunk per
+    /// edit, as the edits are far apart). With `max_hunks` 3 the model has
+    /// `a.txt` with its two hunks, and `b.txt` and `c.txt` capped: `a` and `b`
+    /// would need four hunks, so `b` is the first capped file.
+    fn capped_repo() -> (RepoBuilder, String, String) {
+        let text = |tag: &str, edits: &[usize]| -> Vec<u8> {
+            (0..30)
+                .map(|i| {
+                    if edits.contains(&i) {
+                        format!("{tag} EDITED {i}\n")
+                    } else {
+                        format!("{tag} line {i}\n")
+                    }
+                })
+                .collect::<String>()
+                .into_bytes()
+        };
+        let mut repo = RepoBuilder::new();
+        for (name, tag) in [("a.txt", "a"), ("b.txt", "b"), ("c.txt", "c")] {
+            repo.write(name, &text(tag, &[]));
+        }
+        let base = repo.commit("base");
+        repo.write("a.txt", &text("a", &[5, 20]));
+        repo.write("b.txt", &text("b", &[5, 20]));
+        repo.write("c.txt", &text("c", &[5]));
+        let head = repo.commit("head");
+        (repo, base, head)
+    }
+
+    fn with_cap(max_hunks: usize) -> Options {
+        Options {
+            max_hunks,
+            ..Options::default()
+        }
+    }
+
+    #[test]
+    fn an_honest_capped_model_passes_the_independent_checks() {
+        let (repo, base, head) = capped_repo();
+        let opts = with_cap(3);
+        let model = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        let claimed: Vec<&str> = model.not_analyzed.iter().map(|n| n.path.as_str()).collect();
+        assert_eq!(claimed, ["b.txt", "c.txt"]);
+        independent(&repo, &model, &opts).expect("an honest model passes");
+    }
+
+    /// `c.txt` has its line hunks back although `b.txt` before it is capped.
+    /// The totals stay within the cap (2 + 1), the hunks are valid, and they
+    /// rebuild the text, so only the order of the cap says it is wrong.
+    #[test]
+    fn a_file_with_line_hunks_after_the_first_capped_file_is_caught() {
+        let (repo, base, head) = capped_repo();
+        let opts = with_cap(3);
+        let capped = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        let full = build_model(repo.path(), &base, &head, None, &Options::default()).unwrap();
+        let mut m = capped.clone();
+        m.hunks.retain(|h| h.file != 2);
+        m.hunks
+            .extend(full.hunks.iter().filter(|h| h.file == 2).cloned());
+        m.not_analyzed.retain(|n| n.path != "c.txt");
+        assert_eq!(code_of(independent(&repo, &m, &opts)), "hunk_after_cap");
+    }
+
+    /// `c.txt` is changed text with no line hunks after a capped file, and
+    /// claims the diff budget in place of the cap. That reason excuses a zero-line
+    /// changed file by itself, but once the cap is spent the engine gives every
+    /// later changed text file the cap first.
+    #[test]
+    fn a_later_changed_text_file_must_be_capped_too() {
+        let (repo, base, head) = capped_repo();
+        let opts = with_cap(3);
+        let mut m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        for n in &mut m.not_analyzed {
+            if n.path == "c.txt" {
+                n.reason = crate::model::Reason::DiffBudgetExceeded;
+            }
+        }
+        assert_eq!(code_of(independent(&repo, &m, &opts)), "cap_missing");
+    }
+
+    fn tamper_mode(m: &mut crate::Model, path: &str, old: Option<&str>, new: Option<&str>) {
+        let f = m
+            .files
+            .iter_mut()
+            .find(|f| f.new_path.as_deref().or(f.old_path.as_deref()) == Some(path))
+            .unwrap();
+        if let Some(mode) = old {
+            f.old_mode = Some(mode.to_owned());
+        }
+        if let Some(mode) = new {
+            f.new_mode = Some(mode.to_owned());
+        }
+    }
+
+    /// A mode in the model that the tree does not hold, on a zero-line file.
+    /// No other check reads these modes: only the fingerprint holds them, and
+    /// the recompute is the one place that rebuilds a fingerprint.
+    #[test]
+    fn the_mode_of_a_zero_line_file_must_be_the_mode_in_the_tree() {
+        use review_testkit::{mode_only, rename_pure, symlink_added};
+        let opts = Options::default();
+        // (scenario, path, old mode to write, new mode to write)
+        type Case = (
+            review_testkit::Scenario,
+            &'static str,
+            Option<&'static str>,
+            Option<&'static str>,
+        );
+        let cases: Vec<Case> = vec![
+            // A mode change: the new side says it did not change.
+            (mode_only(), "mode.sh", None, Some("100644")),
+            // A pure rename: the old side.
+            (rename_pure(), "renamed_a.txt", Some("100755"), None),
+            // A symlink, which is never read: the mode is still the tree's.
+            (symlink_added(), "link", None, Some("120777")),
+        ];
+        for (s, path, old, new) in cases {
+            let mut m = build_model(s.repo.path(), &s.base, &s.head, None, &opts).unwrap();
+            independent(&s.repo, &m, &opts).expect("the honest model passes");
+            tamper_mode(&mut m, path, old, new);
+            assert_eq!(
+                code_of(independent(&s.repo, &m, &opts)),
+                "mode_mismatch",
+                "{path}"
+            );
+        }
+    }
 }
