@@ -255,15 +255,12 @@ fn analyze(repo: &Repo, c: &FileChange, opts: &Options, work: &mut Work) -> Resu
     {
         // The content is unchanged, so nothing was compared, and the baseline is
         // empty (R50). A blob the analysis did not read counts as unprovable.
+        // A binary blob and a pointer were read, so they are read again here and
+        // charged to the budget, and `empty_baseline_flag` flags them unparsed.
         let skipped = unit.reasons.iter().any(|r| {
             matches!(
                 r,
-                Reason::Binary
-                    | Reason::Submodule
-                    | Reason::Symlink
-                    | Reason::TooLarge
-                    | Reason::LfsPointer
-                    | Reason::BadObject
+                Reason::Submodule | Reason::Symlink | Reason::TooLarge | Reason::BadObject
             )
         });
         unit.lock_new_source = if skipped {
@@ -271,8 +268,8 @@ fn analyze(repo: &Repo, c: &FileChange, opts: &Options, work: &mut Work) -> Resu
         } else if let Some(&done) = work.empty_baseline.get(&id) {
             done
         } else {
-            // A blob that would pass the parse budget is not read: the tool
-            // cannot prove there is no source in it, so it flags.
+            // A blob that would pass the budget is not read: the tool cannot
+            // prove there is no source in it, so it flags.
             let flag = if work.lock_budget.fits(repo.blob_size(id)?) {
                 empty_baseline_flag(&mut work.lock_budget, Some(&repo.read_blob(id)?))
             } else {
@@ -418,7 +415,7 @@ pub fn build_model(
     build_model_with_lock_cap(repo_path, base, head, rules, opts, MAX_LOCK_BASELINE_BYTES)
 }
 
-/// `build_model` with the parse budget of the exact-rename baseline given, so a
+/// `build_model` with the budget of the exact-rename baseline given, so a
 /// test can show the bound with small blobs. The one place the cap is set.
 pub(crate) fn build_model_with_lock_cap(
     repo_path: &Path,

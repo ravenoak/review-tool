@@ -236,18 +236,21 @@ impl Default for LockBaselineBudget {
 /// The flag for an exact rename into `Cargo.lock` from another name (R50), from
 /// the bytes of the blob, or `None` if they were not read (over the blob cap,
 /// binary, an LFS pointer, a symlink, a gitlink, a lying entry): the tool cannot
-/// prove there is no source then. Bytes that do not parse flag too. A parse is
-/// charged to `budget` (the caller checked `fits` before it read the blob).
+/// prove there is no source then. Bytes that do not parse flag too. Every blob
+/// that was read is charged to `budget` (the caller checked `fits` from the
+/// header before it read the blob), binary text and a pointer too: they are read
+/// and scanned, and not parsed.
 pub(crate) fn empty_baseline_flag(budget: &mut LockBaselineBudget, bytes: Option<&[u8]>) -> bool {
     let Some(b) = bytes else { return true };
     #[cfg(test)]
     LOCK_READS.with(|c| c.set(c.get() + 1));
+    // The blob was read and scanned, so it is charged whatever it holds.
+    budget.charge(b.len() as u64);
     // Binary text and a pointer are not Cargo.lock text: unprovable, so flagged,
-    // whatever the parser would say, and not parsed or charged.
+    // whatever the parser would say, and not parsed.
     if is_binary(b) || is_lfs_pointer(b) {
         return true;
     }
-    budget.charge(b.len() as u64);
     #[cfg(test)]
     LOCK_PARSES.with(|c| c.set(c.get() + 1));
     lock_new_source(&[], b)

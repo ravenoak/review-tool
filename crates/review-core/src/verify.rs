@@ -131,7 +131,7 @@ fn independent_checks(repo: &Repo, model: &Model, opts: &Options) -> Result<(), 
     independent_checks_with_lock_cap(repo, model, opts, MAX_LOCK_BASELINE_BYTES)
 }
 
-/// `independent_checks` with the exact-rename parse budget given, for tests.
+/// `independent_checks` with the exact-rename baseline budget given, for tests.
 fn independent_checks_with_lock_cap(
     repo: &Repo,
     model: &Model,
@@ -907,7 +907,7 @@ fn empty_baseline(
     if let Some(&done) = cache.empty_baseline.get(&key) {
         return done;
     }
-    // A blob that would pass the parse budget is not read (the engine's rule).
+    // A blob that would pass the budget is not read (the engine's rule).
     let flag = match side_size(repo, &f.new_oid, file) {
         Ok(Some((_, size))) if cache.lock_budget.fits(size) => {
             let bytes = read_side(repo, &f.new_oid, opts, file).ok();
