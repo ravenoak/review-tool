@@ -1364,3 +1364,92 @@ fn unicode_bidi_content_is_modelled_unchanged() {
     assert!(!json.contains('\u{202e}'), "{json}");
     assert!(json.contains("bidi\\\\u{202e}name.txt"), "{json}");
 }
+
+// ---- #17: a `not_analyzed` entry names its file by index and path bytes ----
+
+/// Every entry joins to its file by index, and its path text and bytes are the
+/// ones the file shows: the new path, else the old one.
+fn assert_entries_name_their_files(name: &str, m: &Model) {
+    for n in &m.not_analyzed {
+        let f = m
+            .files
+            .get(n.file)
+            .unwrap_or_else(|| panic!("{name}: file {} is out of range: {n:?}", n.file));
+        let (text, hex) = match (&f.new_path, &f.old_path) {
+            (Some(_), _) => (&f.new_path, &f.new_path_bytes_hex),
+            _ => (&f.old_path, &f.old_path_bytes_hex),
+        };
+        assert_eq!(Some(&n.path), text.as_ref(), "{name}: {n:?}");
+        assert_eq!(Some(&n.path_bytes_hex), hex.as_ref(), "{name}: {n:?}");
+        assert_eq!(
+            escape_text(&unhex(&n.path_bytes_hex)),
+            n.path,
+            "{name}: the hex is the bytes of the path"
+        );
+    }
+}
+
+#[test]
+fn every_not_analyzed_entry_names_its_file() {
+    let mut seen = 0;
+    for (name, m) in models() {
+        assert_entries_name_their_files(name, m);
+        seen += m.not_analyzed.len();
+    }
+    assert!(seen > 0, "no scenario lists a file");
+}
+
+/// A renamed file is named by its new path, and the entry says which file it
+/// is, so two names that escape alike would still not be mixed up.
+#[test]
+fn a_renamed_files_entry_uses_the_new_path_and_its_index() {
+    let m = build(&eq_classes());
+    let n = m
+        .not_analyzed
+        .iter()
+        .find(|n| n.path == "bin_new.dat")
+        .expect("the renamed binary is listed");
+    let f = &m.files[n.file];
+    assert_eq!(f.status, "renamed");
+    assert_eq!(f.old_path.as_deref(), Some("bin_old.dat"));
+    assert_eq!(unhex(&n.path_bytes_hex), b"bin_new.dat");
+}
+
+/// A path that is not UTF-8, and one with control characters, differ from
+/// their escaped text: the hex is the exact bytes.
+#[test]
+fn a_not_analyzed_path_that_is_not_text_keeps_its_exact_bytes() {
+    let s = odd_paths();
+    let opts = Options {
+        max_blob_bytes: 5,
+        ..Options::default()
+    };
+    let m = build_with(&s, &opts);
+    assert_eq!(m.not_analyzed.len(), 3, "{:#?}", m.not_analyzed);
+    assert_entries_name_their_files("odd_paths", &m);
+    let hexes: Vec<Vec<u8>> = m
+        .not_analyzed
+        .iter()
+        .map(|n| unhex(&n.path_bytes_hex))
+        .collect();
+    assert!(hexes.contains(&b"bad\xffn".to_vec()), "{hexes:?}");
+    assert!(hexes.contains(&b"a\nb".to_vec()), "{hexes:?}");
+    // The entries are sorted by path bytes, then reason.
+    assert!(hexes.windows(2).all(|w| w[0] <= w[1]), "{hexes:?}");
+}
+
+/// The fields serialize in the order the struct declares them: `file`, `path`,
+/// `path_bytes_hex`, `reason`.
+#[test]
+fn not_analyzed_serializes_in_a_fixed_field_order() {
+    let json = build(&eq_classes()).to_json();
+    let at = json.find("\"not_analyzed\"").expect("not_analyzed");
+    let entry = &json[at..];
+    let pos = |key: &str| entry.find(key).unwrap_or_else(|| panic!("no {key}"));
+    assert!(
+        pos("\"file\"") < pos("\"path\"")
+            && pos("\"path\"") < pos("\"path_bytes_hex\"")
+            && pos("\"path_bytes_hex\"") < pos("\"reason\""),
+        "{entry}"
+    );
+}

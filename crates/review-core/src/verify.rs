@@ -1220,4 +1220,99 @@ mod tests {
         m.files[0].old_oid = None;
         assert_eq!(code_of(independent(&s.repo, &m, &opts)), "oid_mismatch");
     }
+    // ---- #17: the file index and the path bytes of `not_analyzed` ----
+    //
+    // Each tampered entry below is also one the recompute would refuse. The
+    // tests stop before it, so that each check shows its own work.
+
+    /// `eq_classes` has a renamed binary (`bin_new.dat`, old path `bin_old.dat`)
+    /// and other listed files, so a path that names a file by its new path, and
+    /// an old path that must not be used.
+    fn listed_scenario() -> (review_testkit::Scenario, crate::Model) {
+        let s = review_testkit::eq_classes();
+        let m = build_model(s.repo.path(), &s.base, &s.head, None, &Options::default()).unwrap();
+        (s, m)
+    }
+
+    fn entry_of<'a>(m: &'a mut crate::Model, path: &str) -> &'a mut crate::model::NotAnalyzed {
+        m.not_analyzed
+            .iter_mut()
+            .find(|n| n.path == path)
+            .unwrap_or_else(|| panic!("no entry for {path}"))
+    }
+
+    #[test]
+    fn an_honest_not_analyzed_list_passes_the_independent_checks() {
+        let (s, m) = listed_scenario();
+        assert!(!m.not_analyzed.is_empty());
+        independent(&s.repo, &m, &Options::default()).expect("an honest model passes");
+    }
+
+    #[test]
+    fn a_not_analyzed_file_index_out_of_range_is_caught() {
+        let (s, mut m) = listed_scenario();
+        for bad in [m.files.len(), usize::MAX] {
+            entry_of(&mut m, "bin_new.dat").file = bad;
+            assert_eq!(
+                code_of(independent(&s.repo, &m, &Options::default())),
+                "not_analyzed_file",
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_not_analyzed_file_index_of_another_file_is_caught() {
+        let (s, mut m) = listed_scenario();
+        let other = m
+            .files
+            .iter()
+            .position(|f| f.new_path.as_deref() == Some("mode_bin.dat"))
+            .unwrap();
+        entry_of(&mut m, "bin_new.dat").file = other;
+        assert_eq!(
+            code_of(independent(&s.repo, &m, &Options::default())),
+            "not_analyzed_path"
+        );
+    }
+
+    #[test]
+    fn a_not_analyzed_path_that_is_not_the_files_is_caught() {
+        let (s, mut m) = listed_scenario();
+        // The old path of a renamed file does not name it: the new path does.
+        entry_of(&mut m, "bin_new.dat").path = "bin_old.dat".into();
+        assert_eq!(
+            code_of(independent(&s.repo, &m, &Options::default())),
+            "not_analyzed_path"
+        );
+    }
+
+    #[test]
+    fn a_not_analyzed_path_hex_that_is_not_the_files_is_caught() {
+        let (s, m) = listed_scenario();
+        let file = m
+            .files
+            .iter()
+            .find(|f| f.new_path.as_deref() == Some("bin_new.dat"))
+            .unwrap();
+        let old_hex = file.old_path_bytes_hex.clone().expect("a renamed file");
+        let tampers = [
+            ("the old path", old_hex),
+            ("empty", String::new()),
+            (
+                "upper case",
+                file.new_path_bytes_hex.clone().unwrap().to_uppercase(),
+            ),
+            ("not hex", "zz".into()),
+        ];
+        for (name, hex) in tampers {
+            let mut m = m.clone();
+            entry_of(&mut m, "bin_new.dat").path_bytes_hex = hex;
+            assert_eq!(
+                code_of(independent(&s.repo, &m, &Options::default())),
+                "not_analyzed_hex",
+                "{name}"
+            );
+        }
+    }
 }

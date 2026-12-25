@@ -134,6 +134,28 @@ fn file_idx(m: &Model, path: &str) -> usize {
         .unwrap_or_else(|| panic!("no file {path:?}"))
 }
 
+/// A well-formed `not_analyzed` entry for the file with this path: its index,
+/// its path bytes and the reason. Tests that tamper with the reasons use it, so
+/// that the entry is right in every other way.
+fn claim(
+    m: &Model,
+    path: &str,
+    reason: review_core::model::Reason,
+) -> review_core::model::NotAnalyzed {
+    let file = file_idx(m, path);
+    let f = &m.files[file];
+    review_core::model::NotAnalyzed {
+        file,
+        path: path.into(),
+        path_bytes_hex: f
+            .new_path_bytes_hex
+            .clone()
+            .or_else(|| f.old_path_bytes_hex.clone())
+            .expect("a path"),
+        reason,
+    }
+}
+
 /// Positions in `m.hunks` of the hunks of file `file`.
 fn hunk_positions(m: &Model, file: usize) -> Vec<usize> {
     (0..m.hunks.len())
@@ -933,7 +955,7 @@ fn an_equal_length_edit_with_a_zero_line_hunk_is_caught() {
 /// that claims `bad_object` for a file that is honest gets no excuse.
 #[test]
 fn lying_entries_conserve_and_the_verifier_finds_the_lie_itself() {
-    use review_core::model::{NotAnalyzed, Reason};
+    use review_core::model::Reason;
     let s = hostile_tree_diff();
     let m = build(&s);
     check(&s, &m).expect("a model with lying entries conserves");
@@ -956,13 +978,14 @@ fn lying_entries_conserve_and_the_verifier_finds_the_lie_itself() {
 
     // `bad_object` on an honest text file, given its zero-line hunk, is no
     // excuse: the bytes differ and the object is a blob.
-    let mut claim = m.clone();
-    make_zero_line(&mut claim, "a_ok.txt");
-    claim.not_analyzed.push(NotAnalyzed {
-        path: "a_ok.txt".into(),
-        reason: Reason::BadObject,
-    });
-    assert_eq!(code_of(check_with(&s, &claim, &opts)), "zero_line_changed");
+    let mut claim_model = m.clone();
+    make_zero_line(&mut claim_model, "a_ok.txt");
+    let entry = claim(&claim_model, "a_ok.txt", Reason::BadObject);
+    claim_model.not_analyzed.push(entry);
+    assert_eq!(
+        code_of(check_with(&s, &claim_model, &opts)),
+        "zero_line_changed"
+    );
 
     // A lying file with line hunks is refused: there is nothing to read.
     let mut hunks = m.clone();
@@ -974,7 +997,7 @@ fn lying_entries_conserve_and_the_verifier_finds_the_lie_itself() {
 
 #[test]
 fn a_degrading_reason_that_the_file_does_not_have_does_not_excuse_it() {
-    use review_core::model::{NotAnalyzed, Reason};
+    use review_core::model::Reason;
     // The reasons are derived from the blobs and the modes, not taken from the
     // model: a claimed `binary` on a text file changes nothing.
     for reason in [
@@ -985,10 +1008,8 @@ fn a_degrading_reason_that_the_file_does_not_have_does_not_excuse_it() {
     ] {
         let m = tampered(|m| {
             make_zero_line(m, "gone.txt");
-            m.not_analyzed.push(NotAnalyzed {
-                path: "gone.txt".into(),
-                reason,
-            });
+            let entry = claim(m, "gone.txt", reason);
+            m.not_analyzed.push(entry);
         });
         assert_caught(&m, "zero_line_changed");
     }
@@ -996,17 +1017,15 @@ fn a_degrading_reason_that_the_file_does_not_have_does_not_excuse_it() {
     // this check, and the recompute refuses the claim.
     let m = tampered(|m| {
         make_zero_line(m, "gone.txt");
-        m.not_analyzed.push(NotAnalyzed {
-            path: "gone.txt".into(),
-            reason: Reason::HunkCapExceeded,
-        });
+        let entry = claim(m, "gone.txt", Reason::HunkCapExceeded);
+        m.not_analyzed.push(entry);
     });
     assert_caught(&m, "recompute");
 }
 
 #[test]
 fn a_text_file_with_an_lfs_first_line_cannot_be_hidden() {
-    use review_core::model::{NotAnalyzed, Reason};
+    use review_core::model::Reason;
     // C1: a model that hides a script behind a claimed lfs_pointer. The
     // verifier derives the reason from the blobs with the same strict parse as
     // the engine, so the lie is caught by the read, not only by the recompute.
@@ -1026,10 +1045,8 @@ fn a_text_file_with_an_lfs_first_line_cannot_be_hidden() {
 
     let mut lie = m.clone();
     make_zero_line(&mut lie, "deploy.sh");
-    lie.not_analyzed.push(NotAnalyzed {
-        path: "deploy.sh".into(),
-        reason: Reason::LfsPointer,
-    });
+    let entry = claim(&lie, "deploy.sh", Reason::LfsPointer);
+    lie.not_analyzed.push(entry);
     assert_eq!(code_of(check(&s, &lie)), "zero_line_changed");
 }
 
@@ -1056,7 +1073,7 @@ fn a_model_under_a_spent_diff_budget_conserves() {
 
 #[test]
 fn a_diff_budget_claim_on_a_file_that_was_analyzed_is_caught() {
-    use review_core::model::{NotAnalyzed, Reason};
+    use review_core::model::Reason;
     // The claim cannot be derived from one file (it depends on the files
     // before it), so it passes the per-file check and the recompute refuses it:
     // with the options the check runs under, the engine finds line hunks. A file
@@ -1066,10 +1083,8 @@ fn a_diff_budget_claim_on_a_file_that_was_analyzed_is_caught() {
     for path in ["gone.txt", "added.txt", "b.txt"] {
         let m = tampered(|m| {
             make_zero_line(m, path);
-            m.not_analyzed.push(NotAnalyzed {
-                path: path.into(),
-                reason: Reason::DiffBudgetExceeded,
-            });
+            let entry = claim(m, path, Reason::DiffBudgetExceeded);
+            m.not_analyzed.push(entry);
             m.not_analyzed.sort_by(|a, b| a.path.cmp(&b.path));
         });
         let expected = if path == "gone.txt" {
@@ -1083,17 +1098,15 @@ fn a_diff_budget_claim_on_a_file_that_was_analyzed_is_caught() {
 
 #[test]
 fn a_diff_budget_claim_does_not_stand_in_for_the_real_reason() {
-    use review_core::model::{NotAnalyzed, Reason};
+    use review_core::model::Reason;
     // blob.bin is binary. A model that says the budget was spent instead is a
     // different model from the one the engine builds. Later files (gone.txt)
     // have line hunks, so the order of the budget catches it first (F5).
     let m = tampered(|m| {
+        let entry = claim(m, "blob.bin", Reason::DiffBudgetExceeded);
         for n in &mut m.not_analyzed {
             if n.path == "blob.bin" {
-                *n = NotAnalyzed {
-                    path: "blob.bin".into(),
-                    reason: Reason::DiffBudgetExceeded,
-                };
+                *n = entry.clone();
             }
         }
     });
@@ -1206,7 +1219,9 @@ fn any_other_edit_is_caught_by_the_recompute() {
         ("schema_version", |m| m.schema_version = 1),
         ("config", |m| m.config.source = "rules".into()),
         ("not_analyzed", |m| m.not_analyzed.clear()),
-        ("not_analyzed", |m| m.not_analyzed[0].path = "x".into()),
+        ("not_analyzed", |m| {
+            m.not_analyzed[0].reason = review_core::model::Reason::Symlink
+        }),
         ("files", |m| m.files[0].status = "added".into()),
         ("hunks", |m| m.hunks[0].change_kind = "move".into()),
     ];
