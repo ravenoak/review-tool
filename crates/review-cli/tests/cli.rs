@@ -192,6 +192,10 @@ fn model_snapshots() {
         ("mixed", mixed()),
         ("odd_paths", odd_paths()),
         ("bidi", bidi()),
+        (
+            "governance_and_config_change",
+            review_testkit::governance_and_config_change(),
+        ),
     ] {
         let out = run(&cmd_args("model", &scenario, &[]));
         assert_eq!(out.code, Some(0), "{name}: {}", out.stderr_text());

@@ -3,7 +3,8 @@
 //! rules give are checked inside the crate (`model/rules.rs`), where the rule
 //! set itself is visible, and on hunks in `classification.rs`.
 
-use review_core::{Error, Model, Options, build_model};
+use review_core::{Error, Flag, Model, Options, Tier, build_model};
+use review_testkit::RepoBuilder;
 use review_testkit::{
     BAD_CONFIG_CODES, Scenario, bad_config, config_in_head_only, config_symlink,
     governance_and_config_change, hostile_config_entry, hostile_config_parent, rename_pure,
@@ -146,4 +147,138 @@ fn a_lying_dir_entry_on_the_config_path_fails_closed() {
             other => panic!("expected Error::Git, got {other:?}"),
         }
     }
+}
+
+// ---- I4: the rules come from the base, never from head or the work tree ----
+//
+// These pin the behavior the rule sources already give (R41). They pass when
+// they are written: the reader in `model/rules.rs` was tested first, with its
+// own unit tests, and these state the invariant through the whole model.
+
+const CONFIG: &str = ".review-tool/config.toml";
+
+/// The tier and flags of the one file at `path`, which must have hunks.
+fn class_of(m: &Model, path: &str) -> (Tier, Vec<Flag>) {
+    let file = m
+        .files
+        .iter()
+        .position(|f| f.new_path.as_deref().or(f.old_path.as_deref()) == Some(path))
+        .unwrap_or_else(|| panic!("no file {path}"));
+    let mut hunks = m.hunks.iter().filter(|h| h.file == file);
+    let first = hunks.next().unwrap_or_else(|| panic!("no hunk for {path}"));
+    for h in hunks {
+        assert_eq!((h.tier, &h.flags), (first.tier, &first.flags), "{path}");
+    }
+    (first.tier, first.flags.clone())
+}
+
+#[test]
+fn i4_head_config_is_ignored() {
+    // The config exists only in head (and in the work tree): it raises `src/**`
+    // to t0, and it must not apply.
+    let s = config_in_head_only();
+    let m = model(&s, None);
+    assert_eq!(m.config.source, "builtin");
+    assert_eq!(m.config.oid, None);
+    assert_eq!(class_of(&m, "src/a.rs"), (Tier::T2, vec![]));
+}
+
+#[test]
+fn i4_base_config_is_used() {
+    let s = governance_and_config_change();
+    let m = model(&s, None);
+    assert_eq!(m.config.source, "rules");
+    assert_eq!(class_of(&m, "lib/a.rs"), (Tier::T1, vec![]));
+    // The head config lowers `gen/**`, and no file there changes: it is not read.
+    assert_eq!(m.rules.oids, std::slice::from_ref(&s.base));
+}
+
+#[test]
+fn i4_a_head_change_to_the_config_path_is_flagged() {
+    let m = model(&governance_and_config_change(), None);
+    assert_eq!(class_of(&m, CONFIG), (Tier::T0, vec![Flag::RulesChanged]));
+    // Every hunk of the file has the flag, not only the first.
+    let file = m
+        .files
+        .iter()
+        .position(|f| f.new_path.as_deref() == Some(CONFIG))
+        .expect("the config changed");
+    assert!(m.hunks.iter().filter(|h| h.file == file).count() >= 1);
+    assert!(
+        m.hunks
+            .iter()
+            .filter(|h| h.file == file)
+            .all(|h| h.tier == Tier::T0 && h.flags.contains(&Flag::RulesChanged))
+    );
+    // Whatever the head config says, the file is flagged: here it lowers a path.
+    let mut repo = RepoBuilder::new();
+    repo.write(CONFIG, b"version = 1\n");
+    repo.write("a.txt", b"one\n");
+    let base = repo.commit("base");
+    repo.write(CONFIG, b"version = 1\n[tiers]\nt3 = [\"AGENTS.md\"]\n");
+    let head = repo.commit("head edits the config");
+    let m = model(&Scenario { repo, base, head }, None);
+    assert_eq!(class_of(&m, CONFIG), (Tier::T0, vec![Flag::RulesChanged]));
+}
+
+#[test]
+fn i4_union_only_adds() {
+    let mut s = rules_union();
+    // Without --rules: `base` (t0 new/**) and the merge base (t0 old/**).
+    let m = model(&s, None);
+    assert_eq!(class_of(&m, "new/a.txt").0, Tier::T0);
+    assert_eq!(class_of(&m, "old/a.txt").0, Tier::T0);
+    assert_eq!(
+        class_of(&m, "trunk/a.txt").0,
+        Tier::T2,
+        "trunk is not a source"
+    );
+    assert_eq!(class_of(&m, "other/a.txt").0, Tier::T2);
+    // With --rules trunk: trunk/**, plus the merge base's and base's t0 globs.
+    let m = model(&s, Some("trunk"));
+    for dir in ["trunk", "old", "new"] {
+        assert_eq!(class_of(&m, &format!("{dir}/a.txt")).0, Tier::T0, "{dir}");
+    }
+    assert_eq!(class_of(&m, "other/a.txt").0, Tier::T2);
+    let _ = rev(&mut s, "trunk");
+}
+
+#[test]
+fn i4_a_base_config_cannot_remove_a_builtin_t0_path() {
+    // A config that lowers every built-in governance path, in every list.
+    let config = b"version = 1\n[tiers]\nt1 = [\"AGENTS.md\"]\nt2 = [\"CLAUDE.md\", \"**/.claude/**\"]\nt3 = [\".github/workflows/**\", \"Cargo.lock\"]\n";
+    let mut repo = RepoBuilder::new();
+    repo.write(CONFIG, config);
+    for p in [
+        "AGENTS.md",
+        "CLAUDE.md",
+        ".claude/x.md",
+        ".github/workflows/ci.yml",
+        "Cargo.lock",
+    ] {
+        repo.write(p, b"one\n");
+    }
+    let base = repo.commit("base");
+    for p in [
+        "AGENTS.md",
+        "CLAUDE.md",
+        ".claude/x.md",
+        ".github/workflows/ci.yml",
+        "Cargo.lock",
+    ] {
+        repo.write(p, b"one\ntwo\n");
+    }
+    let head = repo.commit("head");
+    let m = model(&Scenario { repo, base, head }, None);
+    assert_eq!(m.config.error, None, "the config is valid and applied");
+    for p in [
+        "AGENTS.md",
+        "CLAUDE.md",
+        ".claude/x.md",
+        ".github/workflows/ci.yml",
+    ] {
+        assert_eq!(class_of(&m, p).0, Tier::T0, "{p}");
+    }
+    // A lockfile is not a governance path: the config may lower it.
+    assert_eq!(class_of(&m, "Cargo.lock").0, Tier::T3);
 }
