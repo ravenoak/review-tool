@@ -286,12 +286,32 @@ pub fn changed_paths(
     base: gix::ObjectId,
     head: gix::ObjectId,
 ) -> Result<std::collections::BTreeSet<Vec<u8>>, Error> {
+    Ok(changed_modes(repo, base, head)?.into_keys().collect())
+}
+
+/// The modes of each changed path: (old, new).
+pub(crate) type Modes = BTreeMap<Vec<u8>, (Option<u16>, Option<u16>)>;
+
+/// The old and new mode of each path that `changed_paths` lists: from the same
+/// plain two-tree diff with rename tracking off, so a renamed file's old path
+/// has only an old mode and its new path only a new one. The independent
+/// source of modes for the verifier (ADR 0017).
+pub(crate) fn changed_modes(
+    repo: &Repo,
+    base: gix::ObjectId,
+    head: gix::ObjectId,
+) -> Result<Modes, Error> {
     let (changes, _) = tree_changes(repo, base, head, None)?;
-    Ok(changes
-        .into_iter()
-        .flat_map(|c| [c.old_path, c.new_path])
-        .flatten()
-        .collect())
+    let mut modes = Modes::new();
+    for c in changes {
+        if let Some(path) = c.old_path {
+            modes.entry(path).or_default().0 = c.old_mode;
+        }
+        if let Some(path) = c.new_path {
+            modes.entry(path).or_default().1 = c.new_mode;
+        }
+    }
+    Ok(modes)
 }
 
 /// `Tracker::try_push_change` may refuse a change and give it back. For an

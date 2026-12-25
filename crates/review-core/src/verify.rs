@@ -9,11 +9,11 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
-use crate::changes::{entry_lies, mode_kind, validate};
+use crate::changes::{Modes, changed_modes, entry_lies, mode_kind, validate};
 use crate::linediff::{LineHunk, lines};
 use crate::model::{ModelFile, ModelHunk, Reason, is_binary, is_lfs_pointer};
 use crate::repo::is_full_oid_hex;
-use crate::{Error, Model, Options, Repo, apply_hunks, build_model, changed_paths, validate_hunks};
+use crate::{Error, Model, Options, Repo, apply_hunks, build_model, validate_hunks};
 
 #[cfg(test)]
 thread_local! {
@@ -102,8 +102,8 @@ pub fn check_conservation(repo_path: &Path, model: &Model, opts: &Options) -> Re
 /// and not only because the recompute (step 4) would refuse the model anyway.
 fn independent_checks(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> {
     check_structure(model, opts, repo.hex_len())?;
-    check_paths(repo, model)?;
-    check_files(repo, model, opts)
+    let modes = check_paths(repo, model)?;
+    check_files(repo, model, opts, &modes)
 }
 
 /// Step 1. Linear in the size of the model, which is in memory already.
@@ -188,12 +188,13 @@ fn file_paths(f: &ModelFile, index: usize) -> Result<(RawPath, RawPath), Error> 
     Ok((old, new))
 }
 
-/// Step 2: tree completeness (ADR 0009, b).
-fn check_paths(repo: &Repo, model: &Model) -> Result<(), Error> {
+/// Step 2: tree completeness (ADR 0009, b). Returns the modes of the changed
+/// paths from the same diff, for the per-file checks.
+fn check_paths(repo: &Repo, model: &Model) -> Result<Modes, Error> {
     let base = repo.resolve_commit(&model.revisions.base)?;
     let head = repo.resolve_commit(&model.revisions.head)?;
     let merge_base = repo.merge_base(base, head)?;
-    let expected = changed_paths(repo, merge_base, head)?;
+    let modes = changed_modes(repo, merge_base, head)?;
 
     let mut named: BTreeSet<Vec<u8>> = BTreeSet::new();
     let mut previous: Option<(Vec<u8>, Option<Vec<u8>>)> = None;
@@ -217,13 +218,13 @@ fn check_paths(repo: &Repo, model: &Model) -> Result<(), Error> {
             }
         }
     }
-    if named != expected {
+    if named.len() != modes.len() || !named.iter().eq(modes.keys()) {
         return Err(fail(
             "path_set",
-            format!("{} named, {} changed", named.len(), expected.len()),
+            format!("{} named, {} changed", named.len(), modes.len()),
         ));
     }
-    Ok(())
+    Ok(modes)
 }
 
 /// The object id a model names for one side of a file, if it names one. An id
@@ -334,7 +335,7 @@ struct Claims<'a> {
 /// that reason is `cap_missing`. The first capped file is the first claim in
 /// file order: the one that spends the cap cannot be found without a diff, and
 /// the recompute checks it.
-fn check_files(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> {
+fn check_files(repo: &Repo, model: &Model, opts: &Options, modes: &Modes) -> Result<(), Error> {
     let claims = Claims {
         hunk_cap: claimed(model, |r| r == Reason::HunkCapExceeded),
         diff_budget: claimed(model, |r| r == Reason::DiffBudgetExceeded),
@@ -357,6 +358,7 @@ fn check_files(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> 
         // A file with no line hunks has its one zero-line hunk (step 1) and
         // nothing to rebuild, but it must really have no line changes.
         if group.iter().all(is_zero) {
+            check_modes(f, file, modes)?;
             check_no_line_changes(repo, f, file, opts, &claims, cap_spent)?;
         } else {
             if cap_spent {
@@ -389,6 +391,32 @@ fn shown_path(f: &ModelFile, file: usize) -> Result<String, Error> {
     Ok(crate::escape_text(
         &new_path.or(old_path).unwrap_or_default(),
     ))
+}
+
+/// The modes of a file with no line hunks must be the modes the tree holds, as
+/// the plain two-tree diff lists them for the file's own paths: the old mode at
+/// the old path, the new mode at the new path (`mode_mismatch`). Nothing else
+/// reads these modes before the recompute: a file with no line hunks is not read
+/// for them, and only its fingerprint holds them.
+fn check_modes(f: &ModelFile, file: usize, modes: &Modes) -> Result<(), Error> {
+    let (old_path, new_path) = file_paths(f, file)?;
+    let in_tree = |path: &RawPath, old_side: bool| {
+        let (old, new) = path.as_ref().and_then(|p| modes.get(p))?;
+        if old_side { *old } else { *new }
+    };
+    // A mode that does not parse is not one the tree holds.
+    let in_model = |mode: &Option<String>| match mode {
+        None => Ok(None),
+        Some(text) => u16::from_str_radix(text, 8)
+            .map(Some)
+            .map_err(|_| fail("mode_mismatch", format!("file {file}"))),
+    };
+    if in_model(&f.old_mode)? != in_tree(&old_path, true)
+        || in_model(&f.new_mode)? != in_tree(&new_path, false)
+    {
+        return Err(fail("mode_mismatch", format!("file {file}")));
+    }
+    Ok(())
 }
 
 /// A file whose one hunk has no lines must not hide a change. It passes if the
