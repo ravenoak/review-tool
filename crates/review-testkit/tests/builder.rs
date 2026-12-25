@@ -357,6 +357,17 @@ fn unicode_names_are_not_normalized() {
 }
 
 #[test]
+#[should_panic(expected = "not UTF-8")]
+fn git_output_that_is_not_utf8_is_refused() {
+    // The builder returns git's output as text. A byte that is not UTF-8 must
+    // stop the test with a message, not turn into U+FFFD without a word.
+    let mut repo = RepoBuilder::new();
+    repo.write("latin.txt", b"caf\xe9\n");
+    repo.commit("latin");
+    repo.git(&["cat-file", "-p", "HEAD:latin.txt"]);
+}
+
+#[test]
 fn trap_fixture_is_armed_and_unrun() {
     // No git call on a trap fixture after its build (R11, R17): plain reads only.
     let scenario = config_trap();
