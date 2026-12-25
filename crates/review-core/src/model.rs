@@ -274,6 +274,20 @@ mod tests {
                 "{status} {oid} {mode} {zero}"
             );
         }
+        // R52: the exact rename of a symlink is an edit, because a relative
+        // target means something else after the move. A gitlink (160000) and a
+        // file (100644, 100755) are renamed as before.
+        for (mode, want) in [
+            ("120000", Edit),
+            ("160000", Renamed),
+            ("100755", Renamed),
+            ("100644", Renamed),
+        ] {
+            let mut f = file("renamed", true, true);
+            f.old_mode = Some(mode.to_owned());
+            f.new_mode = Some(mode.to_owned());
+            assert_eq!(change_kind_of(&f, true), want, "mode {mode}");
+        }
         // No ids at all (a deleted side) is not a rename of equal blobs.
         let mut f = file("renamed", true, true);
         f.old_oid = None;

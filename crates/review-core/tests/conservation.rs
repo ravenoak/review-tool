@@ -1966,3 +1966,38 @@ fn the_verifier_agrees_on_a_case_folded_cargo_lock_name() {
     hunk_of(&mut m, "CARGO.LOCK").flags.clear();
     assert_eq!(code_of(check(&s, &m)), "flags_mismatch");
 }
+
+// ---- R51, R52 (F3, F4 of the M1.2 review) ----
+
+/// The verifier recomputes the kind of a rename from both paths (R51), with the
+/// meter, and the change kind of a symlink rename from the modes (R52).
+#[test]
+fn the_verifier_checks_the_kind_of_a_governance_rename_and_a_symlink_rename() {
+    let mut repo = RepoBuilder::new();
+    repo.write("AGENTS.md", &numbered("agents", 12, &[]));
+    repo.write("target.txt", b"one\n");
+    repo.symlink("links/a", "../target.txt");
+    let base = repo.commit("base");
+    repo.remove("AGENTS.md");
+    repo.write("notes/old.md", &numbered("agents", 12, &[]));
+    repo.remove("links/a");
+    repo.symlink("deep/a", "../target.txt");
+    let head = repo.commit("move");
+    let s = Scenario { repo, base, head };
+    let mut m = build(&s);
+    check(&s, &m).expect("the honest model passes");
+    assert_eq!(
+        hunk_of(&mut m, "notes/old.md").content_kind,
+        review_core::ContentKind::Governance
+    );
+    // The new path alone would say prose.
+    hunk_of(&mut m, "notes/old.md").content_kind = review_core::ContentKind::Prose;
+    assert_eq!(code_of(check(&s, &m)), "content_kind_mismatch");
+    let mut m = build(&s);
+    assert_eq!(
+        hunk_of(&mut m, "deep/a").change_kind,
+        review_core::ChangeKind::Edit
+    );
+    hunk_of(&mut m, "deep/a").change_kind = review_core::ChangeKind::Renamed;
+    assert_eq!(code_of(check(&s, &m)), "change_kind_mismatch");
+}

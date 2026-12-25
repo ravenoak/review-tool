@@ -1393,3 +1393,127 @@ fn a_case_folded_cargo_lock_name_is_flagged_but_keeps_its_exact_kind_and_tier() 
     let m = build(&Scenario { repo, base, head });
     assert_eq!(flags_of(&m, "cargo.lockx"), []);
 }
+
+// ---- a rename and governance, and a renamed symlink (F3, F4 of the M1.2 review) ----
+
+fn twelve(tag: &str, edit: Option<usize>) -> Vec<u8> {
+    (0..12)
+        .map(|i| {
+            if edit == Some(i) {
+                format!("{tag} line {i} EDITED\n")
+            } else {
+                format!("{tag} line {i}\n")
+            }
+        })
+        .collect::<String>()
+        .into_bytes()
+}
+
+/// Moves of governance files out of governance, a move in, and ordinary moves.
+fn governance_renames() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write(CONFIG, b"version = 1\ngenerated = ['gen/**']\n");
+    repo.write("AGENTS.md", &twelve("agents", None));
+    repo.write("CLAUDE.md", &twelve("claude", None));
+    repo.write("CONSTITUTION.md", &twelve("constitution", None));
+    repo.write("notes/in.md", &twelve("in", None));
+    repo.write("src/a.json", &twelve("json", None));
+    let base = repo.commit("base");
+    repo.remove("AGENTS.md");
+    repo.write("notes/old.md", &twelve("agents", None));
+    repo.remove("CLAUDE.md");
+    repo.write("notes/claude_old.md", &twelve("claude", Some(3)));
+    repo.remove("CONSTITUTION.md");
+    repo.write("gen/constitution.md", &twelve("constitution", None));
+    repo.remove("notes/in.md");
+    repo.write("docs/adr/0002-in.md", &twelve("in", None));
+    repo.remove("src/a.json");
+    repo.write("src/a.md", &twelve("json", None));
+    let head = repo.commit("move files");
+    Scenario { repo, base, head }
+}
+
+/// R51: a rename is `governance` if either path is. Moving `AGENTS.md` to
+/// `notes/old.md` must not file the change under `prose` (the new path alone
+/// would), whether the rename is exact, has edits, or lands in a `generated`
+/// directory of the config. A move into governance is governance by its new
+/// path. For every other kind the new path decides.
+#[test]
+fn a_rename_out_of_or_into_governance_is_governance() {
+    let m = build(&governance_renames());
+    // Out of governance: exact, with edits (line hunks), and into `generated`.
+    for (path, exact) in [
+        ("notes/old.md", true),
+        ("notes/claude_old.md", false),
+        ("gen/constitution.md", true),
+    ] {
+        let file = m
+            .files
+            .iter()
+            .find(|f| f.new_path.as_deref() == Some(path))
+            .unwrap_or_else(|| panic!("{path}"));
+        assert_eq!(file.status, "renamed", "{path}");
+        assert_eq!(kind_of(&m, path), ContentKind::Governance, "{path}");
+        assert_eq!(hunks_of(&m, path).iter().all(|h| is_zero_line(h)), exact);
+    }
+    // Into governance.
+    assert_eq!(kind_of(&m, "docs/adr/0002-in.md"), ContentKind::Governance);
+    // An ordinary move: the new path decides (json to prose).
+    assert_eq!(kind_of(&m, "src/a.md"), ContentKind::Prose);
+}
+
+/// The old path of a rename is charged to the meter for the kind (R44, R51), like
+/// the tier globs: a budget one unit short trips on the file.
+#[test]
+fn the_old_path_of_a_rename_is_charged_for_the_content_kind() {
+    let config = b"version = 1\ngenerated = ['z*.json']\n";
+    let mut repo = RepoBuilder::new();
+    repo.write(CONFIG, config);
+    repo.write("old/a.md", &twelve("moved", None));
+    let base = repo.commit("base");
+    repo.remove("old/a.md");
+    repo.write("zgen.json", &twelve("moved", None));
+    let head = repo.commit("rename");
+    let s = Scenario { repo, base, head };
+    let rules = RuleSet::parse(config).expect("parses");
+    let (old, new) = ("old/a.md".len(), "zgen.json".len());
+    let tier = rules.work_units(old) + rules.work_units(new);
+    let kind = rules.generated_units(old) + rules.generated_units(new);
+    assert!(rules.generated_units(old) > 0);
+    // The tier globs of `.review-tool/config.toml` are not charged (a rules path
+    // is t0 and its globs are not evaluated), so the rename is the only charge.
+    let m = build_with(&s, &work(tier + kind));
+    assert_eq!(m.config.error, None);
+    assert_eq!(kind_of(&m, "zgen.json"), ContentKind::Generated);
+    let m = build_with(&s, &work(tier + kind - 1));
+    assert_eq!(m.config.error.as_deref(), Some(GLOB_WORK_EXCEEDED));
+}
+
+/// F4, R52: an exact rename of a symlink is an `edit`. Its target is a relative
+/// path and means something else after the move, so the move is not a proof that
+/// nothing changed. The hunk is still listed and the symlink still `symlink` in
+/// `not_analyzed`.
+#[test]
+fn an_exact_rename_of_a_symlink_is_edit() {
+    let mut repo = RepoBuilder::new();
+    repo.write("target.txt", b"one\n");
+    repo.symlink("links/a", "../target.txt");
+    let base = repo.commit("base");
+    repo.remove("links/a");
+    repo.symlink("deep/er/a", "../target.txt");
+    let head = repo.commit("move the link");
+    let m = build(&Scenario { repo, base, head });
+    let file = m
+        .files
+        .iter()
+        .find(|f| f.new_path.as_deref() == Some("deep/er/a"))
+        .expect("the link");
+    assert_eq!(file.status, "renamed", "the rename is found: {file:?}");
+    assert_eq!(file.new_mode.as_deref(), Some("120000"));
+    assert_eq!(change_kinds(&m, "deep/er/a"), [ChangeKind::Edit]);
+    assert!(
+        m.not_analyzed
+            .iter()
+            .any(|n| n.path == "deep/er/a" && n.reason == review_core::model::Reason::Symlink)
+    );
+}
