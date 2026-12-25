@@ -503,12 +503,12 @@ fn compile(text: &str) -> Result<Pattern, ConfigError> {
 mod tests {
     use super::*;
 
-    /// The code points above U+007F whose full Unicode case fold is plain ASCII
-    /// letters, derived with
-    /// `python3 -c "print([(hex(c), chr(c).casefold()) for c in range(0x80, 0x110000) if chr(c).casefold().isascii() and chr(c).casefold().isalnum()])"`
-    /// (Python's `casefold` is full case folding, Unicode 15 or later).
-    const FOLDS_TO_ASCII: [(char, &str); 11] = [
+    /// An independent copy of the table above: the code points above U+007F
+    /// whose full case fold, or whose simple uppercase, is plain ASCII. It is
+    /// written out here so that a wrong entry in the const shows.
+    const FOLDS_TO_ASCII: [(char, &str); 12] = [
         ('\u{DF}', "ss"),
+        ('\u{131}', "i"),
         ('\u{17F}', "s"),
         ('\u{1E9E}', "ss"),
         ('\u{212A}', "k"),

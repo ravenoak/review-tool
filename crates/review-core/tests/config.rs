@@ -820,6 +820,7 @@ fn builtin_t0_matches_what_a_filesystem_folds_to_ascii() {
     let rules = RuleSet::builtin();
     for path in [
         "\u{17F}ECURITY.md",
+        "SECUR\u{131}TY.md",
         "Ma\u{212A}efile",
         "pyte\u{FB06}.ini",
         "CON\u{FB06}ITUTION.md",
