@@ -313,24 +313,34 @@ fn is_special(f: &ModelFile) -> bool {
     special(&f.old_mode) || special(&f.new_mode)
 }
 
+/// The files the model says lost their line hunks to the hunk cap or to the
+/// diff budget, by escaped path. These two reasons cannot be derived from a
+/// single file (they depend on the files before it), so they are read from the
+/// model, and the recompute checks the claim. What the order of files says about
+/// them is checked here (see `check_files`).
+struct Claims<'a> {
+    hunk_cap: HashSet<&'a str>,
+    diff_budget: HashSet<&'a str>,
+}
+
 /// Step 3. The hunks are in file order and every file has hunks (step 1), so a
 /// file's hunks are one run.
+///
+/// The hunk cap is spent at the first file whose line hunks would pass it. From
+/// then on the engine diffs nothing: every later changed text file has no line
+/// hunks and the reason `hunk_cap_exceeded` (before it looks at the diff
+/// budget). So once a file claims that reason, a later file with line hunks is
+/// `hunk_after_cap`, and a later zero-line file that is changed text without
+/// that reason is `cap_missing`. The first capped file is the first claim in
+/// file order: the one that spends the cap cannot be found without a diff, and
+/// the recompute checks it.
 fn check_files(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> {
-    // The files the model says lost their line hunks to the hunk cap or to the
-    // diff budget. These two reasons cannot be derived from a single file (they
-    // depend on the files before it), so they are read from the model here, and
-    // the recompute checks the claim.
-    let capped: HashSet<&str> = model
-        .not_analyzed
-        .iter()
-        .filter(|n| {
-            matches!(
-                n.reason,
-                Reason::HunkCapExceeded | Reason::DiffBudgetExceeded
-            )
-        })
-        .map(|n| n.path.as_str())
-        .collect();
+    let claims = Claims {
+        hunk_cap: claimed(model, |r| r == Reason::HunkCapExceeded),
+        diff_budget: claimed(model, |r| r == Reason::DiffBudgetExceeded),
+    };
+    // An earlier file claims the hunk cap.
+    let mut cap_spent = false;
     let mut start = 0;
     while let Some(first) = model.hunks.get(start) {
         let file = first.file;
@@ -347,12 +357,38 @@ fn check_files(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> 
         // A file with no line hunks has its one zero-line hunk (step 1) and
         // nothing to rebuild, but it must really have no line changes.
         if group.iter().all(is_zero) {
-            check_no_line_changes(repo, f, file, opts, &capped)?;
+            check_no_line_changes(repo, f, file, opts, &claims, cap_spent)?;
         } else {
+            if cap_spent {
+                return Err(fail("hunk_after_cap", format!("file {file}")));
+            }
             check_file(repo, f, group, file, opts)?;
+        }
+        if !cap_spent && !claims.hunk_cap.is_empty() {
+            cap_spent = claims.hunk_cap.contains(shown_path(f, file)?.as_str());
         }
     }
     Ok(())
+}
+
+/// The paths (escaped text) that `not_analyzed` lists with a reason that `pick`
+/// accepts.
+fn claimed(model: &Model, pick: impl Fn(Reason) -> bool) -> HashSet<&str> {
+    model
+        .not_analyzed
+        .iter()
+        .filter(|n| pick(n.reason))
+        .map(|n| n.path.as_str())
+        .collect()
+}
+
+/// The path a file is named by in `not_analyzed`: the escaped text of the new
+/// path, else the old one.
+fn shown_path(f: &ModelFile, file: usize) -> Result<String, Error> {
+    let (old_path, new_path) = file_paths(f, file)?;
+    Ok(crate::escape_text(
+        &new_path.or(old_path).unwrap_or_default(),
+    ))
 }
 
 /// A file whose one hunk has no lines must not hide a change. It passes if the
@@ -370,7 +406,8 @@ fn check_no_line_changes(
     f: &ModelFile,
     file: usize,
     opts: &Options,
-    capped: &HashSet<&str>,
+    claims: &Claims,
+    cap_spent: bool,
 ) -> Result<(), Error> {
     if is_special(f) {
         return Ok(());
@@ -403,13 +440,19 @@ fn check_no_line_changes(
     {
         return Ok(());
     }
-    // Text that differs, with no line hunk: only a spent hunk cap allows it.
-    let (old_path, new_path) = file_paths(f, file)?;
-    let shown = new_path.or(old_path).unwrap_or_default();
-    if capped.contains(crate::escape_text(&shown).as_str()) {
+    // Text that differs, with no line hunk: only a spent hunk cap or a spent
+    // diff budget allows it. After the cap is spent it must be the cap.
+    let shown = shown_path(f, file)?;
+    let capped = claims.hunk_cap.contains(shown.as_str());
+    if capped || (!cap_spent && claims.diff_budget.contains(shown.as_str())) {
         return Ok(());
     }
-    Err(fail("zero_line_changed", format!("file {file}")))
+    let code = if cap_spent {
+        "cap_missing"
+    } else {
+        "zero_line_changed"
+    };
+    Err(fail(code, format!("file {file}")))
 }
 
 fn check_file(
