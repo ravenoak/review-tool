@@ -6,7 +6,7 @@
 //! failure is an `Error::Conservation` whose message starts with a stable short
 //! code, the name of the check that failed (see `check_conservation`).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 use crate::changes::{Modes, changed_modes, entry_lies, mode_kind, validate};
@@ -328,6 +328,26 @@ struct Claims<'a> {
     diff_budget: HashSet<&'a str>,
 }
 
+/// The ids of the two blobs of a file, either of which may be absent.
+type PairKey = (Option<gix::ObjectId>, Option<gix::ObjectId>);
+
+/// What the verifier has worked out for a blob pair in this run (#22). Paths
+/// that hold the same two blobs are common (a copy, a vendored file), and each
+/// would be read and rebuilt again. Every entry is the verifier's own result
+/// from the repository, never a value of the model: a path is skipped only for
+/// the very pair and the very hunks that were verified before, and a model that
+/// names other hunks or another blob is checked in full. The cache holds no
+/// blob bytes, so its size is at most one entry per file.
+#[derive(Default)]
+struct Cache {
+    /// Pairs whose line hunks were validated and rebuild the text both ways,
+    /// with those hunks.
+    rebuilt: BTreeMap<PairKey, Vec<LineHunk>>,
+    /// Pairs with no line hunks: whether the bytes alone excuse it (equal,
+    /// binary or an LFS pointer), as opposed to changed text.
+    excused: BTreeMap<PairKey, bool>,
+}
+
 /// Step 3. The hunks are in file order and every file has hunks (step 1), so a
 /// file's hunks are one run.
 ///
@@ -346,6 +366,7 @@ fn check_files(repo: &Repo, model: &Model, opts: &Options, modes: &Modes) -> Res
     };
     // An earlier file claims the hunk cap.
     let mut cap_spent = false;
+    let mut cache = Cache::default();
     let mut start = 0;
     while let Some(first) = model.hunks.get(start) {
         let file = first.file;
@@ -363,12 +384,12 @@ fn check_files(repo: &Repo, model: &Model, opts: &Options, modes: &Modes) -> Res
         // nothing to rebuild, but it must really have no line changes.
         if group.iter().all(is_zero) {
             check_modes(f, file, modes)?;
-            check_no_line_changes(repo, f, file, opts, &claims, cap_spent)?;
+            check_no_line_changes(repo, f, file, opts, &claims, cap_spent, &mut cache)?;
         } else {
             if cap_spent {
                 return Err(fail("hunk_after_cap", format!("file {file}")));
             }
-            check_file(repo, f, group, file, opts)?;
+            check_file(repo, f, group, file, opts, &mut cache)?;
         }
         if !cap_spent && !claims.hunk_cap.is_empty() {
             cap_spent = claims.hunk_cap.contains(shown_path(f, file)?.as_str());
@@ -440,6 +461,7 @@ fn check_no_line_changes(
     opts: &Options,
     claims: &Claims,
     cap_spent: bool,
+    cache: &mut Cache,
 ) -> Result<(), Error> {
     if is_special(f) {
         return Ok(());
@@ -462,14 +484,22 @@ fn check_no_line_changes(
     {
         return Ok(());
     }
-    let old = read_side(repo, &f.old_oid, opts, file)?;
-    let new = read_side(repo, &f.new_oid, opts, file)?;
-    if old == new
-        || is_binary(&old)
-        || is_binary(&new)
-        || is_lfs_pointer(&old)
-        || is_lfs_pointer(&new)
-    {
+    let key = (old_size.map(|(id, _)| id), new_size.map(|(id, _)| id));
+    let excused = match cache.excused.get(&key) {
+        Some(excused) => *excused,
+        None => {
+            let old = read_side(repo, &f.old_oid, opts, file)?;
+            let new = read_side(repo, &f.new_oid, opts, file)?;
+            let excused = old == new
+                || is_binary(&old)
+                || is_binary(&new)
+                || is_lfs_pointer(&old)
+                || is_lfs_pointer(&new);
+            cache.excused.insert(key, excused);
+            excused
+        }
+    };
+    if excused {
         return Ok(());
     }
     // Text that differs, with no line hunk: only a spent hunk cap or a spent
@@ -493,12 +523,11 @@ fn check_file(
     group: &[ModelHunk],
     file: usize,
     opts: &Options,
+    cache: &mut Cache,
 ) -> Result<(), Error> {
     if is_special(f) {
         return Err(fail("special_file", format!("file {file}")));
     }
-    let old = read_side(repo, &f.old_oid, opts, file)?;
-    let new = read_side(repo, &f.new_oid, opts, file)?;
     let hunks: Vec<LineHunk> = group
         .iter()
         .map(|h| LineHunk {
@@ -508,6 +537,16 @@ fn check_file(
             new_len: h.new_len,
         })
         .collect();
+    let key = (
+        parse_oid(repo, &f.old_oid, file)?,
+        parse_oid(repo, &f.new_oid, file)?,
+    );
+    // The same blobs with the same hunks were rebuilt before.
+    if cache.rebuilt.get(&key) == Some(&hunks) {
+        return Ok(());
+    }
+    let old = read_side(repo, &f.old_oid, opts, file)?;
+    let new = read_side(repo, &f.new_oid, opts, file)?;
     validate_hunks(lines(&old).count(), lines(&new).count(), &hunks)
         .map_err(|e| fail(e.problem.code(), format!("file {file}, hunk {}", e.index)))?;
     // The hunks are valid: the output is the unchanged lines plus the lines the
@@ -533,6 +572,7 @@ fn check_file(
     if apply(&new, &old, &back) != old {
         return Err(fail("reconstruct", format!("file {file}, inverse")));
     }
+    cache.rebuilt.insert(key, hunks);
     Ok(())
 }
 
