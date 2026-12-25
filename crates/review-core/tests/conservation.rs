@@ -2012,7 +2012,14 @@ fn the_verifier_agrees_on_the_baseline_of_a_lockfile_rename() {
     let s = review_testkit::lockfile_baseline();
     let m = build(&s);
     check(&s, &m).expect("the honest model passes");
-    for path in ["exact_in/Cargo.lock", "junk/Cargo.lock", "w/Cargo.lock"] {
+    for path in [
+        "exact_in/Cargo.lock",
+        "junk/Cargo.lock",
+        "w/Cargo.lock",
+        "b/Cargo.lock",
+        "Cargo.lock",
+        "y/Cargo.lock",
+    ] {
         assert_eq!(
             hunk_of(&mut m.clone(), path).flags,
             [Flag::LockfileNewSource],
@@ -2023,11 +2030,11 @@ fn the_verifier_agrees_on_the_baseline_of_a_lockfile_rename() {
         assert_eq!(code_of(check(&s, &lie)), "flags_mismatch", "{path}");
     }
     for path in [
-        "b/Cargo.lock",
         "vendor/out.dat",
-        "fold2/CARGO.LOCK",
+        "fold/CARGO.LOCK",
         "plain/Cargo.lock",
         "m/Cargo.lock",
+        "case/Cargo.lock",
     ] {
         let mut lie = m.clone();
         hunk_of(&mut lie, path).flags = vec![Flag::LockfileNewSource];

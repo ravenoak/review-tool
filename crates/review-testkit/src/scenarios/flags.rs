@@ -448,19 +448,28 @@ fn tagged_lock(tag: &str, packages: usize, source: Option<&str>) -> Vec<u8> {
     text.into_bytes()
 }
 
-/// The baseline of `lockfile_new_source` is the old blob only when the old path
-/// is also a `Cargo.lock` name (R50). Renames, all at 100 percent unless noted:
+/// The baseline of `lockfile_new_source` is the old blob only when the old and
+/// the new path are both `Cargo.lock` names (folded) in the same directory, so
+/// only a case-only rename keeps it (R50, R53). Renames, all at 100 percent
+/// unless noted:
 ///
 /// * `vendor/x.toml` to `exact_in/Cargo.lock`: a source-bearing file takes the
 ///   lockfile's name, so every source is new. Flagged.
-/// * `a/Cargo.lock` to `b/Cargo.lock`: the same file moved. Not flagged.
+/// * `a/Cargo.lock` to `b/Cargo.lock`: the same file moved to another
+///   directory. Its sources are new where it lands, so it is flagged (R53).
+/// * `tests/fixtures/Cargo.lock` (a git source) to `Cargo.lock` at the root: a
+///   fixture that takes the real lockfile's place. Flagged.
 /// * `out/Cargo.lock` to `vendor/out.dat`: no longer a lockfile. Not flagged.
 /// * `plain/y.toml` to `plain/Cargo.lock`: no source at all. Not flagged.
 /// * `junk/z.toml` to `junk/Cargo.lock`: does not parse. Flagged.
-/// * `fold/cargo.lock` to `fold2/CARGO.LOCK`: both are Cargo.lock names for a
-///   case-insensitive filesystem. Not flagged.
+/// * `fold/cargo.lock` to `fold/CARGO.LOCK`: both are Cargo.lock names for a
+///   case-insensitive filesystem, in one directory. Not flagged.
 /// * `edit/e.toml` to `edit/Cargo.lock`, with a comment line added and no new
 ///   source: the baseline is empty, so it is flagged.
+/// * `x/Cargo.lock` to `y/Cargo.lock` with a comment added and no new source: a
+///   move across directories has the empty baseline, so it is flagged.
+/// * `case/cargo.lock` to `case/Cargo.lock` with a comment added and no new
+///   source: the old blob is the baseline. Not flagged.
 /// * The shared pair: `m/Cargo.lock` and `v/s.toml` both change from the same old
 ///   blob to the same new blob. `m/Cargo.lock` is modified in place and not
 ///   flagged (its sources were there), `v/s.toml` becomes `w/Cargo.lock` and is
@@ -476,6 +485,12 @@ pub fn lockfile_baseline() -> Scenario {
         b"junk [[package\nthis is not toml\nzzz\nzzz\n",
     );
     repo.write("fold/cargo.lock", &tagged_lock("fold", 4, Some(GIT)));
+    repo.write(
+        "tests/fixtures/Cargo.lock",
+        &tagged_lock("fixture", 4, Some(GIT)),
+    );
+    repo.write("x/Cargo.lock", &tagged_lock("across", 8, Some(REGISTRY)));
+    repo.write("case/cargo.lock", &tagged_lock("casefold", 8, Some(MIRROR)));
     repo.write("edit/e.toml", &tagged_lock("edit", 8, Some(REGISTRY)));
     let shared_old = tagged_lock("shared", 8, Some(REGISTRY));
     repo.write("m/Cargo.lock", &shared_old);
@@ -495,7 +510,17 @@ pub fn lockfile_baseline() -> Scenario {
         b"junk [[package\nthis is not toml\nzzz\nzzz\n",
     );
     repo.remove("fold/cargo.lock");
-    repo.write("fold2/CARGO.LOCK", &tagged_lock("fold", 4, Some(GIT)));
+    repo.write("fold/CARGO.LOCK", &tagged_lock("fold", 4, Some(GIT)));
+    repo.remove("tests/fixtures/Cargo.lock");
+    repo.write("Cargo.lock", &tagged_lock("fixture", 4, Some(GIT)));
+    repo.remove("x/Cargo.lock");
+    let mut across = String::from_utf8(tagged_lock("across", 8, Some(REGISTRY))).expect("text");
+    across.push_str("# moved\n");
+    repo.write("y/Cargo.lock", across.as_bytes());
+    repo.remove("case/cargo.lock");
+    let mut casefold = String::from_utf8(tagged_lock("casefold", 8, Some(MIRROR))).expect("text");
+    casefold.push_str("# renamed\n");
+    repo.write("case/Cargo.lock", casefold.as_bytes());
     repo.remove("edit/e.toml");
     let mut edited = String::from_utf8(tagged_lock("edit", 8, Some(REGISTRY))).expect("text");
     edited.push_str("# one more comment\n");

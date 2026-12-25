@@ -1520,11 +1520,12 @@ fn an_exact_rename_of_a_symlink_is_edit() {
 
 // ---- the baseline of lockfile_new_source (R50, last ruling of the review) ----
 
-/// The baseline for `lockfile_new_source` is the old blob only when the old path
-/// is also a `Cargo.lock` name (the folded matcher of F2). Otherwise it is empty
-/// and any `source` in the new side flags: a file that held sources and takes
-/// the lockfile's name has every one of them new to Cargo. An unparsable new
-/// side flags as before.
+/// The baseline for `lockfile_new_source` is the old blob only when the old and
+/// the new path are both `Cargo.lock` names (the folded matcher of F2) in the
+/// same directory, so only a case-only rename keeps it (R53). Otherwise it is
+/// empty and any `source` in the new side flags: a file that held sources and
+/// lands as a lockfile, in another directory or from another name, has every one
+/// of them new to Cargo. An unparsable new side flags as before.
 #[test]
 fn the_baseline_is_the_old_blob_only_when_the_old_path_is_a_cargo_lock_name() {
     let m = build(&review_testkit::lockfile_baseline());
@@ -1532,11 +1533,18 @@ fn the_baseline_is_the_old_blob_only_when_the_old_path_is_a_cargo_lock_name() {
     for (path, want) in [
         // A non-lockfile renamed exactly into the name: every source is new.
         ("exact_in/Cargo.lock", &new[..]),
-        // The same lockfile moved, a lockfile moved out of the name, and a
-        // folded spelling on both sides: nothing is new.
-        ("b/Cargo.lock", &[]),
+        // The same lockfile moved to another directory: new where it lands (R53),
+        // and a fixture that takes the real lockfile's place.
+        ("b/Cargo.lock", &new[..]),
+        ("Cargo.lock", &new[..]),
+        // A lockfile moved out of the name, and a folded spelling in one
+        // directory: nothing is new.
         ("vendor/out.dat", &[]),
-        ("fold2/CARGO.LOCK", &[]),
+        ("fold/CARGO.LOCK", &[]),
+        // With edits: across directories the baseline is empty, and a case-only
+        // rename keeps the old blob.
+        ("y/Cargo.lock", &new[..]),
+        ("case/Cargo.lock", &[]),
         // A source-less file into the name has nothing new, an unparsable one
         // cannot be proved so.
         ("plain/Cargo.lock", &[]),
@@ -1551,7 +1559,13 @@ fn the_baseline_is_the_old_blob_only_when_the_old_path_is_a_cargo_lock_name() {
         assert_eq!(flags_of(&m, path), want, "{path}");
     }
     // The renames were found as renames.
-    for path in ["exact_in/Cargo.lock", "edit/Cargo.lock", "w/Cargo.lock"] {
+    for path in [
+        "exact_in/Cargo.lock",
+        "edit/Cargo.lock",
+        "w/Cargo.lock",
+        "y/Cargo.lock",
+        "case/Cargo.lock",
+    ] {
         let file = m
             .files
             .iter()
