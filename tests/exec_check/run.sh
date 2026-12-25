@@ -7,7 +7,12 @@
 # binary), under `strace -f -e trace=execve,execveat` and requires exactly one
 # exec call per run (the tool's own), failed attempts included. On other systems it
 # prints a "NOT VERIFIED" message and succeeds. On Linux a missing `strace` is
-# a failure.
+# a failure, and so is a host where strace cannot trace (a sandbox that forbids
+# ptrace): it is reported as such, before anything is built.
+#
+# The binaries are found under `${CARGO_TARGET_DIR:-<root>/target}/debug`. A
+# build for another target triple (`--target`) lands in `<target>/<triple>/debug`
+# and is not covered.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -23,6 +28,17 @@ if ! command -v strace >/dev/null 2>&1; then
   echo "exec-check: strace is not installed. Install it (for example: apt-get install strace)." >&2
   exit 2
 fi
+
+# Can strace trace here at all? Some sandboxes forbid ptrace, and then every
+# run below would fail with a message that blames the tool. Probe with a
+# program that is ours, so a failure can only be strace's.
+probe_log=$(mktemp)
+if ! strace -f -e trace=execve,execveat -o "$probe_log" /bin/sh -c : >/dev/null 2>&1; then
+  rm -f "$probe_log"
+  echo "exec-check: strace cannot trace here (ptrace may be forbidden). The I2 proof did not run." >&2
+  exit 2
+fi
+rm -f "$probe_log"
 
 root=$(cd "$here/../.." && pwd)
 cd "$root"
