@@ -45,7 +45,8 @@ pub(crate) const ESCAPE_RANGES: &[(u32, u32)] = &[
 ];
 
 /// General category Mn, Mc or Me (Unicode 18.0.0): the marks that draw on
-/// the character before them.
+/// the character before them, and the five legacy combining-mark blocks whole
+/// (reserved code points included, so no escape is ever dropped).
 pub(crate) const COMBINING_MARK_RANGES: &[(u32, u32)] = &[
     (0x0300, 0x036f),
     (0x0483, 0x0489),
@@ -183,8 +184,7 @@ pub(crate) const COMBINING_MARK_RANGES: &[(u32, u32)] = &[
     (0x1a55, 0x1a5e),
     (0x1a60, 0x1a7c),
     (0x1a7f, 0x1a7f),
-    (0x1ab0, 0x1af0),
-    (0x1b00, 0x1b04),
+    (0x1ab0, 0x1b04),
     (0x1b34, 0x1b44),
     (0x1b6b, 0x1b73),
     (0x1b80, 0x1b82),
@@ -197,7 +197,7 @@ pub(crate) const COMBINING_MARK_RANGES: &[(u32, u32)] = &[
     (0x1cf4, 0x1cf4),
     (0x1cf7, 0x1cf9),
     (0x1dc0, 0x1dff),
-    (0x20d0, 0x20f0),
+    (0x20d0, 0x20ff),
     (0x2cef, 0x2cf1),
     (0x2d7f, 0x2d7f),
     (0x2de0, 0x2dff),

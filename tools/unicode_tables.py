@@ -18,7 +18,9 @@ Two tables come out, both sorted, merged inclusive ranges of code points:
   code, and this script refuses a table that holds one.
 - COMBINING_MARK_RANGES: general category Mn, Mc or Me (every mark), for `raw`.
   Mc is in because a spacing mark such as a Devanagari vowel sign also draws on
-  the character before it when it starts a text.
+  the character before it when it starts a text. LEGACY_MARK_BLOCKS, the five
+  blocks the first block list of `raw` named, are joined in whole, so the
+  reserved code points in them stay escaped (P4).
 
 The downloaded bytes are data, never code: they are parsed as text and nothing
 in them is run.
@@ -36,6 +38,18 @@ PINNED = {
     "UnicodeData.txt": "0736451de439ae7baf1425136617da495e09ee5afbe6e394374db7009ea08950",
     "DerivedCoreProperties.txt": "09c928886a178fcafd93c29e4bd59073a058e5a100b716d425cb563ab50f68c9",
 }
+# The blocks of combining marks that `raw` escaped by block before the table was
+# generated (issue #6). They are unioned into COMBINING_MARK_RANGES whole, so
+# the table never escapes less than that list did (P4): a code point reserved in
+# one of these blocks is where a future mark will land, and a leading one would
+# draw on the `+` or `-` before it as soon as it is assigned.
+LEGACY_MARK_BLOCKS = [
+    (0x0300, 0x036F),  # Combining Diacritical Marks
+    (0x1AB0, 0x1AFF),  # Combining Diacritical Marks Extended
+    (0x1DC0, 0x1DFF),  # Combining Diacritical Marks Supplement
+    (0x20D0, 0x20FF),  # Combining Diacritical Marks for Symbols
+    (0xFE20, 0xFE2F),  # Combining Half Marks
+]
 MAX_BYTES = 16 * 1024 * 1024  # a sanity bound: the files are 1 to 3 MB
 MAX_CODE_POINT = 0x10FFFF
 
@@ -110,7 +124,9 @@ def build(unicode_data, derived):
         escape += cats.get(category, [])
     escape += property_ranges(derived, "Default_Ignorable_Code_Point")
     escape = merge(escape)
-    marks = merge(cats.get("Mn", []) + cats.get("Mc", []) + cats.get("Me", []))
+    marks = merge(
+        cats.get("Mn", []) + cats.get("Mc", []) + cats.get("Me", []) + LEGACY_MARK_BLOCKS
+    )
     for name, table in (("escape", escape), ("combining mark", marks)):
         if not table:
             sys.exit(f"the {name} table is empty")
@@ -151,7 +167,8 @@ def render(escape, marks, hashes):
         "];",
         "",
         f"/// General category Mn, Mc or Me (Unicode {VERSION}): the marks that draw on",
-        "/// the character before them.",
+        "/// the character before them, and the five legacy combining-mark blocks whole",
+        "/// (reserved code points included, so no escape is ever dropped).",
         "pub(crate) const COMBINING_MARK_RANGES: &[(u32, u32)] = &[",
     ]
     out += [f"    (0x{lo:04x}, 0x{hi:04x})," for lo, hi in marks]
