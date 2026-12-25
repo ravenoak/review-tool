@@ -478,19 +478,20 @@ fn pair_for(
 /// like any pair, and never diffed (R30, R33).
 fn analyze(repo: &Repo, c: &FileChange, opts: &Options, work: &mut Work) -> Result<Unit, Error> {
     use gix::objs::tree::EntryKind::{Commit, Link};
-    let kinds = [c.old_mode, c.new_mode].map(|m| m.map(mode_kind));
-    if kinds.contains(&Some(Commit)) {
-        return Ok(Unit::skipped(Reason::Submodule));
-    }
-    // An entry that lies about its object is never read (R34). This is before
-    // the symlink check: a symlink entry that names a tree is a lie too, and a
-    // plain diff of it would read the tree as text.
+    // An entry that lies about its object is never read (R34). This comes first,
+    // before the mode is taken for a submodule or a symlink: the lie is read by
+    // the type bits, as the tree walk reads it, so 040755 that names a blob is
+    // a lie and not a gitlink. A symlink entry that names a tree is a lie too.
     for (mode, oid) in [(c.old_mode, c.old_oid), (c.new_mode, c.new_oid)] {
         if let (Some(mode), Some(oid)) = (mode, oid)
             && entry_lies(repo, mode, oid)?
         {
             return Ok(Unit::skipped(Reason::BadObject));
         }
+    }
+    let kinds = [c.old_mode, c.new_mode].map(|m| m.map(mode_kind));
+    if kinds.contains(&Some(Commit)) {
+        return Ok(Unit::skipped(Reason::Submodule));
     }
     if kinds.contains(&Some(Link)) {
         return Ok(Unit::skipped(Reason::Symlink));

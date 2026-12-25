@@ -147,17 +147,19 @@ fn class(mode: gix::objs::tree::EntryMode) -> u8 {
 /// Whether a tree entry lies about its object (R34): a directory mode whose
 /// object is not a tree, or a file mode or symlink mode whose object is not a
 /// blob. The mode is the tree's claim, and the kind comes from the object
-/// header, so nothing is read. A gitlink never lies: its id is not in the object
-/// store and is not looked up. An object that is missing is an `Error::Git`:
+/// header, so nothing is read. The mode is read by its type bits alone, like the
+/// tree walk reads it (`EntryMode::is_tree`): 040755 is a directory and 100664 a
+/// file, whatever the permission bits. A gitlink, or a type that is none of
+/// the three, never lies: its id is not in the object store and is not looked
+/// up. An object that is missing is an `Error::Git`:
 /// that is a corrupt store, not a lying entry. The one place the engine and the
 /// verifier decide it.
 pub(crate) fn entry_lies(repo: &Repo, mode: u16, oid: gix::ObjectId) -> Result<bool, Error> {
     use gix::object::Kind;
-    use gix::objs::tree::EntryKind;
-    let wanted = match mode_kind(mode) {
-        EntryKind::Commit => return Ok(false),
-        EntryKind::Tree => Kind::Tree,
-        EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => Kind::Blob,
+    let wanted = match mode & 0o170000 {
+        0o040000 => Kind::Tree,
+        0o100000 | 0o120000 => Kind::Blob,
+        _ => return Ok(false),
     };
     Ok(repo.object_kind(oid)? != wanted)
 }
@@ -345,6 +347,30 @@ struct RenameSearch {
 struct Lying {
     old: Option<(gix::objs::tree::EntryMode, gix::ObjectId)>,
     new: Option<(gix::objs::tree::EntryMode, gix::ObjectId)>,
+}
+
+/// A backstop for the walk (R34). The walk enters a directory entry by its type
+/// bits, and `lying` was built from the same entries by the object kind. A
+/// directory entry that is not in `lying` must name a tree. If it does not, the
+/// two disagree and the entry would be dropped without a word, so stop with an
+/// error instead (I1, P4).
+fn real_trees_or_listed(
+    repo: &Repo,
+    lying: &BTreeMap<gix::bstr::BString, Lying>,
+    path: &gix::bstr::BString,
+    oids: &[gix::ObjectId],
+) -> Result<(), Error> {
+    if lying.contains_key(path) {
+        return Ok(());
+    }
+    for oid in oids {
+        if repo.object_kind(*oid)? != gix::object::Kind::Tree {
+            return Err(git_error(gix::error::message(
+                "a directory entry does not name a tree and was not listed",
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// An object store that remembers the size of the biggest blob read through it.
@@ -570,7 +596,9 @@ fn tree_changes(
                 // A directory whose contents changed: its files are listed. One
                 // that lies about either side is a unit of its own, built from
                 // `lying` (R34).
-                (true, true) => {}
+                (true, true) => {
+                    real_trees_or_listed(repo, &lying, &path, &[previous_oid, oid])?;
+                }
                 (false, false) => {
                     let status = if class(previous_entry_mode) == class(entry_mode) {
                         Status::Modified
@@ -606,6 +634,7 @@ fn tree_changes(
                 // A real directory is not listed: its files are. One that lies
                 // is a unit of its own, built from `lying` (R34).
                 if entry_mode.is_tree() {
+                    real_trees_or_listed(repo, &lying, &path, &[oid])?;
                     continue;
                 }
                 // The other side of a lying directory entry at this path: one
@@ -650,6 +679,7 @@ fn tree_changes(
                 ..
             } => {
                 if entry_mode.is_tree() {
+                    real_trees_or_listed(repo, &lying, &path, &[oid])?;
                     continue;
                 }
                 if let Some(l) = lying.get_mut(&path)

@@ -467,14 +467,16 @@ fn check_no_line_changes(
     cap_spent: bool,
     cache: &mut Cache,
 ) -> Result<(), Error> {
-    if is_special(f) {
-        return Ok(());
-    }
     // An entry that lies about its object (R34) has nothing to read. It is
     // found here from the repository, and not from the model's `not_analyzed`.
+    // It comes before the special files, as in the engine: the type bits make
+    // 040755 a directory, and only the type bits.
     if side_lies(repo, &f.old_mode, &f.old_oid, file)?
         || side_lies(repo, &f.new_mode, &f.new_oid, file)?
     {
+        return Ok(());
+    }
+    if is_special(f) {
         return Ok(());
     }
     let (old_size, new_size) = (
@@ -1010,17 +1012,14 @@ mod tests {
             repo.resolve_commit(&s.head).unwrap(),
         );
         let modes = crate::changes::changed_modes(&repo, base, head).unwrap();
-        let named: Vec<(&[u8], (Option<u16>, Option<u16>))> =
-            modes.iter().map(|(p, m)| (p.as_slice(), *m)).collect();
         let odd = Some(0o040755);
-        assert_eq!(
-            named,
-            [
-                (&b"odd_add"[..], (None, odd)),
-                (&b"odd_del"[..], (odd, None)),
-                (&b"odd_mod"[..], (odd, odd)),
-                (&b"x.txt"[..], (Some(0o100644), Some(0o100644))),
-            ]
-        );
+        let expected: crate::changes::Modes = [
+            (b"odd_add".to_vec(), (None, odd)),
+            (b"odd_del".to_vec(), (odd, None)),
+            (b"odd_mod".to_vec(), (odd, odd)),
+            (b"x.txt".to_vec(), (Some(0o100644), Some(0o100644))),
+        ]
+        .into();
+        assert_eq!(modes, expected);
     }
 }
