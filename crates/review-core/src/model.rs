@@ -39,7 +39,8 @@ pub struct Rules {
 /// parse it (M1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Config {
-    /// `"base"` if the rules commit has the file, else `"builtin"`.
+    /// `"rules"` if the rules commit has the file (whether `--rules` was explicit
+    /// or defaulted to `base`), else `"builtin"`.
     pub source: String,
     pub path: String,
     pub oid: Option<String>,
@@ -280,7 +281,7 @@ fn read_config(repo: &Repo, rules_commit: gix::ObjectId, opts: &Options) -> Resu
         if repo.blob_size(oid)? > opts.max_blob_bytes {
             config.reason = Some(Reason::TooLarge);
         } else {
-            config.source = "base".to_owned();
+            config.source = "rules".to_owned();
             config.oid = Some(oid.to_string());
         }
     }
