@@ -177,10 +177,25 @@ impl Repo {
     /// refused with `Error::Usage` before gix opens it. Nothing is discovered
     /// upward from `path`.
     pub fn open(path: &Path) -> Result<Repo, Error> {
+        Self::open_with(path, hardened_options())
+    }
+
+    /// `open` with the trust level forced, as for a repository owned by
+    /// another user. A second user cannot be made in a test. The options are
+    /// still `hardened_options()`, so this only changes what gix does at that
+    /// trust level (#45).
+    ///
+    /// Public (and hidden from docs) only for the integration tests.
+    #[doc(hidden)]
+    pub fn open_enforcing_trust(path: &Path, trust: gix::sec::Trust) -> Result<Repo, Error> {
+        Self::open_with(path, hardened_options().with_enforced_trust(trust))
+    }
+
+    fn open_with(path: &Path, options: gix::open::Options) -> Result<Repo, Error> {
         if let Some(git_dir) = guess_git_dir(path) {
             refuse_unsupported(&git_dir)?;
         }
-        let repo = gix::open_opts(path, hardened_options()).map_err(git_error)?;
+        let repo = gix::open_opts(path, options).map_err(git_error)?;
         // The authoritative check, for layouts the guess does not cover.
         refuse_unsupported(repo.common_dir())?;
         Ok(Repo { repo })
