@@ -792,7 +792,7 @@ fn builtin_t0_matches_what_a_filesystem_folds_to_ascii() {
         "CON\u{FB06}ITUTION.md",
         "AGENT\u{17F}.md",
         "docs/adr/\u{FB03}x.md",
-        "sub/CLAUDE.m\u{DF}",
+        "docs/adr/\u{DF}",
         ".GITHUB/WORKFLOW\u{17F}/ci.yml",
         "\u{17F}ub/.claude/x",
     ] {
@@ -852,7 +852,7 @@ fn a_mapped_path_is_charged_for_both_matchings() {
     for (path, mapped_len) in [
         ("\u{17F}ECURITY.md", 11usize),
         ("Ma\u{212A}efile", 8),
-        ("pyte\u{FB06}.ini", 11),
+        ("pyte\u{FB06}.ini", 10),
         ("\u{FB03}", 3),
         ("a/\u{1E9E}/b", 6),
     ] {

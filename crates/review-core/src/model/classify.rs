@@ -10,6 +10,7 @@
 use serde::Serialize;
 
 use super::Config;
+use crate::config::ascii_fold_map;
 use crate::{GLOB_WORK_EXCEEDED, RuleSet, Tier, WorkMeter};
 
 /// An attention flag. A flag only adds attention (P4): it changes no tier, no
@@ -46,12 +47,19 @@ pub(crate) struct Classified {
 }
 
 /// True for `.review-tool` and anything below it, with ASCII case folded (a
-/// case-insensitive checkout reads `.REVIEW-TOOL/config.toml` as the config).
+/// case-insensitive checkout reads `.REVIEW-TOOL/config.toml` as the config) and
+/// with the characters that fold to ASCII mapped (none of them is in the name
+/// today, so the map changes nothing now).
 /// Leading slashes are ignored, as the matcher ignores them.
 fn is_rules_path(path: &[u8]) -> bool {
-    const DIR: &[u8] = b".review-tool";
     let start = path.iter().take_while(|&&b| b == b'/').count();
     let path = &path[start..];
+    // The spelling a filesystem may fold to ASCII is tried too (F1).
+    is_rules_dir(path) || ascii_fold_map(path).is_some_and(|m| is_rules_dir(&m))
+}
+
+fn is_rules_dir(path: &[u8]) -> bool {
+    const DIR: &[u8] = b".review-tool";
     path.len() >= DIR.len()
         && path[..DIR.len()].eq_ignore_ascii_case(DIR)
         && matches!(path.get(DIR.len()), None | Some(b'/'))

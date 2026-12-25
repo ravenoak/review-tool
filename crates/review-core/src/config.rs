@@ -194,10 +194,18 @@ impl RuleSet {
     /// raise the path and can lower it only if no built-in glob matches.
     pub fn tier_of(&self, path: &[u8]) -> Tier {
         let path = trim_leading_slashes(path);
+        // A filesystem may name an ASCII file with other characters (F1): the
+        // built-in `t0` floor is matched against that spelling as well.
+        let mapped = ascii_fold_map(path);
         let mut builtin: Option<Tier> = None;
         let mut config: Option<Tier> = None;
         for rule in &self.rules {
-            if !matches(&rule.glob, path, rule.fold) {
+            let hit = matches(&rule.glob, path, rule.fold)
+                || (rule.fold
+                    && mapped
+                        .as_deref()
+                        .is_some_and(|m| matches(&rule.glob, m, true)));
+            if !hit {
                 continue;
             }
             let slot = match rule.origin {
@@ -234,21 +242,31 @@ impl RuleSet {
     /// The units `tier_of_metered` charges for `path`: `work_units` for the
     /// path as it is, plus, if the path has a character that folds to ASCII,
     /// the folded built-in `t0` globs once more for the mapped path (R40, R44).
-    /// STUB (RED): only the first part.
+    /// Saturating.
     pub fn path_units(&self, path: &[u8]) -> u64 {
-        self.work_units(trim_leading_slashes(path).len())
+        let path = trim_leading_slashes(path);
+        let units = self.work_units(path.len());
+        let Some(mapped) = ascii_fold_map(path) else {
+            return units;
+        };
+        let folded = self
+            .rules
+            .iter()
+            .filter(|rule| rule.fold)
+            .fold(0u64, |sum, rule| sum.saturating_add(rule.factor));
+        units.saturating_add(folded.saturating_mul((mapped.len() as u64).saturating_add(1)))
     }
 
     /// `tier_of`, charged to `meter` (R44). If the charge for this path would
     /// pass the meter's budget, or the meter is spent already, the path gets
     /// `T0` (attention is only added, P4), the meter is marked spent and the
     /// refused charge is not counted. A charge that brings the total to exactly
-    /// the budget passes. The charge is made before any glob runs.
+    /// the budget passes. The charge (`path_units`) is made before any glob runs.
     pub fn tier_of_metered(&self, path: &[u8], meter: &mut WorkMeter) -> Tier {
         if meter.spent {
             return Tier::T0;
         }
-        let charge = self.work_units(path.len());
+        let charge = self.path_units(path);
         match meter.used.checked_add(charge) {
             Some(total) if total <= meter.budget => {
                 meter.used = total;
@@ -285,11 +303,54 @@ impl RuleSet {
     }
 }
 
-/// The path with every code point whose full case fold is plain ASCII replaced
-/// by that ASCII, or `None` if the path has none (R40, F1). STUB (RED): never
-/// maps.
-pub(crate) fn ascii_fold_map(_path: &[u8]) -> Option<Vec<u8>> {
-    None
+/// The code points above U+007F whose full Unicode case fold is plain ASCII,
+/// with that ASCII (F1). Sorted by code point. Derived with
+///
+/// ```text
+/// python3 -c "print([(hex(c), chr(c).casefold()) for c in range(0x80, 0x110000)
+///   if chr(c).casefold().isascii() and chr(c).casefold().isalnum()])"
+/// ```
+///
+/// U+0130 folds to `i` and a combining dot, which is not ASCII, so it is not
+/// here. Of the characters here only U+212A has a canonical decomposition (to
+/// `K`, which the ASCII fold of the glob already matches), so a path in NFD
+/// needs nothing more.
+const FOLDS_TO_ASCII: [(char, &str); 11] = [
+    ('\u{DF}', "ss"),
+    ('\u{17F}', "s"),
+    ('\u{1E9E}', "ss"),
+    ('\u{212A}', "k"),
+    ('\u{FB00}', "ff"),
+    ('\u{FB01}', "fi"),
+    ('\u{FB02}', "fl"),
+    ('\u{FB03}', "ffi"),
+    ('\u{FB04}', "ffl"),
+    ('\u{FB05}', "st"),
+    ('\u{FB06}', "st"),
+];
+
+/// The path with every code point of `FOLDS_TO_ASCII` replaced by its ASCII, or
+/// `None` if the path has none (R40). On APFS and NTFS those characters name the
+/// ASCII file (`\u{17F}ECURITY.md` is `SECURITY.md`), so the built-in `t0` floor is
+/// matched against this path as well. Bytes that are not UTF-8 are kept.
+pub(crate) fn ascii_fold_map(path: &[u8]) -> Option<Vec<u8>> {
+    // Every mapped character is above U+007F, so an ASCII path has none.
+    if path.is_ascii() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(path.len());
+    let mut changed = false;
+    for (start, end, c) in path.char_indices() {
+        match FOLDS_TO_ASCII.binary_search_by_key(&c, |&(from, _)| from) {
+            // `U+FFFD` stands for invalid bytes, and is not in the table.
+            Ok(i) => {
+                out.extend_from_slice(FOLDS_TO_ASCII[i].1.as_bytes());
+                changed = true;
+            }
+            Err(_) => out.extend_from_slice(&path[start..end]),
+        }
+    }
+    changed.then_some(out)
 }
 
 fn trim_leading_slashes(path: &[u8]) -> &[u8] {
