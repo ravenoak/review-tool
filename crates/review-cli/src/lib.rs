@@ -16,7 +16,8 @@ use std::path::Path;
 
 use clap::error::ErrorKind;
 use clap::{CommandFactory, FromArgMatches};
-use review_core::{Error, Model, Options, build_model};
+use review_core::model::Reason;
+use review_core::{Error, GLOB_WORK_EXCEEDED, Model, Options, build_model};
 
 mod args;
 mod exit;
@@ -124,10 +125,21 @@ fn execute(
     };
     let model = build_model(&revs.repo, &revs.base, &revs.head, rules, opts)?;
     report(err, "", &provenance(&model));
-    // A config that exists but is not applied (R42, R44): the rules in force are
-    // the built-in ones, and the reader should not have to find that in the JSON.
-    if let Some(code) = &model.config.error {
-        report(err, "", &format!("config: {code} (built-in rules apply)"));
+    // A config that exists but is not applied (R42), or a budget that ran out
+    // (R44): the reader should not have to find that in the JSON. A config over
+    // the blob cap is not read (#63). After `glob_work_exceeded` the config's
+    // own globs did classify the earlier files, so the line says what is t0.
+    if model.config.reason == Some(Reason::TooLarge) {
+        report(err, "", "config: too_large (built-in rules apply)");
+    }
+    match model.config.error.as_deref() {
+        Some(GLOB_WORK_EXCEEDED) => report(
+            err,
+            "",
+            &format!("config: {GLOB_WORK_EXCEEDED} (later files are t0)"),
+        ),
+        Some(code) => report(err, "", &format!("config: {code} (built-in rules apply)")),
+        None => {}
     }
     let data = match command {
         Command::Model { .. } => model.to_json(),

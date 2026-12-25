@@ -43,9 +43,12 @@ pub struct Config {
     /// Why the config at the rules commit is not applied although it exists
     /// (R42): one of the codes of `ConfigError` (`parse_error`,
     /// `unknown_version`, `unknown_key`, `invalid_glob`, `negated_glob`,
-    /// `too_many_globs`), or `glob_work_exceeded` (R44). `source` is then
-    /// `"builtin"` and `oid` still names the file. Absent when there is no
-    /// error; `too_large` stays in `reason` (R26).
+    /// `too_many_globs`), or `glob_work_exceeded` (R44). For a config code,
+    /// `source` is then `"builtin"` and `oid` still names the file. For
+    /// `glob_work_exceeded` the source is unchanged (`"rules"` if the config
+    /// was applied): its globs classified the files before the budget ran out,
+    /// and every later file is `t0`. Absent when there is no error; `too_large`
+    /// stays in `reason` (R26).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
