@@ -817,6 +817,77 @@ mod tests {
         assert_eq!(code_of(independent(&repo, &m, &opts)), "cap_missing");
     }
 
+    /// The three files of `capped_repo` with a diff budget that `a.txt` fits and
+    /// `b.txt` would pass: `b.txt` is the first file that claims
+    /// `diff_budget_exceeded`, and `c.txt` after it claims it too.
+    fn budget_options() -> Options {
+        Options {
+            max_total_diff_bytes: 700,
+            ..Options::default()
+        }
+    }
+
+    #[test]
+    fn an_honest_model_that_spent_the_diff_budget_passes_the_independent_checks() {
+        let (repo, base, head) = capped_repo();
+        let opts = budget_options();
+        let model = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        let claimed: Vec<(&str, crate::model::Reason)> = model
+            .not_analyzed
+            .iter()
+            .map(|n| (n.path.as_str(), n.reason))
+            .collect();
+        assert_eq!(
+            claimed,
+            [
+                ("b.txt", crate::model::Reason::DiffBudgetExceeded),
+                ("c.txt", crate::model::Reason::DiffBudgetExceeded)
+            ]
+        );
+        independent(&repo, &model, &opts).expect("an honest model passes");
+    }
+
+    /// `c.txt` has its line hunks back although `b.txt` before it claims the
+    /// budget. The hunks are valid and rebuild the text, so only the order of
+    /// the budget says it is wrong (F5).
+    #[test]
+    fn a_file_with_line_hunks_after_the_first_budget_claim_is_caught() {
+        let (repo, base, head) = capped_repo();
+        let opts = budget_options();
+        let spent = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        let full = build_model(repo.path(), &base, &head, None, &Options::default()).unwrap();
+        let mut m = spent.clone();
+        m.hunks.retain(|h| h.file != 2);
+        m.hunks
+            .extend(full.hunks.iter().filter(|h| h.file == 2).cloned());
+        m.not_analyzed.retain(|n| n.path != "c.txt");
+        assert_eq!(code_of(independent(&repo, &m, &opts)), "hunk_after_budget");
+    }
+
+    /// `c.txt` is changed text with no line hunks after the file that spent the
+    /// budget, and claims nothing, or claims the hunk cap. The engine gives
+    /// every later changed text file the budget (the cap cannot be spent once the
+    /// budget is: no pair is diffed any more).
+    #[test]
+    fn a_later_changed_text_file_must_claim_the_budget() {
+        let (repo, base, head) = capped_repo();
+        let opts = budget_options();
+        let honest = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        let mut none = honest.clone();
+        none.not_analyzed.retain(|n| n.path != "c.txt");
+        assert_eq!(code_of(independent(&repo, &none, &opts)), "budget_missing");
+        let mut capped = honest.clone();
+        for n in &mut capped.not_analyzed {
+            if n.path == "c.txt" {
+                n.reason = crate::model::Reason::HunkCapExceeded;
+            }
+        }
+        assert_eq!(
+            code_of(independent(&repo, &capped, &opts)),
+            "budget_missing"
+        );
+    }
+
     fn tamper_mode(m: &mut crate::Model, path: &str, old: Option<&str>, new: Option<&str>) {
         let f = m
             .files
