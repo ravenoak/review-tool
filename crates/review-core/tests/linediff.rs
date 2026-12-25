@@ -43,10 +43,29 @@ fn check_valid(old: &[u8], new: &[u8], hunks: &[LineHunk]) {
     }
 }
 
+/// The same hunks read from the new text to the old one.
+fn swapped(hunks: &[LineHunk]) -> Vec<LineHunk> {
+    hunks
+        .iter()
+        .map(|h| LineHunk {
+            old_start: h.new_start,
+            old_len: h.new_len,
+            new_start: h.old_start,
+            new_len: h.old_len,
+        })
+        .collect()
+}
+
 fn assert_reconstructs(old: &[u8], new: &[u8]) -> Vec<LineHunk> {
     let hunks = diff_lines(old, new);
     check_valid(old, new, &hunks);
     assert_eq!(apply_hunks(old, new, &hunks), new, "hunks: {hunks:?}");
+    // And back: the swapped hunks applied to the new text give the old one.
+    assert_eq!(
+        apply_hunks(new, old, &swapped(&hunks)),
+        old,
+        "inverse of hunks: {hunks:?}"
+    );
     hunks
 }
 
@@ -247,7 +266,9 @@ fn reconstruction() {
             if !hunks.is_empty() {
                 with_hunks.set(with_hunks.get() + 1);
             }
-            prop_assert_eq!(apply_hunks(&old, &new, &hunks), new);
+            prop_assert_eq!(apply_hunks(&old, &new, &hunks), new.clone());
+            // The way back, as `check_conservation` checks it.
+            prop_assert_eq!(apply_hunks(&new, &old, &swapped(&hunks)), old.clone());
             Ok(())
         })
         .unwrap();
