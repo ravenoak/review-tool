@@ -267,6 +267,7 @@ pub fn openable_scenarios() -> Vec<(&'static str, Scenario)> {
         ("config_gitlink_parent", config_gitlink_parent()),
         ("config_moved_after_fork", config_moved_after_fork()),
         ("hostile_tree", hostile_tree()),
+        ("hostile_tree_diff", hostile_tree_diff()),
         ("odd_modes", odd_modes()),
         ("eq_classes", eq_classes()),
         ("poisoned", poisoned()),
@@ -284,6 +285,8 @@ pub fn trap_scenario_names() -> &'static [&'static str] {
         "config_trap",
         // A tree no git client writes: git may refuse or misread it.
         "hostile_tree",
+        // The same kind of tree, with a diff that reaches the lying entries.
+        "hostile_tree_diff",
         "poisoned",
     ]
 }

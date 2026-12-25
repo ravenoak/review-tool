@@ -13,9 +13,10 @@ use review_testkit::{
     BIDI_PATH, CONFIG_PATH, RepoBuilder, Scenario, TRAP_SENTINEL, bidi, bidi_variant,
     binary_modified, config_gitlink_parent, config_in_base, config_moved_after_fork,
     config_only_in_head, config_symlinked_parent, diverged, empty_file_added, empty_file_renamed,
-    eq_classes, file_to_symlink, git_changed_paths, hostile_config_entry, hostile_tree, identical,
-    large_blob, lfs_pointer, many_renames, mode_and_edit, mode_only, non_utf8, odd_modes,
-    odd_paths, openable_scenarios, rename_pure, stack, submodule_added, symlink_added, unrelated,
+    eq_classes, file_to_symlink, git_changed_paths, hostile_config_entry, hostile_tree,
+    hostile_tree_diff, identical, large_blob, lfs_pointer, many_renames, mode_and_edit, mode_only,
+    non_utf8, odd_modes, odd_paths, openable_scenarios, rename_pure, stack, submodule_added,
+    symlink_added, unrelated,
 };
 
 // ---- helpers ----
@@ -895,6 +896,88 @@ fn an_oversized_rules_config_is_not_a_file_of_the_diff() {
     assert!(m.not_analyzed.is_empty(), "{:#?}", m.not_analyzed);
     assert_eq!(m.files.len(), 1);
     assert_line_hunks(&m, CONFIG_PATH);
+}
+
+/// R34: a tree entry in the diff that lies about its object degrades that file
+/// and nothing else. `fake_blob` has a file mode and names a tree, `fake_dir`
+/// has a directory mode and names a blob, and `moved` is a directory in `base`
+/// and a directory-mode entry that names a blob in `head`. Before R34 the
+/// whole model failed with `Error::Git`.
+#[test]
+fn a_lying_entry_in_the_diff_degrades_that_file_and_keeps_the_rest() {
+    let s = hostile_tree_diff();
+    let m = build(&s);
+    let paths: Vec<&str> = m
+        .files
+        .iter()
+        .map(|f| f.new_path.as_deref().or(f.old_path.as_deref()).unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "a_ok.txt",
+            "fake_blob",
+            "fake_dir",
+            "moved",
+            "moved/inner.txt",
+            "z_ok.txt"
+        ]
+    );
+    // The lying files are listed, each with one zero-line hunk (R3).
+    for path in ["fake_blob", "fake_dir", "moved"] {
+        assert_one_zero_hunk(&m, path);
+        assert_eq!(reasons_of(&m, path), [Reason::BadObject], "{path}");
+    }
+    // Nothing else is degraded: P4, the lens only adds attention.
+    for path in ["a_ok.txt", "z_ok.txt", "moved/inner.txt"] {
+        assert_line_hunks(&m, path);
+        assert!(reasons_of(&m, path).is_empty(), "{path}");
+    }
+    assert_eq!(m.not_analyzed.len(), 3, "{:#?}", m.not_analyzed);
+    // The entries keep the modes and ids the tree gave them.
+    let at = |path: &str| &m.files[file_index(&m, path)];
+    assert_eq!(
+        (
+            at("fake_blob").status.as_str(),
+            at("fake_blob").new_mode.as_deref()
+        ),
+        ("added", Some("100644"))
+    );
+    assert_eq!(at("fake_dir").new_mode.as_deref(), Some("40000"));
+    assert_eq!(at("moved").status, "modified");
+    assert_eq!(
+        (
+            at("moved").old_mode.as_deref(),
+            at("moved").new_mode.as_deref()
+        ),
+        (Some("40000"), Some("40000"))
+    );
+    // The reason is in the JSON under its own name.
+    let json: serde_json::Value = serde_json::from_str(&m.to_json()).unwrap();
+    let reasons: Vec<&str> = json["not_analyzed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["reason"].as_str().unwrap())
+        .collect();
+    assert_eq!(reasons, ["bad_object"; 3]);
+}
+
+/// The same model whichever way it is built (I5), and with a small cap, a
+/// lying entry is still `bad_object`: the object kind is looked at before its
+/// size, and a tree or a blob that would be over the cap is not "too large".
+#[test]
+fn a_lying_entry_is_bad_object_under_any_cap() {
+    let s = hostile_tree_diff();
+    let opts = Options {
+        max_blob_bytes: 1,
+        ..Options::default()
+    };
+    let m = build_with(&s, &opts);
+    for path in ["fake_blob", "fake_dir", "moved"] {
+        assert_eq!(reasons_of(&m, path), [Reason::BadObject], "{path}");
+    }
+    assert_eq!(build(&s), build(&s));
 }
 
 /// R34: a lying entry in the diff degrades one file, but a lying entry on the

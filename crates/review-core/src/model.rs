@@ -116,6 +116,11 @@ pub enum Reason {
     /// (`Options::max_total_diff_bytes`). Like `HunkCapExceeded`: the file
     /// degrades to one zero-line unit.
     DiffBudgetExceeded,
+    /// A tree entry in the diff lies about its object (R34): a file mode that
+    /// names a tree (or any object that is not a blob), or a directory mode
+    /// that names a blob. The object is never read. The file degrades to one
+    /// zero-line unit and the rest of the model is built.
+    BadObject,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

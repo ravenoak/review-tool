@@ -274,10 +274,19 @@ fn an_unclassified_scenario_is_refused_with_advice() {
 #[test]
 fn trap_names_are_the_known_traps() {
     // The traps by name: a config that runs a program, the never-execute
-    // fixture, and a tree no git client writes.
+    // fixture, and two trees no git client writes (R34 added the second, whose
+    // trees differ so that the diff reaches the lying entries).
     let mut traps = trap_scenario_names().to_vec();
     traps.sort_unstable();
-    assert_eq!(traps, ["config_trap", "hostile_tree", "poisoned"]);
+    assert_eq!(
+        traps,
+        [
+            "config_trap",
+            "hostile_tree",
+            "hostile_tree_diff",
+            "poisoned"
+        ]
+    );
 }
 
 #[test]

@@ -24,8 +24,8 @@ use review_core::{
     empty_hunk_file_identity, file_fingerprints, line_file_identity,
 };
 use review_testkit::{
-    RepoBuilder, Scenario, git_changed_paths, git_safe_scenarios, many_renames, openable_scenarios,
-    submodule_added, symlink_added, with_timeout,
+    RepoBuilder, Scenario, git_changed_paths, git_safe_scenarios, hostile_tree_diff, many_renames,
+    openable_scenarios, submodule_added, symlink_added, with_timeout,
 };
 
 /// Seeds of failing proptest cases are saved here and replayed first on every
@@ -924,6 +924,52 @@ fn an_equal_length_edit_with_a_zero_line_hunk_is_caught() {
     let mut lie = m.clone();
     make_zero_line(&mut lie, "f.txt");
     assert_eq!(code_of(check(&s, &lie)), "zero_line_changed");
+}
+
+/// R34. A model with lying entries conserves. The verifier tells a lying entry
+/// from the repository (the kind of the object the tree names), not from the
+/// model: a model that leaves out `bad_object` is not refused by the per-file
+/// check, which accepts the zero-line hunk, but by the recompute. And a model
+/// that claims `bad_object` for a file that is honest gets no excuse.
+#[test]
+fn lying_entries_conserve_and_the_verifier_finds_the_lie_itself() {
+    use review_core::model::{NotAnalyzed, Reason};
+    let s = hostile_tree_diff();
+    let m = build(&s);
+    check(&s, &m).expect("a model with lying entries conserves");
+    let opts = Options::default();
+
+    // The reason is not in the model: the per-file check did not need it, so
+    // the first thing to refuse the model is the recompute.
+    let mut no_reason = m.clone();
+    no_reason
+        .not_analyzed
+        .retain(|n| n.reason != Reason::BadObject);
+    assert_eq!(code_of(check_with(&s, &no_reason, &opts)), "recompute");
+
+    // The wrong reason does not stand in for it.
+    let mut other = m.clone();
+    for n in &mut other.not_analyzed {
+        n.reason = Reason::Binary;
+    }
+    assert_eq!(code_of(check_with(&s, &other, &opts)), "recompute");
+
+    // `bad_object` on an honest text file, given its zero-line hunk, is no
+    // excuse: the bytes differ and the object is a blob.
+    let mut claim = m.clone();
+    make_zero_line(&mut claim, "a_ok.txt");
+    claim.not_analyzed.push(NotAnalyzed {
+        path: "a_ok.txt".into(),
+        reason: Reason::BadObject,
+    });
+    assert_eq!(code_of(check_with(&s, &claim, &opts)), "zero_line_changed");
+
+    // A lying file with line hunks is refused: there is nothing to read.
+    let mut hunks = m.clone();
+    let i = file_idx(&hunks, "fake_blob");
+    let at = hunks.hunks.iter().position(|h| h.file == i).unwrap();
+    hunks.hunks[at].new_len = 1;
+    assert_eq!(code_of(check_with(&s, &hunks, &opts)), "blob_unreadable");
 }
 
 #[test]
