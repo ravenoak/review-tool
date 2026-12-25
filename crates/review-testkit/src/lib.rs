@@ -215,6 +215,15 @@ pub struct Scenario {
 
 /// Every scenario that `Repo::open` accepts, by name. Each task that adds an
 /// openable scenario appends it here. Oracle tests skip the name "poisoned".
+///
+/// The list holds scenarios whose repository data lies to git on purpose:
+/// `lying_commit_graph` has a commit-graph that disagrees with the commits,
+/// and `replace_ref` and `poisoned` carry replace refs. Any system git call on
+/// a registry scenario must pass `-c core.commitGraph=false` and
+/// `--no-replace-objects`, as `git_changed_paths` and `git_name_status` do. A
+/// `merge-base`, a three-dot diff or a `rev-list` reads the commit-graph, and
+/// without the flag it answers from the lie. Only run git on the
+/// `git_safe_scenarios` subset, never on a trap.
 pub fn openable_scenarios() -> Vec<(&'static str, Scenario)> {
     vec![
         ("config_trap", config_trap()),
@@ -283,9 +292,9 @@ pub fn trap_scenario_names() -> &'static [&'static str] {
 /// Excluded on purpose: `config_trap` and `poisoned` (their repo config runs a
 /// program if git reads it). `lying_commit_graph` and `replace_ref` are listed:
 /// the oracles (`git_changed_paths`, `git_name_status`) are two-dot diffs and
-/// `git_changed_paths` runs with `--no-replace-objects` and
-/// `core.commitGraph=false`. A caller that runs git differently on these two
-/// must do the same.
+/// both run with `--no-replace-objects` and `-c core.commitGraph=false`. A
+/// caller that runs git differently on these two must do the same (see
+/// `openable_scenarios`).
 pub fn git_safe_scenarios() -> Vec<(&'static str, Scenario)> {
     vec![
         ("replace_ref", replace_ref()),
@@ -330,11 +339,23 @@ pub fn git_safe_scenarios() -> Vec<(&'static str, Scenario)> {
 }
 
 /// Oracle: `git diff --name-status --no-renames base head`, one entry per
-/// line, sorted. Runs in the same scrubbed environment as the builder.
+/// line, sorted. Runs in the same scrubbed environment as the builder, and
+/// with `--no-replace-objects` and `-c core.commitGraph=false` like
+/// `git_changed_paths`: it may run on any `openable_scenarios` entry that is
+/// not a trap, `lying_commit_graph` and `replace_ref` among them.
 pub fn git_name_status(repo: &Path, base: &str, head: &str) -> Vec<String> {
     let out = run(
         scrubbed_git(repo, 0),
-        &["diff", "--name-status", "--no-renames", base, head],
+        &[
+            "--no-replace-objects",
+            "-c",
+            "core.commitGraph=false",
+            "diff",
+            "--name-status",
+            "--no-renames",
+            base,
+            head,
+        ],
     );
     let mut lines: Vec<String> = out.lines().map(str::to_owned).collect();
     lines.sort();
