@@ -14,9 +14,9 @@ use review_testkit::{
     binary_modified, config_gitlink_parent, config_in_base, config_moved_after_fork,
     config_only_in_head, config_symlinked_parent, diverged, empty_file_added, empty_file_renamed,
     eq_classes, file_to_symlink, git_changed_paths, hostile_config_entry, hostile_tree,
-    hostile_tree_diff, identical, large_blob, lfs_pointer, many_renames, mode_and_edit, mode_only,
-    non_utf8, odd_modes, odd_paths, openable_scenarios, rename_pure, stack, submodule_added,
-    symlink_added, unrelated,
+    hostile_tree_diff, hostile_tree_swap, identical, large_blob, lfs_pointer, many_renames,
+    mode_and_edit, mode_only, non_utf8, odd_modes, odd_paths, openable_scenarios, rename_pure,
+    stack, submodule_added, symlink_added, unrelated,
 };
 
 // ---- helpers ----
@@ -961,6 +961,40 @@ fn a_lying_entry_in_the_diff_degrades_that_file_and_keeps_the_rest() {
         .map(|n| n["reason"].as_str().unwrap())
         .collect();
     assert_eq!(reasons, ["bad_object"; 3]);
+}
+
+/// R34: a file and a lying directory-mode entry at the same path, one on each
+/// side, are one unit at that path (a type change), not two. A path belongs to
+/// one file unit. The file that went away is not matched with `moved_a.txt`
+/// (a rename search would pair them): the unit at `swap_a` has both sides.
+#[test]
+fn a_lying_entry_at_the_path_of_a_file_is_one_type_change() {
+    let s = hostile_tree_swap();
+    let m = build(&s);
+    let paths: Vec<&str> = m
+        .files
+        .iter()
+        .map(|f| f.new_path.as_deref().or(f.old_path.as_deref()).unwrap())
+        .collect();
+    assert_eq!(paths, ["moved_a.txt", "swap_a", "swap_b"]);
+    let at = |path: &str| &m.files[file_index(&m, path)];
+    let modes = |path: &str| (at(path).old_mode.clone(), at(path).new_mode.clone());
+    assert_eq!(at("moved_a.txt").status, "added");
+    assert_line_hunks(&m, "moved_a.txt");
+    assert!(reasons_of(&m, "moved_a.txt").is_empty());
+    for path in ["swap_a", "swap_b"] {
+        assert_eq!(at(path).status, "type_change", "{path}");
+        assert_one_zero_hunk(&m, path);
+        assert_eq!(reasons_of(&m, path), [Reason::BadObject], "{path}");
+    }
+    assert_eq!(
+        modes("swap_a"),
+        (Some("100644".into()), Some("40000".into()))
+    );
+    assert_eq!(
+        modes("swap_b"),
+        (Some("40000".into()), Some("100644".into()))
+    );
 }
 
 /// The same model whichever way it is built (I5), and with a small cap, a

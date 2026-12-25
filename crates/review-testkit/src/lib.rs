@@ -31,11 +31,11 @@ pub use scenarios::{
     basename_and_limit, bidi, bidi_variant, binary_modified, config_gitlink_parent, config_in_base,
     config_moved_after_fork, config_only_in_head, config_symlinked_parent, config_trap, deleted,
     dir_file_swap, directory_rename, diverged, empty_file_added, empty_file_renamed, eq_classes,
-    file_to_symlink, hostile_config_entry, hostile_tree, hostile_tree_diff, identical, large_blob,
-    lfs_pointer, lying_commit_graph, many_renames, mode_and_edit, mode_only, non_utf8, odd_modes,
-    odd_paths, poisoned, poisoned_in, poisoned_paths, raw_byte_path, reftable, rename_edit,
-    rename_pure, replace_ref, sha256, shallow, stack, submodule_added, symlink_added, unrelated,
-    with_alternates, with_grafts,
+    file_to_symlink, hostile_config_entry, hostile_tree, hostile_tree_diff, hostile_tree_swap,
+    identical, large_blob, lfs_pointer, lying_commit_graph, many_renames, mode_and_edit, mode_only,
+    non_utf8, odd_modes, odd_paths, poisoned, poisoned_in, poisoned_paths, raw_byte_path, reftable,
+    rename_edit, rename_pure, replace_ref, sha256, shallow, stack, submodule_added, symlink_added,
+    unrelated, with_alternates, with_grafts,
 };
 
 const AUTHOR_NAME: &str = "Fixture Author";
@@ -268,6 +268,7 @@ pub fn openable_scenarios() -> Vec<(&'static str, Scenario)> {
         ("config_moved_after_fork", config_moved_after_fork()),
         ("hostile_tree", hostile_tree()),
         ("hostile_tree_diff", hostile_tree_diff()),
+        ("hostile_tree_swap", hostile_tree_swap()),
         ("odd_modes", odd_modes()),
         ("eq_classes", eq_classes()),
         ("poisoned", poisoned()),
@@ -287,6 +288,7 @@ pub fn trap_scenario_names() -> &'static [&'static str] {
         "hostile_tree",
         // The same kind of tree, with a diff that reaches the lying entries.
         "hostile_tree_diff",
+        "hostile_tree_swap",
         "poisoned",
     ]
 }

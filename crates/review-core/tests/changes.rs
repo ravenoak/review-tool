@@ -14,8 +14,8 @@ use review_testkit::{
     EMPTY_BLOB_OID, GITLINK_OID, Scenario, TRAP_SENTINEL, attributes_in_base, basename_and_limit,
     binary_modified, config_trap, deleted, dir_file_swap, directory_rename, empty_file_added,
     empty_file_renamed, file_to_symlink, git_changed_paths, git_safe_scenarios, hostile_tree_diff,
-    many_renames, mode_and_edit, mode_only, openable_scenarios, raw_byte_path, rename_edit,
-    rename_pure, submodule_added, symlink_added,
+    hostile_tree_swap, many_renames, mode_and_edit, mode_only, openable_scenarios, raw_byte_path,
+    rename_edit, rename_pure, submodule_added, symlink_added,
 };
 
 const REG: u16 = 0o100644;
@@ -578,6 +578,42 @@ fn a_lying_entry_is_a_change_and_not_an_error() {
         assert_eq!(c.old_oid.is_some(), c.old_mode.is_some(), "{c:?}");
         assert_eq!(c.new_oid.is_some(), c.new_mode.is_some(), "{c:?}");
     }
+}
+
+/// A path is one change. A file and a lying directory-mode entry at the same
+/// path, one on each side, make a type change, and the file is not paired with
+/// another path by the rename search.
+#[test]
+fn a_file_and_a_lying_entry_at_one_path_are_one_type_change() {
+    let s = hostile_tree_swap();
+    let (changes, _) = run(&s);
+    let got: Vec<(String, Status, Option<u16>, Option<u16>)> = changes
+        .iter()
+        .map(|c| {
+            (
+                String::from_utf8(c.new_path.clone().or(c.old_path.clone()).unwrap()).unwrap(),
+                c.status,
+                c.old_mode,
+                c.new_mode,
+            )
+        })
+        .collect();
+    let expected = [
+        ("moved_a.txt", Status::Added, None, Some(REG)),
+        ("swap_a", Status::TypeChange, Some(REG), Some(TREE)),
+        ("swap_b", Status::TypeChange, Some(TREE), Some(REG)),
+    ]
+    .map(|(p, s, o, n)| (p.to_owned(), s, o, n));
+    assert_eq!(got, expected);
+    // A path is named by one change only, as the verifier requires: the three
+    // changes name four paths (`swap_a` and `swap_b` once each, on both sides).
+    let mut named: Vec<Vec<u8>> = Vec::new();
+    for c in &changes {
+        let own: BTreeSet<&Vec<u8>> = c.old_path.iter().chain(c.new_path.iter()).collect();
+        named.extend(own.into_iter().cloned());
+    }
+    let unique: BTreeSet<&Vec<u8>> = named.iter().collect();
+    assert_eq!(named.len(), unique.len(), "{named:?}");
 }
 
 #[test]

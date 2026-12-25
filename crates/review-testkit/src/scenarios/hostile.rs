@@ -178,6 +178,49 @@ pub fn hostile_tree_diff() -> Scenario {
     Scenario { repo, base, head }
 }
 
+/// A file becomes a directory-mode entry that names a blob, and the reverse, at
+/// the same path (R34). `base` has `swap_a` (a file) and `swap_b` (a directory
+/// mode that names a blob). `head` has `swap_a` as a directory mode that names
+/// a blob, `swap_b` as a file, and `moved_a.txt` with the bytes `swap_a` had,
+/// so a rename search would pair it with the file that went away. Both
+/// commits lie, so the lying entry is the only thing at its path on one side
+/// and a file is at the same path on the other.
+///
+/// Not git-safe, like `hostile_tree_diff` (R17b). It runs no program, and git
+/// is not called after the last write.
+pub fn hostile_tree_swap() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    let keep = hash_blob(&mut repo, b"keep\n");
+    let moved = hash_blob(&mut repo, b"moving content\nsecond line\n");
+    let other = hash_blob(&mut repo, b"other\n");
+    let before = literal_tree(
+        &mut repo,
+        &[
+            ("100644", "keep.txt", &keep),
+            ("100644", "swap_a", &moved),
+            ("40000", "swap_b", &keep),
+        ],
+    );
+    let after = literal_tree(
+        &mut repo,
+        &[
+            ("100644", "keep.txt", &keep),
+            ("100644", "moved_a.txt", &moved),
+            ("40000", "swap_a", &keep),
+            ("100644", "swap_b", &other),
+        ],
+    );
+    let base = repo
+        .git(&["commit-tree", &before, "-m", "base"])
+        .trim()
+        .to_owned();
+    let head = repo
+        .git(&["commit-tree", &after, "-p", &base, "-m", "head"])
+        .trim()
+        .to_owned();
+    Scenario { repo, base, head }
+}
+
 /// The path of the lying entry in `hostile_config_entry`.
 pub const HOSTILE_CONFIG_PATH: &str = ".review-tool/config.toml";
 
