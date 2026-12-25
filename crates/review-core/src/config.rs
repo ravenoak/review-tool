@@ -456,10 +456,18 @@ fn read(bytes: &[u8], origin: Origin) -> Result<RuleSet, ConfigError> {
         .collect::<Result<_, _>>()?;
     let mut governs = Vec::with_capacity(raw.governs.len());
     for entry in raw.governs {
-        if entry.doc.is_empty() || entry.doc.len() > MAX_GLOB_BYTES {
+        // The doc is a repo-relative path: not absolute, no `..` (M1.5 reads it).
+        if entry.doc.is_empty()
+            || entry.doc.len() > MAX_GLOB_BYTES
+            || entry.doc.starts_with('/')
+            || has_dotdot_component(&entry.doc)
+        {
             return Err(ConfigError::InvalidGlob);
         }
         for path in &entry.paths {
+            if has_dotdot_component(path) {
+                return Err(ConfigError::InvalidGlob);
+            }
             compile(path)?;
         }
         governs.push((entry.doc, entry.paths));
@@ -478,6 +486,11 @@ fn read(bytes: &[u8], origin: Origin) -> Result<RuleSet, ConfigError> {
         generated,
         governs,
     })
+}
+
+/// True if a `/`-separated path has a component that is exactly `..`.
+fn has_dotdot_component(path: &str) -> bool {
+    path.split('/').any(|c| c == "..")
 }
 
 /// The work factor of a glob: its wildcards plus one (R44).
