@@ -505,7 +505,14 @@ fn pair_big_exact(adds: Vec<Big>, dels: Vec<Big>) -> (Vec<FileChange>, Vec<Big>,
 /// stops when it passes the limit, so the size is not known.
 fn too_many_changed_files(limit: usize) -> Error {
     Error::Usage(format!(
-        "more than the limit of {limit} changed entries (files, and directories added or removed); use git diff for a change this size"
+        "more than the limit of {limit} changed entries (files, and directories touched, added or removed); use git diff for a change this size"
+    ))
+}
+
+/// The refusal of R38 for a long path: the limit, and no path.
+fn too_long() -> Error {
+    Error::Usage(format!(
+        "a path is longer than {MAX_PATH_BYTES} bytes; use git diff for a change this size"
     ))
 }
 
@@ -516,24 +523,40 @@ fn too_deep(limit: usize) -> Error {
     ))
 }
 
-/// The tree walk's visitor: the recorder, behind a count that stops the walk
-/// when the number of entries passes `limit` (R35). Everything the walk lists
-/// counts, except a directory whose contents changed: a modification of a tree
-/// by a tree where both objects really are trees. That entry lists its
-/// children, which count, and becomes no unit of its own. A tree-to-tree
-/// modification that has a side naming a blob lies (R34), becomes a file unit,
-/// and counts. So does every file, in every status, and every directory that
-/// was added or removed (it can lie too). Whether a side lies is read from the
-/// object header, as `entry_lies` does, with no content read, and a header that
-/// cannot be read does not excuse the entry. A rename is not yet paired here,
-/// so it counts as its deletion and its addition. The entry that passes the
-/// limit is not recorded, so the records never number more than `limit`.
+/// The longest path, in bytes, that the walk lists (R38). It is the longest path
+/// the platforms we support allow: `PATH_MAX` is 4096 on Linux and 1024 on
+/// macOS. Longer than that is no tree a checkout can hold, and each queued tree
+/// holds a copy of its path, so without it long names at depth would defeat the
+/// bound on entries and levels.
+const MAX_PATH_BYTES: usize = 4096;
+
+/// The tree walk's visitor: the recorder, behind three bounds that stop the walk
+/// (R35, R38).
 ///
-/// A modification of a real directory is not recorded: it is no unit and holds
-/// no file, and the recorder stores a full path for each change, so a chain of
-/// D nested directories would keep D paths for one changed file (R38). Its
-/// children are listed and counted. The walk's own path bookkeeping goes through
-/// the other methods and is not affected.
+/// * Entries. Every change the walk lists counts, and so does every tree it
+///   queues, which is every change of a directory: files in every status,
+///   directories added, removed or touched (a modification of a directory by a
+///   directory, real or lying). A file changed under three directories is four
+///   entries. The trees count because each queued tree holds a copy of its
+///   path: counting only files would let many disjoint deep chains grow the
+///   queue by files times depth. A rename is not yet paired here, so it counts as
+///   its deletion and its addition. A lying directory entry (R34) becomes a unit.
+///   The change that passes `limit` is not recorded, so the records never number
+///   more than `limit`, and the queue never holds more than one tree over it.
+/// * Depth: see below.
+/// * Path bytes: a listed entry (or a queued tree) whose path is longer than
+///   `MAX_PATH_BYTES` stops the walk. The path is read from the recorder in
+///   `visit`, where the walk has pushed the entry's name, so it has copied at
+///   most one name past the bound. An unchanged entry is pushed and never
+///   listed, and its name is no reason to refuse.
+///
+/// A modification of a real directory (both objects proved to be trees, read
+/// from the object header as `entry_lies` does, and an unreadable header does
+/// not excuse it) is counted but not recorded: it is no unit and holds no file,
+/// and the recorder stores a full path for each change it is given, so a chain
+/// of D nested directories would keep D paths for one changed file (R38). Its
+/// children are listed and counted. The walk's own path bookkeeping goes
+/// through the other methods and is not affected.
 ///
 /// The depth is the number of directories above the entries of the tree being
 /// listed, counted as the walk queues and dequeues trees (the walk is breadth
@@ -558,6 +581,7 @@ struct Bounded<'a> {
     /// The level of each tree that is queued, in queue order.
     queued: std::collections::VecDeque<usize>,
     too_deep: bool,
+    too_long: bool,
 }
 
 impl Bounded<'_> {
@@ -608,13 +632,20 @@ impl gix_diff::tree::Visit for Bounded<'_> {
             self.too_deep = true;
             return std::ops::ControlFlow::Break(());
         }
-        if self.is_real_directory_change(&change) {
-            return std::ops::ControlFlow::Continue(());
+        // The path of the entry, as the walk has built it. Read here and not
+        // as it is pushed: an unchanged entry with a long name is pushed and
+        // never listed, and is no reason to refuse the change.
+        if self.recorder.path().len() > MAX_PATH_BYTES {
+            self.too_long = true;
+            return std::ops::ControlFlow::Break(());
         }
         self.seen = self.seen.saturating_add(1);
         if self.seen > self.limit {
             self.over = true;
             return std::ops::ControlFlow::Break(());
+        }
+        if self.is_real_directory_change(&change) {
+            return std::ops::ControlFlow::Continue(());
         }
         self.recorder.visit(change)
     }
@@ -691,6 +722,7 @@ fn tree_changes(
         level: 0,
         queued: std::collections::VecDeque::new(),
         too_deep: false,
+        too_long: false,
     };
     let walked = gix_diff::tree(
         gix::objs::TreeRefIter::from_bytes(&lhs.data, lhs.id.kind()),
@@ -712,6 +744,9 @@ fn tree_changes(
     }
     if walk.too_deep {
         return Err(too_deep(max_depth));
+    }
+    if walk.too_long {
+        return Err(too_long());
     }
     walked.map_err(git_error)?;
     let recorder = walk.recorder;
@@ -1079,18 +1114,19 @@ mod tests {
     /// records are within the limit however deep the chain is.
     #[test]
     fn a_deep_chain_with_one_changed_file_keeps_one_record_and_not_one_per_level() {
-        // About 5 s on a laptop, nearly all of it git writing 3000 trees twice.
+        // About 3 s on a laptop, nearly all of it git writing 2000 trees twice.
+        // 2000 is as deep as a path of 1-byte names can go in 4096 bytes.
         let kept = review_testkit::with_timeout(
             std::time::Duration::from_secs(90),
-            "a chain of 3000 directories",
+            "a chain of 2000 directories",
             || {
-                let s = review_testkit::deep_chain(3000);
+                let s = review_testkit::deep_chain(2000);
                 let open = Repo::open(s.repo.path()).unwrap();
                 let (base, head) = (
                     open.resolve_commit(&s.base).unwrap(),
                     open.resolve_commit(&s.head).unwrap(),
                 );
-                // 3000 directories and one file are 3001 entries (R38).
+                // 2000 directories and one file are 2001 entries (R38).
                 let opts = Options {
                     max_changed_files: 5000,
                     max_tree_depth: 10_000,

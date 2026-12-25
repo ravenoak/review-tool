@@ -255,8 +255,16 @@ fn a_path_of_several_long_names_over_4096_bytes_is_refused_by_every_walk() {
     .expect("under the limit");
     assert_eq!(m.files.len(), 1);
     check_conservation(ok.repo.path(), &m, &Options::default()).expect("under the limit");
-    // The verifier refuses the long one too, whatever model it is handed.
-    assert_too_long(check_conservation(s.repo.path(), &m, &Options::default()));
+    // The verifier refuses the long one too, whatever model it is handed: here
+    // the model of the short one, pointed at the long one's commits.
+    let mut forged = m.clone();
+    forged.revisions.base = s.base.clone();
+    forged.revisions.head = s.head.clone();
+    assert_too_long(check_conservation(
+        s.repo.path(),
+        &forged,
+        &Options::default(),
+    ));
 }
 
 #[test]
