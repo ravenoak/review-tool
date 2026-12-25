@@ -65,7 +65,7 @@ pub fn hostile_tree() -> Scenario {
 /// Writes a tree object with `hash-object --literally` from `(mode, name, id)`
 /// entries, in the order given (git's order is the caller's job), and returns
 /// its id. Modes are octal text and can be any a tree may hold on disk.
-fn literal_tree(repo: &mut RepoBuilder, entries: &[(&str, &str, &str)]) -> String {
+pub(super) fn literal_tree(repo: &mut RepoBuilder, entries: &[(&str, &str, &str)]) -> String {
     let mut raw = Vec::new();
     for (mode, name, id) in entries {
         raw.extend_from_slice(format!("{mode} {name}\0").as_bytes());

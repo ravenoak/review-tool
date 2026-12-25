@@ -34,8 +34,8 @@ pub use scenarios::{
     file_to_symlink, hostile_config_entry, hostile_tree, hostile_tree_diff, hostile_tree_swap,
     identical, large_blob, lfs_pointer, lying_commit_graph, many_renames, mode_and_edit, mode_only,
     non_utf8, odd_modes, odd_paths, poisoned, poisoned_in, poisoned_paths, raw_byte_path, reftable,
-    rename_edit, rename_pure, replace_ref, sha256, shallow, stack, submodule_added, symlink_added,
-    unrelated, with_alternates, with_grafts,
+    rename_edit, rename_pure, replace_ref, sha256, shallow, shared_blob_pair, stack,
+    submodule_added, symlink_added, unrelated, with_alternates, with_grafts,
 };
 
 const AUTHOR_NAME: &str = "Fixture Author";

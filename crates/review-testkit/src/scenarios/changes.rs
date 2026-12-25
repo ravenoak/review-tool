@@ -1,6 +1,7 @@
 //! Scenarios about what changed between two commits: renames, modes, binary
 //! files, odd paths and the like.
 
+use super::hostile::literal_tree;
 use super::{GITLINK_OID, commit_index, hash_blob, numbered, stage_entry};
 use crate::{RepoBuilder, Scenario};
 
@@ -411,5 +412,46 @@ pub fn attributes_in_head() -> Scenario {
         b"def f():\n    return 10\n\ndef g():\n    return 20\n",
     );
     let head = repo.commit("hide python from git, and edit it");
+    Scenario { repo, base, head }
+}
+
+/// `paths` files (`p0000.txt`, `p0001.txt`, ...) that all hold the very same
+/// two blobs: `lines` lines at `base`, the same lines with three edits at
+/// `head`. For scale tests of the work that is done once per blob pair. The
+/// trees are written with plumbing, so the files cost one object each and no
+/// work tree.
+pub fn shared_blob_pair(paths: usize, lines: usize) -> Scenario {
+    let mut repo = RepoBuilder::new();
+    // Three edits far apart: three line hunks.
+    let edited = [lines / 4 + 1, lines / 2 + 1, lines * 3 / 4 + 1];
+    let text = |with_edits: bool| -> Vec<u8> {
+        (1..=lines)
+            .map(|i| {
+                if with_edits && edited.contains(&i) {
+                    format!("shared line {i} EDITED\n")
+                } else {
+                    format!("shared line {i}\n")
+                }
+            })
+            .collect::<String>()
+            .into_bytes()
+    };
+    let old = hash_blob(&mut repo, &text(false));
+    let new = hash_blob(&mut repo, &text(true));
+    let names: Vec<String> = (0..paths).map(|i| format!("p{i:04}.txt")).collect();
+    let tree = |repo: &mut RepoBuilder, oid: &str| {
+        let entries: Vec<(&str, &str, &str)> =
+            names.iter().map(|n| ("100644", n.as_str(), oid)).collect();
+        literal_tree(repo, &entries)
+    };
+    let (before, after) = (tree(&mut repo, &old), tree(&mut repo, &new));
+    let base = repo
+        .git(&["commit-tree", &before, "-m", "base"])
+        .trim()
+        .to_owned();
+    let head = repo
+        .git(&["commit-tree", &after, "-p", &base, "-m", "head"])
+        .trim()
+        .to_owned();
     Scenario { repo, base, head }
 }

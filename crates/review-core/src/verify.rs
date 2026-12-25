@@ -19,6 +19,8 @@ use crate::{Error, Model, Options, Repo, apply_hunks, build_model, validate_hunk
 thread_local! {
     /// How many times `check_conservation` called `apply_hunks` on this thread.
     pub(crate) static APPLY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many blobs `check_conservation` read on this thread.
+    pub(crate) static BLOB_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `apply_hunks`, counted in tests so that a test can show it is never reached
@@ -295,6 +297,8 @@ fn read_side(
     if size > opts.max_blob_bytes {
         return Err(fail("blob_too_large", format!("file {file}")));
     }
+    #[cfg(test)]
+    BLOB_READS.with(|c| c.set(c.get() + 1));
     repo.read_blob(id)
         .map_err(|_| fail("blob_unreadable", format!("file {file}")))
 }
@@ -806,5 +810,107 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    // ---- #22: a blob pair is read and rebuilt once ----
+
+    fn reads() -> usize {
+        BLOB_READS.with(std::cell::Cell::get)
+    }
+
+    fn reset() {
+        APPLY_CALLS.with(|c| c.set(0));
+        BLOB_READS.with(|c| c.set(0));
+    }
+
+    /// 200 paths hold one pair of blobs, with three hunks each. The verifier
+    /// reads the pair and rebuilds the text once, forward and back, and not once
+    /// per path. Measured before the change (debug build, `lines` = 20,000):
+    /// `build_model` 0.87 s, `check_conservation` 4.86 s. After it,
+    /// `check_conservation` is little more than the recompute inside it, so a
+    /// time limit that fails the old code (5 s) leaves no margin over the new
+    /// one (about 1 s) on a slow runner: the test counts the work instead.
+    #[test]
+    fn paths_that_share_a_blob_pair_are_read_and_rebuilt_once() {
+        let s = review_testkit::shared_blob_pair(200, 2000);
+        let opts = Options::default();
+        let model = build_model(s.repo.path(), &s.base, &s.head, None, &opts).unwrap();
+        assert_eq!((model.files.len(), model.hunks.len()), (200, 600));
+        reset();
+        independent(&s.repo, &model, &opts).expect("an honest model passes");
+        assert_eq!(calls(), 2, "apply_hunks: forward and back, once");
+        assert_eq!(reads(), 2, "the old and the new blob, once");
+    }
+
+    /// The same for files with no line hunks: the hunk cap is spent at the first
+    /// file, so all 200 paths are changed text that claims the cap, and the
+    /// verifier classifies the pair once.
+    #[test]
+    fn zero_line_paths_that_share_a_blob_pair_are_read_once() {
+        let s = review_testkit::shared_blob_pair(200, 2000);
+        let opts = with_cap(1);
+        let model = build_model(s.repo.path(), &s.base, &s.head, None, &opts).unwrap();
+        assert_eq!((model.files.len(), model.hunks.len()), (200, 200));
+        reset();
+        independent(&s.repo, &model, &opts).expect("an honest model passes");
+        assert_eq!(reads(), 2, "the old and the new blob, once");
+    }
+
+    /// Three paths. `p.txt` goes from blob A to blob C. `q.txt` shares the old
+    /// blob with it and `r.txt` shares the new one, and each is given the hunk of
+    /// `p.txt`, which does not rebuild them. A cache that keyed on only one of
+    /// the two ids would take the hunk as verified.
+    fn pairs_sharing_one_side() -> (RepoBuilder, String, String) {
+        let mut repo = RepoBuilder::new();
+        repo.write("p.txt", b"a\nb\nc\n");
+        repo.write("q.txt", b"a\nb\nc\n");
+        repo.write("r.txt", b"a\nb1\nb2\nc\n");
+        let base = repo.commit("base");
+        repo.write("p.txt", b"a\nX\nc\n");
+        repo.write("q.txt", b"a\nY\nZ\nc\n");
+        repo.write("r.txt", b"a\nX\nc\n");
+        let head = repo.commit("head");
+        (repo, base, head)
+    }
+
+    #[test]
+    fn a_pair_that_shares_only_one_blob_is_not_taken_as_verified() {
+        let (repo, base, head) = pairs_sharing_one_side();
+        let opts = Options::default();
+        let model = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        independent(&repo, &model, &opts).expect("an honest model passes");
+        // p.txt (file 0) has one hunk, (1,1,1,1). The others get its numbers.
+        let p_hunk = model.hunks[0].clone();
+        assert_eq!((p_hunk.old_len, p_hunk.new_len), (1, 1));
+        for (name, file) in [("q.txt", 1), ("r.txt", 2)] {
+            let mut m = model.clone();
+            for h in m.hunks.iter_mut().filter(|h| h.file == file) {
+                (h.old_start, h.old_len, h.new_start, h.new_len) = (
+                    p_hunk.old_start,
+                    p_hunk.old_len,
+                    p_hunk.new_start,
+                    p_hunk.new_len,
+                );
+            }
+            // Two ids stay different: the duplicate-id check is not what is tested.
+            assert_eq!(
+                code_of(independent(&repo, &m, &opts)),
+                "hunk_tail",
+                "{name}"
+            );
+        }
+    }
+
+    /// The same pair with other hunks is verified on its own, not skipped.
+    #[test]
+    fn the_same_pair_with_other_hunks_is_verified_again() {
+        let s = review_testkit::shared_blob_pair(3, 2000);
+        let opts = Options::default();
+        let mut model = build_model(s.repo.path(), &s.base, &s.head, None, &opts).unwrap();
+        independent(&s.repo, &model, &opts).expect("an honest model passes");
+        // The third path (file 2) says its first hunk adds one more line.
+        let at = model.hunks.iter().position(|h| h.file == 2).unwrap();
+        model.hunks[at].new_len += 1;
+        assert!(independent(&s.repo, &model, &opts).is_err());
     }
 }
