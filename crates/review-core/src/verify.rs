@@ -1022,4 +1022,92 @@ mod tests {
         .into();
         assert_eq!(modes, expected);
     }
+
+    // ---- F4: the oids of a file are the tree's ----
+
+    /// One text file edited, with its line hunks replaced by the one zero-line
+    /// hunk of a file with no changes. The two oids are what the test sets.
+    fn zero_line_edit(old: Option<&str>, new: Option<&str>) -> Result<(), Error> {
+        use crate::model::ModelHunk;
+        let mut repo = RepoBuilder::new();
+        repo.write("f.txt", b"one\ntwo\n");
+        let base = repo.commit("base");
+        repo.write("f.txt", b"one\nTWO\n");
+        let head = repo.commit("head");
+        let opts = Options::default();
+        let mut m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        independent(&repo, &m, &opts).expect("an honest model passes");
+        let template = m.hunks.pop().unwrap();
+        m.hunks = vec![ModelHunk {
+            old_start: 0,
+            old_len: 0,
+            new_start: 0,
+            new_len: 0,
+            ..template
+        }];
+        if let Some(old) = old {
+            m.files[0].old_oid = Some(old.to_owned());
+        }
+        if let Some(new) = new {
+            m.files[0].new_oid = Some(new.to_owned());
+        }
+        independent(&repo, &m, &opts)
+    }
+
+    /// A model that names other objects than the tree does, on a file with no
+    /// line hunks. Today the oid of such a file is checked by nothing before the
+    /// recompute: a tree oid on a side is taken for a lie of the tree (the file
+    /// has nothing to read), and the same blob on both sides has equal bytes.
+    #[test]
+    fn the_oids_of_a_zero_line_file_must_be_the_trees() {
+        let mut repo = RepoBuilder::new();
+        repo.write("f.txt", b"one\ntwo\n");
+        repo.commit("base");
+        let root_tree = repo.git(&["rev-parse", "HEAD^{tree}"]).trim().to_owned();
+        let old_blob = repo.git(&["rev-parse", "HEAD:f.txt"]).trim().to_owned();
+        // A tree oid on the new side.
+        assert_eq!(
+            code_of(zero_line_edit(None, Some(&root_tree))),
+            "oid_mismatch"
+        );
+        // The same blob on both sides: equal bytes, so nothing reads a change.
+        assert_eq!(
+            code_of(zero_line_edit(None, Some(&old_blob))),
+            "oid_mismatch"
+        );
+    }
+
+    #[test]
+    fn the_oids_of_a_renamed_file_are_checked_per_path() {
+        use review_testkit::rename_pure;
+        let mut s = rename_pure();
+        // Another blob that the repository holds.
+        s.repo.write("other.txt", b"another file\n");
+        let other = s
+            .repo
+            .git(&["hash-object", "-w", "other.txt"])
+            .trim()
+            .to_owned();
+        let opts = Options::default();
+        let model = build_model(s.repo.path(), &s.base, &s.head, None, &opts).unwrap();
+        independent(&s.repo, &model, &opts).expect("an honest model passes");
+        // The old and the new side each name the wrong object.
+        for side in [true, false] {
+            let mut m = model.clone();
+            if side {
+                m.files[0].old_oid = Some(other.clone());
+            } else {
+                m.files[0].new_oid = Some(other.clone());
+            }
+            assert_eq!(
+                code_of(independent(&s.repo, &m, &opts)),
+                "oid_mismatch",
+                "old side: {side}"
+            );
+        }
+        // A side that the file does not have.
+        let mut m = model.clone();
+        m.files[0].old_oid = None;
+        assert_eq!(code_of(independent(&s.repo, &m, &opts)), "oid_mismatch");
+    }
 }
