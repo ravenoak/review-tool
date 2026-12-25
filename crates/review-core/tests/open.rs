@@ -208,6 +208,52 @@ fn reduced_trust_keeps_the_config_filter() {
     );
 }
 
+/// A blob of 17 MiB that compresses to a few KiB, committed to a fresh repo.
+/// Returns the repo and the blob's hex id. gix's reduced-trust limit is 16 MiB.
+fn repo_with_17_mib_blob() -> (RepoBuilder, String, u64) {
+    let size: u64 = 17 << 20;
+    let mut bytes = vec![b'a'; usize::try_from(size).unwrap() - 1];
+    bytes.push(b'\n');
+    let mut repo = RepoBuilder::new();
+    repo.write("big.txt", &bytes);
+    repo.commit("big blob");
+    let hex = repo.git(&["rev-parse", "HEAD:big.txt"]).trim().to_owned();
+    (repo, hex, size)
+}
+
+/// At reduced trust gix limits every object allocation to 16 MiB, so reading a
+/// blob over that failed although our own cap allows it (#45). The cap is what
+/// bounds a read, so `hardened_options` turns gix's limit off.
+#[test]
+fn reduced_trust_reads_a_blob_over_gix_default_limit_within_our_cap() {
+    let (repo, hex, size) = repo_with_17_mib_blob();
+    let reduced = Repo::open_enforcing_trust(repo.path(), gix::sec::Trust::Reduced).expect("open");
+    let bytes = reduced
+        .read_blob_capped(&hex, size)
+        .unwrap_or_else(|e| panic!("a blob within our cap was refused at reduced trust: {e}"));
+    assert_eq!(u64::try_from(bytes.len()).unwrap(), size);
+    // The same blob at full trust, as the control: the fixture is readable.
+    let full = open(repo.path());
+    assert_eq!(
+        full.read_blob_capped(&hex, size).unwrap().len(),
+        bytes.len()
+    );
+}
+
+/// Turning gix's limit off must leave our cap as the bound, at every trust.
+#[test]
+fn reduced_trust_still_refuses_a_blob_over_our_cap() {
+    let (repo, hex, size) = repo_with_17_mib_blob();
+    for trust in [gix::sec::Trust::Reduced, gix::sec::Trust::Full] {
+        let opened = Repo::open_enforcing_trust(repo.path(), trust).expect("open");
+        let e = opened.read_blob_capped(&hex, size - 1).unwrap_err();
+        assert!(
+            matches!(&e, Error::Git(m) if m.contains("over the cap")),
+            "{trust:?}: {e:?}"
+        );
+    }
+}
+
 #[test]
 fn alternates_refused() {
     let scenario = with_alternates();
