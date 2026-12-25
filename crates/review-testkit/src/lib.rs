@@ -14,7 +14,10 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod deadline;
 mod scenarios;
+
+pub use deadline::with_timeout;
 
 pub use scenarios::{
     BASIC_HEAD_BYTES, BASIC_PATH, BIDI_PATH, CONFIG_AT_BASE, CONFIG_AT_FORK, CONFIG_AT_HEAD,
