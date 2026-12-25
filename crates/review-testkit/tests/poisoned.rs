@@ -292,6 +292,50 @@ fn fixture_bin_refuses_bad_input() {
 }
 
 #[test]
+fn fixture_bin_reports_a_missing_git_and_cleans_up() {
+    // With no git on PATH the builder cannot run. The bin must say so and exit
+    // 2 (not panic with 101), and must not leave a half-built root behind.
+    let dir = tempfile::tempdir().unwrap();
+    let no_bin = dir.path().join("no-bin");
+    fs::create_dir(&no_bin).unwrap();
+    let run = |root: &Path| {
+        let out = Command::new(env!("CARGO_BIN_EXE_fixture"))
+            .env_clear()
+            .env("PATH", &no_bin)
+            .args(["poisoned", root.to_str().unwrap()])
+            .output()
+            .expect("cannot run fixture");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // A root that does not exist yet: gone again afterward.
+    let missing = dir.path().join("missing");
+    let (code, stdout, stderr) = run(&missing);
+    assert_eq!(code, Some(2), "stdout {stdout:?} stderr {stderr:?}");
+    assert!(stdout.is_empty(), "{stdout:?}");
+    assert!(
+        stderr.contains("fixture:") && stderr.contains("git"),
+        "{stderr:?}"
+    );
+    assert!(!missing.exists(), "the half-built root is still there");
+
+    // An empty root that the caller made: kept, and empty again.
+    let empty = dir.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    let (code, _, stderr) = run(&empty);
+    assert_eq!(code, Some(2), "{stderr:?}");
+    assert_eq!(
+        fs::read_dir(&empty).unwrap().count(),
+        0,
+        "left files behind"
+    );
+}
+
+#[test]
 fn poisoned_in_refuses_an_unsafe_or_occupied_root() {
     let dir = tempfile::tempdir().unwrap();
     let spaced = dir.path().join("has space");
