@@ -1218,3 +1218,166 @@ fn lockfile_and_generated_has_the_kinds_and_flags_the_fixture_names() {
     );
     assert_eq!(t("src/lib.rs"), (Tier::T2, ContentKind::Code, vec![]));
 }
+
+// ---- a lockfile the tool cannot compare (F1, F2 of the M1.2 review; R50) ----
+
+/// Options that keep `Cargo.lock` of `lockfile_unprovable` from being diffed, and
+/// the reason each gives. The base is under the blob cap and the head is over it.
+fn unprovable_options() -> Vec<(&'static str, Options, review_core::model::Reason)> {
+    use review_core::model::Reason;
+    vec![
+        (
+            "blob cap",
+            Options {
+                max_blob_bytes: review_testkit::LOCKFILE_UNPROVABLE_CAP,
+                ..Options::default()
+            },
+            Reason::TooLarge,
+        ),
+        (
+            "diff budget",
+            Options {
+                max_total_diff_bytes: 1,
+                ..Options::default()
+            },
+            Reason::DiffBudgetExceeded,
+        ),
+        (
+            "line bound",
+            Options {
+                max_total_diff_lines: 1,
+                ..Options::default()
+            },
+            Reason::DiffWorkExceeded,
+        ),
+        (
+            "hunk cap",
+            Options {
+                max_hunks: 1,
+                ..Options::default()
+            },
+            Reason::HunkCapExceeded,
+        ),
+    ]
+}
+
+/// A head must not hide a new lockfile source by keeping the pair from being
+/// compared: past the blob cap, the diff budget, the line bound or the hunk cap
+/// the tool cannot prove there is no new source, so it flags (R50). The kind and
+/// the tier stay.
+#[test]
+fn a_cargo_lock_the_tool_cannot_compare_is_flagged() {
+    let s = review_testkit::lockfile_unprovable();
+    // With no bound the pair is compared, has line hunks and is flagged for the
+    // source it adds.
+    let m = build(&s);
+    assert_eq!(flags_of(&m, "Cargo.lock"), [Flag::LockfileNewSource]);
+    assert!(hunks_of(&m, "Cargo.lock").len() >= 2, "two line hunks");
+    for (what, opts, reason) in unprovable_options() {
+        let m = build_with(&s, &opts);
+        assert!(
+            m.not_analyzed
+                .iter()
+                .any(|n| n.path == "Cargo.lock" && n.reason == reason),
+            "{what}: {:?}",
+            m.not_analyzed
+        );
+        assert_eq!(
+            flags_of(&m, "Cargo.lock"),
+            [Flag::LockfileNewSource],
+            "{what}"
+        );
+        assert_eq!(kind_of(&m, "Cargo.lock"), ContentKind::Lockfile, "{what}");
+        assert_eq!(class_of(&m, "Cargo.lock").0, Tier::T3, "{what}");
+    }
+}
+
+/// The same at the default blob cap: a head Cargo.lock padded past 1 MiB.
+#[test]
+fn a_padded_cargo_lock_over_the_default_cap_is_flagged() {
+    let mut repo = RepoBuilder::new();
+    repo.write("big/Cargo.lock", b"version = 3\n");
+    let base = repo.commit("base");
+    let mut text = String::from(
+        "version = 3\n\n[[package]]\nname = \"evil\"\nversion = \"0.1.0\"\nsource = \"registry+evil\"\n",
+    );
+    while text.len() < 1_100_000 {
+        text.push_str("# padding padding padding padding padding padding padding\n");
+    }
+    repo.write("big/Cargo.lock", text.as_bytes());
+    let head = repo.commit("pad");
+    let m = build(&Scenario { repo, base, head });
+    assert_eq!(flags_of(&m, "big/Cargo.lock"), [Flag::LockfileNewSource]);
+    assert!(m.not_analyzed.iter().any(|n| n.path == "big/Cargo.lock"
+        && n.reason == review_core::model::Reason::TooLarge));
+}
+
+/// Equal blobs (an exact rename, a mode change) have no new side to compare and
+/// are not flagged, whatever the bounds. Another lockfile name is not flagged
+/// either (#66).
+#[test]
+fn equal_blobs_and_other_names_are_not_flagged_when_the_pair_is_not_compared() {
+    let s = review_testkit::lockfile_unprovable();
+    let mut all = vec![("no bound", Options::default(), None)];
+    all.extend(
+        unprovable_options()
+            .into_iter()
+            .map(|(w, o, r)| (w, o, Some(r))),
+    );
+    for (what, opts, _) in all {
+        let m = build_with(&s, &opts);
+        assert_eq!(flags_of(&m, "modeonly/Cargo.lock"), [], "{what}");
+        assert_eq!(flags_of(&m, "renamed_to/Cargo.lock"), [], "{what}");
+        assert_eq!(flags_of(&m, "other/yarn.lock"), [], "{what}");
+    }
+}
+
+/// The flag is for a file with a new side: a deleted `Cargo.lock` has none.
+#[test]
+fn a_deleted_cargo_lock_is_not_flagged_when_the_pair_is_not_compared() {
+    let mut repo = RepoBuilder::new();
+    repo.write("gone/Cargo.lock", b"version = 3\n");
+    let base = repo.commit("base");
+    repo.remove("gone/Cargo.lock");
+    let head = repo.commit("delete");
+    let m = build(&Scenario { repo, base, head });
+    assert_eq!(flags_of(&m, "gone/Cargo.lock"), []);
+}
+
+/// F2: on a case-insensitive filesystem `cargo.lock` is the file Cargo reads, and
+/// so are `CARGO.LOCK` and a name with a character that folds to ASCII
+/// (U+212A is `k`). The FLAG follows the folded name. The kind and the tier stay
+/// exact, as the built-in `t3` names are: `t2` is more attention than `t3`.
+#[test]
+fn a_case_folded_cargo_lock_name_is_flagged_but_keeps_its_exact_kind_and_tier() {
+    for name in [
+        "cargo.lock",
+        "CARGO.LOCK",
+        "Cargo.loc\u{212a}",
+        "d/cargo.lock",
+    ] {
+        let mut repo = RepoBuilder::new();
+        repo.write(name, b"version = 3\n");
+        let base = repo.commit("base");
+        repo.write(
+            name,
+            b"version = 3\n\n[[package]]\nname = \"p\"\nversion = \"1\"\nsource = \"registry+x\"\n",
+        );
+        let head = repo.commit("add a source");
+        let m = build(&Scenario { repo, base, head });
+        assert_eq!(flags_of(&m, name), [Flag::LockfileNewSource], "{name:?}");
+        assert_eq!(kind_of(&m, name), ContentKind::Code, "{name:?}");
+        assert_eq!(class_of(&m, name).0, Tier::T2, "{name:?}");
+    }
+    // A name that is not Cargo.lock in any spelling is not flagged.
+    let mut repo = RepoBuilder::new();
+    repo.write("cargo.lockx", b"version = 3\n");
+    let base = repo.commit("base");
+    repo.write(
+        "cargo.lockx",
+        b"version = 3\n\n[[package]]\nname = \"p\"\nversion = \"1\"\nsource = \"registry+x\"\n",
+    );
+    let head = repo.commit("add a source");
+    let m = build(&Scenario { repo, base, head });
+    assert_eq!(flags_of(&m, "cargo.lockx"), []);
+}

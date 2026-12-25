@@ -1871,3 +1871,98 @@ fn a_shared_pair_at_a_lockfile_and_another_name_is_checked_for_each() {
         }
     }
 }
+
+// ---- a lockfile the tool cannot compare (F1 of the M1.2 review; R50) ----
+
+/// The verifier derives the flag of a pair that was not compared from the oids
+/// alone, for each bound, and rejects a model that drops it or adds it where the
+/// blobs are equal.
+#[test]
+fn the_verifier_agrees_on_a_lockfile_that_was_not_compared() {
+    let s = review_testkit::lockfile_unprovable();
+    let cap = review_testkit::LOCKFILE_UNPROVABLE_CAP;
+    let bounds = [
+        ("no bound", Options::default()),
+        (
+            "blob cap",
+            Options {
+                max_blob_bytes: cap,
+                ..Options::default()
+            },
+        ),
+        (
+            "diff budget",
+            Options {
+                max_total_diff_bytes: 1,
+                ..Options::default()
+            },
+        ),
+        (
+            "line bound",
+            Options {
+                max_total_diff_lines: 1,
+                ..Options::default()
+            },
+        ),
+        (
+            "hunk cap",
+            Options {
+                max_hunks: 1,
+                ..Options::default()
+            },
+        ),
+    ];
+    for (what, opts) in bounds {
+        let m = build_with(&s, &opts);
+        check_with(&s, &m, &opts).unwrap_or_else(|e| panic!("{what}: honest model: {e}"));
+        assert_eq!(
+            hunk_of(&mut m.clone(), "Cargo.lock").flags,
+            [Flag::LockfileNewSource],
+            "{what}"
+        );
+        // Dropping the flag hides a possible new source.
+        let mut lie = m.clone();
+        hunk_of(&mut lie, "Cargo.lock").flags.clear();
+        assert_eq!(
+            code_of(check_with(&s, &lie, &opts)),
+            "flags_mismatch",
+            "{what}"
+        );
+        // Equal blobs and another name must not carry the flag.
+        for path in [
+            "modeonly/Cargo.lock",
+            "renamed_to/Cargo.lock",
+            "other/yarn.lock",
+        ] {
+            let mut lie = m.clone();
+            hunk_of(&mut lie, path).flags = vec![Flag::LockfileNewSource];
+            assert_eq!(
+                code_of(check_with(&s, &lie, &opts)),
+                "flags_mismatch",
+                "{what}: {path}"
+            );
+        }
+    }
+}
+
+/// F2: the verifier uses the same folded name rule as the engine.
+#[test]
+fn the_verifier_agrees_on_a_case_folded_cargo_lock_name() {
+    let mut repo = RepoBuilder::new();
+    repo.write("CARGO.LOCK", b"version = 3\n");
+    let base = repo.commit("base");
+    repo.write(
+        "CARGO.LOCK",
+        b"version = 3\n\n[[package]]\nname = \"p\"\nversion = \"1\"\nsource = \"registry+x\"\n",
+    );
+    let head = repo.commit("add a source");
+    let s = Scenario { repo, base, head };
+    let mut m = build(&s);
+    check(&s, &m).expect("the honest model passes");
+    assert_eq!(
+        hunk_of(&mut m, "CARGO.LOCK").flags,
+        [Flag::LockfileNewSource]
+    );
+    hunk_of(&mut m, "CARGO.LOCK").flags.clear();
+    assert_eq!(code_of(check(&s, &m)), "flags_mismatch");
+}

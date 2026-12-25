@@ -526,7 +526,13 @@ mod tests {
     fn only_a_file_named_cargo_lock_is_a_cargo_lock() {
         assert!(is_cargo_lock(b"Cargo.lock"));
         assert!(is_cargo_lock(b"a/b/Cargo.lock"));
-        assert!(!is_cargo_lock(b"cargo.lock"));
+        // The flag follows the name a case-insensitive filesystem reads (F2 of
+        // the M1.2 review): ASCII case and the characters that fold to ASCII.
+        assert!(is_cargo_lock(b"cargo.lock"));
+        assert!(is_cargo_lock(b"CARGO.LOCK"));
+        assert!(is_cargo_lock(b"a/Cargo.loc\xe2\x84\xaa"));
+        assert!(!is_cargo_lock(b"cargo.lockx"));
+        assert!(!is_cargo_lock(b"cargo.loc"));
         assert!(!is_cargo_lock(b"Cargo.lock/x"));
         assert!(!is_cargo_lock(b"xCargo.lock"));
         assert!(!is_cargo_lock(b"a/package-lock.json"));

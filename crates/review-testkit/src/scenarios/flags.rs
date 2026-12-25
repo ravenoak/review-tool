@@ -365,3 +365,68 @@ pub fn mechanical_group_with_deviant() -> Scenario {
     let head = repo.commit("move the call sites to log_with");
     Scenario { repo, base, head }
 }
+
+// ---- a lockfile the tool cannot compare (F1 of the M1.2 review) ----
+
+/// A `Cargo.lock` body of one registry package and `extra` more, then `pad`
+/// comment lines.
+fn lock_body(extra: &[(&str, &str)], pad: usize) -> Vec<u8> {
+    let mut text = String::from("version = 3\n");
+    text.push_str(&format!(
+        "\n[[package]]\nname = \"alpha\"\nversion = \"1.0.0\"\nsource = \"{REGISTRY}\"\n"
+    ));
+    for (name, source) in extra {
+        text.push_str(&format!(
+            "\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\nsource = \"{source}\"\n"
+        ));
+    }
+    for i in 0..pad {
+        text.push_str(&format!("# padding line {i:03}\n"));
+    }
+    text.into_bytes()
+}
+
+/// Bytes of the base `Cargo.lock` of `lockfile_unprovable`: under
+/// `LOCKFILE_UNPROVABLE_CAP`. The head one is over it.
+pub const LOCKFILE_UNPROVABLE_CAP: u64 = 300;
+
+/// A `Cargo.lock` that gains a source and that the tool may not be able to
+/// compare, next to the cases that must not flag. A bound (blob cap, diff
+/// budget, line bound or hunk cap) that keeps the pair from being diffed must
+/// still flag the new source: the tool cannot prove there is none (R50).
+///
+/// * `Cargo.lock`: head changes the version line and adds a package from
+///   `registry+https://evil.example.invalid/index`, with comment padding that
+///   takes it over `LOCKFILE_UNPROVABLE_CAP`. Two line hunks. The base is under
+///   the cap.
+/// * `modeonly/Cargo.lock`: head makes it executable. Equal blobs, no flag.
+/// * `other/yarn.lock`: head grows it over the cap. Another name, no flag (#66).
+/// * `renamed_from/Cargo.lock` to `renamed_to/Cargo.lock`: an exact rename.
+///   Equal blobs, no flag.
+pub fn lockfile_unprovable() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("Cargo.lock", &lock_body(&[], 0));
+    repo.write("modeonly/Cargo.lock", &lock_body(&[("m", MIRROR)], 0));
+    repo.write("other/yarn.lock", b"alpha@1:\n  version \"1.0.0\"\n");
+    repo.write("renamed_from/Cargo.lock", &lock_body(&[("r", GIT)], 0));
+    let base = repo.commit("base");
+    let mut head_lock = lock_body(
+        &[("evil", "registry+https://evil.example.invalid/index")],
+        60,
+    );
+    head_lock = String::from_utf8(head_lock)
+        .expect("text")
+        .replacen("version = 3", "version = 4", 1)
+        .into_bytes();
+    repo.write("Cargo.lock", &head_lock);
+    repo.chmod_x("modeonly/Cargo.lock");
+    let mut yarn = String::from("alpha@1:\n  version \"1.0.0\"\n");
+    for i in 0..40 {
+        yarn.push_str(&format!("# padding line {i:03}\n"));
+    }
+    repo.write("other/yarn.lock", yarn.as_bytes());
+    repo.remove("renamed_from/Cargo.lock");
+    repo.write("renamed_to/Cargo.lock", &lock_body(&[("r", GIT)], 0));
+    let head = repo.commit("add a source to a lockfile");
+    Scenario { repo, base, head }
+}
