@@ -159,14 +159,14 @@ fn head_attributes_cannot_hide_a_file() {
 
 #[test]
 fn poisoned_in_a_chosen_root_builds_a_readable_repo() {
-    // The fixture bin builds in a directory it is given. The base commit has
-    // no path in it, so it is the same everywhere. The head holds the payload
-    // path in `.gitmodules`, so it follows the directory.
+    // The fixture bin builds in a directory it is given. Neither commit holds
+    // a path of the build directory (the `.gitmodules` URL is relative), so
+    // both ids are the same everywhere (#10).
     let dir = tempfile::tempdir().unwrap();
     let a = poisoned_in(&dir.path().join("one")).expect("build one");
     let b = poisoned();
     assert_eq!(a.base, b.base);
-    assert_ne!(a.head, b.head);
+    assert_eq!(a.head, b.head);
     let repo = Repo::open(a.repo.path()).expect("open");
     for rev in [&a.base, &a.head] {
         let id = repo.resolve_commit(rev).expect("resolve");
