@@ -227,3 +227,32 @@ pub fn with_grafts() -> Scenario {
     repo.write(".git/info/grafts", format!("{head}\n").as_bytes());
     Scenario { repo, base, head }
 }
+
+/// Rewrites commit-graph bytes so that `head`'s first parent is `base`.
+#[allow(dead_code)] // Used from the next commit on.
+fn lie_about_parent(_data: &mut [u8], _base: &str, _head: &str) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::{RepoBuilder, lie_about_parent, two_commits};
+
+    #[test]
+    fn lying_about_a_sha256_commit_graph_says_it_is_sha1_only() {
+        let mut repo = RepoBuilder::new_with_init(&["--object-format=sha256"]);
+        let (base, head) = two_commits(&mut repo);
+        repo.git(&["commit-graph", "write", "--reachable"]);
+        let mut data = fs::read(repo.path().join(".git/objects/info/commit-graph")).unwrap();
+        let err = lie_about_parent(&mut data, &base, &head).unwrap_err();
+        assert!(err.contains("SHA-256") && err.contains("SHA-1"), "{err}");
+    }
+
+    #[test]
+    fn lying_about_something_that_is_not_a_commit_graph_is_an_error() {
+        let err = lie_about_parent(&mut [0u8; 4], "a", "b").unwrap_err();
+        assert!(err.contains("commit-graph"), "{err}");
+    }
+}
