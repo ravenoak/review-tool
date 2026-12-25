@@ -1,5 +1,6 @@
 //! Trees that no git client writes, made with `hash-object --literally`.
 
+use super::unhex;
 use crate::{RepoBuilder, Scenario};
 
 // ---- hostile tree (Task 6 fix round) ----
@@ -27,12 +28,6 @@ pub fn hostile_tree() -> Scenario {
     let code = repo.git(&["rev-parse", "HEAD:code.txt"]).trim().to_owned();
     let a_tree = repo.git(&["rev-parse", "HEAD^{tree}"]).trim().to_owned();
 
-    let unhex = |h: &str| -> Vec<u8> {
-        (0..h.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&h[i..i + 2], 16).expect("hex"))
-            .collect()
-    };
     // Entries in git's order: mode, space, name, NUL, raw id.
     let mut raw = Vec::new();
     for (mode, name, id) in [
@@ -41,7 +36,7 @@ pub fn hostile_tree() -> Scenario {
         ("100644", HOSTILE_FILE_ENTRY, &a_tree),
     ] {
         raw.extend_from_slice(format!("{mode} {name}\0").as_bytes());
-        raw.extend(unhex(id));
+        raw.extend(unhex(id).expect("an object id is hex"));
     }
     repo.write("scratch.tree", &raw);
     let tree = repo
@@ -71,16 +66,10 @@ pub fn hostile_tree() -> Scenario {
 /// entries, in the order given (git's order is the caller's job), and returns
 /// its id. Modes are octal text and can be any a tree may hold on disk.
 fn literal_tree(repo: &mut RepoBuilder, entries: &[(&str, &str, &str)]) -> String {
-    let unhex = |h: &str| -> Vec<u8> {
-        (0..h.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&h[i..i + 2], 16).expect("hex"))
-            .collect()
-    };
     let mut raw = Vec::new();
     for (mode, name, id) in entries {
         raw.extend_from_slice(format!("{mode} {name}\0").as_bytes());
-        raw.extend(unhex(id));
+        raw.extend(unhex(id).expect("an object id is hex"));
     }
     repo.write("scratch.tree", &raw);
     let tree = repo

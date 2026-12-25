@@ -100,10 +100,17 @@ fn hash_blob(repo: &mut RepoBuilder, bytes: &[u8]) -> String {
     oid
 }
 
-/// The bytes of a hex string, or `None` if it is not hex of even length.
-#[allow(dead_code)] // Used from the next commit on.
-fn unhex(_hex: &str) -> Option<Vec<u8>> {
-    Some(Vec::new())
+/// The bytes of a hex string, or `None` if it is not hex of even length. It
+/// never slices the text, so no input can panic it.
+fn unhex(hex: &str) -> Option<Vec<u8>> {
+    let digit = |b: u8| char::from(b).to_digit(16);
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    hex.as_bytes()
+        .chunks(2)
+        .map(|pair| u8::try_from(digit(pair[0])? * 16 + digit(pair[1])?).ok())
+        .collect()
 }
 
 #[cfg(test)]
