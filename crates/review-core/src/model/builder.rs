@@ -1,0 +1,588 @@
+//! `build_model`: reads the diff, classifies each file and assembles the model.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::rc::Rc;
+
+use super::{
+    CONFIG_PATH, Config, Model, ModelFile, ModelHunk, NotAnalyzed, Reason, Revisions, Rules,
+    SCHEMA_VERSION, analyzer_version, is_binary, is_lfs_pointer,
+};
+use crate::changes::{entry_lies, mode_kind, validate};
+use crate::linediff::LineHunk;
+use crate::{
+    Error, FileChange, Found, Options, Repo, Status, assign_ids, diff_lines,
+    empty_hunk_file_identity, escape_text, file_changes, file_fingerprints, line_file_identity,
+};
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn octal(mode: Option<u16>) -> Option<String> {
+    mode.map(|m| format!("{m:o}"))
+}
+
+fn status_name(status: Status) -> &'static str {
+    match status {
+        Status::Added => "added",
+        Status::Deleted => "deleted",
+        Status::Modified => "modified",
+        Status::Renamed => "renamed",
+        Status::Copied => "copied",
+        Status::TypeChange => "type_change",
+    }
+}
+
+/// The path that names a change: the new path, else the old one.
+fn display_path(c: &FileChange) -> &[u8] {
+    c.new_path
+        .as_deref()
+        .or(c.old_path.as_deref())
+        .unwrap_or_default()
+}
+
+fn model_file(c: &FileChange) -> ModelFile {
+    // Git scores a similarity from 0 to 60000. An exact rename has no score.
+    let similarity_percent = match (c.status, c.similarity) {
+        (Status::Renamed | Status::Copied, None) => Some(100),
+        (Status::Renamed | Status::Copied, Some(score)) => Some((u32::from(score) * 100) / 60_000),
+        _ => None,
+    };
+    ModelFile {
+        status: status_name(c.status).to_owned(),
+        old_path: c.old_path.as_deref().map(escape_text),
+        new_path: c.new_path.as_deref().map(escape_text),
+        old_path_bytes_hex: c.old_path.as_deref().map(hex),
+        new_path_bytes_hex: c.new_path.as_deref().map(hex),
+        old_mode: octal(c.old_mode),
+        new_mode: octal(c.new_mode),
+        old_oid: c.old_oid.map(|o| o.to_string()),
+        new_oid: c.new_oid.map(|o| o.to_string()),
+        similarity_percent,
+    }
+}
+
+/// The config at the rules commit. M0b records the blob id and nothing else:
+/// the file is not parsed until M1, so it is not even read.
+///
+/// "No config" (`builtin`, no oid) is a path that holds nothing, a path that
+/// runs through a symlink or a gitlink, and an entry that is not a regular file
+/// (a directory, a symlink, a submodule). Nothing is followed and nothing is
+/// executed. A config over `max_blob_bytes` is also "no config", and `config`
+/// says `reason: too_large` (R26), so that M1 can read the file with the same
+/// cap and the model does not change meaning. It is not a file of the diff, so
+/// it never goes in `not_analyzed`. Config in `head` or in the work tree is
+/// never consulted: only the rules commit's tree is.
+fn read_config(repo: &Repo, rules_commit: gix::ObjectId, opts: &Options) -> Result<Config, Error> {
+    let mut config = Config {
+        source: "builtin".to_owned(),
+        path: CONFIG_PATH.to_owned(),
+        oid: None,
+        reason: None,
+    };
+    if let Found::File(oid) = repo.find_file(rules_commit, CONFIG_PATH)? {
+        if repo.blob_size(oid)? > opts.max_blob_bytes {
+            config.reason = Some(Reason::TooLarge);
+        } else {
+            config.source = "rules".to_owned();
+            config.oid = Some(oid.to_string());
+        }
+    }
+    Ok(config)
+}
+
+/// The bounds on work in one `build_model` call, and what it has reused.
+///
+/// * Line hunks are counted against `max_hunks` across the files, in path
+///   order. After the first file that would pass the cap, every file that has
+///   line changes degrades (ADR 0009).
+/// * The bytes the line diff reads are counted against `max_total_diff_bytes`
+///   (old plus new, when a pair is diffed). After the first pair that would
+///   pass it, every file that has line changes degrades the same way, as
+///   `diff_budget_exceeded` (R30).
+/// * The result for a pair of blob ids is kept, so paths that point at the same
+///   two blobs are read and diffed once, and counted once.
+#[derive(Default)]
+struct Work {
+    hunks_used: usize,
+    hunks_spent: bool,
+    diff_bytes_used: u64,
+    diff_spent: bool,
+    pairs: HashMap<(Option<gix::ObjectId>, Option<gix::ObjectId>), Rc<Pair>>,
+}
+
+/// What reading and diffing the two blobs of a pair gives. A function of the
+/// two ids only, so it is the same for every path that holds the pair.
+struct Pair {
+    /// Binary or an LFS pointer: not diffed.
+    skip: Option<Reason>,
+    non_utf8: bool,
+    /// The two sides hold the same bytes.
+    equal: bool,
+    /// The bytes and hunks, kept only for a pair that was diffed.
+    diffed: Option<Diffed>,
+}
+
+struct Diffed {
+    old: Rc<Vec<u8>>,
+    new: Rc<Vec<u8>>,
+    hunks: Vec<LineHunk>,
+}
+
+/// What the engine knows about one file: its bytes (when diffed), its line
+/// hunks (when analyzed) and the reasons it is not fully analyzed.
+struct Unit {
+    old: Rc<Vec<u8>>,
+    new: Rc<Vec<u8>>,
+    hunks: Vec<LineHunk>,
+    reasons: Vec<Reason>,
+}
+
+impl Unit {
+    fn skipped(reason: Reason) -> Unit {
+        Unit {
+            old: Rc::default(),
+            new: Rc::default(),
+            hunks: Vec::new(),
+            reasons: vec![reason],
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many line diffs `analyze` ran on this thread, and how many blobs it
+    /// read for them. Tests use these to show a bound on work without timing.
+    pub(crate) static DIFF_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static BLOB_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `diff_lines`, counted in tests.
+fn diff(old: &[u8], new: &[u8]) -> Vec<LineHunk> {
+    #[cfg(test)]
+    DIFF_CALLS.with(|c| c.set(c.get() + 1));
+    diff_lines(old, new)
+}
+
+/// Reads, classifies and diffs one pair of blobs, or finds it done already.
+fn pair_for(
+    repo: &Repo,
+    c: &FileChange,
+    opts: &Options,
+    work: &mut Work,
+) -> Result<Rc<Pair>, Error> {
+    let key = (c.old_oid, c.new_oid);
+    if let Some(done) = work.pairs.get(&key) {
+        return Ok(Rc::clone(done));
+    }
+    let read = |id: Option<gix::ObjectId>| match id {
+        Some(id) => {
+            #[cfg(test)]
+            BLOB_READS.with(|c| c.set(c.get() + 1));
+            repo.read_blob(id)
+        }
+        None => Ok(Vec::new()),
+    };
+    // The same blob on both sides (an exact rename, a mode-only change) is
+    // read once. It is classified like any pair, and never diffed (R33).
+    let same = c.old_oid.is_some() && c.old_oid == c.new_oid;
+    let old = read(c.old_oid)?;
+    let new = if same { Vec::new() } else { read(c.new_oid)? };
+    let new_ref: &[u8] = if same { &old } else { &new };
+    let mut pair = Pair {
+        skip: None,
+        non_utf8: false,
+        equal: same || old == new,
+        diffed: None,
+    };
+    if is_binary(&old) || is_binary(new_ref) {
+        pair.skip = Some(Reason::Binary);
+    } else if is_lfs_pointer(&old) || is_lfs_pointer(new_ref) {
+        pair.skip = Some(Reason::LfsPointer);
+    } else {
+        // Text with a byte that is not UTF-8 still gets a line diff: it is
+        // listed, not hidden.
+        pair.non_utf8 = std::str::from_utf8(&old).is_err() || std::str::from_utf8(new_ref).is_err();
+        // Equal bytes (a pure rename, a mode change) have no line changes and
+        // need no diff. After either bound is spent nothing is diffed.
+        if !pair.equal && !work.hunks_spent && !work.diff_spent {
+            let bytes = (old.len() as u64).saturating_add(new.len() as u64);
+            if work.diff_bytes_used.saturating_add(bytes) > opts.max_total_diff_bytes {
+                work.diff_spent = true;
+            } else {
+                work.diff_bytes_used += bytes;
+                let hunks = diff(&old, &new);
+                pair.diffed = Some(Diffed {
+                    old: Rc::new(old),
+                    new: Rc::new(new),
+                    hunks,
+                });
+            }
+        }
+    }
+    let pair = Rc::new(pair);
+    work.pairs.insert(key, Rc::clone(&pair));
+    Ok(pair)
+}
+
+/// Classifies one file. A gitlink is decided by mode, before any object is
+/// looked up (its id is not in the object store). An entry whose object is not
+/// the kind its mode names is `bad_object`, decided from the object header
+/// before anything is read (R34). A symlink is decided by mode after that. Sizes
+/// come from the object header, before a blob is read. Two ids that are the
+/// same blob (a mode-only change, an exact rename) are read once and classified
+/// like any pair, and never diffed (R30, R33).
+fn analyze(repo: &Repo, c: &FileChange, opts: &Options, work: &mut Work) -> Result<Unit, Error> {
+    use gix::objs::tree::EntryKind::{Commit, Link};
+    // An entry that lies about its object is never read (R34). This comes first,
+    // before the mode is taken for a submodule or a symlink: the lie is read by
+    // the type bits, as the tree walk reads it, so 040755 that names a blob is
+    // a lie and not a gitlink. A symlink entry that names a tree is a lie too.
+    for (mode, oid) in [(c.old_mode, c.old_oid), (c.new_mode, c.new_oid)] {
+        if let (Some(mode), Some(oid)) = (mode, oid)
+            && entry_lies(repo, mode, oid)?
+        {
+            return Ok(Unit::skipped(Reason::BadObject));
+        }
+    }
+    let kinds = [c.old_mode, c.new_mode].map(|m| m.map(mode_kind));
+    if kinds.contains(&Some(Commit)) {
+        return Ok(Unit::skipped(Reason::Submodule));
+    }
+    if kinds.contains(&Some(Link)) {
+        return Ok(Unit::skipped(Reason::Symlink));
+    }
+    let ids = [c.old_oid, c.new_oid];
+    for id in ids.into_iter().flatten() {
+        if repo.blob_size(id)? > opts.max_blob_bytes {
+            return Ok(Unit::skipped(Reason::TooLarge));
+        }
+    }
+    let unchanged = Unit {
+        old: Rc::default(),
+        new: Rc::default(),
+        hunks: Vec::new(),
+        reasons: Vec::new(),
+    };
+    let pair = pair_for(repo, c, opts, work)?;
+    if let Some(reason) = pair.skip {
+        return Ok(Unit::skipped(reason));
+    }
+    let mut reasons = Vec::new();
+    if pair.non_utf8 {
+        reasons.push(Reason::NonUtf8);
+    }
+    if pair.equal {
+        return Ok(Unit {
+            reasons,
+            ..unchanged
+        });
+    }
+    // The hunk cap is checked first, as before the budget existed, then the
+    // diff budget. Both stay spent for every later file.
+    if work.hunks_spent {
+        reasons.push(Reason::HunkCapExceeded);
+        return Ok(Unit {
+            reasons,
+            ..unchanged
+        });
+    }
+    let Some(diffed) = pair.diffed.as_ref().filter(|_| !work.diff_spent) else {
+        reasons.push(Reason::DiffBudgetExceeded);
+        return Ok(Unit {
+            reasons,
+            ..unchanged
+        });
+    };
+    if work.hunks_used.saturating_add(diffed.hunks.len()) > opts.max_hunks {
+        work.hunks_spent = true;
+        reasons.push(Reason::HunkCapExceeded);
+        return Ok(Unit {
+            reasons,
+            ..unchanged
+        });
+    }
+    work.hunks_used += diffed.hunks.len();
+    Ok(Unit {
+        old: Rc::clone(&diffed.old),
+        new: Rc::clone(&diffed.new),
+        hunks: diffed.hunks.clone(),
+        reasons,
+    })
+}
+
+/// Builds the model of `base..head`: the diff from the merge base of the two
+/// to `head`, with the rules read from the commit `rules` names.
+///
+/// * `rules: None` reads the rules from the commit `base` resolves to, and the
+///   model says `rules.explicit = false`. `Some(spec)` resolves `spec` and says
+///   `explicit = true` (ADR 0010). In M0b the rules are one commit.
+/// * The options are validated first (R19).
+/// * Every file is in exactly one place: a file with line changes yields its
+///   line hunks, and any other file (no line changes, or not analyzed) yields
+///   one hunk of no lines (R3). A file that is not fully analyzed is also in
+///   `not_analyzed` with a reason.
+/// * Nothing in the repository is executed, and no network is used.
+pub fn build_model(
+    repo_path: &Path,
+    base: &str,
+    head: &str,
+    rules: Option<&str>,
+    opts: &Options,
+) -> Result<Model, Error> {
+    validate(opts)?;
+    let repo = Repo::open(repo_path)?;
+    let base_id = repo.resolve_commit(base)?;
+    let head_id = repo.resolve_commit(head)?;
+    let rules_id = match rules {
+        Some(spec) => repo.resolve_commit(spec)?,
+        None => base_id,
+    };
+    let merge_base = repo.merge_base(base_id, head_id)?;
+
+    let mut not_analyzed: Vec<(Vec<u8>, Reason, usize)> = Vec::new();
+    let config = read_config(&repo, rules_id, opts)?;
+
+    let (changes, stats) = file_changes(&repo, merge_base, head_id, opts)?;
+    let mut files = Vec::with_capacity(changes.len());
+    let mut hunks = Vec::new();
+    let mut work = Work::default();
+    for (index, c) in changes.iter().enumerate() {
+        let unit = analyze(&repo, c, opts, &mut work)?;
+        for reason in &unit.reasons {
+            not_analyzed.push((display_path(c).to_vec(), *reason, index));
+        }
+        // The rename search was cut short: an added or deleted file may be the
+        // other half of a rename that was not found.
+        if stats.rename_limit_exceeded && matches!(c.status, Status::Added | Status::Deleted) {
+            not_analyzed.push((display_path(c).to_vec(), Reason::RenameLimitExceeded, index));
+        }
+
+        let modes = (c.old_mode.map(u32::from), c.new_mode.map(u32::from));
+        let (line_hunks, identity, old, new) = if unit.hunks.is_empty() {
+            // No lines: the oids tell the versions apart (R5), and the
+            // fingerprint reads no content.
+            let identity = empty_hunk_file_identity(
+                modes.0,
+                modes.1,
+                c.old_oid.map(|o| o.to_string()).as_deref(),
+                c.new_oid.map(|o| o.to_string()).as_deref(),
+            );
+            let none = LineHunk {
+                old_start: 0,
+                old_len: 0,
+                new_start: 0,
+                new_len: 0,
+            };
+            (vec![none], identity, Rc::default(), Rc::default())
+        } else {
+            let identity = line_file_identity(modes.0, modes.1);
+            (unit.hunks, identity, unit.old, unit.new)
+        };
+        let fingerprints = file_fingerprints(
+            &old,
+            &new,
+            &line_hunks,
+            c.old_path.as_deref(),
+            c.new_path.as_deref(),
+            &identity,
+        );
+        let ids = assign_ids(&fingerprints);
+        for ((h, fingerprint), id) in line_hunks.iter().zip(fingerprints).zip(ids) {
+            hunks.push(ModelHunk {
+                id,
+                fingerprint,
+                file: index,
+                old_start: h.old_start,
+                old_len: h.old_len,
+                new_start: h.new_start,
+                new_len: h.new_len,
+                change_kind: "edit".to_owned(),
+                content_kind: "code".to_owned(),
+            });
+        }
+        files.push(model_file(c));
+    }
+
+    // By raw path bytes, then reason, without repeats. A path belongs to one
+    // file, so the index never changes the order.
+    not_analyzed.sort();
+    not_analyzed.dedup();
+    let not_analyzed = not_analyzed
+        .into_iter()
+        .map(|(path, reason, file)| NotAnalyzed {
+            file,
+            path: escape_text(&path),
+            path_bytes_hex: hex(&path),
+            reason,
+        })
+        .collect();
+
+    Ok(Model {
+        schema_version: SCHEMA_VERSION,
+        analyzer_version: analyzer_version(opts),
+        revisions: Revisions {
+            base: base_id.to_string(),
+            head: head_id.to_string(),
+            merge_base: merge_base.to_string(),
+        },
+        rules: Rules {
+            explicit: rules.is_some(),
+            oids: vec![rules_id.to_string()],
+        },
+        config,
+        files,
+        hunks,
+        not_analyzed,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BLOB_READS, DIFF_CALLS};
+    use crate::{Options, build_model};
+    use review_testkit::{RepoBuilder, eq_classes, mode_only};
+
+    fn counts() -> (usize, usize) {
+        (DIFF_CALLS.with(|c| c.get()), BLOB_READS.with(|c| c.get()))
+    }
+
+    fn reset() {
+        DIFF_CALLS.with(|c| c.set(0));
+        BLOB_READS.with(|c| c.set(0));
+    }
+
+    fn text(tag: &str, n: usize, edit: bool) -> Vec<u8> {
+        (0..n)
+            .map(|i| {
+                if edit && i == n / 2 {
+                    format!("{tag} EDITED {i}\n")
+                } else {
+                    format!("{tag} line {i}\n")
+                }
+            })
+            .collect::<String>()
+            .into_bytes()
+    }
+
+    /// Paths `a`, `b`, `c`, ... each hold the same old and new text.
+    fn same_pair_at(paths: &[&str]) -> (RepoBuilder, String, String) {
+        let mut repo = RepoBuilder::new();
+        for p in paths {
+            repo.write(p, &text("same", 40, false));
+        }
+        let base = repo.commit("base");
+        for p in paths {
+            repo.write(p, &text("same", 40, true));
+        }
+        let head = repo.commit("head");
+        (repo, base, head)
+    }
+
+    #[test]
+    fn a_pair_seen_again_is_diffed_once_and_has_the_same_hunks() {
+        let (repo, base, head) = same_pair_at(&["a.txt", "b.txt", "c.txt"]);
+        reset();
+        let m = build_model(repo.path(), &base, &head, None, &Options::default()).unwrap();
+        // One diff for three paths: the work does not grow with the paths.
+        assert_eq!(counts().0, 1, "diff calls");
+        let of = |file: usize| -> Vec<(usize, usize, usize, usize)> {
+            m.hunks
+                .iter()
+                .filter(|h| h.file == file)
+                .map(|h| (h.old_start, h.old_len, h.new_start, h.new_len))
+                .collect()
+        };
+        assert!(!of(0).is_empty());
+        assert_eq!(of(0), of(1));
+        assert_eq!(of(0), of(2));
+    }
+
+    #[test]
+    fn two_different_pairs_are_two_diffs() {
+        // The cache key is the pair of oids: the old side alone would reuse the
+        // wrong hunks.
+        let mut repo = RepoBuilder::new();
+        repo.write("a.txt", &text("same", 40, false));
+        repo.write("b.txt", &text("same", 40, false));
+        let base = repo.commit("base");
+        repo.write("a.txt", &text("same", 40, true));
+        let mut other = text("same", 40, false);
+        other.extend_from_slice(b"appended\n");
+        repo.write("b.txt", &other);
+        let head = repo.commit("head");
+        reset();
+        let m = build_model(repo.path(), &base, &head, None, &Options::default()).unwrap();
+        assert_eq!(counts().0, 2);
+        assert_ne!(m.hunks[0].old_start, m.hunks[1].old_start);
+    }
+
+    #[test]
+    fn equal_oids_are_read_once_and_not_diffed() {
+        // R33: a mode-only change is one blob on both sides. It is read once
+        // (to classify it: binary, pointer, non-UTF-8) and never diffed. This
+        // test said "read zero times" before R33; that was the defect.
+        let s = mode_only();
+        reset();
+        let m = build_model(s.repo.path(), &s.base, &s.head, None, &Options::default()).unwrap();
+        assert_eq!(counts(), (0, 1));
+        assert_eq!(m.hunks.len(), 1);
+        assert_eq!(m.hunks[0].old_len + m.hunks[0].new_len, 0);
+    }
+
+    #[test]
+    fn equal_oids_are_not_charged_to_the_diff_budget() {
+        // No diff runs for a pair of equal blobs, so a budget of 1 byte does
+        // not degrade it: the size cap applies, the diff budget does not.
+        let s = eq_classes();
+        let opts = Options {
+            max_total_diff_bytes: 1,
+            ..Options::default()
+        };
+        let m = build_model(s.repo.path(), &s.base, &s.head, None, &opts).unwrap();
+        assert!(
+            m.not_analyzed
+                .iter()
+                .all(|n| n.reason != super::Reason::DiffBudgetExceeded),
+            "{:#?}",
+            m.not_analyzed
+        );
+    }
+
+    #[test]
+    fn the_budget_counts_each_pair_once() {
+        // One pair is about 2 * 40 lines * 12 bytes. A budget of 1.5 pairs
+        // covers three paths with the same pair (one charge). A fourth path
+        // with another pair needs a second charge and degrades.
+        let mut repo = RepoBuilder::new();
+        for p in ["a.txt", "b.txt", "c.txt"] {
+            repo.write(p, &text("same", 40, false));
+        }
+        repo.write("d.txt", &text("other", 40, false));
+        let base = repo.commit("base");
+        for p in ["a.txt", "b.txt", "c.txt"] {
+            repo.write(p, &text("same", 40, true));
+        }
+        repo.write("d.txt", &text("other", 40, true));
+        let head = repo.commit("head");
+        let pair = (text("same", 40, false).len() + text("same", 40, true).len()) as u64;
+        let opts = Options {
+            max_total_diff_bytes: pair + pair / 2,
+            ..Options::default()
+        };
+        let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        let listed: Vec<_> = m
+            .not_analyzed
+            .iter()
+            .map(|n| (n.path.as_str(), n.reason))
+            .collect();
+        assert_eq!(listed, [("d.txt", super::Reason::DiffBudgetExceeded)]);
+        // a, b, c have line hunks; d has its one zero-line hunk.
+        assert_eq!(m.files.len(), 4);
+        assert!(m.hunks.iter().filter(|h| h.file < 3).all(|h| h.new_len > 0));
+        let d: Vec<_> = m.hunks.iter().filter(|h| h.file == 3).collect();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].new_len + d[0].old_len, 0);
+    }
+}
