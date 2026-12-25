@@ -140,13 +140,21 @@ fn lock_sources(bytes: &[u8]) -> Option<BTreeSet<String>> {
     Some(sources)
 }
 
-/// True if `new` has a `source` string that `old` lacks, for two `Cargo.lock`
-/// texts (R50). A text that is not TOML, on either side, flags nothing. An empty
-/// `old` (an added file) has no sources.
+/// True if the tool cannot prove that the new `Cargo.lock` has no `source` the
+/// old one lacks (R49 as ruled; a head must not hide a source by making the
+/// file unparsable):
+/// - `new` does not parse: true;
+/// - `old` does not parse: every source of `new` is new, so true if `new` has
+///   any;
+/// - both parse: true if `new` has a source that `old` lacks.
+///
+/// An empty `old` (an added file) parses and has no sources. The caller does
+/// not ask for a file with no new side.
 pub(crate) fn lock_new_source(old: &[u8], new: &[u8]) -> bool {
     match (lock_sources(old), lock_sources(new)) {
+        (_, None) => true,
+        (None, Some(new)) => !new.is_empty(),
         (Some(old), Some(new)) => new.iter().any(|s| !old.contains(s)),
-        _ => false,
     }
 }
 
