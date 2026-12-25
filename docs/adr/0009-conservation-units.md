@@ -23,6 +23,8 @@ Option 2.
 ## Consequences
 The check does not depend on the diff algorithm, so a gix upgrade will not flake it.
 
+A file and a directory with the same name in one tree (a tree no git client writes) fail closed with `path_duplicate` (F6 of the review of R34): the model is not built, and nothing is dropped.
+
 ## Undo
 Change the unit in a new ADR and bump `schema_version`.
 

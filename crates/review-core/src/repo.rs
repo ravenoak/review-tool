@@ -189,7 +189,9 @@ impl Repo {
     /// still `hardened_options()`, so this only changes what gix does at that
     /// trust level (#45).
     ///
-    /// Public (and hidden from docs) only for the integration tests.
+    /// Public (and hidden from docs) only for the integration tests. This is
+    /// test support: production code must never call it, because it can lower
+    /// the trust that `open` gives a repository.
     #[doc(hidden)]
     pub fn open_enforcing_trust(path: &Path, trust: gix::sec::Trust) -> Result<Repo, Error> {
         Self::open_with(path, hardened_options().with_enforced_trust(trust))
