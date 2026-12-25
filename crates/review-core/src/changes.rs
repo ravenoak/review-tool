@@ -288,32 +288,35 @@ pub fn changed_paths(
     base: gix::ObjectId,
     head: gix::ObjectId,
 ) -> Result<std::collections::BTreeSet<Vec<u8>>, Error> {
-    Ok(changed_modes(repo, base, head)?.into_keys().collect())
+    Ok(changed_sides(repo, base, head)?.into_keys().collect())
 }
 
-/// The modes of each changed path: (old, new).
-pub(crate) type Modes = BTreeMap<Vec<u8>, (Option<u16>, Option<u16>)>;
+/// One side of a changed path: the mode and the object the tree names.
+pub(crate) type Side = (u16, gix::ObjectId);
 
-/// The old and new mode of each path that `changed_paths` lists: from the same
-/// plain two-tree diff with rename tracking off, so a renamed file's old path
-/// has only an old mode and its new path only a new one. The independent
-/// source of modes for the verifier (ADR 0017).
-pub(crate) fn changed_modes(
+/// The old and new side of each changed path.
+pub(crate) type Sides = BTreeMap<Vec<u8>, (Option<Side>, Option<Side>)>;
+
+/// The old and new mode and object of each path that `changed_paths` lists:
+/// from the same plain two-tree diff with rename tracking off, so a renamed
+/// file's old path has only an old side and its new path only a new one. The
+/// independent source of modes and ids for the verifier (ADR 0017).
+pub(crate) fn changed_sides(
     repo: &Repo,
     base: gix::ObjectId,
     head: gix::ObjectId,
-) -> Result<Modes, Error> {
+) -> Result<Sides, Error> {
     let (changes, _) = tree_changes(repo, base, head, None)?;
-    let mut modes = Modes::new();
+    let mut sides = Sides::new();
     for c in changes {
         if let Some(path) = c.old_path {
-            modes.entry(path).or_default().0 = c.old_mode;
+            sides.entry(path).or_default().0 = c.old_mode.zip(c.old_oid);
         }
         if let Some(path) = c.new_path {
-            modes.entry(path).or_default().1 = c.new_mode;
+            sides.entry(path).or_default().1 = c.new_mode.zip(c.new_oid);
         }
     }
-    Ok(modes)
+    Ok(sides)
 }
 
 /// `Tracker::try_push_change` may refuse a change and give it back. For an

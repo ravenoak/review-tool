@@ -816,10 +816,10 @@ fn duplicate_hunk_id_is_caught() {
 
 #[test]
 fn edited_oid_is_caught() {
-    // A renamed file has one zero-line hunk. Its two sides must hold the same
-    // bytes, so one edited oid is caught by that read. Both sides edited to the
-    // same other blob keep the bytes equal: only the recompute can tell that
-    // the oids are not the real ones.
+    // A renamed file has one zero-line hunk. Each oid is compared with the
+    // tree's own, before anything is read (F4): an edited oid is caught
+    // as `oid_mismatch`, on one side or on both. (They were `zero_line_changed`
+    // and `recompute` before: the bytes read or the recompute caught them.)
     let other = shared().1.files[file_idx(&shared().1, "b.txt")]
         .new_oid
         .clone();
@@ -831,14 +831,14 @@ fn edited_oid_is_caught() {
                 _ => m.files[i].new_oid = other.clone(),
             }
         });
-        assert_caught(&m, "zero_line_changed");
+        assert_caught(&m, "oid_mismatch");
     }
     let m = tampered(|m| {
         let i = file_idx(m, "new_name.txt");
         m.files[i].old_oid = other.clone();
         m.files[i].new_oid = other.clone();
     });
-    assert_caught(&m, "recompute");
+    assert_caught(&m, "oid_mismatch");
 }
 
 /// Replaces the hunks of a file with the one zero-line hunk the engine writes
@@ -1122,21 +1122,22 @@ fn files_with_no_line_changes_still_conserve() {
 
 #[test]
 fn edited_oid_of_a_text_file_is_caught() {
-    // The oid of another real blob, with a different number of lines: the
-    // hunks are out of range for it.
+    // The oid of another real blob: it is not the tree's (F4, `oid_mismatch`;
+    // the hunks were out of range for it, `hunk_range`, before).
     let m = tampered(|m| {
         let other = m.files[file_idx(m, "b.txt")].new_oid.clone();
         let i = file_idx(m, "a.txt");
         m.files[i].new_oid = other;
     });
-    assert_caught(&m, "hunk_range");
+    assert_caught(&m, "oid_mismatch");
     // The oid of the old text: the hunks still rebuild "new" from it (they
-    // only copy lines that are the same), so only the recompute can tell.
+    // only copy lines that are the same), so only the tree can tell (it was
+    // the recompute before F4).
     let m = tampered(|m| {
         let i = file_idx(m, "a.txt");
         m.files[i].new_oid = m.files[i].old_oid.clone();
     });
-    assert_caught(&m, "recompute");
+    assert_caught(&m, "oid_mismatch");
 }
 
 #[test]
@@ -1149,12 +1150,16 @@ fn an_oid_that_is_not_a_blob_is_caught() {
     for bad in [tree, s.head.clone(), "0".repeat(40), "ab".repeat(20)] {
         let mut m = m0.clone();
         m.files[i].new_oid = Some(bad.clone());
-        assert_eq!(code_of(check(&s, &m)), "blob_unreadable", "{bad}");
+        // The tree's own oid is compared first (F4). `blob_unreadable` was the
+        // code here before: it is reached now only through a tree that names
+        // an object that is missing (`lying_entries_conserve_and_the_verifier_finds_the_lie_itself`).
+        assert_eq!(code_of(check(&s, &m)), "oid_mismatch", "{bad}");
     }
     for bad in ["zz".repeat(20), "abc".into(), String::new()] {
         let mut m = m0.clone();
         m.files[i].new_oid = Some(bad.clone());
-        assert_eq!(code_of(check(&s, &m)), "blob_oid", "{bad}");
+        // An oid that does not parse is not the tree's either (was `blob_oid`).
+        assert_eq!(code_of(check(&s, &m)), "oid_mismatch", "{bad}");
     }
 }
 
@@ -1187,14 +1192,13 @@ fn tampered_fingerprint_is_caught() {
 #[test]
 fn any_other_edit_is_caught_by_the_recompute() {
     type Edit = fn(&mut Model);
-    let edits: [(&str, Edit); 8] = [
+    let edits: [(&str, Edit); 7] = [
         ("analyzer_version", |m| m.analyzer_version.push('0')),
         ("schema_version", |m| m.schema_version = 1),
         ("config", |m| m.config.source = "base".into()),
         ("not_analyzed", |m| m.not_analyzed.clear()),
         ("not_analyzed", |m| m.not_analyzed[0].path = "x".into()),
         ("files", |m| m.files[0].status = "added".into()),
-        ("files", |m| m.files[0].old_mode = Some("100755".into())),
         ("hunks", |m| m.hunks[0].change_kind = "move".into()),
     ];
     for (section, edit) in edits {
@@ -1206,6 +1210,14 @@ fn any_other_edit_is_caught_by_the_recompute() {
             other => panic!("{section}: {other:?}"),
         }
     }
+}
+
+/// A mode that is not the tree's is caught on the file, before the recompute
+/// (it was `recompute (files)` for a file with line hunks until F4).
+#[test]
+fn an_edited_mode_of_a_file_with_line_hunks_is_a_mode_mismatch() {
+    let m = tampered(|m| m.files[0].old_mode = Some("100755".into()));
+    assert_caught(&m, "mode_mismatch");
 }
 
 #[test]

@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
-use crate::changes::{Modes, changed_modes, entry_lies, mode_kind, validate};
+use crate::changes::{Sides, changed_sides, entry_lies, mode_kind, validate};
 use crate::linediff::{LineHunk, lines};
 use crate::model::{ModelFile, ModelHunk, Reason, is_binary, is_lfs_pointer};
 use crate::repo::is_full_oid_hex;
@@ -196,11 +196,11 @@ fn file_paths(f: &ModelFile, index: usize) -> Result<(RawPath, RawPath), Error> 
 
 /// Step 2: tree completeness (ADR 0009, b). Returns the modes of the changed
 /// paths from the same diff, for the per-file checks.
-fn check_paths(repo: &Repo, model: &Model) -> Result<Modes, Error> {
+fn check_paths(repo: &Repo, model: &Model) -> Result<Sides, Error> {
     let base = repo.resolve_commit(&model.revisions.base)?;
     let head = repo.resolve_commit(&model.revisions.head)?;
     let merge_base = repo.merge_base(base, head)?;
-    let modes = changed_modes(repo, merge_base, head)?;
+    let modes = changed_sides(repo, merge_base, head)?;
 
     let mut named: BTreeSet<Vec<u8>> = BTreeSet::new();
     let mut previous: Option<(Vec<u8>, Option<Vec<u8>>)> = None;
@@ -363,7 +363,7 @@ struct Cache {
 /// that reason is `cap_missing`. The first capped file is the first claim in
 /// file order: the one that spends the cap cannot be found without a diff, and
 /// the recompute checks it.
-fn check_files(repo: &Repo, model: &Model, opts: &Options, modes: &Modes) -> Result<(), Error> {
+fn check_files(repo: &Repo, model: &Model, opts: &Options, modes: &Sides) -> Result<(), Error> {
     let claims = Claims {
         hunk_cap: claimed(model, |r| r == Reason::HunkCapExceeded),
         diff_budget: claimed(model, |r| r == Reason::DiffBudgetExceeded),
@@ -384,10 +384,10 @@ fn check_files(repo: &Repo, model: &Model, opts: &Options, modes: &Modes) -> Res
             .files
             .get(file)
             .ok_or_else(|| fail("hunk_file_range", format!("file {file}")))?;
+        check_sides(f, file, modes)?;
         // A file with no line hunks has its one zero-line hunk (step 1) and
         // nothing to rebuild, but it must really have no line changes.
         if group.iter().all(is_zero) {
-            check_modes(f, file, modes)?;
             check_no_line_changes(repo, f, file, opts, &claims, cap_spent, &mut cache)?;
         } else {
             if cap_spent {
@@ -422,28 +422,35 @@ fn shown_path(f: &ModelFile, file: usize) -> Result<String, Error> {
     ))
 }
 
-/// The modes of a file with no line hunks must be the modes the tree holds, as
-/// the plain two-tree diff lists them for the file's own paths: the old mode at
-/// the old path, the new mode at the new path (`mode_mismatch`). Nothing else
-/// reads these modes before the recompute: a file with no line hunks is not read
-/// for them, and only its fingerprint holds them.
-fn check_modes(f: &ModelFile, file: usize, modes: &Modes) -> Result<(), Error> {
+/// The modes and the objects of a file must be the ones the tree holds, as the
+/// plain two-tree diff lists them for the file's own paths: the old side at the
+/// old path, the new side at the new path (`mode_mismatch`, `oid_mismatch`).
+/// Nothing else ties them to the tree before the recompute. For a file with no
+/// line hunks they are not read at all, and a tree oid on a side would pass as a
+/// lie of the tree (`bad_object`), the same blob on both sides as equal bytes.
+fn check_sides(f: &ModelFile, file: usize, sides: &Sides) -> Result<(), Error> {
     let (old_path, new_path) = file_paths(f, file)?;
     let in_tree = |path: &RawPath, old_side: bool| {
-        let (old, new) = path.as_ref().and_then(|p| modes.get(p))?;
+        let (old, new) = path.as_ref().and_then(|p| sides.get(p))?;
         if old_side { *old } else { *new }
     };
     // A mode that does not parse is not one the tree holds.
-    let in_model = |mode: &Option<String>| match mode {
+    let mode_of = |mode: &Option<String>| match mode {
         None => Ok(None),
         Some(text) => u16::from_str_radix(text, 8)
             .map(Some)
             .map_err(|_| fail("mode_mismatch", format!("file {file}"))),
     };
-    if in_model(&f.old_mode)? != in_tree(&old_path, true)
-        || in_model(&f.new_mode)? != in_tree(&new_path, false)
+    let (old, new) = (in_tree(&old_path, true), in_tree(&new_path, false));
+    if mode_of(&f.old_mode)? != old.map(|(mode, _)| mode)
+        || mode_of(&f.new_mode)? != new.map(|(mode, _)| mode)
     {
         return Err(fail("mode_mismatch", format!("file {file}")));
+    }
+    // Compared as text: the model's id need not parse for this to fail.
+    let id_of = |side: Option<(u16, gix::ObjectId)>| side.map(|(_, id)| id.to_string());
+    if f.old_oid != id_of(old) || f.new_oid != id_of(new) {
+        return Err(fail("oid_mismatch", format!("file {file}")));
     }
     Ok(())
 }
@@ -1004,22 +1011,26 @@ mod tests {
     /// The independent diff names a directory-type entry with permission bits
     /// that names a blob, with its mode (F1).
     #[test]
-    fn changed_modes_names_a_directory_mode_with_permission_bits_that_lies() {
+    fn changed_sides_names_a_directory_mode_with_permission_bits_that_lies() {
         let s = review_testkit::hostile_dir_modes();
         let repo = Repo::open(s.repo.path()).unwrap();
         let (base, head) = (
             repo.resolve_commit(&s.base).unwrap(),
             repo.resolve_commit(&s.head).unwrap(),
         );
-        let modes = crate::changes::changed_modes(&repo, base, head).unwrap();
+        type Pair = (Option<u16>, Option<u16>);
+        let modes: Vec<(Vec<u8>, Pair)> = crate::changes::changed_sides(&repo, base, head)
+            .unwrap()
+            .into_iter()
+            .map(|(p, (o, n))| (p, (o.map(|s| s.0), n.map(|s| s.0))))
+            .collect();
         let odd = Some(0o040755);
-        let expected: crate::changes::Modes = [
+        let expected: Vec<(Vec<u8>, Pair)> = vec![
             (b"odd_add".to_vec(), (None, odd)),
             (b"odd_del".to_vec(), (odd, None)),
             (b"odd_mod".to_vec(), (odd, odd)),
             (b"x.txt".to_vec(), (Some(0o100644), Some(0o100644))),
-        ]
-        .into();
+        ];
         assert_eq!(modes, expected);
     }
 
