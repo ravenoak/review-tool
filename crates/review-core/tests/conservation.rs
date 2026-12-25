@@ -20,8 +20,8 @@ use proptest::prelude::*;
 use proptest::test_runner::{Config, FileFailurePersistence, TestRunner};
 use review_core::model::{Model, ModelHunk};
 use review_core::{
-    Error, Flag, Options, Repo, Tier, assign_ids, build_model, changed_paths, check_conservation,
-    empty_hunk_file_identity, file_fingerprints, line_file_identity,
+    ContentKind, Error, Flag, Options, Repo, Tier, assign_ids, build_model, changed_paths,
+    check_conservation, empty_hunk_file_identity, file_fingerprints, line_file_identity,
 };
 use review_testkit::{
     RepoBuilder, Scenario, git_changed_paths, git_safe_scenarios, hostile_tree_diff, many_renames,
@@ -918,7 +918,7 @@ fn make_zero_line(m: &mut Model, path: &str) {
             new_start: 0,
             new_len: 0,
             change_kind: "edit".into(),
-            content_kind: "code".into(),
+            content_kind: review_core::ContentKind::Code,
             tier,
             flags,
         },
@@ -1635,4 +1635,77 @@ fn a_config_error_mismatch_does_not_echo_the_model() {
         }
         other => panic!("expected a conservation failure, got {other:?}"),
     }
+}
+
+// ---- content kind (R45 to R47) ----
+
+#[test]
+fn tampered_content_kind_fails() {
+    let s = governed();
+    let mut m = build(&s);
+    // A governance file called prose or code, and a code file called generated
+    // or a lockfile: the kinds label and sort, and a lie about one is refused.
+    for lie in [ContentKind::Prose, ContentKind::Code] {
+        hunk_of(&mut m, "AGENTS.md").content_kind = lie;
+        assert_eq!(code_of(check(&s, &m)), "content_kind_mismatch", "{lie:?}");
+    }
+    for lie in [ContentKind::Generated, ContentKind::Lockfile] {
+        let mut m = build(&s);
+        hunk_of(&mut m, "src/b.rs").content_kind = lie;
+        assert_eq!(code_of(check(&s, &m)), "content_kind_mismatch", "{lie:?}");
+    }
+    // Only one hunk of a file need be wrong.
+    let m = build(&s);
+    let file = file_idx(&m, "lib/a.rs");
+    let mut lie = m.clone();
+    let hunk = lie.hunks.iter_mut().find(|h| h.file == file).expect("hunk");
+    hunk.content_kind = ContentKind::Test;
+    assert_eq!(code_of(check(&s, &lie)), "content_kind_mismatch");
+}
+
+/// The meter is spent in the same pass for the content kind: a model built
+/// with a budget that runs out gives the later files their built-in kind, and
+/// the verifier, which runs the same pass, agrees. A kind from the config's
+/// `generated` globs on such a file is refused.
+#[test]
+fn the_verifier_agrees_on_the_content_kind_of_a_spent_budget() {
+    let mut repo = RepoBuilder::new();
+    repo.write(
+        ".review-tool/config.toml",
+        b"version = 1\ngenerated = ['gen/**']\n",
+    );
+    for p in ["AGENTS.md", "gen/a.json", "gen/b.json"] {
+        repo.write(p, b"one\n");
+    }
+    let base = repo.commit("base");
+    for p in ["AGENTS.md", "gen/a.json", "gen/b.json"] {
+        repo.write(p, b"one\ntwo\n");
+    }
+    let head = repo.commit("edit");
+    let s = Scenario { repo, base, head };
+    let rules =
+        review_core::RuleSet::parse(b"version = 1\ngenerated = ['gen/**']\n").expect("parses");
+    let len = "AGENTS.md".len();
+    let opts = work(rules.work_units(len) + rules.generated_units(len));
+    let m = build_with(&s, &opts);
+    assert_eq!(m.config.error.as_deref(), Some("glob_work_exceeded"));
+    assert_eq!(
+        hunk_of(&mut m.clone(), "gen/a.json").content_kind,
+        ContentKind::Config,
+        "built-in rules after the budget is spent"
+    );
+    check_with(&s, &m, &opts).expect("the honest model passes");
+    let mut lie = m.clone();
+    hunk_of(&mut lie, "gen/b.json").content_kind = ContentKind::Generated;
+    assert_eq!(
+        code_of(check_with(&s, &lie, &opts)),
+        "content_kind_mismatch"
+    );
+    // With the default budget the same kind is the honest one.
+    let honest = build(&s);
+    check(&s, &honest).expect("passes");
+    assert_eq!(
+        hunk_of(&mut honest.clone(), "gen/a.json").content_kind,
+        ContentKind::Generated
+    );
 }

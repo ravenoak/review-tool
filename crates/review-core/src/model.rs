@@ -4,6 +4,8 @@ use serde::Serialize;
 
 use crate::Tier;
 
+pub use content::ContentKind;
+
 /// The schema version of the model JSON. 0 means unstable until M2 (ADR 0012).
 pub const SCHEMA_VERSION: u32 = 0;
 
@@ -88,7 +90,7 @@ pub struct ModelHunk {
     pub new_start: usize,
     pub new_len: usize,
     pub change_kind: String,
-    pub content_kind: String,
+    pub content_kind: ContentKind,
     /// The tier of the file the hunk belongs to (R40, R43, R44): the higher
     /// tier of its old and new path, computed once per file.
     pub tier: Tier,
@@ -184,6 +186,7 @@ pub const CONFIG_PATH: &str = ".review-tool/config.toml";
 
 mod builder;
 pub(crate) mod classify;
+pub(crate) mod content;
 mod not_analyzed;
 pub(crate) mod rules;
 mod version;

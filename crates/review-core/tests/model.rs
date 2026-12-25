@@ -1225,7 +1225,7 @@ fn every_hunk_is_edit_code() {
     for (name, m) in models() {
         for h in &m.hunks {
             assert_eq!(h.change_kind, "edit", "{name}");
-            assert_eq!(h.content_kind, "code", "{name}");
+            assert_eq!(h.content_kind, review_core::ContentKind::Code, "{name}");
             assert!(is_hex64(&h.id) && is_hex64(&h.fingerprint), "{name}: {h:?}");
         }
         assert_eq!(m.schema_version, 0);

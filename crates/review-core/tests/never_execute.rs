@@ -106,7 +106,7 @@ fn poisoned_repo_still_models_correctly() {
     assert!(
         m.hunks
             .iter()
-            .all(|h| h.change_kind == "edit" && h.content_kind == "code")
+            .all(|h| h.change_kind == "edit" && h.content_kind == review_core::ContentKind::Code)
     );
 
     // The replace ref swaps head's `notes.txt` blob. The tool reads the real one.

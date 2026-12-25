@@ -10,6 +10,7 @@
 use serde::Serialize;
 
 use super::Config;
+use super::content::{ContentKind, builtin_kind, content_kind};
 use crate::config::ascii_fold_map;
 use crate::{GLOB_WORK_EXCEEDED, RuleSet, Tier, WorkMeter};
 
@@ -37,6 +38,7 @@ pub enum Flag {
 pub(crate) struct FileClass {
     pub tier: Tier,
     pub rules_changed: bool,
+    pub content_kind: ContentKind,
 }
 
 /// The result for a whole model.
@@ -81,10 +83,14 @@ fn classify_file(
         (Some(o), Some(n)) if o == n => [Some(o), None],
         other => [other.0, other.1],
     };
+    // The new path names the file's content kind, the old one only if it is
+    // deleted (R46).
+    let kind_path = new.or(old).unwrap_or_default();
     if paths.into_iter().flatten().any(is_rules_path) {
         return FileClass {
             tier: Tier::T0,
             rules_changed: true,
+            content_kind: content_kind(rules, kind_path),
         };
     }
     let mut tier: Option<Tier> = None;
@@ -95,6 +101,7 @@ fn classify_file(
             return FileClass {
                 tier: Tier::T0,
                 rules_changed: false,
+                content_kind: builtin_kind(kind_path),
             };
         }
         // `min` is the higher tier: T0 < T3.
@@ -103,6 +110,7 @@ fn classify_file(
     FileClass {
         tier: tier.unwrap_or(Tier::T2),
         rules_changed: false,
+        content_kind: content_kind(rules, kind_path),
     }
 }
 

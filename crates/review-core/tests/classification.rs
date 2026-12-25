@@ -1,7 +1,9 @@
 //! Tests for tiers and flags on hunks (R40, R43, R44, ADR 0020).
 
 use review_core::model::{Model, ModelHunk};
-use review_core::{Error, Flag, GLOB_WORK_EXCEEDED, Options, RuleSet, Tier, build_model};
+use review_core::{
+    ContentKind, Error, Flag, GLOB_WORK_EXCEEDED, Options, RuleSet, Tier, build_model,
+};
 use review_testkit::{
     GOVERNANCE_CONFIG_AT_BASE, RepoBuilder, Scenario, bad_config, governance_and_config_change,
     openable_scenarios, stack,
@@ -406,4 +408,200 @@ fn an_honest_change_stays_under_the_default_budget() {
         total < budget / 10 * 7,
         "{total} units of {budget} (per path {per_path})"
     );
+}
+
+// ---- content kind (R45 to R47, ADR 0021) ----
+
+/// The content kind of a file: every hunk of a file carries the same.
+fn kind_of(m: &Model, path: &str) -> ContentKind {
+    let hunks = hunks_of(m, path);
+    for h in &hunks {
+        assert_eq!(h.content_kind, hunks[0].content_kind, "{path}");
+    }
+    hunks[0].content_kind
+}
+
+/// One file for each path, edited at `head`, with the config at `base`.
+fn edited(config: &[u8], paths: &[&str]) -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write(CONFIG, config);
+    for p in paths {
+        repo.write(p, b"one\ntwo\n");
+    }
+    let base = repo.commit("base");
+    for p in paths {
+        repo.write(p, b"one\ntwo\nthree\n");
+    }
+    let head = repo.commit("edit");
+    Scenario { repo, base, head }
+}
+
+#[test]
+fn content_kind_follows_the_path_in_the_model() {
+    let table = [
+        ("docs/adr/0001-x.md", ContentKind::Governance),
+        ("AGENTS.md", ContentKind::Governance),
+        ("tests/t.rs", ContentKind::Test),
+        ("conftest.py", ContentKind::Test),
+        ("Cargo.toml", ContentKind::Config),
+        ("gen/out.json", ContentKind::Generated),
+        ("Cargo.lock", ContentKind::Lockfile),
+        ("README.md", ContentKind::Prose),
+        ("src/lib.rs", ContentKind::Code),
+    ];
+    let paths: Vec<&str> = table.iter().map(|(p, _)| *p).collect();
+    let m = build(&edited(b"version = 1\ngenerated = ['gen/**']\n", &paths));
+    for (path, want) in table {
+        assert_eq!(kind_of(&m, path), want, "{path}");
+    }
+    // The kind is a label: it moves no tier. `conftest.py` is a test at t0 (R47).
+    assert_eq!(class_of(&m, "conftest.py").0, Tier::T0);
+    assert_eq!(class_of(&m, "Cargo.lock").0, Tier::T3);
+    assert_eq!(class_of(&m, "gen/out.json").0, Tier::T2);
+}
+
+/// A head file whose name a case-insensitive checkout reads as a governance
+/// file is `governance` in the model, as its tier is `t0` (F1 of M1.1).
+#[test]
+fn a_head_added_governance_spelling_is_governance_in_the_model() {
+    let mut repo = RepoBuilder::new();
+    repo.write("README.md", b"x\n");
+    let base = repo.commit("base");
+    repo.write("sub/agents.md", b"new rules\n");
+    repo.write("docs/ADR/0009.md", b"new decision\n");
+    let head = repo.commit("add governance under other spellings");
+    let m = build(&Scenario { repo, base, head });
+    for path in ["sub/agents.md", "docs/ADR/0009.md"] {
+        assert_eq!(class_of(&m, path).0, Tier::T0, "{path}");
+        assert_eq!(kind_of(&m, path), ContentKind::Governance, "{path}");
+    }
+}
+
+/// The new path names the content kind of a rename, the old one only for a
+/// deleted file, and every hunk of a file has the same kind.
+#[test]
+fn content_kind_is_per_hunk_and_follows_the_new_path_of_a_rename() {
+    let mut repo = RepoBuilder::new();
+    let text = |n: usize| -> Vec<u8> {
+        (0..n)
+            .map(|i| format!("line {i}\n"))
+            .collect::<String>()
+            .into_bytes()
+    };
+    repo.write("src/old_name.rs", &text(20));
+    repo.write("tests/gone_test.py", &text(5));
+    let base = repo.commit("base");
+    repo.remove("src/old_name.rs");
+    repo.write("docs/adr/0003-new.md", &text(20));
+    repo.remove("tests/gone_test.py");
+    let head = repo.commit("rename into governance, delete a test");
+    let m = build(&Scenario { repo, base, head });
+    let renamed = m
+        .files
+        .iter()
+        .find(|f| f.new_path.as_deref() == Some("docs/adr/0003-new.md"));
+    assert_eq!(
+        renamed.map(|f| f.status.as_str()),
+        Some("renamed"),
+        "{:?}",
+        m.files
+    );
+    assert_eq!(kind_of(&m, "docs/adr/0003-new.md"), ContentKind::Governance);
+    // Deleted: the old path decides.
+    assert_eq!(kind_of(&m, "tests/gone_test.py"), ContentKind::Test);
+    // A file with several hunks has one kind on all of them.
+    let mut repo = RepoBuilder::new();
+    let many = |edit: bool| -> Vec<u8> {
+        (0..60)
+            .map(|i| {
+                if edit && i % 20 == 5 {
+                    format!("EDITED {i}\n")
+                } else {
+                    format!("line {i}\n")
+                }
+            })
+            .collect::<String>()
+            .into_bytes()
+    };
+    repo.write("tests/many.rs", &many(false));
+    let base = repo.commit("base");
+    repo.write("tests/many.rs", &many(true));
+    let head = repo.commit("edit three places");
+    let m = build(&Scenario { repo, base, head });
+    let hunks = hunks_of(&m, "tests/many.rs");
+    assert!(hunks.len() >= 3, "{}", hunks.len());
+    assert!(hunks.iter().all(|h| h.content_kind == ContentKind::Test));
+}
+
+/// The generated globs are charged to the meter, like the tier globs (R44): a
+/// glob with a wildcard costs `(wildcards + 1) * (path_len + 1)` for the path
+/// that names the content kind.
+#[test]
+fn a_generated_glob_is_charged_to_the_meter() {
+    let with = RuleSet::parse(b"version = 1\ngenerated = ['z*.json']\n").expect("parses");
+    let without = RuleSet::parse(b"version = 1\n").expect("parses");
+    let len = "zgen.json".len();
+    assert_eq!(with.generated_units(len), 2 * (len as u64 + 1));
+    assert_eq!(without.generated_units(len), 0);
+    // Three files in path order. The budget covers the tier globs of all three
+    // and the generated globs of the first two, and is one unit short for the
+    // last: it trips there, on the generated charge.
+    let s = edited(
+        b"version = 1\ngenerated = ['z*.json']\n",
+        &["AGENTS.md", "lib/a.rs", "zgen.json"],
+    );
+    let tier_units: u64 = ["AGENTS.md", "lib/a.rs", "zgen.json"]
+        .iter()
+        .map(|p| with.work_units(p.len()))
+        .sum();
+    let kind_units: u64 = ["AGENTS.md", "lib/a.rs", "zgen.json"]
+        .iter()
+        .map(|p| with.generated_units(p.len()))
+        .sum();
+    assert!(kind_units > 0);
+    let m = build_with(&s, &work(tier_units + kind_units));
+    assert_eq!(m.config.error, None);
+    assert_eq!(kind_of(&m, "zgen.json"), ContentKind::Generated);
+    let m = build_with(&s, &work(tier_units + kind_units - 1));
+    assert_eq!(m.config.error.as_deref(), Some(GLOB_WORK_EXCEEDED));
+    assert_eq!(
+        class_of(&m, "zgen.json"),
+        (Tier::T0, vec![Flag::ConfigError])
+    );
+}
+
+/// When the meter is spent, the later files get their content kind from the
+/// built-in rules only: no `generated` glob and no `[[governs]]` doc of the
+/// config (R44, ADR 0021). Governance and the lockfile names still apply.
+#[test]
+fn a_spent_budget_gives_the_later_files_built_in_content_kinds() {
+    let config = b"version = 1\ngenerated = ['gen/**', 'zgen.json']\n\
+        [[governs]]\ndoc = 'zguide.md'\npaths = ['src/**']\n";
+    let paths = [
+        "AGENTS.md",
+        "gen/a.json",
+        "z/Cargo.lock",
+        "zgen.json",
+        "zguide.md",
+        "zz/AGENTS.md",
+    ];
+    let s = edited(config, &paths);
+    let honest = build(&s);
+    assert_eq!(kind_of(&honest, "gen/a.json"), ContentKind::Generated);
+    assert_eq!(kind_of(&honest, "zgen.json"), ContentKind::Generated);
+    assert_eq!(kind_of(&honest, "zguide.md"), ContentKind::Governance);
+    // A budget of the first file only: the second and every later file trip.
+    let rules = RuleSet::parse(config).expect("parses");
+    let first = rules.work_units("AGENTS.md".len()) + rules.generated_units("AGENTS.md".len());
+    let m = build_with(&s, &work(first));
+    assert_eq!(m.config.error.as_deref(), Some(GLOB_WORK_EXCEEDED));
+    assert_eq!(kind_of(&m, "AGENTS.md"), ContentKind::Governance);
+    // The config's rules are gone; the built-ins stay.
+    assert_eq!(kind_of(&m, "gen/a.json"), ContentKind::Config);
+    assert_eq!(kind_of(&m, "zgen.json"), ContentKind::Config);
+    assert_eq!(kind_of(&m, "zguide.md"), ContentKind::Prose);
+    assert_eq!(kind_of(&m, "z/Cargo.lock"), ContentKind::Lockfile);
+    assert_eq!(kind_of(&m, "zz/AGENTS.md"), ContentKind::Governance);
+    // Every later file is t0 with the flag, whatever its kind.
+    assert!(m.hunks.iter().all(|h| h.flags.contains(&Flag::ConfigError)));
 }

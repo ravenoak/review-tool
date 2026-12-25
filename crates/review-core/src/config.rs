@@ -244,6 +244,15 @@ impl RuleSet {
             .saturating_mul((path_len as u64).saturating_add(1))
     }
 
+    /// The units charged for the generated globs and the `[[governs]]` docs of
+    /// the config, against the path that names a file's content kind (R44,
+    /// ADR 0021): the wildcards of each glob plus one, and one for each doc,
+    /// times `path_len + 1`. Saturating.
+    // RED stub: nothing is charged.
+    pub fn generated_units(&self, _path_len: usize) -> u64 {
+        0
+    }
+
     /// The units `tier_of_metered` charges for `path`: `work_units` for the
     /// path as it is, plus, if the path has a character that folds to ASCII,
     /// the folded built-in `t0` globs once more for the mapped path (R40, R44).

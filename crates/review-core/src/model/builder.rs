@@ -408,7 +408,7 @@ pub fn build_model(
                 new_start: h.new_start,
                 new_len: h.new_len,
                 change_kind: "edit".to_owned(),
-                content_kind: "code".to_owned(),
+                content_kind: classified.files[index].content_kind,
                 tier: classified.files[index].tier,
                 flags: hunk_flags(&classified.files[index], config_error),
             });
