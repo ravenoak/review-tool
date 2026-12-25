@@ -524,6 +524,32 @@ mod tests {
         }
     }
 
+    /// P4: a change to the table never drops an escape. The blocks that `raw`
+    /// escaped by block before the generated table (a copy, kept here only for
+    /// this test) stay escaped to the last code point, assigned or not: a
+    /// reserved code point in a combining-mark block is where a future mark
+    /// will land (#6).
+    #[test]
+    fn every_code_point_the_old_block_list_escaped_is_still_a_combining_mark() {
+        const OLD_BLOCKS: [(u32, u32); 5] = [
+            (0x0300, 0x036f),
+            (0x1ab0, 0x1aff),
+            (0x1dc0, 0x1dff),
+            (0x20d0, 0x20ff),
+            (0xfe20, 0xfe2f),
+        ];
+        for (lo, hi) in OLD_BLOCKS {
+            for cp in lo..=hi {
+                let c = char::from_u32(cp).unwrap();
+                assert!(is_combining_mark(c), "U+{cp:04X}");
+            }
+        }
+        // The reserved ends of two blocks, by name.
+        for cp in [0x1af1, 0x1aff, 0x20f1, 0x20ff] {
+            assert!(is_combining_mark(char::from_u32(cp).unwrap()), "U+{cp:04X}");
+        }
+    }
+
     /// Both tables are sorted, disjoint and merged: no range touches the next
     /// (`hi + 1 == next lo` would be one range), and each range is ordered.
     /// Reads only the committed file: no network.

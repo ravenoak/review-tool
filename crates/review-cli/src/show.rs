@@ -87,6 +87,14 @@ mod tests {
         );
     }
 
+    /// A reserved code point in a combining-mark block was escaped by the old
+    /// block list and stays escaped (P4, #6).
+    #[test]
+    fn a_leading_reserved_code_point_in_a_mark_block_is_escaped() {
+        assert_eq!(show("\u{1af1}a".as_bytes()), "\\u{1af1}a");
+        assert_eq!(show("\u{20f1}a".as_bytes()), "\\u{20f1}a");
+    }
+
     #[test]
     fn report_escapes_each_line_and_prefixes_the_first() {
         let mut out = Vec::new();
