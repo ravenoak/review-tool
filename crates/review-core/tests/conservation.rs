@@ -1734,3 +1734,117 @@ fn tampered_change_kind_fails() {
     m.hunks[0].change_kind = ChangeKind::Renamed;
     assert_eq!(code_of(check(&s, &m)), "change_kind_mismatch");
 }
+
+// ---- character and marker flags (ADR 0021) ----
+
+/// Flags the verifier computes and the model lacks are a failure: a tampered
+/// model cannot hide the attention a hunk got from its lines.
+#[test]
+fn a_forged_missing_bidi_flag_fails() {
+    let s = review_testkit::bidi_added_line();
+    let mut m = build(&s);
+    check(&s, &m).expect("the honest model passes");
+    assert_eq!(hunk_of(&mut m, "Cargo.lock").flags, [Flag::Bidi]);
+    hunk_of(&mut m, "Cargo.lock").flags.clear();
+    assert_eq!(code_of(check(&s, &m)), "flags_mismatch");
+    // The same for the others: a missing flag, and a flag the lines do not earn.
+    for (path, flag) in [
+        ("docs/notes.md", Flag::ZeroWidth),
+        ("src/ctl.py", Flag::Control),
+    ] {
+        let mut m = build(&s);
+        assert_eq!(hunk_of(&mut m, path).flags, [flag], "{path}");
+        hunk_of(&mut m, path).flags.clear();
+        assert_eq!(code_of(check(&s, &m)), "flags_mismatch", "{path}");
+    }
+    let mut m = build(&s);
+    hunk_of(&mut m, "src/clean.rs").flags = vec![Flag::ZeroWidth];
+    assert_eq!(code_of(check(&s, &m)), "flags_mismatch");
+    // A flag on a hunk that only removes a line.
+    let mut m = build(&s);
+    hunk_of(&mut m, "src/removed.rs").flags = vec![Flag::Bidi];
+    assert_eq!(code_of(check(&s, &m)), "flags_mismatch");
+}
+
+#[test]
+fn a_forged_marker_or_lockfile_flag_fails() {
+    let s = review_testkit::generated_markers();
+    for path in ["gen/marked.rs", "api.pb.rs"] {
+        let mut m = build(&s);
+        check(&s, &m).expect("the honest model passes");
+        hunk_of(&mut m, path).flags.clear();
+        assert_eq!(code_of(check(&s, &m)), "flags_mismatch", "{path}");
+    }
+    let mut m = build(&s);
+    hunk_of(&mut m, "lib/edge41.rs").flags = vec![Flag::ClaimsGenerated];
+    assert_eq!(code_of(check(&s, &m)), "flags_mismatch");
+    let s = review_testkit::lockfile_new_source();
+    let mut m = build(&s);
+    check(&s, &m).expect("the honest model passes");
+    hunk_of(&mut m, "new_registry/Cargo.lock").flags.clear();
+    assert_eq!(code_of(check(&s, &m)), "flags_mismatch");
+    let mut m = build(&s);
+    hunk_of(&mut m, "same_sources/Cargo.lock").flags = vec![Flag::LockfileNewSource];
+    assert_eq!(code_of(check(&s, &m)), "flags_mismatch");
+}
+
+/// The message names a position and never text of the model.
+#[test]
+fn a_flags_mismatch_does_not_echo_the_model() {
+    let s = review_testkit::bidi_added_line();
+    let mut m = build(&s);
+    let path = "docs/notes.md";
+    let file = file_idx(&m, path);
+    m.files[file].new_path = Some("ECHOED-\u{1b}[2J-\u{202e}".into());
+    hunk_of(&mut m, path).flags.clear();
+    match check(&s, &m) {
+        Err(Error::Conservation(message)) => {
+            assert!(!message.contains("ECHOED"), "{message:?}");
+            assert!(!message.contains('\u{1b}') && !message.contains('\u{202e}'));
+        }
+        other => panic!("expected a conservation failure, got {other:?}"),
+    }
+}
+
+/// Paths that hold the same blob pair are verified once (#22). The lockfile
+/// answer is the one thing that depends on the name, so the same pair at a
+/// `Cargo.lock` and at another name must each get its own flags, in either
+/// order of the paths.
+#[test]
+fn a_shared_pair_at_a_lockfile_and_another_name_is_checked_for_each() {
+    for (first, second) in [
+        ("a/notes.txt", "z/Cargo.lock"),
+        ("a/Cargo.lock", "z/notes.txt"),
+    ] {
+        let old = b"[[package]]\nname = \"p\"\nversion = \"1\"\nsource = \"registry+a\"\n";
+        let new = b"[[package]]\nname = \"p\"\nversion = \"1\"\nsource = \"registry+b\"\n";
+        let mut repo = RepoBuilder::new();
+        repo.write(first, old);
+        repo.write(second, old);
+        let base = repo.commit("base");
+        repo.write(first, new);
+        repo.write(second, new);
+        let head = repo.commit("head");
+        let s = Scenario { repo, base, head };
+        let mut m = build(&s);
+        let (lock, other) = if first.ends_with("Cargo.lock") {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert_eq!(hunk_of(&mut m, lock).flags, [Flag::LockfileNewSource]);
+        assert_eq!(hunk_of(&mut m, other).flags, []);
+        check(&s, &m).unwrap_or_else(|e| panic!("{first} {second}: {e}"));
+        // A lie on either path is caught, whichever was verified first.
+        for path in [lock, other] {
+            let mut lie = m.clone();
+            let flags = &mut hunk_of(&mut lie, path).flags;
+            if flags.is_empty() {
+                flags.push(Flag::LockfileNewSource);
+            } else {
+                flags.clear();
+            }
+            assert_eq!(code_of(check(&s, &lie)), "flags_mismatch", "{path}");
+        }
+    }
+}

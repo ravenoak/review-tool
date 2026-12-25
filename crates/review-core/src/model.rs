@@ -221,6 +221,7 @@ pub const CONFIG_PATH: &str = ".review-tool/config.toml";
 mod builder;
 pub(crate) mod classify;
 pub(crate) mod content;
+pub(crate) mod flags;
 mod not_analyzed;
 pub(crate) mod rules;
 mod version;

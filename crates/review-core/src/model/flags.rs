@@ -1,0 +1,504 @@
+//! Character and marker flags (ADR 0021, R48 to R50).
+//!
+//! Flags only add attention (P4): none changes a tier, a content kind or the
+//! visibility of a hunk. They are computed from the added lines of a hunk (the
+//! new side) and from two head reads that are data and never rules (I4): the
+//! head `.gitattributes` and the new and old `Cargo.lock`.
+
+use super::classify::Flag;
+use crate::linediff::LineHunk;
+use crate::{Options, Repo};
+
+/// What a line holds that a reader cannot see or that moves the cursor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CharFlags {
+    pub bidi: bool,
+    pub zero_width: bool,
+    pub control: bool,
+}
+
+/// The character flags of one line (with its terminator, if it has one).
+// RED stub: fails closed, every flag set.
+pub(crate) fn char_flags(_line: &[u8]) -> CharFlags {
+    CharFlags {
+        bidi: true,
+        zero_width: true,
+        control: true,
+    }
+}
+
+/// The flags each hunk gets from its added lines: the character flags and the
+/// `@generated` marker. One entry per hunk, in the order of `hunks`, which are
+/// the line hunks of the file in order. A hunk with no added line has none.
+// RED stub: fails closed, every flag for a hunk with added lines.
+pub(crate) fn hunk_content_flags(_new: &[u8], hunks: &[LineHunk]) -> Vec<Vec<Flag>> {
+    let all = char_flags(b"");
+    hunks
+        .iter()
+        .map(|h| {
+            let mut flags = Vec::new();
+            if h.new_len > 0 {
+                flags.push(Flag::ClaimsGenerated);
+                if all.bidi {
+                    flags.push(Flag::Bidi);
+                }
+                if all.control {
+                    flags.push(Flag::Control);
+                }
+                if all.zero_width {
+                    flags.push(Flag::ZeroWidth);
+                }
+            }
+            flags
+        })
+        .collect()
+}
+
+/// True if the file name is `Cargo.lock`, the one lockfile whose sources are
+/// read in M1.2.
+pub(crate) fn is_cargo_lock(path: &[u8]) -> bool {
+    path.rsplit(|&b| b == b'/').next() == Some(b"Cargo.lock".as_slice())
+}
+
+/// True if `new` has a `source` string that `old` lacks, for two `Cargo.lock`
+/// texts. A text that is not TOML flags nothing.
+// RED stub: fails closed.
+pub(crate) fn lock_new_source(_old: &[u8], _new: &[u8]) -> bool {
+    true
+}
+
+/// The `linguist-generated` claims of the head `.gitattributes`, read as data.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HeadAttrs;
+
+impl HeadAttrs {
+    /// The claims in the text of a `.gitattributes`: the first 2,000 lines, a
+    /// glob of at most 256 bytes and 8 wildcards, the last matching line wins.
+    // RED stub: no claims are read.
+    pub(crate) fn parse(_bytes: &[u8]) -> HeadAttrs {
+        HeadAttrs
+    }
+
+    /// The work units of matching the claims against a path of `path_len` bytes
+    /// (R44).
+    pub(crate) fn units(&self, _path_len: usize) -> u64 {
+        0
+    }
+
+    /// Whether the claims make `path` generated: the last line that matches wins.
+    // RED stub: fails closed.
+    pub(crate) fn claims(&self, _path: &[u8]) -> bool {
+        true
+    }
+}
+
+/// Reads `.gitattributes` at the head commit, soft: no file, a symlink, a blob
+/// over `max_blob_bytes` or any error give no claims.
+// RED stub.
+pub(crate) fn read_head_attrs(_repo: &Repo, _head: gix::ObjectId, _opts: &Options) -> HeadAttrs {
+    HeadAttrs::parse(b"")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::escape_text;
+    use proptest::prelude::*;
+
+    fn any_flag(f: CharFlags) -> bool {
+        f.bidi || f.zero_width || f.control
+    }
+
+    /// The Unicode bidi control characters (the Bidi_Control property).
+    const BIDI: [u32; 12] = [
+        0x061c, 0x200e, 0x200f, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068,
+        0x2069,
+    ];
+
+    /// The space separators `escape_text` escapes. They show as a gap, so they
+    /// are not flagged here: look-alike spaces are the `confusable` flag's.
+    fn is_space_separator(cp: u32) -> bool {
+        matches!(
+            cp,
+            0xa0 | 0x1680 | 0x2000..=0x200a | 0x202f | 0x205f | 0x3000
+        )
+    }
+
+    /// The mapping of ADR 0021 (R48), stated from the code point alone.
+    fn expected(cp: u32) -> CharFlags {
+        let control = (cp < 0x20 && !matches!(cp, 0x09 | 0x0a))
+            || cp == 0x7f
+            || (0x80..=0x9f).contains(&cp)
+            || matches!(cp, 0x2028 | 0x2029);
+        let bidi = BIDI.contains(&cp);
+        CharFlags {
+            bidi,
+            control,
+            zero_width: crate::text_tables::ESCAPE_RANGES
+                .iter()
+                .any(|&(lo, hi)| (lo..=hi).contains(&cp))
+                && !bidi
+                && !control
+                && !is_space_separator(cp),
+        }
+    }
+
+    /// `char_flags` and `escape_text` cannot drift apart: for every code point,
+    /// a character is flagged exactly when `escape_text` changes it, but for the
+    /// backslash, tab and line feed (text structure) and the space separators.
+    /// A character is in one class only, and the class is the one of ADR 0021.
+    #[test]
+    fn char_flags_agree_with_escape_text() {
+        for cp in 0..0x11_0000u32 {
+            let Some(c) = char::from_u32(cp) else {
+                continue;
+            };
+            // The neighbors keep a leading or trailing CR from being a line end.
+            let text = format!("x{c}x");
+            let flags = char_flags(text.as_bytes());
+            let escaped = escape_text(text.as_bytes()) != text;
+            let structural = matches!(c, '\\' | '\t' | '\n') || is_space_separator(cp);
+            assert_eq!(
+                any_flag(flags),
+                escaped && !structural,
+                "U+{cp:04X} flagged {flags:?}, escaped {escaped}"
+            );
+            assert_eq!(flags, expected(cp), "U+{cp:04X}");
+        }
+    }
+
+    #[test]
+    fn a_line_ending_a_tab_and_bad_bytes_are_not_flagged() {
+        let none = CharFlags::default();
+        let control = CharFlags {
+            control: true,
+            ..none
+        };
+        for line in [
+            &b"abc\n"[..],
+            b"abc\r\n",
+            b"abc\t\n",
+            b"abc",
+            b"\r\n",
+            b"\n",
+            b"",
+            b"caf\xc3\xa9\n",
+            b"a\xffb\n",
+            // A truncated sequence of U+202E is invalid bytes, not a bidi mark.
+            b"a\xe2\x80\n",
+        ] {
+            assert_eq!(char_flags(line), none, "{line:?}");
+        }
+        // A CR that does not end the line is a control character, and so are
+        // the others; one CR before the LF is the ending and a second is not.
+        for line in [
+            &b"a\rb\n"[..],
+            b"a\r\r\n",
+            b"a\x00b",
+            b"a\x1b[2Jb\n",
+            b"a\x7f",
+        ] {
+            assert_eq!(char_flags(line), control, "{line:?}");
+        }
+        // Valid text after an invalid byte is still read.
+        let bidi = CharFlags { bidi: true, ..none };
+        assert_eq!(char_flags(b"\xff\xe2\x80\xae\n"), bidi);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 512,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// For arbitrary text, a line has a flag exactly when a character of it,
+        /// the line ending aside, is one `escape_text` changes for a reason other
+        /// than text structure.
+        #[test]
+        fn char_flags_of_a_string_follow_its_characters(
+            parts in proptest::collection::vec(
+                prop_oneof![
+                    Just("a".to_owned()),
+                    Just("\u{e9}".to_owned()),
+                    Just("\t".to_owned()),
+                    Just("\r".to_owned()),
+                    Just("\n".to_owned()),
+                    Just("\u{202e}".to_owned()),
+                    Just("\u{200b}".to_owned()),
+                    Just("\u{a0}".to_owned()),
+                    Just("\u{1b}".to_owned()),
+                    any::<char>().prop_map(|c| c.to_string()),
+                ],
+                0..12,
+            )
+        ) {
+            let text: String = parts.concat();
+            let core = text.strip_suffix('\n').unwrap_or(&text);
+            let core = core.strip_suffix('\r').unwrap_or(core);
+            let want = core.chars().any(|c| {
+                let s = c.to_string();
+                escape_text(s.as_bytes()) != s
+                    && !matches!(c, '\\' | '\t' | '\n')
+                    && !is_space_separator(c as u32)
+            });
+            prop_assert_eq!(any_flag(char_flags(text.as_bytes())), want, "{:?}", text);
+        }
+    }
+
+    fn hunk(new_start: usize, new_len: usize) -> LineHunk {
+        LineHunk {
+            old_start: new_start,
+            old_len: 0,
+            new_start,
+            new_len,
+        }
+    }
+
+    #[test]
+    fn a_hunk_gets_the_flags_of_its_added_lines_only() {
+        let new = "l0\nl1\nl2 \u{200b}\nl3 \u{202e}\nl4\n";
+        // Two hunks: line 1 alone, and line 2 alone.
+        let got = hunk_content_flags(new.as_bytes(), &[hunk(1, 1), hunk(2, 1), hunk(3, 1)]);
+        assert_eq!(got, [vec![], vec![Flag::ZeroWidth], vec![Flag::Bidi]]);
+        // One hunk over both: both flags, sorted.
+        let got = hunk_content_flags(new.as_bytes(), &[hunk(2, 2)]);
+        assert_eq!(got, [vec![Flag::Bidi, Flag::ZeroWidth]]);
+        // A hunk with no added line (a deletion) is not flagged by its
+        // neighbors, and a hunk with no lines at all is not either.
+        let got = hunk_content_flags(new.as_bytes(), &[hunk(3, 0), hunk(0, 0)]);
+        assert_eq!(got, [vec![], vec![]]);
+    }
+
+    #[test]
+    fn a_hunk_out_of_range_or_out_of_order_gets_nothing_and_does_not_panic() {
+        let new = b"l0\nl1\n";
+        let got = hunk_content_flags(new, &[hunk(5, 3), hunk(1, 100), hunk(0, 1)]);
+        assert_eq!(got.len(), 3);
+        assert!(got.iter().all(Vec::is_empty), "{got:?}");
+        let got = hunk_content_flags(b"", &[hunk(0, 1)]);
+        assert_eq!(got, [Vec::<Flag>::new()]);
+    }
+
+    /// `@generated` counts on an added line in the first 40 lines of the new
+    /// file: line 40 (index 39) does, line 41 does not (R49).
+    #[test]
+    fn the_marker_counts_in_the_first_forty_lines_of_added_lines() {
+        let file = |marker_at: usize| -> Vec<u8> {
+            (0..60)
+                .map(|i| {
+                    if i == marker_at {
+                        "// @generated\n".to_owned()
+                    } else {
+                        format!("line {i}\n")
+                    }
+                })
+                .collect::<String>()
+                .into_bytes()
+        };
+        for (index, claims) in [(0, true), (38, true), (39, true), (40, false), (59, false)] {
+            let got = hunk_content_flags(&file(index), &[hunk(index, 1)]);
+            let want: Vec<Flag> = if claims {
+                vec![Flag::ClaimsGenerated]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(got, [want], "marker at line index {index}");
+        }
+        // The marker is on a line that is not in a hunk: not added, no flag.
+        assert_eq!(
+            hunk_content_flags(&file(2), &[hunk(10, 1)]),
+            [Vec::<Flag>::new()]
+        );
+        // Case matters, and a marker inside a longer line counts.
+        let text = b"// @Generated\n// x @generated y\n";
+        assert_eq!(
+            hunk_content_flags(text, &[hunk(0, 1), hunk(1, 1)]),
+            [vec![], vec![Flag::ClaimsGenerated]]
+        );
+    }
+
+    fn lock(sources: &[&str]) -> Vec<u8> {
+        sources
+            .iter()
+            .map(|s| format!("[[package]]\nname = \"p\"\nversion = \"1\"\nsource = \"{s}\"\n"))
+            .collect::<String>()
+            .into_bytes()
+    }
+
+    #[test]
+    fn lock_new_source_needs_a_source_the_old_lockfile_lacks() {
+        let a = lock(&["registry+a"]);
+        let ab = lock(&["registry+a", "registry+b"]);
+        assert!(lock_new_source(&a, &ab));
+        assert!(lock_new_source(b"", &a), "a new lockfile has new sources");
+        assert!(!lock_new_source(&ab, &a), "a source removed is not new");
+        assert!(!lock_new_source(&a, &a));
+        // The same source on two packages is one source.
+        assert!(!lock_new_source(&a, &lock(&["registry+a", "registry+a"])));
+        // A package with no source, or a `package` that is not a list of tables.
+        assert!(!lock_new_source(&a, b"[[package]]\nname = \"p\"\n"));
+        assert!(!lock_new_source(&a, b"package = 3\n"));
+        assert!(!lock_new_source(&a, b"package = [1, 2]\n"));
+        // A parse failure of either side flags nothing.
+        assert!(!lock_new_source(&a, b"[[package\n"));
+        assert!(!lock_new_source(b"[[package\n", &a));
+        assert!(!lock_new_source(&a, b"\xff\xfe not toml"));
+    }
+
+    /// Hostile text: deep nesting and a very long string fail to parse or parse
+    /// without a panic or a stack overflow, and flag nothing.
+    #[test]
+    fn lock_new_source_survives_hostile_text() {
+        let deep = format!("a = {}", "[".repeat(200_000));
+        assert!(!lock_new_source(b"", deep.as_bytes()));
+        let tables = format!("{}x = 1\n", "[a]\n".repeat(50_000));
+        assert!(!lock_new_source(b"", tables.as_bytes()));
+        let long = format!("[[package]]\nsource = \"{}\"\n", "r".repeat(900_000));
+        assert!(
+            lock_new_source(b"", long.as_bytes()),
+            "a long source is a source"
+        );
+    }
+
+    #[test]
+    fn only_a_file_named_cargo_lock_is_a_cargo_lock() {
+        assert!(is_cargo_lock(b"Cargo.lock"));
+        assert!(is_cargo_lock(b"a/b/Cargo.lock"));
+        assert!(!is_cargo_lock(b"cargo.lock"));
+        assert!(!is_cargo_lock(b"Cargo.lock/x"));
+        assert!(!is_cargo_lock(b"xCargo.lock"));
+        assert!(!is_cargo_lock(b"a/package-lock.json"));
+    }
+
+    fn claims(attrs: &[u8], path: &str) -> bool {
+        HeadAttrs::parse(attrs).claims(path.as_bytes())
+    }
+
+    #[test]
+    fn linguist_generated_claims_follow_the_last_matching_line() {
+        let t = [
+            (&b"*.pb.rs linguist-generated\n"[..], "a/b.pb.rs", true),
+            (b"*.pb.rs linguist-generated\n", "a/b.rs", false),
+            (
+                b"vendor/** linguist-generated=true\n",
+                "vendor/x/y.rs",
+                true,
+            ),
+            (
+                b"vendor/** linguist-generated=true\n",
+                "src/vendor/x.rs",
+                false,
+            ),
+            (b"a.rs linguist-generated=false\n", "a.rs", false),
+            (b"a.rs linguist-generated=TRUE\n", "a.rs", false),
+            (b"a.rs !linguist-generated\n", "a.rs", false),
+            (b"a.rs -linguist-generated\n", "a.rs", false),
+            // Last match wins, over lines and within one.
+            (
+                b"* linguist-generated\n*.keep -linguist-generated\n",
+                "x.keep",
+                false,
+            ),
+            (
+                b"* linguist-generated\n*.keep -linguist-generated\n",
+                "x.rs",
+                true,
+            ),
+            (
+                b"*.keep -linguist-generated\n* linguist-generated\n",
+                "x.keep",
+                true,
+            ),
+            (
+                b"a.rs linguist-generated -linguist-generated\n",
+                "a.rs",
+                false,
+            ),
+            (
+                b"a.rs -linguist-generated linguist-generated\n",
+                "a.rs",
+                true,
+            ),
+            // Other attributes on the line, other separators and line endings.
+            (b"a.rs text linguist-generated eol=lf\n", "a.rs", true),
+            (b"a.rs\tlinguist-generated\r\n", "a.rs", true),
+            (b"  a.rs   linguist-generated  \n", "a.rs", true),
+            (b"a.rs linguist-generated", "a.rs", true),
+            // Not the attribute, or not a usable line.
+            (b"a.rs linguist-generated-extra\n", "a.rs", false),
+            (b"a.rs xlinguist-generated\n", "a.rs", false),
+            (b"# a.rs linguist-generated\n", "a.rs", false),
+            (
+                b"[attr]generated linguist-generated\n",
+                "[attr]generated",
+                false,
+            ),
+            (b"\"a b.rs\" linguist-generated\n", "a b.rs", false),
+            (b"!a.rs linguist-generated\n", "a.rs", false),
+            (b"a.rs\n", "a.rs", false),
+            (b"", "a.rs", false),
+            // Case-sensitive, like git without core.ignorecase.
+            (b"a.rs linguist-generated\n", "A.RS", false),
+            // A glob with the most wildcards allowed.
+            (
+                b"a*b*c*d*e*f*g*h*i linguist-generated\n",
+                "a1b2c3d4e5f6g7h8i",
+                true,
+            ),
+        ];
+        for (attrs, path, want) in t {
+            assert_eq!(
+                claims(attrs, path),
+                want,
+                "{:?} on {path}",
+                String::from_utf8_lossy(attrs)
+            );
+        }
+    }
+
+    /// The bounds of the head attributes read (R49): 2,000 lines, 256 bytes and
+    /// 8 wildcards for a glob. A line past a bound is ignored, and so are the
+    /// claims past it.
+    #[test]
+    fn the_attributes_are_read_within_bounds() {
+        let filler = |n: usize| "# filler\n".repeat(n);
+        // Line 2000 counts, line 2001 does not.
+        let at = |n: usize| format!("{}*.gen linguist-generated\n", filler(n - 1));
+        assert!(claims(at(2000).as_bytes(), "x.gen"));
+        assert!(!claims(at(2001).as_bytes(), "x.gen"));
+        // A glob of 256 bytes counts, one of 257 does not.
+        let glob = |len: usize| format!("{}x linguist-generated\n", "a".repeat(len - 1));
+        assert!(claims(
+            glob(256).as_bytes(),
+            &format!("{}x", "a".repeat(255))
+        ));
+        assert!(!claims(
+            glob(257).as_bytes(),
+            &format!("{}x", "a".repeat(256))
+        ));
+        // Nine wildcards do not count.
+        assert!(!claims(
+            b"a*b*c*d*e*f*g*h*i*j linguist-generated\n",
+            "a1b2c3d4e5f6g7h8i9j"
+        ));
+        // One enormous line is ignored, and quickly.
+        let huge = vec![b'a'; 1_000_000];
+        assert!(!HeadAttrs::parse(&huge).claims(b"a"));
+    }
+
+    /// The work of matching the claims is a unit of the meter: each line is a
+    /// glob that costs its wildcards plus one, for each byte of the path plus
+    /// one (R44).
+    #[test]
+    fn attribute_units_are_wildcards_plus_one_per_glob() {
+        let attrs = HeadAttrs::parse(
+            b"*.pb.rs linguist-generated\nvendor/** linguist-generated\nplain linguist-generated\n",
+        );
+        // 2 + 3 + 1 = 6 per byte of the path plus one.
+        assert_eq!(attrs.units(9), 6 * 10);
+        assert_eq!(HeadAttrs::parse(b"a.rs text\n").units(9), 0);
+        assert_eq!(HeadAttrs::default().units(9), 0);
+        assert_eq!(attrs.units(usize::MAX), u64::MAX, "saturates");
+    }
+}

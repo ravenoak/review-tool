@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
-use super::classify::{classify_files, finish_config, hunk_flags};
+use super::classify::{Flag, classify_files, finish_config, hunk_flags, with_content_flags};
+use super::flags::{hunk_content_flags, is_cargo_lock, lock_new_source, read_head_attrs};
 use super::rules::read_rule_sources;
 use super::{
     Model, ModelFile, ModelHunk, NotAnalyzed, Reason, Revisions, Rules, SCHEMA_VERSION,
@@ -109,6 +110,12 @@ struct Diffed {
     old: Rc<Vec<u8>>,
     new: Rc<Vec<u8>>,
     hunks: Vec<LineHunk>,
+    /// The flags each hunk gets from its added lines (R48, R49). A function of
+    /// the pair, so every path that holds the pair shares it.
+    flags: Vec<Vec<Flag>>,
+    /// Whether the new `Cargo.lock` has a source the old lacks (R50), worked
+    /// out once and only for a file named `Cargo.lock`.
+    lock_new_source: std::cell::OnceCell<bool>,
 }
 
 /// What the engine knows about one file: its bytes (when diffed), its line
@@ -118,6 +125,11 @@ struct Unit {
     new: Rc<Vec<u8>>,
     hunks: Vec<LineHunk>,
     reasons: Vec<Reason>,
+    /// The content flags of each of `hunks`, in order.
+    flags: Vec<Vec<Flag>>,
+    /// The new `Cargo.lock` has a source the old lacks: every hunk gets the
+    /// flag.
+    lock_new_source: bool,
 }
 
 impl Unit {
@@ -127,6 +139,8 @@ impl Unit {
             new: Rc::default(),
             hunks: Vec::new(),
             reasons: vec![reason],
+            flags: Vec::new(),
+            lock_new_source: false,
         }
     }
 }
@@ -200,10 +214,13 @@ fn pair_for(
                 work.diff_bytes_used += bytes;
                 work.diff_lines_used += lines;
                 let hunks = diff(&old, &new);
+                let flags = hunk_content_flags(&new, &hunks);
                 pair.diffed = Some(Diffed {
                     old: Rc::new(old),
                     new: Rc::new(new),
                     hunks,
+                    flags,
+                    lock_new_source: std::cell::OnceCell::new(),
                 });
             }
         }
@@ -251,6 +268,8 @@ fn analyze(repo: &Repo, c: &FileChange, opts: &Options, work: &mut Work) -> Resu
         new: Rc::default(),
         hunks: Vec::new(),
         reasons: Vec::new(),
+        flags: Vec::new(),
+        lock_new_source: false,
     };
     let pair = pair_for(repo, c, opts, work)?;
     if let Some(reason) = pair.skip {
@@ -303,11 +322,18 @@ fn analyze(repo: &Repo, c: &FileChange, opts: &Options, work: &mut Work) -> Resu
         });
     }
     work.hunks_used += diffed.hunks.len();
+    let is_lock = c.new_path.as_deref().is_some_and(is_cargo_lock);
+    let lock_new_source = is_lock
+        && *diffed
+            .lock_new_source
+            .get_or_init(|| lock_new_source(&diffed.old, &diffed.new));
     Ok(Unit {
         old: Rc::clone(&diffed.old),
         new: Rc::clone(&diffed.new),
         hunks: diffed.hunks.clone(),
         reasons,
+        flags: diffed.flags.clone(),
+        lock_new_source,
     })
 }
 
@@ -345,8 +371,10 @@ pub fn build_model(
 
     let (changes, stats) = file_changes(&repo, merge_base, head_id, opts)?;
     // Tier and flags are decided per file, in file order, before the hunks (R44).
+    let attrs = read_head_attrs(&repo, head_id, opts);
     let classified = classify_files(
         &sources.rules,
+        &attrs,
         opts.max_glob_work,
         changes
             .iter()
@@ -370,6 +398,7 @@ pub fn build_model(
 
         let file = model_file(c);
         let zero_line = unit.hunks.is_empty();
+        let (content_flags, lock_flag) = (unit.flags, unit.lock_new_source);
         let modes = (c.old_mode.map(u32::from), c.new_mode.map(u32::from));
         let (line_hunks, identity, old, new) = if zero_line {
             // No lines: the oids tell the versions apart (R5), and the
@@ -400,7 +429,12 @@ pub fn build_model(
             &identity,
         );
         let ids = assign_ids(&fingerprints);
-        for ((h, fingerprint), id) in line_hunks.iter().zip(fingerprints).zip(ids) {
+        for (j, ((h, fingerprint), id)) in line_hunks.iter().zip(fingerprints).zip(ids).enumerate()
+        {
+            let mut extra = content_flags.get(j).cloned().unwrap_or_default();
+            if lock_flag {
+                extra.push(Flag::LockfileNewSource);
+            }
             hunks.push(ModelHunk {
                 id,
                 fingerprint,
@@ -412,7 +446,10 @@ pub fn build_model(
                 change_kind: change_kind_of(&file, zero_line),
                 content_kind: classified.files[index].content_kind,
                 tier: classified.files[index].tier,
-                flags: hunk_flags(&classified.files[index], config_error),
+                flags: with_content_flags(
+                    hunk_flags(&classified.files[index], config_error),
+                    &extra,
+                ),
             });
         }
         files.push(file);

@@ -11,6 +11,7 @@ use serde::Serialize;
 
 use super::Config;
 use super::content::{ContentKind, builtin_kind, content_kind};
+use super::flags::HeadAttrs;
 use crate::config::ascii_fold_map;
 use crate::{GLOB_WORK_EXCEEDED, RuleSet, Tier, WorkMeter};
 
@@ -39,6 +40,8 @@ pub(crate) struct FileClass {
     pub tier: Tier,
     pub rules_changed: bool,
     pub content_kind: ContentKind,
+    /// The head `.gitattributes` claims the new path is generated (R49).
+    pub claims_generated: bool,
 }
 
 /// The result for a whole model.
@@ -75,6 +78,7 @@ fn is_rules_dir(path: &[u8]) -> bool {
 /// charged once. If the meter is spent, the file is `t0`.
 fn classify_file(
     rules: &RuleSet,
+    attrs: &HeadAttrs,
     meter: &mut WorkMeter,
     old: Option<&[u8]>,
     new: Option<&[u8]>,
@@ -92,6 +96,7 @@ fn classify_file(
         tier: Tier::T0,
         rules_changed,
         content_kind: builtin_kind(kind_path),
+        claims_generated: false,
     };
     let rules_changed = paths.into_iter().flatten().any(is_rules_path);
     let mut tier = Tier::T0;
@@ -107,15 +112,25 @@ fn classify_file(
         }
         tier = best.unwrap_or(Tier::T2);
     }
-    // The generated globs and `[[governs]]` docs of the config are charged for
-    // the path that names the kind, after the tier globs (R44, ADR 0021).
-    if !meter.charge(rules.generated_units(kind_path.len())) {
+    // The generated globs and `[[governs]]` docs of the config, and the claims
+    // of the head attributes, are charged for the path that names the kind,
+    // after the tier globs (R44, ADR 0021). A deleted file has no head path.
+    let attrs_units = if new.is_some() {
+        attrs.units(kind_path.len())
+    } else {
+        0
+    };
+    let units = rules
+        .generated_units(kind_path.len())
+        .saturating_add(attrs_units);
+    if !meter.charge(units) {
         return spent(rules_changed);
     }
     FileClass {
         tier,
         rules_changed,
         content_kind: content_kind(rules, kind_path),
+        claims_generated: new.is_some_and(|p| attrs.claims(p)),
     }
 }
 
@@ -123,12 +138,13 @@ fn classify_file(
 /// order, which is by path bytes), against one meter of `budget` units (R44).
 pub(crate) fn classify_files<'a>(
     rules: &RuleSet,
+    attrs: &HeadAttrs,
     budget: u64,
     paths: impl Iterator<Item = (Option<&'a [u8]>, Option<&'a [u8]>)>,
 ) -> Classified {
     let mut meter = WorkMeter::new(budget);
     let files = paths
-        .map(|(old, new)| classify_file(rules, &mut meter, old, new))
+        .map(|(old, new)| classify_file(rules, attrs, &mut meter, old, new))
         .collect();
     Classified {
         files,
@@ -155,6 +171,18 @@ pub(crate) fn hunk_flags(file: &FileClass, config_error: bool) -> Vec<Flag> {
     if file.rules_changed {
         flags.push(Flag::RulesChanged);
     }
+    if file.claims_generated {
+        flags.push(Flag::ClaimsGenerated);
+    }
+    flags.sort();
+    flags.dedup();
+    flags
+}
+
+/// The flags of a file's hunk and the flags its lines and file content add,
+/// sorted by name and without repeats.
+pub(crate) fn with_content_flags(mut flags: Vec<Flag>, content: &[Flag]) -> Vec<Flag> {
+    flags.extend_from_slice(content);
     flags.sort();
     flags.dedup();
     flags

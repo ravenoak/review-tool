@@ -11,7 +11,8 @@ use std::path::Path;
 
 use crate::changes::{Sides, changed_sides, entry_lies, mode_kind, validate};
 use crate::linediff::{LineHunk, lines};
-use crate::model::classify::{classify_files, finish_config, hunk_flags};
+use crate::model::classify::{Flag, classify_files, finish_config, hunk_flags, with_content_flags};
+use crate::model::flags::{hunk_content_flags, is_cargo_lock, lock_new_source, read_head_attrs};
 use crate::model::rules::read_rule_sources;
 use crate::model::{ModelFile, ModelHunk, Reason, change_kind_of, is_binary, is_lfs_pointer};
 use crate::repo::is_full_oid_hex;
@@ -126,8 +127,8 @@ fn independent_checks(repo: &Repo, model: &Model, opts: &Options) -> Result<(), 
     check_structure(model, opts, repo.hex_len())?;
     let modes = check_paths(repo, model, opts)?;
     check_not_analyzed(model)?;
-    check_files(repo, model, opts, &modes)?;
-    check_classification(repo, model, opts)
+    let content = check_files(repo, model, opts, &modes)?;
+    check_classification(repo, model, opts, &content)
 }
 
 /// Step 5: the rule sources, the tiers, the flags and `config.error` (R40 to
@@ -145,7 +146,12 @@ fn independent_checks(repo: &Repo, model: &Model, opts: &Options) -> Result<(), 
 /// The commits are resolved from the recorded revisions and the merge base is
 /// computed again, not read from the model. Linear in the files and hunks of the
 /// model, plus the rule sources, which have a size bound of their own.
-fn check_classification(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> {
+fn check_classification(
+    repo: &Repo,
+    model: &Model,
+    opts: &Options,
+    content: &[Vec<Flag>],
+) -> Result<(), Error> {
     let base = repo.resolve_commit(&model.revisions.base)?;
     let head = repo.resolve_commit(&model.revisions.head)?;
     let merge_base = repo.merge_base(base, head)?;
@@ -169,8 +175,10 @@ fn check_classification(repo: &Repo, model: &Model, opts: &Options) -> Result<()
     for (i, f) in model.files.iter().enumerate() {
         paths.push(file_paths(f, i)?);
     }
+    let attrs = read_head_attrs(repo, head, opts);
     let classified = classify_files(
         &sources.rules,
+        &attrs,
         opts.max_glob_work,
         paths
             .iter()
@@ -207,7 +215,11 @@ fn check_classification(repo: &Repo, model: &Model, opts: &Options) -> Result<()
         if h.content_kind != file.content_kind {
             return Err(fail("content_kind_mismatch", format!("hunk {i}")));
         }
-        if h.flags != hunk_flags(file, config_error) {
+        // The flags of the path, the config and the head attributes, and the
+        // flags the verifier found itself in the lines and the lockfile of
+        // step 4 (`content`), for the very same function the engine runs.
+        let own = content.get(i).map(Vec::as_slice).unwrap_or_default();
+        if h.flags != with_content_flags(hunk_flags(file, config_error), own) {
             return Err(fail("flags_mismatch", format!("hunk {i}")));
         }
     }
@@ -483,6 +495,16 @@ impl Claims {
 /// The ids of the two blobs of a file, either of which may be absent.
 type PairKey = (Option<gix::ObjectId>, Option<gix::ObjectId>);
 
+/// The verified hunks of a blob pair, the content flags of each hunk, and, if a
+/// path named `Cargo.lock` has asked, whether the new text has a source the old
+/// lacks. The flags are a function of the pair and the hunks, so a path that
+/// holds the pair again gets them without a read.
+struct Rebuilt {
+    hunks: Vec<LineHunk>,
+    flags: Vec<Vec<Flag>>,
+    lock_new_source: Option<bool>,
+}
+
 /// What the verifier has worked out for a blob pair in this run (#22). Paths
 /// that hold the same two blobs are common (a copy, a vendored file), and each
 /// would be read and rebuilt again. Every entry is the verifier's own result
@@ -493,8 +515,8 @@ type PairKey = (Option<gix::ObjectId>, Option<gix::ObjectId>);
 #[derive(Default)]
 struct Cache {
     /// Pairs whose line hunks were validated and rebuild the text both ways,
-    /// with those hunks.
-    rebuilt: BTreeMap<PairKey, Vec<LineHunk>>,
+    /// with those hunks and the flags their lines give.
+    rebuilt: BTreeMap<PairKey, Rebuilt>,
     /// Pairs with no line hunks: whether the bytes alone excuse it (equal,
     /// binary or an LFS pointer), as opposed to changed text.
     excused: BTreeMap<PairKey, bool>,
@@ -511,7 +533,12 @@ struct Cache {
 /// that reason is `cap_missing`. The first capped file is the first claim in
 /// file order: the one that spends the cap cannot be found without a diff, and
 /// the recompute checks it.
-fn check_files(repo: &Repo, model: &Model, opts: &Options, modes: &Sides) -> Result<(), Error> {
+fn check_files(
+    repo: &Repo,
+    model: &Model,
+    opts: &Options,
+    modes: &Sides,
+) -> Result<Vec<Vec<Flag>>, Error> {
     let claims = Claims {
         hunk_cap: claimed(model, |r| r == Reason::HunkCapExceeded),
         diff_budget: claimed(model, |r| r == Reason::DiffBudgetExceeded),
@@ -526,6 +553,9 @@ fn check_files(repo: &Repo, model: &Model, opts: &Options, modes: &Sides) -> Res
     let mut budget_spent = false;
     let mut work_spent = false;
     let mut cache = Cache::default();
+    // The flags the lines and the lockfile of each model hunk give, in hunk
+    // order. Zero-line hunks give none.
+    let mut content: Vec<Vec<Flag>> = Vec::with_capacity(model.hunks.len());
     let mut start = 0;
     while let Some(first) = model.hunks.get(start) {
         let file = first.file;
@@ -549,6 +579,7 @@ fn check_files(repo: &Repo, model: &Model, opts: &Options, modes: &Sides) -> Res
                 work: work_spent,
             };
             check_no_line_changes(repo, f, file, opts, &claims, spent, &mut cache)?;
+            content.extend(std::iter::repeat_n(Vec::new(), run));
         } else {
             if cap_spent {
                 return Err(fail("hunk_after_cap", format!("file {file}")));
@@ -559,7 +590,7 @@ fn check_files(repo: &Repo, model: &Model, opts: &Options, modes: &Sides) -> Res
             if work_spent {
                 return Err(fail("hunk_after_work", format!("file {file}")));
             }
-            check_file(repo, f, group, file, opts, &mut cache)?;
+            content.extend(check_file(repo, f, group, file, opts, &mut cache)?);
         }
         if !cap_spent && !budget_spent && !work_spent {
             cap_spent = claims.hunk_cap(file);
@@ -571,7 +602,7 @@ fn check_files(repo: &Repo, model: &Model, opts: &Options, modes: &Sides) -> Res
             work_spent = claims.diff_work(file);
         }
     }
-    Ok(())
+    Ok(content)
 }
 
 /// The files (by index) that `not_analyzed` lists with a reason that `pick`
@@ -725,7 +756,7 @@ fn check_file(
     file: usize,
     opts: &Options,
     cache: &mut Cache,
-) -> Result<(), Error> {
+) -> Result<Vec<Vec<Flag>>, Error> {
     if is_special(f) {
         return Err(fail("special_file", format!("file {file}")));
     }
@@ -742,9 +773,18 @@ fn check_file(
         parse_oid(repo, &f.old_oid, file)?,
         parse_oid(repo, &f.new_oid, file)?,
     );
-    // The same blobs with the same hunks were rebuilt before.
-    if cache.rebuilt.get(&key) == Some(&hunks) {
-        return Ok(());
+    let is_lock = file_paths(f, file)?.1.as_deref().is_some_and(is_cargo_lock);
+    // The same blobs with the same hunks were rebuilt before. A path named
+    // `Cargo.lock` needs the lockfile answer too, and reads again if the entry
+    // was made by a path with another name.
+    if let Some(done) = cache.rebuilt.get(&key)
+        && done.hunks == hunks
+        && (!is_lock || done.lock_new_source.is_some())
+    {
+        return Ok(with_lock(
+            done.flags.clone(),
+            done.lock_new_source.filter(|_| is_lock),
+        ));
     }
     let old = read_side(repo, &f.old_oid, opts, file)?;
     let new = read_side(repo, &f.new_oid, opts, file)?;
@@ -773,8 +813,28 @@ fn check_file(
     if apply(&new, &old, &back) != old {
         return Err(fail("reconstruct", format!("file {file}, inverse")));
     }
-    cache.rebuilt.insert(key, hunks);
-    Ok(())
+    let flags = hunk_content_flags(&new, &hunks);
+    let lock = is_lock.then(|| lock_new_source(&old, &new));
+    cache.rebuilt.insert(
+        key,
+        Rebuilt {
+            hunks,
+            flags: flags.clone(),
+            lock_new_source: lock,
+        },
+    );
+    Ok(with_lock(flags, lock))
+}
+
+/// `flags` with `lockfile_new_source` added to every hunk if the lockfile has a
+/// source the old one lacks.
+fn with_lock(mut flags: Vec<Vec<Flag>>, lock: Option<bool>) -> Vec<Vec<Flag>> {
+    if lock == Some(true) {
+        for hunk in &mut flags {
+            hunk.push(Flag::LockfileNewSource);
+        }
+    }
+    flags
 }
 
 /// Step 5: the model rebuilt from the recorded revisions equals this one.
