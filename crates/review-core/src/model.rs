@@ -188,8 +188,7 @@ pub fn analyzer_version(opts: &Options) -> String {
 /// input to the next changes the result (R21).
 pub(crate) fn version_of(inputs: [&[u8]; VERSION_INPUTS]) -> String {
     let mut sha = Sha256::new();
-    // RED stub (#16): the three newest inputs are not hashed yet.
-    for input in &inputs[..5] {
+    for input in inputs {
         sha.update((input.len() as u64).to_le_bytes());
         sha.update(input);
     }

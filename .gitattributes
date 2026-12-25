@@ -1,0 +1,8 @@
+# Files hashed into analyzer_version (ADR 0012). LF in every checkout, so a CRLF
+# checkout cannot change the hash. A test (line_endings.rs) checks the list.
+/Cargo.lock eol=lf
+/Cargo.toml eol=lf
+/rust-toolchain.toml eol=lf
+/crates/review-core/Cargo.toml eol=lf
+/crates/review-core/build.rs eol=lf
+/crates/review-core/src/** eol=lf
