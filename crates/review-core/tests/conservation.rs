@@ -14,7 +14,7 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
@@ -25,7 +25,7 @@ use review_core::{
 };
 use review_testkit::{
     RepoBuilder, Scenario, git_changed_paths, git_safe_scenarios, many_renames, openable_scenarios,
-    submodule_added, symlink_added,
+    submodule_added, symlink_added, with_timeout,
 };
 
 // ---- helpers ----
@@ -574,9 +574,12 @@ fn inflated_hunk_is_rejected_without_growth() {
             m.hunks[at[0]].old_len = old_len;
             m.hunks[at[0]].new_len = new_len;
         });
-        let started = Instant::now();
-        assert_caught(&m, "hunk_range");
-        assert!(started.elapsed() < Duration::from_secs(20));
+        // Measured: this test and the next one take 0.15 s together, with
+        // the fixture build. An allocation sized by the inflated length would
+        // take far longer or abort, so a 20 s limit is generous.
+        with_timeout(Duration::from_secs(20), "inflated hunk", move || {
+            assert_caught(&m, "hunk_range");
+        });
     }
 }
 
@@ -597,13 +600,11 @@ fn repeated_hunk_is_rejected_without_growth() {
             .collect();
         m.hunks.splice(at[0]..=at[0], copies);
     });
-    let started = Instant::now();
-    assert_caught(&m, "hunk_overlap");
-    assert!(
-        started.elapsed() < Duration::from_secs(20),
-        "{:?}",
-        started.elapsed()
-    );
+    // Measured: see the test above. The limit fails a run that applies the
+    // copies instead of stalling it.
+    with_timeout(Duration::from_secs(20), "repeated hunk", move || {
+        assert_caught(&m, "hunk_overlap");
+    });
     // The same with a pure insertion, which does not overlap on the old side.
     let m = tampered(|m| {
         let at = hunk_positions(m, file_idx(m, "added.txt"));
@@ -616,7 +617,9 @@ fn repeated_hunk_is_rejected_without_growth() {
             .collect();
         m.hunks.splice(at[0]..=at[0], copies);
     });
-    assert_caught(&m, "hunk_overlap");
+    with_timeout(Duration::from_secs(20), "repeated insertion", move || {
+        assert_caught(&m, "hunk_overlap");
+    });
 }
 
 #[test]

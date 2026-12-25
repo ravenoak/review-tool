@@ -10,6 +10,8 @@ use review_core::{
     LineHunk, apply_hunks, assign_ids, diff_lines, empty_hunk_file_identity, file_fingerprints,
     hunk_fingerprint, hunk_id, line_file_identity, split_lines, validate_hunks,
 };
+use review_testkit::with_timeout;
+use std::time::Duration;
 
 // --- Reconstruction -------------------------------------------------------
 
@@ -148,17 +150,21 @@ fn non_utf8_bytes() {
 
 #[test]
 fn ten_thousand_lines() {
-    let old: String = (0..10_000).map(|i| format!("line {i}\n")).collect();
-    let new: String = (0..10_000)
-        .map(|i| {
-            if i % 997 == 0 {
-                format!("edited {i}\n")
-            } else {
-                format!("line {i}\n")
-            }
-        })
-        .collect();
-    let hunks = assert_reconstructs(old.as_bytes(), new.as_bytes());
+    // Measured: the whole test takes under 0.3 s in a debug build. The 10 s
+    // limit makes a quadratic diff fail the test instead of stalling the run.
+    let hunks = with_timeout(Duration::from_secs(10), "ten_thousand_lines", || {
+        let old: String = (0..10_000).map(|i| format!("line {i}\n")).collect();
+        let new: String = (0..10_000)
+            .map(|i| {
+                if i % 997 == 0 {
+                    format!("edited {i}\n")
+                } else {
+                    format!("line {i}\n")
+                }
+            })
+            .collect();
+        assert_reconstructs(old.as_bytes(), new.as_bytes())
+    });
     // Edits at lines 0, 997, ..., 9970: eleven of them.
     assert_eq!(hunks.len(), 11);
 }
@@ -744,34 +750,36 @@ fn file_fingerprints_equals_mapping_hunk_fingerprint() {
 #[test]
 fn file_fingerprints_scale() {
     // 200,000 lines, 20,000 single-line hunks. A per-hunk re-split of the file
-    // is quadratic and takes minutes here.
+    // is quadratic and takes minutes here. Measured: 0.22 s in a debug build,
+    // so the 10 s limit is about 45 times that.
     const LINES: usize = 200_000;
-    let old: String = (0..LINES).map(|i| format!("line {i}\n")).collect();
-    let new: String = (0..LINES)
-        .map(|i| {
-            if i % 10 == 5 {
-                format!("edited {i}\n")
-            } else {
-                format!("line {i}\n")
-            }
-        })
-        .collect();
-    let hunks: Vec<LineHunk> = (0..LINES / 10)
-        .map(|k| LineHunk {
-            old_start: k * 10 + 5,
-            old_len: 1,
-            new_start: k * 10 + 5,
-            new_len: 1,
-        })
-        .collect();
-    assert_eq!(hunks.len(), 20_000);
-    let started = std::time::Instant::now();
-    let fps = file_fingerprints(old.as_bytes(), new.as_bytes(), &hunks, P, P, &[]);
-    let elapsed = started.elapsed();
+    let (fps, elapsed) = with_timeout(Duration::from_secs(10), "file_fingerprints_scale", || {
+        let old: String = (0..LINES).map(|i| format!("line {i}\n")).collect();
+        let new: String = (0..LINES)
+            .map(|i| {
+                if i % 10 == 5 {
+                    format!("edited {i}\n")
+                } else {
+                    format!("line {i}\n")
+                }
+            })
+            .collect();
+        let hunks: Vec<LineHunk> = (0..LINES / 10)
+            .map(|k| LineHunk {
+                old_start: k * 10 + 5,
+                old_len: 1,
+                new_start: k * 10 + 5,
+                new_len: 1,
+            })
+            .collect();
+        assert_eq!(hunks.len(), 20_000);
+        let started = std::time::Instant::now();
+        let fps = file_fingerprints(old.as_bytes(), new.as_bytes(), &hunks, P, P, &[]);
+        (fps, started.elapsed())
+    });
     println!("file_fingerprints_scale: 20000 hunks in {elapsed:?}");
     assert_eq!(fps.len(), 20_000);
     assert!(fps.iter().all(|f| f.len() == 64));
-    assert!(elapsed.as_secs() < 10, "too slow: {elapsed:?}");
 }
 
 // --- Known answers --------------------------------------------------------
