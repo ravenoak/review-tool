@@ -309,3 +309,37 @@ pub fn hostile_config_entry() -> Scenario {
         .to_owned();
     Scenario { repo, base, head }
 }
+
+/// The directory that holds the config file lies in the rules commit:
+/// `.review-tool` has mode 040000 and names a blob. `base` and `head` both
+/// carry it, and `code.txt` differs, so the diff is honest and only the config
+/// read meets the lie. A model of this range must fail, never fall back to the
+/// built-in rules unseen (R34, I4).
+///
+/// Exported by name only, like `hostile_config_entry`: every model of it is an
+/// error. It runs no program, and git is not called after the last write.
+pub fn hostile_config_parent() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    let payload = hash_blob(&mut repo, b"[tiers]\n");
+    let base_code = hash_blob(&mut repo, b"one\n");
+    let head_code = hash_blob(&mut repo, b"two\n");
+    let tree = |repo: &mut RepoBuilder, code: &str| {
+        literal_tree(
+            repo,
+            &[
+                ("40000", ".review-tool", &payload),
+                ("100644", "code.txt", code),
+            ],
+        )
+    };
+    let (before, after) = (tree(&mut repo, &base_code), tree(&mut repo, &head_code));
+    let base = repo
+        .git(&["commit-tree", &before, "-m", "base"])
+        .trim()
+        .to_owned();
+    let head = repo
+        .git(&["commit-tree", &after, "-p", &base, "-m", "head"])
+        .trim()
+        .to_owned();
+    Scenario { repo, base, head }
+}

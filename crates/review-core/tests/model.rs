@@ -13,10 +13,10 @@ use review_testkit::{
     BIDI_PATH, CONFIG_PATH, RepoBuilder, Scenario, TRAP_SENTINEL, bidi, bidi_variant,
     binary_modified, config_gitlink_parent, config_in_base, config_moved_after_fork,
     config_only_in_head, config_symlinked_parent, diverged, empty_file_added, empty_file_renamed,
-    eq_classes, file_to_symlink, git_changed_paths, hostile_config_entry, hostile_dir_modes,
-    hostile_tree, hostile_tree_diff, hostile_tree_swap, identical, large_blob, lfs_pointer,
-    many_renames, mode_and_edit, mode_only, non_utf8, odd_modes, odd_paths, openable_scenarios,
-    rename_pure, stack, submodule_added, symlink_added, unrelated,
+    eq_classes, file_to_symlink, git_changed_paths, hostile_config_entry, hostile_config_parent,
+    hostile_dir_modes, hostile_tree, hostile_tree_diff, hostile_tree_swap, identical, large_blob,
+    lfs_pointer, many_renames, mode_and_edit, mode_only, non_utf8, odd_modes, odd_paths,
+    openable_scenarios, rename_pure, stack, submodule_added, symlink_added, unrelated,
 };
 
 // ---- helpers ----
@@ -1072,6 +1072,33 @@ fn a_lying_entry_on_the_config_path_is_an_error_not_builtin_rules() {
         }
         other => panic!("expected Error::Git, got {other:?}"),
     }
+}
+
+/// F2 of the review of R34: the directory that holds the config file lies
+/// (`.review-tool` is a directory mode that names a blob). That is the same
+/// hazard as a lying `config.toml`: built-in rules in place of a config that
+/// cannot be read would change governance without a word (I4). It is an error.
+#[test]
+fn a_lying_config_directory_is_an_error_not_builtin_rules() {
+    let s = hostile_config_parent();
+    let result = build_model(s.repo.path(), &s.base, &s.head, None, &Options::default());
+    match result {
+        Err(Error::Git(message)) => {
+            assert!(message.contains("a blob, not a tree"), "{message}");
+        }
+        other => panic!("expected Error::Git, got {other:?}"),
+    }
+}
+
+/// A config directory that is honestly absent is not an error: the model is
+/// built on the built-in rules, and says so.
+#[test]
+fn an_absent_config_directory_gives_the_builtin_rules() {
+    let s = rename_pure();
+    let m = build(&s);
+    assert_eq!(m.config.source, "builtin");
+    assert_eq!(m.config.oid, None);
+    assert_eq!(m.config.reason, None);
 }
 
 /// A config path that goes through a symlink or a gitlink means "no config":

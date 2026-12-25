@@ -13,9 +13,9 @@ use std::process::Command;
 use review_core::escape_text;
 use review_testkit::{
     RepoBuilder, Scenario, TRAP_SENTINEL, bidi, binary_modified, config_trap, empty_file_added,
-    hostile_config_entry, hostile_tree_diff, mode_only, non_utf8, odd_paths, openable_scenarios,
-    rename_edit, rename_pure, shallow, stack, symlink_added, unrelated, with_alternates,
-    with_grafts,
+    hostile_config_entry, hostile_config_parent, hostile_tree_diff, mode_only, non_utf8, odd_paths,
+    openable_scenarios, rename_edit, rename_pure, shallow, stack, symlink_added, unrelated,
+    with_alternates, with_grafts,
 };
 
 const TOOL: &str = env!("CARGO_BIN_EXE_review-tool");
@@ -308,6 +308,20 @@ fn a_lying_config_entry_is_an_error_for_model_and_check() {
         let out = assert_usage_error(cmd, &cmd_args(cmd, &s, &[]));
         assert!(
             out.stderr_text().contains("a tree, not a blob"),
+            "{cmd}: {}",
+            out.stderr_text()
+        );
+    }
+}
+
+/// The same for a lying directory that holds the config file.
+#[test]
+fn a_lying_config_directory_is_an_error_for_model_and_check() {
+    let s = hostile_config_parent();
+    for cmd in ["model", "check"] {
+        let out = assert_usage_error(cmd, &cmd_args(cmd, &s, &[]));
+        assert!(
+            out.stderr_text().contains("a blob, not a tree"),
             "{cmd}: {}",
             out.stderr_text()
         );
