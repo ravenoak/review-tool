@@ -112,7 +112,7 @@ pub fn check_conservation(repo_path: &Path, model: &Model, opts: &Options) -> Re
 
 /// Steps 1 to 4: everything that does not rebuild the model. Its own function
 /// so that a test can show that a check fails on a tampered model by itself,
-/// and not only because the recompute (step 4) would refuse the model anyway.
+/// and not only because the recompute (step 5) would refuse the model anyway.
 fn independent_checks(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> {
     check_structure(model, opts, repo.hex_len())?;
     let modes = check_paths(repo, model)?;
@@ -648,7 +648,7 @@ fn check_file(
     Ok(())
 }
 
-/// Step 4: the model rebuilt from the recorded revisions equals this one.
+/// Step 5: the model rebuilt from the recorded revisions equals this one.
 fn recompute(repo_path: &Path, model: &Model, opts: &Options) -> Result<(), Error> {
     // The rules commit is the one recorded, and only an explicit one is passed:
     // without `--rules` the rules come from `base` (R6).

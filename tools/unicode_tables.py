@@ -86,6 +86,8 @@ def categories(unicode_data):
             continue
         fields = line.split(";")
         cp, name, category = int(fields[0], 16), fields[1], fields[2]
+        if first is not None and not name.endswith(", Last>"):
+            sys.exit(f"U+{cp:04X}: a First> line is not followed by its Last>")
         if name.endswith(", First>"):
             first = cp
             continue
@@ -95,6 +97,8 @@ def categories(unicode_data):
                 sys.exit(f"U+{cp:04X}: a Last> line with no First>")
             lo, first = first, None
         by_category.setdefault(category, []).append((lo, cp))
+    if first is not None:
+        sys.exit("a First> line at the end of the file has no Last>")
     return by_category
 
 
