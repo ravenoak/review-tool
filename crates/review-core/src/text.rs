@@ -281,6 +281,33 @@ mod tests {
         assert!(run.get() >= CASES, "{} cases ran", run.get());
     }
 
+    /// Text that is escaped already is a fixed point of `escape_controls` (F5):
+    /// it holds no raw control or invisible character, and the backslash is not
+    /// touched. So the CLI's backstop never changes a correct core message.
+    #[test]
+    fn escape_controls_leaves_escaped_text_alone() {
+        const CASES: u32 = 512;
+        let mut runner = TestRunner::new(Config {
+            cases: CASES,
+            failure_persistence: Some(Box::new(FileFailurePersistence::Direct(REGRESSIONS))),
+            ..Config::default()
+        });
+        let run = std::cell::Cell::new(0u32);
+        runner
+            .run(&tricky_bytes(), |a| {
+                run.set(run.get() + 1);
+                let once = escape_text(&a);
+                prop_assert_eq!(escape_controls(once.as_bytes()), once);
+                Ok(())
+            })
+            .unwrap();
+        println!(
+            "escape_controls_leaves_escaped_text_alone: {} cases run",
+            run.get()
+        );
+        assert!(run.get() >= CASES, "{} cases ran", run.get());
+    }
+
     #[test]
     fn escapes_never_collide_with_literal_text() {
         assert_ne!(escape_text(b"\x1b"), escape_text(b"\\x1b"));

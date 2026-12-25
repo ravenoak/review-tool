@@ -551,7 +551,8 @@ fn stderr_escapes_hostile_error_text() {
 
 /// #18: core escapes the text of its errors, and the CLI prints it as it is.
 /// U+202E is not a control character, so it reaches core, which shows it as
-/// `\u{202e}`. One backslash, not two. Text that clap or the CLI builds is
+/// `\u{202e}`. One backslash, not two. Text that clap builds (an unknown flag,
+/// or the message of this crate's own value parser) echoes the argument and is
 /// escaped exactly once, by the CLI.
 #[test]
 fn an_error_is_escaped_once() {
@@ -574,12 +575,34 @@ fn an_error_is_escaped_once() {
         "{text}"
     );
 
-    // clap builds this message, and it echoes the flag. ESC is shown once.
-    let out = assert_usage_error("clap error", &os(&["model", "--\u{1b}x\u{202e}"]));
-    let text = out.stderr_text();
-    assert!(text.contains("--\\x1bx\\u{202e}"), "{text}");
-    assert!(!text.contains("\\\\x1b"), "doubled: {text}");
-    assert!(!text.contains("\\\\u{202e}"), "doubled: {text}");
+    // ESC and a line feed are refused before clap runs (#24). A character
+    // that is not a control character passes that check and reaches clap, which
+    // builds the message and echoes it: the CLI escapes that text once. Each
+    // case is shown as an escape, never raw and never doubled (F1).
+    for (c, shown) in [
+        ('\u{202e}', "\\u{202e}"),
+        ('\u{2028}', "\\u{2028}"),
+        ('\u{200b}', "\\u{200b}"),
+    ] {
+        // clap's unknown flag echoes the argument.
+        let out = assert_usage_error("clap flag", &os(&["model", &format!("--x{c}y")]));
+        let text = out.stderr_text();
+        assert!(text.contains(&format!("--x{shown}y")), "{text}");
+        assert!(!text.contains(c), "raw {c:?}: {text:?}");
+        assert!(!text.contains(&format!("\\{shown}")), "doubled: {text}");
+        // The value parser of this crate (`revision`) fails, and clap wraps its
+        // message and the value.
+        let out = assert_usage_error("revision()", &os(&["model", &format!("--base=-{c}y")]));
+        let text = out.stderr_text();
+        assert!(
+            text.contains(&format!(
+                "invalid value '-{shown}y' for '--base <REV>': a revision cannot start with '-'"
+            )),
+            "{text}"
+        );
+        assert!(!text.contains(c), "raw {c:?}: {text:?}");
+        assert!(!text.contains(&format!("\\{shown}")), "doubled: {text}");
+    }
 }
 
 #[test]
