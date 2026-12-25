@@ -389,6 +389,27 @@ fn same_name_renames_are_found_past_the_rename_limit() {
     assert!(!stats.rename_limit_exceeded);
     assert_eq!(all.len(), 6);
     assert!(all.iter().all(|c| c.status == Status::Renamed));
+    // And each one is paired with its own twin, not with another file of the
+    // same shape: the count alone would pass with swapped pairs.
+    let mut pairs: Vec<(&[u8], &[u8])> = all
+        .iter()
+        .map(|c| {
+            (
+                c.old_path.as_deref().unwrap(),
+                c.new_path.as_deref().unwrap(),
+            )
+        })
+        .collect();
+    pairs.sort();
+    let expected: Vec<(&[u8], &[u8])> = vec![
+        (b"p0.txt", b"q0.txt"),
+        (b"p1.txt", b"q1.txt"),
+        (b"p2.txt", b"q2.txt"),
+        (b"x/f0.txt", b"y/f0.txt"),
+        (b"x/f1.txt", b"y/f1.txt"),
+        (b"x/f2.txt", b"y/f2.txt"),
+    ];
+    assert_eq!(pairs, expected, "{all:#?}");
 }
 
 #[test]
