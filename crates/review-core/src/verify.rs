@@ -93,10 +93,17 @@ pub fn check_conservation(repo_path: &Path, model: &Model, opts: &Options) -> Re
     // Opened first only to learn the length of an object id for this
     // repository's hash. The structure checks read nothing from it.
     let repo = Repo::open(repo_path)?;
-    check_structure(model, opts, repo.hex_len())?;
-    check_paths(&repo, model)?;
-    check_files(&repo, model, opts)?;
+    independent_checks(&repo, model, opts)?;
     recompute(repo_path, model, opts)
+}
+
+/// Steps 1 to 3: everything that does not rebuild the model. Its own function
+/// so that a test can show that a check fails on a tampered model by itself,
+/// and not only because the recompute (step 4) would refuse the model anyway.
+fn independent_checks(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> {
+    check_structure(model, opts, repo.hex_len())?;
+    check_paths(repo, model)?;
+    check_files(repo, model, opts)
 }
 
 /// Step 1. Linear in the size of the model, which is in memory already.
