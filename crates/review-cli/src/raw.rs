@@ -4,7 +4,9 @@
 //! Where it comes from: for a file with line hunks, the hunks are the ones
 //! `build_model` produced (engine output). This module reads the two blobs by
 //! the ids in the model and prints the lines the hunks name. It does not run
-//! the conservation check (that is `check`).
+//! the conservation check (that is `check`). The validation pass reads the
+//! blobs of a file with hunks and keeps them for the stream pass, up to
+//! `Options::max_total_diff_bytes`, so raw reads each once (R37).
 //!
 //! The one place it diffs is the fallback for a file the model did not
 //! line-diff (a symlink, an LFS pointer, a file past the hunk cap or the diff
@@ -219,6 +221,13 @@ struct Plain {
     /// For each pair shown: its hunks, the bytes its rendering took, and the
     /// lines of the two blobs.
     pairs: HashMap<PairKey, (Rc<Vec<LineHunk>>, u64, u64)>,
+}
+
+/// The two blobs of a file with hunks, kept between the validation pass and
+/// the stream pass (R37).
+struct Held {
+    old: Vec<u8>,
+    new: Vec<u8>,
 }
 
 /// The oid of one side for a `#` line, escaped.
@@ -461,38 +470,80 @@ fn render_with(
 
     // First pass, before the first byte is written: everything that can be
     // wrong with the model or the blobs it names, so that stdout stays empty
-    // on these failures. A blob is read, its line count taken and the bytes
-    // dropped, so memory is one file at a time.
-    for (file, hunks) in model.files.iter().zip(&by_file) {
+    // on these failures (R30). The bytes of a file with hunks are kept for the
+    // stream pass, so each blob is read once by raw (R37, #20).
+    //
+    // What is kept is bounded by `max_total_diff_bytes`. The model admitted the
+    // blobs of the files with hunks under that same budget (a pair is counted
+    // once), so for a model from `build_model` everything fits. A file that
+    // would pass it is validated and dropped, and read again when it is
+    // streamed, as before: a model that did not come from the engine cannot
+    // make this pass hold more. A pair that several paths share is read and
+    // kept once.
+    let mut held: Vec<Option<Rc<Held>>> = vec![None; model.files.len()];
+    let mut kept_bytes: u64 = 0;
+    let mut by_pair: HashMap<PairKey, Rc<Held>> = HashMap::new();
+    for ((file, hunks), slot) in model.files.iter().zip(&by_file).zip(held.iter_mut()) {
         path_text(file.old_path_bytes_hex.as_deref())?;
         path_text(file.new_path_bytes_hex.as_deref())?;
         if hunks.iter().all(|h| is_zero(h)) {
             continue;
         }
         let line_hunks: Vec<LineHunk> = hunks.iter().map(|h| line_hunk(h)).collect();
-        let old_lines = split_lines(&read(file.old_oid.as_deref())?).len();
-        let new_lines = split_lines(&read(file.new_oid.as_deref())?).len();
+        let key = (file.old_oid.clone(), file.new_oid.clone());
+        let (pair, is_new) = match by_pair.get(&key) {
+            Some(pair) => (Rc::clone(pair), false),
+            None => {
+                let old = read(file.old_oid.as_deref())?;
+                let new = read(file.new_oid.as_deref())?;
+                (Rc::new(Held { old, new }), true)
+            }
+        };
+        let old_lines = split_lines(&pair.old).len();
+        let new_lines = split_lines(&pair.new).len();
         validate_hunks(old_lines, new_lines, &line_hunks).map_err(|e| {
             model_error(&format!(
                 "a hunk lies outside its blob ({})",
                 e.problem.code()
             ))
         })?;
+        if !is_new {
+            *slot = Some(pair);
+            continue;
+        }
+        let size = (pair.old.len() as u64).saturating_add(pair.new.len() as u64);
+        if kept_bytes.saturating_add(size) <= opts.max_total_diff_bytes {
+            kept_bytes += size;
+            by_pair.insert(key, Rc::clone(&pair));
+            *slot = Some(pair);
+        }
     }
+    drop(by_pair);
 
-    // Second pass: one file at a time through the writer. Once output has
-    // started, a read that fails now (the blob went away between the passes)
-    // cannot be reported as a failure of the whole run with empty stdout: the
-    // file prints `# not shown: <error>`, the later files still print, and the
-    // count comes back so that the command exits 2. Nothing is cut short
-    // without a mark.
+    // Second pass: one file at a time through the writer. A file with hunks
+    // streams from the bytes the first pass kept, so its blobs cannot go away
+    // between the passes (R37). Once output has started, a read that fails now
+    // (a plain diff, which reads here, or a file past the kept bound) cannot be
+    // reported as a failure of the whole run with empty stdout: the file prints
+    // `# not shown: <error>` or a plain diff marked unavailable, the later
+    // files still print, and the count comes back so that the command exits 2.
+    // Nothing is cut short without a mark.
     let reasons = reasons_by_file(model);
     let mut plain = Plain::default();
     let mut missing = 0;
-    for ((file, hunks), reasons) in model.files.iter().zip(&by_file).zip(&reasons) {
+    for (((file, hunks), reasons), slot) in model
+        .files
+        .iter()
+        .zip(&by_file)
+        .zip(&reasons)
+        .zip(held.iter_mut())
+    {
         let mut chunk = String::new();
+        // Taken, so the bytes are freed once the last file that shares them is
+        // written.
+        let kept = slot.take();
         match file_chunk(
-            &mut chunk, &repo, file, hunks, reasons, opts, &read, &mut plain,
+            &mut chunk, &repo, file, hunks, reasons, opts, &read, &mut plain, kept,
         ) {
             Ok(unshown) => missing += unshown,
             Err(e) => {
@@ -543,6 +594,7 @@ fn file_chunk(
     opts: &Options,
     read: ReadSide,
     plain: &mut Plain,
+    kept: Option<Rc<Held>>,
 ) -> Result<usize, Error> {
     let old = path_text(file.old_path_bytes_hex.as_deref())?;
     let new = path_text(file.new_path_bytes_hex.as_deref())?;
@@ -581,9 +633,18 @@ fn file_chunk(
             }
         };
     }
-    let old_bytes = read(file.old_oid.as_deref())?;
-    let new_bytes = read(file.new_oid.as_deref())?;
-    let (old_lines, new_lines) = (split_lines(&old_bytes), split_lines(&new_bytes));
+    // The bytes the validation pass kept, else (a file past the kept bound)
+    // read now.
+    let (old_bytes, new_bytes);
+    let (old_bytes, new_bytes): (&[u8], &[u8]) = match &kept {
+        Some(held) => (&held.old, &held.new),
+        None => {
+            old_bytes = read(file.old_oid.as_deref())?;
+            new_bytes = read(file.new_oid.as_deref())?;
+            (&old_bytes, &new_bytes)
+        }
+    };
+    let (old_lines, new_lines) = (split_lines(old_bytes), split_lines(new_bytes));
     for h in hunks {
         push_hunk(buf, &old_lines, &new_lines, &line_hunk(h))?;
     }
@@ -1002,8 +1063,16 @@ mod tests {
             }
             repo.read_blob_capped(hex, cap)
         };
+        // R37: a file with hunks is streamed from the bytes validation kept, so
+        // this read is never made. A raw budget of 1 byte keeps nothing, and
+        // the stream pass reads the blobs again, the one path left where a read
+        // can fail after output started.
+        let unkept = Options {
+            max_total_diff_bytes: 1,
+            ..Options::default()
+        };
         let mut out = Chunks::default();
-        render_with(s.repo.path(), &model, &opts, &mut out, &read)
+        render_with(s.repo.path(), &model, &unkept, &mut out, &read)
             .unwrap_or_else(|_| panic!("render failed"));
         let text: String = out
             .0
@@ -1034,8 +1103,16 @@ mod tests {
             }
             repo.read_blob_capped(hex, cap)
         };
+        // R37: a file with hunks is streamed from the bytes validation kept, so
+        // this read is never made. A raw budget of 1 byte keeps nothing, and
+        // the stream pass reads the blobs again, the one path left where a read
+        // can fail after output started.
+        let unkept = Options {
+            max_total_diff_bytes: 1,
+            ..Options::default()
+        };
         let mut out = Chunks::default();
-        render_with(s.repo.path(), &model, &opts, &mut out, &read)
+        render_with(s.repo.path(), &model, &unkept, &mut out, &read)
             .unwrap_or_else(|_| panic!("render failed"));
         let text: String = out
             .0
@@ -1072,8 +1149,16 @@ mod tests {
             }
             repo.read_blob_capped(hex, cap)
         };
+        // R37: a file with hunks is streamed from the bytes validation kept, so
+        // this read is never made. A raw budget of 1 byte keeps nothing, and
+        // the stream pass reads the blobs again, the one path left where a read
+        // can fail after output started.
+        let unkept = Options {
+            max_total_diff_bytes: 1,
+            ..Options::default()
+        };
         let mut out = Chunks::default();
-        let missing = render_with(s.repo.path(), &model, &opts, &mut out, &read)
+        let missing = render_with(s.repo.path(), &model, &unkept, &mut out, &read)
             .unwrap_or_else(|_| panic!("render failed"));
         let text: String = out
             .0
