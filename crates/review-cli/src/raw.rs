@@ -441,13 +441,13 @@ fn render_with(
     // file prints `# not shown: <error>`, the later files still print, and the
     // count comes back so that the command exits 2. Nothing is cut short
     // without a mark.
-    let reasons = reasons_by_path(model);
+    let reasons = reasons_by_file(model);
     let mut plain = Plain::default();
     let mut missing = 0;
-    for (file, hunks) in model.files.iter().zip(&by_file) {
+    for ((file, hunks), reasons) in model.files.iter().zip(&by_file).zip(&reasons) {
         let mut chunk = String::new();
         match file_chunk(
-            &mut chunk, &repo, file, hunks, &reasons, opts, &read, &mut plain,
+            &mut chunk, &repo, file, hunks, reasons, opts, &read, &mut plain,
         ) {
             Ok(unshown) => missing += unshown,
             Err(e) => {
@@ -472,14 +472,17 @@ fn line_hunk(h: &ModelHunk) -> LineHunk {
     }
 }
 
-/// The reasons of `not_analyzed`, by the escaped path the model names a file
-/// with, built once for the whole run.
-fn reasons_by_path(model: &Model) -> HashMap<&str, Vec<Reason>> {
-    let mut map: HashMap<&str, Vec<Reason>> = HashMap::new();
+/// The reasons of `not_analyzed`, by the file index the entry names
+/// (`not_analyzed.file`, #50), built once for the whole run. An index out of
+/// range is skipped: the join never rests on the path text.
+fn reasons_by_file(model: &Model) -> Vec<Vec<Reason>> {
+    let mut by_file: Vec<Vec<Reason>> = vec![Vec::new(); model.files.len()];
     for n in &model.not_analyzed {
-        map.entry(n.path.as_str()).or_default().push(n.reason);
+        if let Some(slot) = by_file.get_mut(n.file) {
+            slot.push(n.reason);
+        }
     }
-    map
+    by_file
 }
 
 /// The text of one file of the raw diff. Returns how many files it could not
@@ -490,7 +493,7 @@ fn file_chunk(
     repo: &Repo,
     file: &ModelFile,
     hunks: &[&ModelHunk],
-    reasons: &HashMap<&str, Vec<Reason>>,
+    reasons: &[Reason],
     opts: &Options,
     read: ReadSide,
     plain: &mut Plain,
@@ -509,11 +512,6 @@ fn file_chunk(
     for note in file_notes(file) {
         push(buf, &note);
     }
-    // `not_analyzed` names a file by the same escaped text as the model.
-    let display = file.new_path.as_ref().or(file.old_path.as_ref());
-    let reasons: &[Reason] = display
-        .and_then(|d| reasons.get(d.as_str()))
-        .map_or(&[], Vec::as_slice);
     for reason in reasons {
         if matches!(reason, Reason::NonUtf8 | Reason::RenameLimitExceeded) {
             push(buf, &format!("# note: {}", reason_name(*reason)));
@@ -1044,7 +1042,7 @@ mod tests {
     }
 
     #[test]
-    fn reasons_by_path_matches_a_scan_of_the_list() {
+    fn reasons_by_file_matches_a_scan_of_the_list() {
         let mut model = synthetic(5);
         model.not_analyzed.push(review_core::model::NotAnalyzed {
             file: 2,
@@ -1052,16 +1050,16 @@ mod tests {
             path_bytes_hex: "642f3030303030322e747874".into(),
             reason: Reason::RenameLimitExceeded,
         });
-        let map = reasons_by_path(&model);
-        for f in &model.files {
-            let path = f.new_path.as_ref().unwrap();
+        let map = reasons_by_file(&model);
+        assert_eq!(map.len(), model.files.len());
+        for (i, reasons) in map.iter().enumerate() {
             let scanned: Vec<Reason> = model
                 .not_analyzed
                 .iter()
-                .filter(|n| &n.path == path)
+                .filter(|n| n.file == i)
                 .map(|n| n.reason)
                 .collect();
-            assert_eq!(map.get(path.as_str()).cloned().unwrap_or_default(), scanned);
+            assert_eq!(reasons, &scanned);
         }
     }
 
