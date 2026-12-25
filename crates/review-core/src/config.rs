@@ -231,6 +231,14 @@ impl RuleSet {
         factor.saturating_mul((path_len as u64).saturating_add(1))
     }
 
+    /// The units `tier_of_metered` charges for `path`: `work_units` for the
+    /// path as it is, plus, if the path has a character that folds to ASCII,
+    /// the folded built-in `t0` globs once more for the mapped path (R40, R44).
+    /// STUB (RED): only the first part.
+    pub fn path_units(&self, path: &[u8]) -> u64 {
+        self.work_units(trim_leading_slashes(path).len())
+    }
+
     /// `tier_of`, charged to `meter` (R44). If the charge for this path would
     /// pass the meter's budget, or the meter is spent already, the path gets
     /// `T0` (attention is only added, P4), the meter is marked spent and the
@@ -275,6 +283,13 @@ impl RuleSet {
             .cloned();
         self.rules.extend(added);
     }
+}
+
+/// The path with every code point whose full case fold is plain ASCII replaced
+/// by that ASCII, or `None` if the path has none (R40, F1). STUB (RED): never
+/// maps.
+pub(crate) fn ascii_fold_map(_path: &[u8]) -> Option<Vec<u8>> {
+    None
 }
 
 fn trim_leading_slashes(path: &[u8]) -> &[u8] {
@@ -401,6 +416,44 @@ fn compile(text: &str) -> Result<Pattern, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The code points above U+007F whose full Unicode case fold is plain ASCII
+    /// letters, derived with
+    /// `python3 -c "print([(hex(c), chr(c).casefold()) for c in range(0x80, 0x110000) if chr(c).casefold().isascii() and chr(c).casefold().isalnum()])"`
+    /// (Python's `casefold` is full case folding, Unicode 15 or later).
+    const FOLDS_TO_ASCII: [(char, &str); 11] = [
+        ('\u{DF}', "ss"),
+        ('\u{17F}', "s"),
+        ('\u{1E9E}', "ss"),
+        ('\u{212A}', "k"),
+        ('\u{FB00}', "ff"),
+        ('\u{FB01}', "fi"),
+        ('\u{FB02}', "fl"),
+        ('\u{FB03}', "ffi"),
+        ('\u{FB04}', "ffl"),
+        ('\u{FB05}', "st"),
+        ('\u{FB06}', "st"),
+    ];
+
+    #[test]
+    fn every_code_point_that_folds_to_ascii_is_mapped() {
+        for (c, ascii) in FOLDS_TO_ASCII {
+            let path = format!("a/{c}.md");
+            let mapped = ascii_fold_map(path.as_bytes()).unwrap_or_else(|| panic!("{c:?}"));
+            assert_eq!(mapped, format!("a/{ascii}.md").into_bytes(), "{c:?}");
+        }
+        // A path with none of them, or with other non-ASCII text, is not mapped.
+        for path in ["a/b.md", "a/\u{e9}.md", "a/\u{130}.md", "\u{3b1}\u{3b2}"] {
+            assert_eq!(ascii_fold_map(path.as_bytes()), None, "{path}");
+        }
+        // Bytes that are not UTF-8 are kept as they are around a mapped character.
+        let mut raw = b"\xff/".to_vec();
+        raw.extend("\u{17F}".as_bytes());
+        raw.extend(b"\x80");
+        assert_eq!(ascii_fold_map(&raw), Some(b"\xff/s\x80".to_vec()));
+        // The table is sorted by code point.
+        assert!(FOLDS_TO_ASCII.windows(2).all(|w| w[0].0 < w[1].0));
+    }
 
     /// The running total is checked, not wrapped: a meter close to `u64::MAX`
     /// trips on a charge that would wrap it back under the budget (R44).

@@ -776,3 +776,101 @@ fn the_metered_tier_is_the_tier_when_the_budget_is_not_spent() {
     }
     assert!(!meter.spent());
 }
+
+// ---- filesystems that fold to ASCII (R40, F1) ----
+
+/// APFS and NTFS fold more than ASCII case: `\u{17F}` (long s), `\u{212A}`
+/// (Kelvin sign) and the `st` ligatures resolve to the ASCII file. So the
+/// built-in t0 floor also matches the path with those characters mapped.
+#[test]
+fn builtin_t0_matches_what_a_filesystem_folds_to_ascii() {
+    let rules = RuleSet::builtin();
+    for path in [
+        "\u{17F}ECURITY.md",
+        "Ma\u{212A}efile",
+        "pyte\u{FB06}.ini",
+        "CON\u{FB06}ITUTION.md",
+        "AGENT\u{17F}.md",
+        "docs/adr/\u{FB03}x.md",
+        "sub/CLAUDE.m\u{DF}",
+        ".GITHUB/WORKFLOW\u{17F}/ci.yml",
+        "\u{17F}ub/.claude/x",
+    ] {
+        assert_eq!(tier(rules, path), Tier::T0, "{path}");
+    }
+}
+
+/// A path whose mapped form is only a look-alike is not t0: the map is not a
+/// loose match.
+#[test]
+fn a_path_that_maps_to_a_lookalike_is_not_t0() {
+    let rules = RuleSet::builtin();
+    for path in [
+        ".review-toolkit/x",
+        ".review-tool\u{17F}/x",
+        "\u{17F}ECURITY.mdx",
+        "Ma\u{212A}efile2",
+        "pyte\u{FB06}.ini.bak",
+        "\u{e9}GENTS.md",
+    ] {
+        assert_eq!(tier(rules, path), Tier::T2, "{path}");
+    }
+}
+
+/// Config globs and the lockfile names stay as written: a mapped path is not
+/// matched against them (R40).
+#[test]
+fn the_ascii_map_is_for_the_builtin_t0_floor_only() {
+    let rules = parse(&tier_line("t1", &["Gen/**"])).expect("parses");
+    assert_eq!(tier(&rules, "Gen/a"), Tier::T1);
+    assert_eq!(tier(&rules, "\u{17F}en/a"), Tier::T2);
+    assert_eq!(tier(&rules, "Cargo.\u{17F}um"), Tier::T2);
+    assert_eq!(tier(&rules, "Cargo.lock"), Tier::T3);
+}
+
+/// The mapped path is matched too, and so it is charged: the extra charge is
+/// the folded built-in globs' factor times the mapped length plus one.
+#[test]
+fn a_mapped_path_is_charged_for_both_matchings() {
+    let rules = RuleSet::builtin();
+    // An ASCII path costs `work_units`, as before.
+    for path in ["AGENTS.md", "src/a.rs", "/lead/slash.rs", ""] {
+        let trimmed = path.trim_start_matches('/');
+        assert_eq!(
+            rules.path_units(path.as_bytes()),
+            rules.work_units(trimmed.len()),
+            "{path}"
+        );
+    }
+    // The folded globs' factor, from a one-character path that maps to one byte.
+    let long_s = "\u{17F}";
+    let one = rules.path_units(long_s.as_bytes()) - rules.work_units(long_s.len());
+    assert!(one > 0, "a mapped path costs more");
+    assert_eq!(one % 2, 0, "the factor times (1 + 1)");
+    let fold_factor = one / 2;
+    // The rest follows the formula, for each shape of mapping.
+    for (path, mapped_len) in [
+        ("\u{17F}ECURITY.md", 11usize),
+        ("Ma\u{212A}efile", 8),
+        ("pyte\u{FB06}.ini", 11),
+        ("\u{FB03}", 3),
+        ("a/\u{1E9E}/b", 6),
+    ] {
+        assert_eq!(
+            rules.path_units(path.as_bytes()),
+            rules.work_units(path.len()) + fold_factor * (mapped_len as u64 + 1),
+            "{path}"
+        );
+    }
+    // And the meter takes the whole charge: a budget for the original path
+    // alone trips, the full charge passes.
+    let path = "\u{17F}ECURITY.md".as_bytes();
+    let full = rules.path_units(path);
+    let mut meter = WorkMeter::new(rules.work_units(path.len()));
+    assert_eq!(rules.tier_of_metered(path, &mut meter), Tier::T0);
+    assert!(meter.spent());
+    let mut meter = WorkMeter::new(full);
+    assert_eq!(rules.tier_of_metered(path, &mut meter), Tier::T0);
+    assert!(!meter.spent(), "T0 because the mapped path matches");
+    assert_eq!(meter.used(), full);
+}
