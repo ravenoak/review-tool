@@ -43,7 +43,32 @@ const LISTED_KEYS: &[&str] = &[
     "url.*.insteadof",
     "include.path",
     "includeif.*.path",
+    // Added for #8.
+    "gpg.ssh.program",
+    "gpg.x509.program",
+    "core.attributesfile",
+    "core.editor",
+    "sequence.editor",
+    "ssh.variant",
+    "alias.evil",
+    "difftool.*.cmd",
+    "mergetool.*.cmd",
+    "submodule.*.update",
+    "remote.*.url",
+    "remote.*.uploadpack",
+    "includeif.onbranch:main.path",
+    "includeif.hasconfig:remote.*.url:https://example.invalid/**.path",
 ];
+
+/// The fewest keys `LISTED_KEYS` may hold. Raise it when a key is added. A
+/// shorter list means a key was dropped from the check.
+const LISTED_KEYS_FLOOR: usize = 35;
+
+/// Keys that only the repo config holds: a `remote.*.url` in the include file
+/// would make git refuse a `hasconfig:remote.*.url:` include.
+fn config_only(key: &str) -> bool {
+    key.starts_with("include") || key.starts_with("remote.")
+}
 
 /// Every `section.key` and `section.*.key` of a config text, lower case.
 /// A tiny reader: it knows `[name]`, `[name "sub"]`, `key = value` and `#`.
@@ -85,6 +110,11 @@ fn poisoned_config_has_every_listed_key() {
     let s = poisoned();
     let config = fs::read_to_string(s.repo.path().join(".git/config")).expect("repo config");
     let have = keys_of(&config);
+    assert!(
+        LISTED_KEYS.len() >= LISTED_KEYS_FLOOR,
+        "LISTED_KEYS shrank to {}",
+        LISTED_KEYS.len()
+    );
     for key in LISTED_KEYS {
         assert!(have.contains(*key), "{key} missing in:\n{config}");
     }
@@ -96,7 +126,7 @@ fn poisoned_config_has_every_listed_key() {
     let inc = fs::read_to_string(paths.root.join("poison.inc")).expect("include file");
     let inc_keys = keys_of(&inc);
     for key in LISTED_KEYS {
-        if key.starts_with("include") {
+        if config_only(key) {
             continue;
         }
         assert!(
@@ -132,6 +162,14 @@ fn poisoned_has_the_other_traps() {
     let worktree = fs::read_to_string(p.repo.join(".gitattributes")).unwrap();
     assert!(worktree.starts_with(review_testkit::POISONED_COMMITTED_ATTRIBUTES));
     assert!(worktree.len() > review_testkit::POISONED_COMMITTED_ATTRIBUTES.len());
+    // `core.attributesFile` names a file in the temp root that assigns a driver.
+    let attributes = fs::read_to_string(p.root.join("attributes")).expect("attributes file");
+    assert!(attributes.contains("merge=evilmerge"), "{attributes}");
+    // The work tree `.gitmodules` lacks the `update = !cmd` line that head's
+    // commit holds (git dies when it reads that line from a file).
+    let modules = fs::read_to_string(p.repo.join(".gitmodules")).expect(".gitmodules");
+    assert!(modules.contains("url = ext::"), "{modules}");
+    assert!(!modules.contains("update"), "{modules}");
     // A replace ref exists.
     let replace = fs::read_dir(git.join("refs/replace")).expect("refs/replace");
     assert_eq!(replace.count(), 1);
