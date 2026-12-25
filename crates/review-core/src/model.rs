@@ -2,6 +2,8 @@
 
 use serde::Serialize;
 
+use crate::Tier;
+
 /// The schema version of the model JSON. 0 means unstable until M2 (ADR 0012).
 pub const SCHEMA_VERSION: u32 = 0;
 
@@ -84,6 +86,12 @@ pub struct ModelHunk {
     pub new_len: usize,
     pub change_kind: String,
     pub content_kind: String,
+    /// The tier of the file the hunk belongs to (R40, R43, R44): the higher
+    /// tier of its old and new path, computed once per file.
+    pub tier: Tier,
+    /// Attention flags (M1.1: `config_error` and `rules_changed`), sorted by
+    /// name and without repeats. They only add attention (P4).
+    pub flags: Vec<Flag>,
 }
 
 /// Why a file is not fully analyzed.
@@ -172,10 +180,12 @@ impl Model {
 pub const CONFIG_PATH: &str = ".review-tool/config.toml";
 
 mod builder;
+mod classify;
 mod not_analyzed;
 pub(crate) mod rules;
 mod version;
 
 pub use builder::build_model;
+pub use classify::Flag;
 pub(crate) use not_analyzed::{is_binary, is_lfs_pointer};
 pub use version::analyzer_version;

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
+use super::classify::{classify_files, finish_config, hunk_flags};
 use super::rules::read_rule_sources;
 use super::{
     Model, ModelFile, ModelHunk, NotAnalyzed, Reason, Revisions, Rules, SCHEMA_VERSION,
@@ -343,6 +344,16 @@ pub fn build_model(
     let sources = read_rule_sources(&repo, rules_id, base_id, merge_base, rules.is_some(), opts)?;
 
     let (changes, stats) = file_changes(&repo, merge_base, head_id, opts)?;
+    // Tier and flags are decided per file, in file order, before the hunks (R44).
+    let classified = classify_files(
+        &sources.rules,
+        opts.max_glob_work,
+        changes
+            .iter()
+            .map(|c| (c.old_path.as_deref(), c.new_path.as_deref())),
+    );
+    let mut config = sources.config;
+    let config_error = finish_config(&mut config, classified.work_exceeded);
     let mut files = Vec::with_capacity(changes.len());
     let mut hunks = Vec::new();
     let mut work = Work::default();
@@ -398,6 +409,8 @@ pub fn build_model(
                 new_len: h.new_len,
                 change_kind: "edit".to_owned(),
                 content_kind: "code".to_owned(),
+                tier: classified.files[index].tier,
+                flags: hunk_flags(&classified.files[index], config_error),
             });
         }
         files.push(model_file(c));
@@ -429,7 +442,7 @@ pub fn build_model(
             explicit: rules.is_some(),
             oids: sources.oids.iter().map(|o| o.to_string()).collect(),
         },
-        config: sources.config,
+        config,
         files,
         hunks,
         not_analyzed,

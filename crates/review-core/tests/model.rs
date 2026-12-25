@@ -145,6 +145,10 @@ fn analyzer_version_changes_with_options() {
             max_total_diff_bytes: 1000,
             ..Options::default()
         },
+        Options {
+            max_glob_work: 1000,
+            ..Options::default()
+        },
     ];
     for opts in other {
         assert_ne!(analyzer_version(&opts), default, "{opts:?}");

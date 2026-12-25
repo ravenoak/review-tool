@@ -677,3 +677,102 @@ fn a_config_at_the_blob_cap_is_parsed_in_bounded_time() {
         );
     });
 }
+
+// ---- the glob work meter (R44) ----
+
+use review_core::WorkMeter;
+
+/// A glob costs `(wildcards + 1) * (path_len + 1)` units for each path, and
+/// the rule set's charge is the sum over its globs.
+#[test]
+fn work_units_is_wildcards_plus_one_times_path_length_plus_one() {
+    let builtin = RuleSet::builtin();
+    for len in [0usize, 1, 60, 4095] {
+        let base = builtin.work_units(len);
+        assert!(base > 0, "the built-ins cost something");
+        // One literal glob adds one times (len + 1): a literal is not free.
+        let literal = parse(&tier_line("t1", &["x.txt"])).expect("parses");
+        assert_eq!(
+            literal.work_units(len) - base,
+            (len as u64 + 1),
+            "literal, {len}"
+        );
+        // Three wildcards (`*`, `?`, `[`) add four times (len + 1).
+        let three = parse(&tier_line("t1", &["a*b?c[d]"])).expect("parses");
+        assert_eq!(
+            three.work_units(len) - base,
+            4 * (len as u64 + 1),
+            "three, {len}"
+        );
+        // `**` is two wildcards.
+        let two = parse(&tier_line("t1", &["lib/**"])).expect("parses");
+        assert_eq!(
+            two.work_units(len) - base,
+            3 * (len as u64 + 1),
+            "double star, {len}"
+        );
+    }
+    // Every list is charged: a `generated` glob is not evaluated by `tier_of`,
+    // so it is not charged.
+    let generated = parse("version = 1\ngenerated = ['gen/**']\n").expect("parses");
+    assert_eq!(generated.work_units(10), builtin.work_units(10));
+}
+
+#[test]
+fn work_units_saturates() {
+    assert_eq!(RuleSet::builtin().work_units(usize::MAX), u64::MAX);
+}
+
+#[test]
+fn a_charge_at_the_budget_passes_and_one_unit_more_trips() {
+    let rules = RuleSet::builtin();
+    let units = rules.work_units(b"src/lib.rs".len());
+    let mut meter = WorkMeter::new(units);
+    assert_eq!(rules.tier_of_metered(b"src/lib.rs", &mut meter), Tier::T2);
+    assert!(!meter.spent());
+    assert_eq!(meter.used(), units);
+    // The same charge again would pass the budget.
+    assert_eq!(rules.tier_of_metered(b"src/lib.rs", &mut meter), Tier::T0);
+    assert!(meter.spent());
+    assert_eq!(meter.used(), units, "a refused charge is not counted");
+    // One unit less than a single charge trips at once.
+    let mut meter = WorkMeter::new(units - 1);
+    assert_eq!(rules.tier_of_metered(b"src/lib.rs", &mut meter), Tier::T0);
+    assert!(meter.spent());
+    assert_eq!(meter.used(), 0);
+}
+
+#[test]
+fn a_spent_meter_gives_t0_to_every_later_path() {
+    let rules = RuleSet::builtin();
+    let mut meter = WorkMeter::new(rules.work_units(3));
+    assert_eq!(rules.tier_of_metered(b"a.c", &mut meter), Tier::T2);
+    // The second charge trips. A shorter path would have fit, and still gets T0.
+    assert_eq!(
+        rules.tier_of_metered(b"a/very/long/path/name.rs", &mut meter),
+        Tier::T0
+    );
+    assert!(meter.spent());
+    assert_eq!(rules.tier_of_metered(b"a", &mut meter), Tier::T0);
+    assert_eq!(rules.tier_of_metered(b"Cargo.lock", &mut meter), Tier::T0);
+}
+
+#[test]
+fn the_metered_tier_is_the_tier_when_the_budget_is_not_spent() {
+    let rules = parse(&tier_line("t1", &["lib/**"])).expect("parses");
+    let mut meter = WorkMeter::new(u64::MAX);
+    for path in [
+        "lib/a.rs",
+        "AGENTS.md",
+        "Cargo.lock",
+        "src/a.rs",
+        "x/CLAUDE.MD",
+    ] {
+        assert_eq!(
+            rules.tier_of_metered(path.as_bytes(), &mut meter),
+            rules.tier_of(path.as_bytes()),
+            "{path}"
+        );
+    }
+    assert!(!meter.spent());
+}

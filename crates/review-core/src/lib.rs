@@ -14,7 +14,7 @@ mod text_tables;
 pub mod verify;
 
 pub use changes::{DiffStats, FileChange, Status, changed_paths, file_changes};
-pub use config::{ConfigError, RuleSet, Tier};
+pub use config::{ConfigError, GLOB_WORK_EXCEEDED, RuleSet, Tier, WorkMeter};
 pub use error::Error;
 pub use id::{
     assign_ids, empty_hunk_file_identity, file_fingerprints, hunk_fingerprint, hunk_id,
@@ -24,7 +24,7 @@ pub use linediff::{
     HunkError, HunkProblem, LineHunk, apply_hunks, diff_lines, line_count, split_lines,
     validate_hunks,
 };
-pub use model::{Model, analyzer_version, build_model};
+pub use model::{Flag, Model, analyzer_version, build_model};
 pub use options::Options;
 pub use repo::{Found, Repo};
 pub use text::{escape_controls, escape_text, is_combining_mark};

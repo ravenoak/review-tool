@@ -19,6 +19,9 @@ pub const MAX_GLOB_BYTES: usize = 256;
 /// Past it the config is `invalid_glob`.
 pub const MAX_GLOB_WILDCARDS: usize = 8;
 
+/// The `config.error` code for a spent glob work budget (R44).
+pub const GLOB_WORK_EXCEEDED: &str = "glob_work_exceeded";
+
 /// How much attention a path needs: `T0` the most, `T3` the least (R40).
 /// `T0 < T1 < T2 < T3`, so the smaller value is the higher tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -52,6 +55,42 @@ impl ConfigError {
             ConfigError::NegatedGlob => "negated_glob",
             ConfigError::TooManyGlobs => "too_many_globs",
         }
+    }
+}
+
+/// The glob work spent so far in one model, against its budget (R44).
+///
+/// STUB (RED): never charges and never trips.
+#[derive(Debug, Clone)]
+pub struct WorkMeter {
+    budget: u64,
+    used: u64,
+    spent: bool,
+}
+
+impl WorkMeter {
+    /// A meter with `budget` units to spend.
+    pub fn new(budget: u64) -> WorkMeter {
+        WorkMeter {
+            budget,
+            used: 0,
+            spent: false,
+        }
+    }
+
+    /// True once a charge would have passed the budget.
+    pub fn spent(&self) -> bool {
+        self.spent
+    }
+
+    /// Units charged so far.
+    pub fn used(&self) -> u64 {
+        self.used
+    }
+
+    /// The budget this meter was made with.
+    pub fn budget(&self) -> u64 {
+        self.budget
     }
 }
 
@@ -174,6 +213,17 @@ impl RuleSet {
             (None, Some(c)) => c,
             (None, None) => Tier::T2,
         }
+    }
+
+    /// The units of work `tier_of_metered` charges for one path of `path_len`
+    /// bytes (R44). STUB: 0.
+    pub fn work_units(&self, _path_len: usize) -> u64 {
+        0
+    }
+
+    /// `tier_of`, charged to `meter` (R44). STUB: never charges.
+    pub fn tier_of_metered(&self, path: &[u8], _meter: &mut WorkMeter) -> Tier {
+        self.tier_of(path)
     }
 
     /// Whether a `generated` glob of the config matches. Only the rules commit's

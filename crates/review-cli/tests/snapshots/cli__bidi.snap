@@ -45,7 +45,9 @@ expression: redact(out.stdout_text())
       "new_start": 0,
       "new_len": 1,
       "change_kind": "edit",
-      "content_kind": "code"
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
     }
   ],
   "not_analyzed": []

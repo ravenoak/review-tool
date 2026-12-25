@@ -43,6 +43,16 @@ pub struct Options {
     /// is built (R38): a path is copied at every level, so the time of a walk
     /// grows with the square of the depth. Must be above 0.
     pub max_tree_depth: usize,
+    /// Most units of glob matching work in one model (R44). A tier glob
+    /// evaluated against a path costs `(wildcards in the glob + 1) * (path
+    /// length + 1)` units, and every glob of the rule set is evaluated for each
+    /// path. Files are charged in the model's file order, the old and the new
+    /// path both (once when equal). When a charge would pass the limit, that
+    /// file and every later file get tier `t0`, every hunk gets the flag
+    /// `config_error`, and `config.error` is `glob_work_exceeded`. A
+    /// deterministic bound, so the model does not depend on the machine (I5).
+    /// Must be above 0.
+    pub max_glob_work: u64,
 }
 
 impl Default for Options {
@@ -56,6 +66,7 @@ impl Default for Options {
             max_total_diff_lines: 4_000_000,
             max_changed_files: 250_000,
             max_tree_depth: 1024,
+            max_glob_work: 1 << 33,
         }
     }
 }
