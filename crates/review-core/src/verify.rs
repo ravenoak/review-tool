@@ -913,4 +913,45 @@ mod tests {
         model.hunks[at].new_len += 1;
         assert!(independent(&s.repo, &model, &opts).is_err());
     }
+
+    /// The pair of a path with no line hunks is classified from its own two
+    /// blobs. `p.txt` is a mode change (one blob on both sides, so the bytes
+    /// excuse it). `q.txt` is a real text edit that shares the old blob with it
+    /// (case one) or the new blob (case two), and is given a zero-line hunk.
+    #[test]
+    fn a_zero_line_pair_that_shares_one_blob_is_classified_on_its_own() {
+        use crate::model::ModelHunk;
+        for (name, q_old, q_new) in [
+            ("shared new blob", "old text\n", "same\n"),
+            ("shared old blob", "same\n", "new text\n"),
+        ] {
+            let mut repo = RepoBuilder::new();
+            repo.write("p.txt", b"same\n");
+            repo.write("q.txt", q_old.as_bytes());
+            let base = repo.commit("base");
+            repo.chmod_x("p.txt");
+            repo.write("q.txt", q_new.as_bytes());
+            let head = repo.commit("head");
+            let opts = Options::default();
+            let model = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+            independent(&repo, &model, &opts).expect("an honest model passes");
+            let mut m = model.clone();
+            let template = m.hunks.pop().expect("q.txt is the last file");
+            assert_eq!(template.file, 1);
+            m.hunks.push(ModelHunk {
+                id: "f".repeat(64),
+                fingerprint: "e".repeat(64),
+                old_start: 0,
+                old_len: 0,
+                new_start: 0,
+                new_len: 0,
+                ..template
+            });
+            assert_eq!(
+                code_of(independent(&repo, &m, &opts)),
+                "zero_line_changed",
+                "{name}"
+            );
+        }
+    }
 }
