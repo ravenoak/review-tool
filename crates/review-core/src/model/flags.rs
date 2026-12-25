@@ -378,6 +378,31 @@ mod tests {
         }
     }
 
+    /// A CR is the line ending when it ends the line: before the LF, or at the end
+    /// of a last line that has no LF. A CR anywhere else is a control character.
+    /// Stated from the rule, not from the code.
+    #[test]
+    fn a_cr_is_the_line_ending_only_at_the_end_of_the_line() {
+        let none = CharFlags::default();
+        let control = CharFlags {
+            control: true,
+            ..none
+        };
+        assert_eq!(char_flags(b"a\r"), none, "a last line with no LF");
+        assert_eq!(char_flags(b"\r"), none);
+        assert_eq!(char_flags(b"a\r\n"), none);
+        assert_eq!(char_flags(b"a\rb\n"), control);
+        assert_eq!(char_flags(b"a\rb"), control);
+        assert_eq!(char_flags(b"a\r\r"), control, "only one CR is the ending");
+        // Through the hunks: the last line of the new file has no LF.
+        let none_flags = [Vec::<Flag>::new()];
+        assert_eq!(hunk_content_flags(b"one\ntwo\r", &[hunk(1, 1)]), none_flags);
+        assert_eq!(
+            hunk_content_flags(b"one\ntw\ro\n", &[hunk(1, 1)]),
+            [vec![Flag::Control]]
+        );
+    }
+
     #[test]
     fn a_line_ending_a_tab_and_bad_bytes_are_not_flagged() {
         let none = CharFlags::default();
@@ -662,6 +687,10 @@ mod tests {
                 false,
             ),
             (b"\"a b.rs\" linguist-generated\n", "a b.rs", false),
+            // A pattern that starts with a quote and is not a closed quoted
+            // one is skipped as well, so the file named `"a` is not claimed.
+            (b"\"a linguist-generated\n", "\"a", false),
+            (b"\"a b.rs\" linguist-generated\n", "\"a", false),
             (b"!a.rs linguist-generated\n", "a.rs", false),
             (b"a.rs\n", "a.rs", false),
             (b"", "a.rs", false),

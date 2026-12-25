@@ -1612,3 +1612,111 @@ fn a_symlink_renamed_exactly_into_the_lockfile_name_is_flagged() {
     let m = build(&Scenario { repo, base, head });
     assert_eq!(flags_of(&m, "w/Cargo.lock"), [Flag::LockfileNewSource]);
 }
+
+// ---- tests that kill mutants found by the whole-pipeline review (F5) ----
+
+/// ADR 0021: a deleted file has no head path, so no `.gitattributes` claim and no
+/// charge for it. A claim that names the deleted path does not flag it.
+#[test]
+fn a_deleted_file_gets_no_attribute_claim() {
+    let mut repo = RepoBuilder::new();
+    repo.write("vendor/x.rs", b"one\ntwo\n");
+    repo.write("vendor/y.rs", b"one\ntwo\n");
+    let base = repo.commit("base");
+    repo.remove("vendor/x.rs");
+    repo.write("vendor/y.rs", b"one\ntwo\nthree\n");
+    repo.write(".gitattributes", b"vendor/** linguist-generated\n");
+    let head = repo.commit("delete one, claim the directory");
+    let m = build(&Scenario { repo, base, head });
+    assert_eq!(flags_of(&m, "vendor/y.rs"), [Flag::ClaimsGenerated]);
+    assert_eq!(flags_of(&m, "vendor/x.rs"), []);
+}
+
+/// R50: the flag follows the name of the NEW path (the file Cargo reads after the
+/// change). A rename with edits and a new source into the name from another name
+/// is flagged, and out of the name it is not, because the new path is no
+/// lockfile. The kind follows the new path the same way.
+#[test]
+fn a_cargo_lock_renamed_into_or_out_of_the_name_follows_the_new_path() {
+    let body = |tag: &str, extra: &str| -> Vec<u8> {
+        let mut text = format!("version = 3\n# {tag}\n");
+        for i in 0..8 {
+            text.push_str(&format!(
+                "\n[[package]]\nname = \"{tag}{i}\"\nversion = \"1\"\nsource = \"registry+a\"\n"
+            ));
+        }
+        text.push_str(extra);
+        text.into_bytes()
+    };
+    let new_source =
+        "\n[[package]]\nname = \"added\"\nversion = \"1\"\nsource = \"registry+evil\"\n";
+    let mut repo = RepoBuilder::new();
+    repo.write("old/deps.lock", &body("into", ""));
+    repo.write("out/Cargo.lock", &body("outof", ""));
+    let base = repo.commit("base");
+    repo.remove("old/deps.lock");
+    repo.write("new/Cargo.lock", &body("into", new_source));
+    repo.remove("out/Cargo.lock");
+    repo.write("out/deps.lock", &body("outof", new_source));
+    let head = repo.commit("move with a new source");
+    let s = Scenario { repo, base, head };
+    let m = build(&s);
+    for path in ["new/Cargo.lock", "out/deps.lock"] {
+        let file = m
+            .files
+            .iter()
+            .find(|f| f.new_path.as_deref() == Some(path))
+            .unwrap_or_else(|| panic!("{path}"));
+        assert_eq!(file.status, "renamed", "{path}");
+    }
+    assert_eq!(flags_of(&m, "new/Cargo.lock"), [Flag::LockfileNewSource]);
+    assert_eq!(kind_of(&m, "new/Cargo.lock"), ContentKind::Lockfile);
+    assert_eq!(flags_of(&m, "out/deps.lock"), []);
+    assert_eq!(kind_of(&m, "out/deps.lock"), ContentKind::Code);
+    // The verifier agrees, and a forged flag on either is caught.
+    review_core::check_conservation(s.repo.path(), &m, &Options::default())
+        .expect("the verifier agrees with the engine");
+    for (path, flags) in [
+        ("new/Cargo.lock", vec![]),
+        ("out/deps.lock", vec![Flag::LockfileNewSource]),
+    ] {
+        let mut lie = m.clone();
+        for h in lie.hunks.iter_mut() {
+            let file = &lie.files[h.file];
+            if file.new_path.as_deref() == Some(path) {
+                h.flags.clone_from(&flags);
+            }
+        }
+        match review_core::check_conservation(s.repo.path(), &lie, &Options::default()) {
+            Err(Error::Conservation(message)) => {
+                assert!(message.starts_with("flags_mismatch"), "{path}: {message}");
+            }
+            other => panic!("{path}: expected a flags mismatch, got {other:?}"),
+        }
+    }
+}
+
+/// F3 with the meter spent: the later files get the built-in kinds, and a rename
+/// out of governance is still governance (the built-in rule applies to the old
+/// path too), where the new path alone says prose.
+#[test]
+fn a_spent_budget_still_files_a_rename_out_of_governance_as_governance() {
+    let config = b"version = 1\ngenerated = ['gen/**']\n";
+    let mut repo = RepoBuilder::new();
+    repo.write(CONFIG, config);
+    repo.write("a.rs", b"one\n");
+    repo.write("z/AGENTS.md", &twelve("agents", None));
+    let base = repo.commit("base");
+    repo.write("a.rs", b"one\ntwo\n");
+    repo.remove("z/AGENTS.md");
+    repo.write("z/notes.md", &twelve("agents", None));
+    let head = repo.commit("edit, then move");
+    let s = Scenario { repo, base, head };
+    let rules = RuleSet::parse(config).expect("parses");
+    // The budget covers the first file and trips on the second.
+    let first = rules.work_units("a.rs".len()) + rules.generated_units("a.rs".len());
+    let m = build_with(&s, &work(first));
+    assert_eq!(m.config.error.as_deref(), Some(GLOB_WORK_EXCEEDED));
+    assert_eq!(class_of(&m, "z/notes.md").0, Tier::T0);
+    assert_eq!(kind_of(&m, "z/notes.md"), ContentKind::Governance);
+}
