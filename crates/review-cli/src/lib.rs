@@ -102,7 +102,7 @@ fn finish_raw(missing: usize) -> Result<(), Stop> {
     if missing == 0 {
         return Ok(());
     }
-    Err(Stop::Failed(Error::Git(format!(
+    Err(Stop::Failed(Error::Usage(format!(
         "raw: {missing} file(s) could not be shown in full; they are marked in the output"
     ))))
 }
