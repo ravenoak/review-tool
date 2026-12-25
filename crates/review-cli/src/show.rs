@@ -3,7 +3,7 @@
 
 use std::io::Write;
 
-use review_core::{escape_text, is_combining_mark};
+use review_core::{escape_controls, escape_text, is_combining_mark};
 
 /// `escape_text` of `bytes`, and a combining mark at the very start is written
 /// as `\u{hex}` as well. The marks are the full Mn, Mc and Me table of
@@ -42,20 +42,18 @@ pub fn report(w: &mut dyn Write, first_prefix: &str, text: &str) {
     let _ = w.flush();
 }
 
-/// Like `report`, for text that is escaped already (a message from core, I3):
-/// each line is written as it is, behind `first_prefix`. A backslash is not
-/// escaped again, so `\x1b` stays `\x1b`. A line feed in `text` still ends a
-/// line.
-pub fn report_escaped(w: &mut dyn Write, first_prefix: &str, text: &str) {
-    let mut prefix = first_prefix;
-    let mut buf = String::new();
-    for line in text.lines() {
-        buf.push_str(prefix);
-        buf.push_str(line);
-        buf.push('\n');
-        prefix = "";
-    }
-    let _ = w.write_all(buf.as_bytes());
+/// Text from core, which has escaped it already (I3): a backslash that starts
+/// an escape is not escaped again, so `\x1b` stays `\x1b`. As a backstop, a raw
+/// control or invisible character that core let through is escaped once (a line
+/// feed too, so the text stays one line).
+pub fn core_text(text: &str) -> String {
+    escape_controls(text.as_bytes())
+}
+
+/// Like `report`, for a message from core: one line, behind `prefix`, shown by
+/// `core_text`.
+pub fn report_escaped(w: &mut dyn Write, prefix: &str, text: &str) {
+    let _ = w.write_all(format!("{prefix}{}\n", core_text(text)).as_bytes());
     let _ = w.flush();
 }
 

@@ -39,7 +39,7 @@ use review_core::model::{Model, ModelFile, ModelHunk, Reason};
 use review_core::{Error, LineHunk, Options, Repo, diff_lines, split_lines, validate_hunks};
 
 use crate::Stop;
-use crate::show::show;
+use crate::show::{core_text, show};
 
 /// The name of a reason, as the model JSON writes it. No catch-all arm: a new
 /// reason breaks the build until it is described here.
@@ -227,7 +227,11 @@ fn push_sizes(buf: &mut String, repo: &Repo, file: &ModelFile) -> usize {
                 unreadable = 1;
                 push(
                     buf,
-                    &format!("# {name} {} size unavailable: {e}", show(oid.as_bytes())),
+                    &format!(
+                        "# {name} {} size unavailable: {}",
+                        show(oid.as_bytes()),
+                        core_text(&e.to_string())
+                    ),
                 );
             }
         }
@@ -358,7 +362,10 @@ fn push_degraded(
 fn unavailable(buf: &mut String, name: &str, e: &Error) -> usize {
     push(
         buf,
-        &format!("# not analyzed: {name}, plain diff unavailable: {e}"),
+        &format!(
+            "# not analyzed: {name}, plain diff unavailable: {}",
+            core_text(&e.to_string())
+        ),
     );
     1
 }
@@ -445,7 +452,10 @@ fn render_with(
             Ok(unshown) => missing += unshown,
             Err(e) => {
                 // Core's message is escaped already (I3, #18).
-                push(&mut chunk, &format!("# not shown: {e}"));
+                push(
+                    &mut chunk,
+                    &format!("# not shown: {}", core_text(&e.to_string())),
+                );
                 missing += 1;
             }
         }

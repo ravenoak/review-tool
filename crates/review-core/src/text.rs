@@ -60,6 +60,20 @@ pub fn is_combining_mark(c: char) -> bool {
 /// back to exactly one byte sequence, so the mapping is injective. Hex is
 /// lowercase.
 pub fn escape_text(bytes: &[u8]) -> String {
+    escape(bytes, true)
+}
+
+/// `escape_text` with a backslash left as it is. For text that is escaped
+/// already, such as a message built with `escape_text`: it shows no raw control
+/// or invisible character, and a backslash that starts an escape is not
+/// doubled. It is a backstop, not an encoding: the result is not injective.
+/// It is the same rule as `escape_text` (one table, one code path) for every
+/// character but the backslash.
+pub fn escape_controls(bytes: &[u8]) -> String {
+    escape(bytes, false)
+}
+
+fn escape(bytes: &[u8], escape_backslash: bool) -> String {
     let mut out = String::with_capacity(bytes.len());
     let mut rest = bytes;
     while !rest.is_empty() {
@@ -74,7 +88,7 @@ pub fn escape_text(bytes: &[u8]) -> String {
         };
         for c in valid.chars() {
             match c {
-                '\\' => out.push_str("\\\\"),
+                '\\' if escape_backslash => out.push_str("\\\\"),
                 '\0'..='\x1f' | '\x7f' => {
                     let _ = write!(out, "\\x{:02x}", c as u32);
                 }
@@ -91,11 +105,6 @@ pub fn escape_text(bytes: &[u8]) -> String {
         rest = &rest[skip + bad..];
     }
     out
-}
-
-/// RED stub: it escapes the backslash too, which is the safe direction.
-pub fn escape_controls(bytes: &[u8]) -> String {
-    escape_text(bytes)
 }
 
 #[cfg(test)]

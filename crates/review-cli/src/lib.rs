@@ -5,7 +5,9 @@
 //! verified). stderr gets the provenance line (ADR 0010) once the model is
 //! built, then any error. Every line on either stream is escaped once (I3):
 //! core escapes its own error messages, and the CLI escapes the text that it
-//! or clap builds and does not escape core's again (#18). The tool runs no
+//! or clap builds. Core's text is not escaped again (#18): it only goes through
+//! a backstop that escapes a raw control or invisible character, never the
+//! backslash. The tool runs no
 //! program (I2).
 
 use std::ffi::{OsStr, OsString};
