@@ -710,6 +710,104 @@ fn line_hunk_identity_excludes_oids() {
     );
 }
 
+// --- Carry-over inside one file (#15) -------------------------------------
+//
+// A reviewed mark is the fingerprint of a hunk. When the file changes again,
+// every hunk that was not touched must keep its fingerprint, or the mark is
+// lost for no reason. These tests change a file the way a later push does and
+// look for the old fingerprints in the new list.
+
+/// `n` numbered lines, with `edits` of them changed and `inserts` lines put in
+/// after the given 0-based positions.
+fn numbered(n: usize, edits: &[usize], inserts: &[(usize, &str)]) -> Vec<u8> {
+    let mut out = String::new();
+    for i in 0..n {
+        if edits.contains(&i) {
+            out.push_str(&format!("edited {i}\n"));
+        } else {
+            out.push_str(&format!("line {i}\n"));
+        }
+        for (after, text) in inserts {
+            if *after == i {
+                out.push_str(&format!("{text}\n"));
+            }
+        }
+    }
+    out.into_bytes()
+}
+
+fn fingerprints_of(old: &[u8], new: &[u8]) -> Vec<String> {
+    let hunks = diff_lines(old, new);
+    let id = line_file_identity(Some(0o100644), Some(0o100644));
+    file_fingerprints(old, new, &hunks, P, P, &id)
+}
+
+#[test]
+fn an_earlier_hunk_added_in_the_new_version_keeps_the_fingerprints_of_the_others() {
+    // Same base. The head first edits lines 20 and 40, then also inserts two
+    // lines near the top, so both hunks move down by two lines in the new blob.
+    let old = numbered(60, &[], &[]);
+    let first = numbered(60, &[20, 40], &[]);
+    let second = numbered(60, &[20, 40], &[(5, "added a"), (5, "added b")]);
+    let (before, after) = (
+        fingerprints_of(&old, &first),
+        fingerprints_of(&old, &second),
+    );
+    assert_eq!(before.len(), 2);
+    assert_eq!(after.len(), 3, "the insertion is a third hunk");
+    for fp in &before {
+        assert!(after.contains(fp), "{fp} was lost from {after:?}");
+    }
+    // The new hunk is a new fingerprint, so a mark on it cannot exist yet.
+    let fresh: Vec<&String> = after.iter().filter(|f| !before.contains(f)).collect();
+    assert_eq!(fresh.len(), 1);
+    // The ids of the untouched hunks carry over too.
+    let (ids_before, ids_after) = (assign_ids(&before), assign_ids(&after));
+    for id in &ids_before {
+        assert!(ids_after.contains(id), "{id} was lost");
+    }
+}
+
+#[test]
+fn an_earlier_line_added_to_the_base_keeps_the_fingerprints_of_the_others() {
+    // The base moves: a line is added near the top of both blobs, as after a
+    // rebase onto a newer base. The edits stay as they were, so both hunks
+    // move down by one line in the old blob and in the new one.
+    let (old, new) = (numbered(60, &[], &[]), numbered(60, &[20, 40], &[]));
+    let ins = [(5, "added upstream")];
+    let (old_up, new_up) = (numbered(60, &[], &ins), numbered(60, &[20, 40], &ins));
+    let before = fingerprints_of(&old, &new);
+    let after = fingerprints_of(&old_up, &new_up);
+    assert_eq!(before.len(), 2);
+    assert_eq!(
+        after, before,
+        "a line above the hunks changed a fingerprint"
+    );
+}
+
+#[test]
+fn a_changed_hunk_loses_its_fingerprint_and_the_untouched_one_keeps_it() {
+    // The control for the two tests above: carry-over is not "everything is
+    // equal". Editing line 20 differently gives a new fingerprint for that hunk
+    // only.
+    let old = numbered(60, &[], &[]);
+    let first = numbered(60, &[20, 40], &[]);
+    let second: Vec<u8> = String::from_utf8(numbered(60, &[40], &[]))
+        .unwrap()
+        .replace("line 20\n", "rewritten 20\n")
+        .into_bytes();
+    let (before, after) = (
+        fingerprints_of(&old, &first),
+        fingerprints_of(&old, &second),
+    );
+    assert_eq!((before.len(), after.len()), (2, 2));
+    assert_ne!(before[0], after[0], "the edited hunk kept its fingerprint");
+    assert_eq!(
+        before[1], after[1],
+        "the untouched hunk lost its fingerprint"
+    );
+}
+
 // --- One pass per file (R23) ---------------------------------------------------
 
 #[test]
