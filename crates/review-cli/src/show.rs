@@ -75,6 +75,29 @@ mod tests {
         assert_eq!(show("a\u{301}".as_bytes()), "a\u{301}");
     }
 
+    /// Any mark that draws on a `+`, `-` or space before it, not only the
+    /// ones in the old block list: a Thai vowel sign (Mn), a Devanagari vowel
+    /// sign (Mc) and an enclosing circle (Me, #6). A leading letter stays.
+    #[test]
+    fn a_leading_mark_of_any_script_is_escaped() {
+        for (mark, escaped) in [
+            ("\u{e31}", "\\u{e31}"),
+            ("\u{93e}", "\\u{93e}"),
+            ("\u{300}", "\\u{300}"),
+            ("\u{20dd}", "\\u{20dd}"),
+        ] {
+            assert_eq!(show(format!("{mark}a").as_bytes()), format!("{escaped}a"));
+            // Not at the start, it is left alone.
+            assert_eq!(show(format!("a{mark}").as_bytes()), format!("a{mark}"));
+        }
+        assert_eq!(show("abc".as_bytes()), "abc");
+        assert_eq!(
+            show("\u{e01}a".as_bytes()),
+            "\u{e01}a",
+            "a Thai letter is not a mark"
+        );
+    }
+
     #[test]
     fn report_escapes_each_line_and_prefixes_the_first() {
         let mut out = Vec::new();

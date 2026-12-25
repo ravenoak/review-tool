@@ -438,6 +438,25 @@ mod tests {
         assert!(escaped > 1000, "{escaped} code points are escaped");
     }
 
+    /// Marks that draw on the character before them: a Thai vowel sign (Mn),
+    /// a Devanagari vowel sign (Mc, a spacing mark), a grave accent (Mn) and an
+    /// enclosing circle (Me). A letter, a digit, a space and a Thai letter that
+    /// is not a mark (Lo) are not (#6).
+    #[test]
+    fn combining_marks_are_every_mark_and_nothing_else() {
+        for cp in [
+            0x0e31, 0x093e, 0x0903, 0x0300, 0x20dd, 0x1abf, 0xfe20, 0xe0100,
+        ] {
+            let c = char::from_u32(cp).unwrap();
+            assert!(is_combining_mark(c), "U+{cp:04X}");
+        }
+        for c in [
+            'a', 'Z', '1', ' ', '+', '-', '\u{e30}', '\u{e32}', '\u{e9}', '\u{2010}',
+        ] {
+            assert!(!is_combining_mark(c), "U+{:04X}", c as u32);
+        }
+    }
+
     /// Both tables are sorted, disjoint and merged: no range touches the next
     /// (`hi + 1 == next lo` would be one range), and each range is ordered.
     /// Reads only the committed file: no network.
