@@ -13,7 +13,7 @@ use crate::changes::{Sides, changed_sides, entry_lies, mode_kind, validate};
 use crate::linediff::{LineHunk, lines};
 use crate::model::classify::{classify_files, finish_config, hunk_flags};
 use crate::model::rules::read_rule_sources;
-use crate::model::{ModelFile, ModelHunk, Reason, is_binary, is_lfs_pointer};
+use crate::model::{ModelFile, ModelHunk, Reason, change_kind_of, is_binary, is_lfs_pointer};
 use crate::repo::is_full_oid_hex;
 use crate::{Error, Model, Options, Repo, apply_hunks, build_model, validate_hunks};
 
@@ -102,7 +102,7 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 /// 5. The rule sources, `config.error`, and the tier and flags of each hunk,
 ///    recomputed from the model's own paths with the function the engine uses
 ///    (R40 to R46): `rules_oids`, `config_error_mismatch`, `tier_mismatch`,
-///    `content_kind_mismatch`, `flags_mismatch`.
+///    `change_kind_mismatch`, `content_kind_mismatch`, `flags_mismatch`.
 /// 6. `recompute`: `build_model` over the revisions the model records (not
 ///    ref names) must give a model equal to this one. This catches everything
 ///    the checks above cannot see: fingerprints, ids, modes, oids of files
@@ -138,6 +138,7 @@ fn independent_checks(repo: &Repo, model: &Model, opts: &Options) -> Result<(), 
 /// `glob_work_exceeded` if the meter, run over the model's files in their
 /// order, is spent. Codes: `rules_oids` (the list is not the one the commits
 /// and `--rules` give), `config_error_mismatch`, `tier_mismatch`,
+/// `change_kind_mismatch` (ADR 0011: from the model's own file fields),
 /// `content_kind_mismatch` (the kind of the path that names the file, R46) and
 /// `flags_mismatch`.
 ///
@@ -191,6 +192,17 @@ fn check_classification(repo: &Repo, model: &Model, opts: &Options) -> Result<()
         };
         if h.tier != file.tier {
             return Err(fail("tier_mismatch", format!("hunk {i}")));
+        }
+        // The change kind is read from the model's own file fields; the oids and
+        // modes of a file with no line hunks were checked against the tree in
+        // step 4 (`oid_mismatch`, `mode_mismatch`), and the recompute checks the
+        // rest.
+        let model_file = model
+            .files
+            .get(h.file)
+            .ok_or_else(|| fail("hunk_file_range", format!("hunk {i}")))?;
+        if h.change_kind != change_kind_of(model_file, is_zero(h)) {
+            return Err(fail("change_kind_mismatch", format!("hunk {i}")));
         }
         if h.content_kind != file.content_kind {
             return Err(fail("content_kind_mismatch", format!("hunk {i}")));

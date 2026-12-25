@@ -96,9 +96,19 @@ pub enum ChangeKind {
 /// hunks have lines), a rename that changes the mode, a fuzzy rename's zero-line
 /// hunk (the ids differ), a copy, a type change and any hunk of a file that is
 /// not a rename.
-// RED stub: every hunk is an edit, as in M0.
-pub(crate) fn change_kind_of(_file: &ModelFile, _zero_line: bool) -> ChangeKind {
-    ChangeKind::Edit
+pub(crate) fn change_kind_of(file: &ModelFile, zero_line: bool) -> ChangeKind {
+    // Equal blob ids make the content equal; the modes are compared as the
+    // model states them, and a missing side is no rename.
+    let exact = file.status == "renamed"
+        && file.old_oid.is_some()
+        && file.old_oid == file.new_oid
+        && file.old_mode.is_some()
+        && file.old_mode == file.new_mode;
+    if zero_line && exact {
+        ChangeKind::Renamed
+    } else {
+        ChangeKind::Edit
+    }
 }
 
 /// One hunk. Line numbers are 0-based offsets and counts. A hunk with no lines
