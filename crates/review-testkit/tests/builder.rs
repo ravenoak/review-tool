@@ -427,3 +427,25 @@ fn grafts_and_commit_graph_scenarios_are_built() {
     let graph = std::fs::read(lying.repo.path().join(".git/objects/info/commit-graph")).unwrap();
     assert_eq!(&graph[..4], b"CGPH");
 }
+
+#[test]
+fn name_status_ignores_replace_refs_like_changed_paths() {
+    // Both oracles run on registry scenarios, `replace_ref` among them, and
+    // must answer from the real objects. Here a replace ref swaps head's
+    // commit for base's, so a diff that honours it lists nothing. (A replaced
+    // blob would not show in a name-only diff, so the commit is replaced.)
+    let mut repo = RepoBuilder::new();
+    repo.write("a.txt", b"one\n");
+    let base = repo.commit("base");
+    repo.write("a.txt", b"two\n");
+    let head = repo.commit("head");
+    repo.git(&["replace", &head, &base]);
+    // The control: git itself follows the ref and sees no change.
+    assert_eq!(repo.git(&["diff", "--name-only", &base, &head]), "");
+    assert_eq!(
+        git_name_status(repo.path(), &base, &head),
+        ["M\ta.txt".to_owned()]
+    );
+    let expected: BTreeSet<Vec<u8>> = [b"a.txt".to_vec()].into();
+    assert_eq!(git_changed_paths(repo.path(), &base, &head), expected);
+}
