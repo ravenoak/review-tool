@@ -245,6 +245,9 @@ fn push_sizes(buf: &mut String, repo: &Repo, file: &ModelFile) -> usize {
 ///
 /// * `submodule`: the two commit ids, never looked up.
 /// * `too_large`: the ids and the sizes from the headers, nothing read.
+/// * `bad_object`: the ids the tree names, nothing read. The object is not the
+///   kind its mode says, so there is no size or text to show (R34). The modes
+///   are in the notes above.
 /// * `binary`: `Binary files differ`.
 /// * `symlink`, `lfs_pointer`, `hunk_cap_exceeded`, `diff_budget_exceeded`:
 ///   both blobs through the capped reader and a line diff, marked with
@@ -287,10 +290,14 @@ fn push_degraded(
             return Ok(push_sizes(buf, repo, file));
         }
         Reason::NonUtf8 | Reason::RenameLimitExceeded => return Ok(0),
-        // Stub (RED): fails closed. It says so and counts the file as not shown.
         Reason::BadObject => {
-            push(buf, &format!("# not analyzed: {name}, not shown"));
-            return Ok(1);
+            push(buf, &format!("# not analyzed: {name}"));
+            for (side, oid) in [("old", &file.old_oid), ("new", &file.new_oid)] {
+                if let Some(oid) = oid {
+                    push(buf, &format!("# {side} {}", oid_text(Some(oid))));
+                }
+            }
+            return Ok(0);
         }
         Reason::Symlink
         | Reason::LfsPointer
