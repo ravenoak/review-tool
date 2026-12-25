@@ -874,15 +874,17 @@ fn empty_baseline(
     opts: &Options,
     cache: &mut Cache,
 ) -> bool {
+    // A symlink or a gitlink is never read, whatever blob its id names, so it is
+    // unprovable and neither reads nor touches the cache: a regular file with the
+    // same id must get its own answer (the engine's answer for it is separate too).
+    if is_special(f) {
+        return true;
+    }
     let key = f.new_oid.clone().unwrap_or_default();
     if let Some(&done) = cache.empty_baseline.get(&key) {
         return done;
     }
-    let bytes = if is_special(f) {
-        None
-    } else {
-        read_side(repo, &f.new_oid, opts, file).ok()
-    };
+    let bytes = read_side(repo, &f.new_oid, opts, file).ok();
     let flag = empty_baseline_flag(bytes.as_deref());
     cache.empty_baseline.insert(key, flag);
     flag
