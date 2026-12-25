@@ -28,13 +28,23 @@ pub fn reject_repo_local(meta: &gix::config::file::Metadata) -> bool {
 /// error, and `core.commitGraph` is read from repo-local config, which the
 /// filter does not hide from gix's own lookup of that key.
 ///
+/// `gitoxide.objects.allocLimitIfReducedTrust=0` removes the 16 MiB allocation
+/// limit gix applies to a repository owned by another user (#45). Our own
+/// caps (`max_blob_bytes`, checked against the object header before every
+/// read) are what bound a read. An override is not a repo-local section, so
+/// the filter lets it through.
+///
 /// Public (and hidden from docs) for the same reason as `reject_repo_local`:
 /// the tests open a repository with exactly these options.
 #[doc(hidden)]
 pub fn hardened_options() -> gix::open::Options {
     gix::open::Options::isolated()
         .filter_config_section(reject_repo_local)
-        .config_overrides(["core.useReplaceRefs=false", "core.commitGraph=false"])
+        .config_overrides([
+            "core.useReplaceRefs=false",
+            "core.commitGraph=false",
+            "gitoxide.objects.allocLimitIfReducedTrust=0",
+        ])
 }
 
 /// The error and its causes on one line. gix's top message alone, such as
