@@ -155,6 +155,59 @@ fn a_bare_repository_opens_and_reads() {
     check_conservation(path, &model, &opts).expect("conserves");
 }
 
+/// A repository owned by another user opens with reduced trust. A second user
+/// cannot be made in a test, so the trust is forced on the same options that
+/// `Repo::open` uses (`hardened_options`): gix 0.91's `with_enforced_trust`.
+/// Every repo-local value stays hidden at reduced trust (#30).
+///
+/// Limit of this test: at reduced trust gix's own default filter also hides
+/// repo-local sections, so removing ours would not fail it here. The full-trust
+/// test above (`repo_local_config_is_filtered`) is the one that bites on our
+/// filter. This one guards against reduced trust opening a hole of its own.
+#[test]
+fn reduced_trust_keeps_the_config_filter() {
+    let scenario = config_trap();
+    let path = scenario.repo.path();
+    let reduced = gix::sec::Trust::Reduced;
+
+    let hardened =
+        gix::open_opts(path, hardened_options().with_enforced_trust(reduced)).expect("open");
+    assert_eq!(
+        hardened.git_dir_trust(),
+        reduced,
+        "the trust was not forced"
+    );
+    let snap = hardened.config_snapshot();
+    for key in TRAP_KEYS {
+        let mut reject = reject_repo_local;
+        let value = snap.plumbing().string_filter(*key, &mut reject);
+        assert!(value.is_none(), "{key} leaked at reduced trust: {value:?}");
+    }
+    assert!(
+        matches!(snap.trusted_program("core.editor"), Ok(None)),
+        "gix would trust the editor at reduced trust"
+    );
+
+    // The control: the same trust and options with a filter that accepts every
+    // section sees the keys, so the fixture holds the traps and our filter is
+    // what hides them.
+    let open_all = hardened_options()
+        .filter_config_section(|_| true)
+        .with_enforced_trust(reduced);
+    let all = gix::open_opts(path, open_all).expect("open without the filter");
+    let snap = all.config_snapshot();
+    for key in TRAP_KEYS {
+        assert!(
+            snap.string(*key).is_some(),
+            "{key} is not in the trap config, so the test above proves nothing"
+        );
+    }
+    assert!(
+        !path.join(TRAP_SENTINEL).exists(),
+        "the trap script ran: something executed repo-controlled code"
+    );
+}
+
 #[test]
 fn alternates_refused() {
     let scenario = with_alternates();
