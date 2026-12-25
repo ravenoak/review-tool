@@ -227,11 +227,7 @@ fn push_sizes(buf: &mut String, repo: &Repo, file: &ModelFile) -> usize {
                 unreadable = 1;
                 push(
                     buf,
-                    &format!(
-                        "# {name} {} size unavailable: {}",
-                        show(oid.as_bytes()),
-                        show(e.to_string().as_bytes())
-                    ),
+                    &format!("# {name} {} size unavailable: {e}", show(oid.as_bytes())),
                 );
             }
         }
@@ -362,10 +358,7 @@ fn push_degraded(
 fn unavailable(buf: &mut String, name: &str, e: &Error) -> usize {
     push(
         buf,
-        &format!(
-            "# not analyzed: {name}, plain diff unavailable: {}",
-            show(e.to_string().as_bytes())
-        ),
+        &format!("# not analyzed: {name}, plain diff unavailable: {e}"),
     );
     1
 }
@@ -451,10 +444,8 @@ fn render_with(
         ) {
             Ok(unshown) => missing += unshown,
             Err(e) => {
-                push(
-                    &mut chunk,
-                    &format!("# not shown: {}", show(e.to_string().as_bytes())),
-                );
+                // Core's message is escaped already (I3, #18).
+                push(&mut chunk, &format!("# not shown: {e}"));
                 missing += 1;
             }
         }

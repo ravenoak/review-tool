@@ -42,6 +42,23 @@ pub fn report(w: &mut dyn Write, first_prefix: &str, text: &str) {
     let _ = w.flush();
 }
 
+/// Like `report`, for text that is escaped already (a message from core, I3):
+/// each line is written as it is, behind `first_prefix`. A backslash is not
+/// escaped again, so `\x1b` stays `\x1b`. A line feed in `text` still ends a
+/// line.
+pub fn report_escaped(w: &mut dyn Write, first_prefix: &str, text: &str) {
+    let mut prefix = first_prefix;
+    let mut buf = String::new();
+    for line in text.lines() {
+        buf.push_str(prefix);
+        buf.push_str(line);
+        buf.push('\n');
+        prefix = "";
+    }
+    let _ = w.write_all(buf.as_bytes());
+    let _ = w.flush();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

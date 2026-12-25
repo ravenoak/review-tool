@@ -3,8 +3,10 @@
 //! stdout is the data stream: the model JSON, the raw diff or the check line.
 //! Nothing is printed there until the model is built (and, for `check`,
 //! verified). stderr gets the provenance line (ADR 0010) once the model is
-//! built, then any error. Every line on either stream is escaped (I3), and
-//! the tool runs no program (I2).
+//! built, then any error. Every line on either stream is escaped once (I3):
+//! core escapes its own error messages, and the CLI escapes the text that it
+//! or clap builds and does not escape core's again (#18). The tool runs no
+//! program (I2).
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -22,7 +24,7 @@ mod show;
 pub use exit::exit_code;
 
 use args::{Cli, Command};
-use show::report;
+use show::{report, report_escaped};
 
 /// What `check` calls to verify a model.
 type Verify<'a> = &'a dyn Fn(&Path, &Model, &Options) -> Result<(), Error>;
@@ -62,8 +64,13 @@ fn provenance(model: &Model) -> String {
 /// Why a command stopped.
 #[derive(Debug)]
 pub(crate) enum Stop {
-    /// An error to print on stderr, with its exit code.
+    /// An error to print on stderr, with its exit code, as it is. Core has
+    /// escaped its messages already (I3), and the CLI's own fixed texts hold
+    /// nothing that needs it (#18).
     Failed(Error),
+    /// An error whose text the CLI built from something outside core, such as
+    /// the message of an I/O error. It is escaped when printed.
+    Own(Error),
     /// The reader of stdout went away (a closed pipe). Exit 2 and print
     /// nothing: the reader already knows.
     Quiet,
@@ -77,12 +84,12 @@ impl From<Error> for Stop {
 
 impl Stop {
     /// A failed write to stdout. A closed pipe is quiet; anything else is an
-    /// error that does not claim to come from git.
+    /// error that does not claim to come from git. The OS text is escaped.
     pub(crate) fn write(e: std::io::Error) -> Stop {
         if e.kind() == std::io::ErrorKind::BrokenPipe {
             Stop::Quiet
         } else {
-            Stop::Failed(Error::Usage(format!("cannot write the output: {e}")))
+            Stop::Own(Error::Usage(format!("cannot write the output: {e}")))
         }
     }
 }
@@ -149,8 +156,12 @@ fn run_with(args: Vec<OsString>, out: &mut dyn Write, err: &mut dyn Write, verif
         Ok(()) => 0,
         Err(Stop::Quiet) => 2,
         Err(Stop::Failed(e)) => {
-            // Core escaped the message already. It goes through the escape
-            // again: a message may carry text that no one escaped.
+            // Core escaped the message already: print it as it is, so that a
+            // backslash is not escaped a second time (#18).
+            report_escaped(err, "error: ", &e.to_string());
+            exit_code(&e)
+        }
+        Err(Stop::Own(e)) => {
             report(err, "error: ", &e.to_string());
             exit_code(&e)
         }
