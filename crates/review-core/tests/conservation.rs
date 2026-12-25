@@ -1585,7 +1585,8 @@ fn rules_oids_tampered_fails() {
 #[test]
 fn a_model_that_claims_no_glob_error_when_the_meter_would_trip_fails() {
     let s = governed();
-    // Enough for the first two files that are charged, one unit short of the third.
+    // Enough for AGENTS.md and one unit short for lib/a.rs: the budget is spent
+    // on the second charged file, and `src/b.rs` after it is t0 too.
     let rules =
         review_core::RuleSet::parse(review_testkit::GOVERNANCE_CONFIG_AT_BASE).expect("parses");
     let opts = work(rules.work_units("AGENTS.md".len()) + rules.work_units("lib/a.rs".len()) - 1);

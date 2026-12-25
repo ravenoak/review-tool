@@ -403,7 +403,7 @@ fn an_honest_change_stays_under_the_default_budget() {
     let budget = Options::default().max_glob_work;
     // Less than 70 percent of the budget: an honest change is not close to it.
     assert!(
-        total / 10 * 7 < budget,
+        total < budget / 10 * 7,
         "{total} units of {budget} (per path {per_path})"
     );
 }

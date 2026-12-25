@@ -824,7 +824,7 @@ fn a_rejected_config_is_said_on_stderr() {
         "{}",
         good.stderr_text()
     );
-    // The same line is printed for the model of a scenario whose config is fine.
+    // A scenario whose config is valid and applied prints the provenance line only.
     let governed = run(&cmd_args(
         "model",
         &review_testkit::governance_and_config_change(),
