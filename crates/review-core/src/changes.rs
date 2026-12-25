@@ -8,6 +8,8 @@
 //! (I2). Ours is built by hand with no attributes and no drivers, so no driver
 //! can ever be selected (see `attribute_free_platform`).
 
+use std::collections::BTreeMap;
+
 use gix::prelude::ObjectIdExt;
 use gix_diff::{
     Rewrites,
@@ -317,6 +319,14 @@ struct RenameSearch {
     max_blob_bytes: u64,
 }
 
+/// A directory-mode entry that lies about its object, with the sides it is on
+/// (R34). A file at the same path on the other side is added to it.
+#[derive(Default)]
+struct Lying {
+    old: Option<(gix::objs::tree::EntryMode, gix::ObjectId)>,
+    new: Option<(gix::objs::tree::EntryMode, gix::ObjectId)>,
+}
+
 /// An object store that remembers the size of the biggest blob read through it.
 struct Metered<'a, T> {
     inner: &'a T,
@@ -485,6 +495,49 @@ fn tree_changes(
     // Whether a tree entry lies about its object (R34).
     let lies =
         |mode: gix::objs::tree::EntryMode, oid: gix::ObjectId| entry_lies(repo, mode.value(), oid);
+    // The directory entries that lie about their object, by path, with the
+    // sides each has (R34). The walk shows a directory entry only as a change
+    // of the directory, and reads the object it names as an empty tree, so these
+    // are found here and become file units of their own. A file at the same path
+    // on the other side joins the unit in the loop below.
+    let mut lying: BTreeMap<gix::bstr::BString, Lying> = BTreeMap::new();
+    for record in &recorder.records {
+        let (path, old, new) = match record {
+            Rec::Addition {
+                entry_mode,
+                oid,
+                path,
+                ..
+            } if entry_mode.is_tree() => (path, None, Some((*entry_mode, *oid))),
+            Rec::Deletion {
+                entry_mode,
+                oid,
+                path,
+                ..
+            } if entry_mode.is_tree() => (path, Some((*entry_mode, *oid)), None),
+            Rec::Modification {
+                previous_entry_mode,
+                previous_oid,
+                entry_mode,
+                oid,
+                path,
+            } if previous_entry_mode.is_tree() && entry_mode.is_tree() => (
+                path,
+                Some((*previous_entry_mode, *previous_oid)),
+                Some((*entry_mode, *oid)),
+            ),
+            _ => continue,
+        };
+        let mut lie = false;
+        for (mode, oid) in old.into_iter().chain(new) {
+            lie |= lies(mode, oid)?;
+        }
+        if lie {
+            let entry = lying.entry(path.clone()).or_default();
+            entry.old = entry.old.or(old);
+            entry.new = entry.new.or(new);
+        }
+    }
     for record in recorder.records {
         match record {
             Rec::Modification {
@@ -494,25 +547,10 @@ fn tree_changes(
                 oid,
                 path,
             } => match (previous_entry_mode.is_tree(), entry_mode.is_tree()) {
-                // A directory whose contents changed: its files are listed. A
-                // directory entry that lies about either side is a file of its
-                // own that does not hold (R34). The side that is a real tree
-                // (or none) is walked as usual, and the side that lies is
-                // walked as empty.
-                (true, true) => {
-                    if lies(previous_entry_mode, previous_oid)? || lies(entry_mode, oid)? {
-                        out.push(FileChange {
-                            status: Status::Modified,
-                            old_path: Some(path.clone().into()),
-                            new_path: Some(path.into()),
-                            old_mode: Some(previous_entry_mode.value()),
-                            new_mode: Some(entry_mode.value()),
-                            old_oid: Some(previous_oid),
-                            new_oid: Some(oid),
-                            similarity: None,
-                        });
-                    }
-                }
+                // A directory whose contents changed: its files are listed. One
+                // that lies about either side is a unit of its own, built from
+                // `lying` (R34).
+                (true, true) => {}
                 (false, false) => {
                     let status = if class(previous_entry_mode) == class(entry_mode) {
                         Status::Modified
@@ -545,12 +583,18 @@ fn tree_changes(
                 path,
                 ..
             } => {
+                // A real directory is not listed: its files are. One that lies
+                // is a unit of its own, built from `lying` (R34).
                 if entry_mode.is_tree() {
-                    // A directory entry that names no tree is a file of its
-                    // own (R34). A real directory is not listed: its files are.
-                    if lies(entry_mode, oid)? {
-                        out.push(added(path, entry_mode, oid));
-                    }
+                    continue;
+                }
+                // The other side of a lying directory entry at this path: one
+                // change with both sides, never a second one at the same path,
+                // and never paired by the rename search (R34).
+                if let Some(l) = lying.get_mut(&path)
+                    && l.new.is_none()
+                {
+                    l.new = Some((entry_mode, oid));
                     continue;
                 }
                 let Some(tracker) = tracker.as_mut() else {
@@ -586,9 +630,12 @@ fn tree_changes(
                 ..
             } => {
                 if entry_mode.is_tree() {
-                    if lies(entry_mode, oid)? {
-                        out.push(deleted(path, entry_mode, oid));
-                    }
+                    continue;
+                }
+                if let Some(l) = lying.get_mut(&path)
+                    && l.old.is_none()
+                {
+                    l.old = Some((entry_mode, oid));
                     continue;
                 }
                 let Some(tracker) = tracker.as_mut() else {
@@ -616,6 +663,33 @@ fn tree_changes(
                 }
             }
         }
+    }
+
+    // One unit per lying entry, with both sides if the path has both (a file on
+    // the other side, a directory that was a directory before).
+    for (path, l) in lying {
+        out.push(match (l.old, l.new) {
+            (Some(old), Some(new)) => {
+                let status = if class(old.0) == class(new.0) {
+                    Status::Modified
+                } else {
+                    Status::TypeChange
+                };
+                FileChange {
+                    status,
+                    old_path: Some(path.clone().into()),
+                    new_path: Some(path.into()),
+                    old_mode: Some(old.0.value()),
+                    new_mode: Some(new.0.value()),
+                    old_oid: Some(old.1),
+                    new_oid: Some(new.1),
+                    similarity: None,
+                }
+            }
+            (Some(old), None) => deleted(path, old.0, old.1),
+            (None, Some(new)) => added(path, new.0, new.1),
+            (None, None) => continue,
+        });
     }
 
     if let (Some(mut tracker), Some(_)) = (tracker, search) {
