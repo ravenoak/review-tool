@@ -739,6 +739,32 @@ fn line_hunk_identity_excludes_oids() {
     );
 }
 
+/// Issue #13: the zero-line identity joined its parts with colons, so a missing
+/// oid equalled an empty one and a colon inside an oid moved a boundary. The
+/// parts are length-framed now, as in the fingerprint (R21).
+#[test]
+fn empty_hunk_identity_is_injective_over_any_text() {
+    let m = Some(0o100644);
+    let id = |a: Option<&str>, b: Option<&str>| empty_hunk_file_identity(m, m, a, b);
+    // Absent differs from empty, on either side.
+    assert_ne!(id(None, Some("x")), id(Some(""), Some("x")));
+    assert_ne!(id(Some("x"), None), id(Some("x"), Some("")));
+    assert_ne!(id(None, None), id(Some(""), Some("")));
+    // A colon inside an oid does not move the boundary between the two oids.
+    assert_ne!(id(Some("a:b"), Some("c")), id(Some("a"), Some("b:c")));
+    assert_ne!(id(Some("a"), Some("b:c")), id(Some("a:b"), Some("c")));
+    assert_ne!(id(Some("a:"), Some("b")), id(Some("a"), Some(":b")));
+    // Text that looks like the old layout does not collide with a real one.
+    assert_ne!(id(Some("aa"), Some("bb")), id(Some("aa:bb"), None));
+    // Same inputs, same bytes.
+    assert_eq!(id(Some("aa"), None), id(Some("aa"), None));
+    // The mode part still tells modes apart.
+    assert_ne!(
+        empty_hunk_file_identity(Some(0o100644), None, Some("a"), Some("b")),
+        empty_hunk_file_identity(None, Some(0o100644), Some("a"), Some("b"))
+    );
+}
+
 // --- Carry-over inside one file (#15) -------------------------------------
 //
 // A reviewed mark is the fingerprint of a hunk. When the file changes again,
