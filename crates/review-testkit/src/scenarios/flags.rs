@@ -430,3 +430,83 @@ pub fn lockfile_unprovable() -> Scenario {
     let head = repo.commit("add a source to a lockfile");
     Scenario { repo, base, head }
 }
+
+// ---- the baseline of lockfile_new_source (R50) ----
+
+/// A lock-like body that holds `tag` and has `packages` packages, each from
+/// `source` if given. No two tags give blobs that look alike to rename search.
+fn tagged_lock(tag: &str, packages: usize, source: Option<&str>) -> Vec<u8> {
+    let mut text = format!("version = 3\n# {tag}\n");
+    for i in 0..packages {
+        text.push_str(&format!(
+            "\n[[package]]\nname = \"{tag}-{i}\"\nversion = \"{i}.0.0\"\n"
+        ));
+        if let Some(source) = source {
+            text.push_str(&format!("source = \"{source}\"\n"));
+        }
+    }
+    text.into_bytes()
+}
+
+/// The baseline of `lockfile_new_source` is the old blob only when the old path
+/// is also a `Cargo.lock` name (R50). Renames, all at 100 percent unless noted:
+///
+/// * `vendor/x.toml` to `exact_in/Cargo.lock`: a source-bearing file takes the
+///   lockfile's name, so every source is new. Flagged.
+/// * `a/Cargo.lock` to `b/Cargo.lock`: the same file moved. Not flagged.
+/// * `out/Cargo.lock` to `vendor/out.dat`: no longer a lockfile. Not flagged.
+/// * `plain/y.toml` to `plain/Cargo.lock`: no source at all. Not flagged.
+/// * `junk/z.toml` to `junk/Cargo.lock`: does not parse. Flagged.
+/// * `fold/cargo.lock` to `fold2/CARGO.LOCK`: both are Cargo.lock names for a
+///   case-insensitive filesystem. Not flagged.
+/// * `edit/e.toml` to `edit/Cargo.lock`, with a comment line added and no new
+///   source: the baseline is empty, so it is flagged.
+/// * The shared pair: `m/Cargo.lock` and `v/s.toml` both change from the same old
+///   blob to the same new blob. `m/Cargo.lock` is modified in place and not
+///   flagged (its sources were there), `v/s.toml` becomes `w/Cargo.lock` and is
+///   flagged (every source is new to it).
+pub fn lockfile_baseline() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("vendor/x.toml", &tagged_lock("x", 4, Some(REGISTRY)));
+    repo.write("a/Cargo.lock", &tagged_lock("a", 4, Some(REGISTRY)));
+    repo.write("out/Cargo.lock", &tagged_lock("out", 4, Some(MIRROR)));
+    repo.write("plain/y.toml", &tagged_lock("plain", 4, None));
+    repo.write(
+        "junk/z.toml",
+        b"junk [[package\nthis is not toml\nzzz\nzzz\n",
+    );
+    repo.write("fold/cargo.lock", &tagged_lock("fold", 4, Some(GIT)));
+    repo.write("edit/e.toml", &tagged_lock("edit", 8, Some(REGISTRY)));
+    let shared_old = tagged_lock("shared", 8, Some(REGISTRY));
+    repo.write("m/Cargo.lock", &shared_old);
+    repo.write("v/s.toml", &shared_old);
+    let base = repo.commit("base");
+    repo.remove("vendor/x.toml");
+    repo.write("exact_in/Cargo.lock", &tagged_lock("x", 4, Some(REGISTRY)));
+    repo.remove("a/Cargo.lock");
+    repo.write("b/Cargo.lock", &tagged_lock("a", 4, Some(REGISTRY)));
+    repo.remove("out/Cargo.lock");
+    repo.write("vendor/out.dat", &tagged_lock("out", 4, Some(MIRROR)));
+    repo.remove("plain/y.toml");
+    repo.write("plain/Cargo.lock", &tagged_lock("plain", 4, None));
+    repo.remove("junk/z.toml");
+    repo.write(
+        "junk/Cargo.lock",
+        b"junk [[package\nthis is not toml\nzzz\nzzz\n",
+    );
+    repo.remove("fold/cargo.lock");
+    repo.write("fold2/CARGO.LOCK", &tagged_lock("fold", 4, Some(GIT)));
+    repo.remove("edit/e.toml");
+    let mut edited = String::from_utf8(tagged_lock("edit", 8, Some(REGISTRY))).expect("text");
+    edited.push_str("# one more comment\n");
+    repo.write("edit/Cargo.lock", edited.as_bytes());
+    // The same text change for both paths of the shared pair: the new blob
+    // drops one package and adds a comment, with no new source.
+    let mut shared_new = String::from_utf8(tagged_lock("shared", 7, Some(REGISTRY))).expect("text");
+    shared_new.push_str("# a comment\n");
+    repo.write("m/Cargo.lock", shared_new.as_bytes());
+    repo.remove("v/s.toml");
+    repo.write("w/Cargo.lock", shared_new.as_bytes());
+    let head = repo.commit("move and change lockfiles");
+    Scenario { repo, base, head }
+}

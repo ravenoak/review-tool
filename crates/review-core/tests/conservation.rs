@@ -2001,3 +2001,66 @@ fn the_verifier_checks_the_kind_of_a_governance_rename_and_a_symlink_rename() {
     hunk_of(&mut m, "deep/a").change_kind = review_core::ChangeKind::Renamed;
     assert_eq!(code_of(check(&s, &m)), "change_kind_mismatch");
 }
+
+// ---- the baseline of lockfile_new_source (R50) ----
+
+/// The verifier uses the same baseline: the exact renames (read from the blob in
+/// the zero-line branch) and the pair shared by two paths with different old
+/// names (the cache must not answer one for the other), in either path order.
+#[test]
+fn the_verifier_agrees_on_the_baseline_of_a_lockfile_rename() {
+    let s = review_testkit::lockfile_baseline();
+    let m = build(&s);
+    check(&s, &m).expect("the honest model passes");
+    for path in ["exact_in/Cargo.lock", "junk/Cargo.lock", "w/Cargo.lock"] {
+        assert_eq!(
+            hunk_of(&mut m.clone(), path).flags,
+            [Flag::LockfileNewSource],
+            "{path}"
+        );
+        let mut lie = m.clone();
+        hunk_of(&mut lie, path).flags.clear();
+        assert_eq!(code_of(check(&s, &lie)), "flags_mismatch", "{path}");
+    }
+    for path in [
+        "b/Cargo.lock",
+        "vendor/out.dat",
+        "fold2/CARGO.LOCK",
+        "plain/Cargo.lock",
+        "m/Cargo.lock",
+    ] {
+        let mut lie = m.clone();
+        hunk_of(&mut lie, path).flags = vec![Flag::LockfileNewSource];
+        assert_eq!(code_of(check(&s, &lie)), "flags_mismatch", "{path}");
+    }
+}
+
+/// The same shared blob pair with the path order reversed: the in-place
+/// modification sorts after the rename.
+#[test]
+fn a_shared_pair_with_two_old_names_is_checked_for_each_in_either_order() {
+    for (modified, renamed) in [
+        ("m/Cargo.lock", "w/Cargo.lock"),
+        ("z/Cargo.lock", "a/Cargo.lock"),
+    ] {
+        let old = b"version = 3\n# s\n\n[[package]]\nname = \"p\"\nversion = \"1\"\nsource = \"registry+a\"\n\n[[package]]\nname = \"q\"\nversion = \"1\"\nsource = \"registry+a\"\n\n[[package]]\nname = \"r\"\nversion = \"1\"\nsource = \"registry+a\"\n";
+        let new = [old.as_slice(), b"# comment\n"].concat();
+        let mut repo = RepoBuilder::new();
+        repo.write(modified, old);
+        repo.write("v/s.toml", old);
+        let base = repo.commit("base");
+        repo.write(modified, &new);
+        repo.remove("v/s.toml");
+        repo.write(renamed, &new);
+        let head = repo.commit("head");
+        let s = Scenario { repo, base, head };
+        let mut m = build(&s);
+        assert_eq!(hunk_of(&mut m, modified).flags, [], "{modified}");
+        assert_eq!(
+            hunk_of(&mut m, renamed).flags,
+            [Flag::LockfileNewSource],
+            "{renamed}"
+        );
+        check(&s, &m).unwrap_or_else(|e| panic!("{modified} {renamed}: {e}"));
+    }
+}

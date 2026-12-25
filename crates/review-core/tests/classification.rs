@@ -1517,3 +1517,83 @@ fn an_exact_rename_of_a_symlink_is_edit() {
             .any(|n| n.path == "deep/er/a" && n.reason == review_core::model::Reason::Symlink)
     );
 }
+
+// ---- the baseline of lockfile_new_source (R50, last ruling of the review) ----
+
+/// The baseline for `lockfile_new_source` is the old blob only when the old path
+/// is also a `Cargo.lock` name (the folded matcher of F2). Otherwise it is empty
+/// and any `source` in the new side flags: a file that held sources and takes
+/// the lockfile's name has every one of them new to Cargo. An unparsable new
+/// side flags as before.
+#[test]
+fn the_baseline_is_the_old_blob_only_when_the_old_path_is_a_cargo_lock_name() {
+    let m = build(&review_testkit::lockfile_baseline());
+    let new = [Flag::LockfileNewSource];
+    for (path, want) in [
+        // A non-lockfile renamed exactly into the name: every source is new.
+        ("exact_in/Cargo.lock", &new[..]),
+        // The same lockfile moved, a lockfile moved out of the name, and a
+        // folded spelling on both sides: nothing is new.
+        ("b/Cargo.lock", &[]),
+        ("vendor/out.dat", &[]),
+        ("fold2/CARGO.LOCK", &[]),
+        // A source-less file into the name has nothing new, an unparsable one
+        // cannot be proved so.
+        ("plain/Cargo.lock", &[]),
+        ("junk/Cargo.lock", &new[..]),
+        // A rename with edits from another name: the baseline is empty too.
+        ("edit/Cargo.lock", &new[..]),
+        // The shared blob pair: the same two blobs, modified in place and moved
+        // from another name. Only the second has the baseline of nothing.
+        ("m/Cargo.lock", &[]),
+        ("w/Cargo.lock", &new[..]),
+    ] {
+        assert_eq!(flags_of(&m, path), want, "{path}");
+    }
+    // The renames were found as renames.
+    for path in ["exact_in/Cargo.lock", "edit/Cargo.lock", "w/Cargo.lock"] {
+        let file = m
+            .files
+            .iter()
+            .find(|f| f.new_path.as_deref() == Some(path))
+            .unwrap_or_else(|| panic!("{path}"));
+        assert_eq!(file.status, "renamed", "{path}");
+    }
+}
+
+/// An exact rename into the name that the tool cannot read (over the blob cap)
+/// cannot be proved to hold no source: flagged. The same file at its own name,
+/// moved, is not.
+#[test]
+fn an_unreadable_exact_rename_into_cargo_lock_is_flagged() {
+    let body = {
+        let mut text = String::from("version = 3\n");
+        for i in 0..20 {
+            text.push_str(&format!("# padding for the cap {i:03}\n"));
+        }
+        text.into_bytes()
+    };
+    let mut repo = RepoBuilder::new();
+    repo.write("vendor/big.toml", &body);
+    repo.write("a/Cargo.lock", &[body.as_slice(), b"# other\n"].concat());
+    let base = repo.commit("base");
+    repo.remove("vendor/big.toml");
+    repo.write("exact/Cargo.lock", &body);
+    repo.remove("a/Cargo.lock");
+    repo.write("b/Cargo.lock", &[body.as_slice(), b"# other\n"].concat());
+    let head = repo.commit("move");
+    let s = Scenario { repo, base, head };
+    let opts = Options {
+        max_blob_bytes: 100,
+        ..Options::default()
+    };
+    let m = build_with(&s, &opts);
+    assert!(
+        m.not_analyzed
+            .iter()
+            .any(|n| n.path == "exact/Cargo.lock"
+                && n.reason == review_core::model::Reason::TooLarge)
+    );
+    assert_eq!(flags_of(&m, "exact/Cargo.lock"), [Flag::LockfileNewSource]);
+    assert_eq!(flags_of(&m, "b/Cargo.lock"), []);
+}

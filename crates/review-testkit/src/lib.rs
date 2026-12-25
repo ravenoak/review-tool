@@ -39,7 +39,7 @@ pub use scenarios::{
     governance_and_config_change, hostile_config_at_explicit_base, hostile_config_at_merge_base,
     hostile_config_entry, hostile_config_parent, hostile_dir_modes, hostile_tree,
     hostile_tree_diff, hostile_tree_swap, identical, large_blob, lfs_pointer,
-    lockfile_and_generated, lockfile_new_source, lockfile_unprovable, long_path,
+    lockfile_and_generated, lockfile_baseline, lockfile_new_source, lockfile_unprovable, long_path,
     lying_commit_graph, lying_dir_modifications, many_renames, mechanical_group_with_deviant,
     mode_and_edit, mode_only, mode_spellings, non_utf8, odd_modes, odd_paths, poisoned,
     poisoned_in, poisoned_paths, raw_byte_path, reftable, rename_edit, rename_pure, replace_ref,
@@ -300,6 +300,7 @@ pub fn openable_scenarios() -> Vec<(&'static str, Scenario)> {
         ("lockfile_new_source", lockfile_new_source()),
         ("generated_markers", generated_markers()),
         ("lockfile_unprovable", lockfile_unprovable()),
+        ("lockfile_baseline", lockfile_baseline()),
         ("whitespace_changes", whitespace_changes()),
         ("lockfile_and_generated", lockfile_and_generated()),
         (
@@ -395,6 +396,7 @@ pub fn git_safe_scenarios() -> Vec<(&'static str, Scenario)> {
         ("lockfile_new_source", lockfile_new_source()),
         ("generated_markers", generated_markers()),
         ("lockfile_unprovable", lockfile_unprovable()),
+        ("lockfile_baseline", lockfile_baseline()),
         ("whitespace_changes", whitespace_changes()),
         ("lockfile_and_generated", lockfile_and_generated()),
         (
