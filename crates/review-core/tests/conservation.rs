@@ -904,8 +904,9 @@ fn make_zero_line(m: &mut Model, path: &str) {
     .remove(0);
     let id = assign_ids(std::slice::from_ref(&fingerprint)).remove(0);
     let at = hunk_positions(m, i)[0];
-    // The file keeps its tier and flags.
-    let (tier, flags) = (m.hunks[at].tier, m.hunks[at].flags.clone());
+    // The file keeps its tier, content kind and flags.
+    let (tier, content_kind) = (m.hunks[at].tier, m.hunks[at].content_kind);
+    let flags = m.hunks[at].flags.clone();
     m.hunks.retain(|h| h.file != i);
     m.hunks.insert(
         at,
@@ -918,7 +919,7 @@ fn make_zero_line(m: &mut Model, path: &str) {
             new_start: 0,
             new_len: 0,
             change_kind: "edit".into(),
-            content_kind: review_core::ContentKind::Code,
+            content_kind,
             tier,
             flags,
         },

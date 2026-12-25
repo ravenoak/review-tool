@@ -1221,11 +1221,24 @@ fn invalid_options_are_a_usage_error_before_anything_opens() {
 // ---- kinds, ids, fingerprints ----
 
 #[test]
-fn every_hunk_is_edit_code() {
+fn every_hunk_has_kinds_and_ids() {
+    use review_core::ContentKind;
     for (name, m) in models() {
         for h in &m.hunks {
             assert_eq!(h.change_kind, "edit", "{name}");
-            assert_eq!(h.content_kind, review_core::ContentKind::Code, "{name}");
+            // The content kind follows the path (`classification.rs` owns the
+            // rules): these fixtures hold plain text, prose and code names.
+            let file = &m.files[h.file];
+            let path = file.new_path.as_deref().or(file.old_path.as_deref());
+            let path = path.expect("a path");
+            let want = if path.starts_with(".review-tool/") || path == "AGENTS.md" {
+                ContentKind::Governance
+            } else if path.ends_with(".txt") || path.ends_with(".md") {
+                ContentKind::Prose
+            } else {
+                ContentKind::Code
+            };
+            assert_eq!(h.content_kind, want, "{name}: {path}");
             assert!(is_hex64(&h.id) && is_hex64(&h.fingerprint), "{name}: {h:?}");
         }
         assert_eq!(m.schema_version, 0);
