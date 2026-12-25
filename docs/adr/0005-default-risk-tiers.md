@@ -27,3 +27,6 @@ More hunks sit at the top in repos that keep agent config in git. That is the po
 
 ## Undo
 Edit the base-branch config, or the built-in list, in a new ADR.
+
+## Update
+Updated: 2026-12-25, M1.1. Tiers below the top are defined by ADR 0020 (R40). They are `t0` (this list) to `t3`. A path no glob matches is `t2`, and the built-in `t3` is the known lockfile names. A base config may raise any path, and may lower only a path no built-in glob matches, so the list above is a floor. The "config_error" flag on a parse error or unknown version is R42.

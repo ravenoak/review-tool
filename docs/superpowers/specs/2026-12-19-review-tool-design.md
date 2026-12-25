@@ -65,7 +65,7 @@ The model is a pure function of (base, head, merge-base, rule sources, analyzer 
 
 The JSON has no `units`, `cohorts`, `nodes` or `edges` yet. Order is by path and line, not by content-derived ID, until M1 adds the graph.
 
-**Classes.** Two axes, flags that only add attention, and a strict collapse rule: ADR 0011. Tiers: ADR 0005, rules source: ADR 0010. The config file is `.review-tool/config.toml`. In M0b only its oid is recorded. Its schema, with tier names and the replace-or-extend rule, is set by the M1 ADR. Until then the rule is: a base config extends the built-in defaults and never removes a top-tier path.
+**Classes.** Two axes, flags that only add attention, and a strict collapse rule: ADR 0011. Tiers: ADR 0005, rules source: ADR 0010. The config file is `.review-tool/config.toml`. In M0b only its oid is recorded. From M1.1 it is parsed. ADR 0020 sets the schema (`version = 1`, `[tiers]` with `t0` to `t3`, `generated`, `[[governs]]`), the tier rule (the highest tier any glob gives, `t2` for an unmatched path, the built-in match is a floor that a config can raise but not lower), the rules union (rules commit, merge-base and, with an explicit `--rules`, the `--base` commit; the last two add `t0` globs only), the config errors (built-ins apply and every hunk gets the flag `config_error`) and the glob bounds. A change under `.review-tool/` is `t0` with the flag `rules_changed`. The JSON fields for tiers, flags and `config.error` are added to the section above when the model emits them (M1.1, Task 5).
 
 **Graph.** petgraph is used in memory only. The JSON emits its own nodes and edges, not petgraph's serialization.
 - Node kinds: hunk, changed symbol, affected unchanged symbol, test, governance clause (M3), revision (M4).
