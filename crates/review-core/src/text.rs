@@ -44,6 +44,38 @@ pub fn is_combining_mark(c: char) -> bool {
     in_ranges(COMBINING_MARK_RANGES, c as u32)
 }
 
+/// Why a character is hidden or moves the cursor, for the flags of ADR 0021
+/// (R48). It is built on the same table as `escape_text`, so the two cannot
+/// drift: a test checks every code point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hidden {
+    /// A bidi control: Unicode's Bidi_Control characters.
+    Bidi,
+    /// An invisible character of `ESCAPE_RANGES` that is not a bidi control, a
+    /// line or paragraph separator or a space separator: Cf and the
+    /// Default_Ignorable_Code_Point characters.
+    ZeroWidth,
+    /// A C0 control but tab and line feed, DEL, a C1 control, U+2028 or U+2029.
+    Control,
+}
+
+/// The class of `c` for the flags, or `None` for a character that is shown.
+/// A tab and a line feed are text structure. The space separators (Zs) show as
+/// a gap: `escape_text` escapes them, and a look-alike space is for the
+/// `confusable` flag. A CR is a control here; the caller treats the one that
+/// ends a line as its ending.
+pub(crate) fn hidden_class(c: char) -> Option<Hidden> {
+    let cp = c as u32;
+    match cp {
+        0x09 | 0x0a => None,
+        0x00..=0x1f | 0x7f..=0x9f | 0x2028 | 0x2029 => Some(Hidden::Control),
+        0x061c | 0x200e | 0x200f | 0x202a..=0x202e | 0x2066..=0x2069 => Some(Hidden::Bidi),
+        0xa0 | 0x1680 | 0x2000..=0x200a | 0x202f | 0x205f | 0x3000 => None,
+        _ if is_invisible(c) => Some(Hidden::ZeroWidth),
+        _ => None,
+    }
+}
+
 /// Escapes `bytes` so the result holds no control, invisible or
 /// direction-changing character and no invalid UTF-8, and no two distinct
 /// inputs give the same output.

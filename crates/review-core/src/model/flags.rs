@@ -2,12 +2,32 @@
 //!
 //! Flags only add attention (P4): none changes a tier, a content kind or the
 //! visibility of a hunk. They are computed from the added lines of a hunk (the
-//! new side) and from two head reads that are data and never rules (I4): the
-//! head `.gitattributes` and the new and old `Cargo.lock`.
+//! new side; a removed line is not scanned, R48) and from two reads that are
+//! data and never rules (I4): the head `.gitattributes` (R49) and the new and
+//! old `Cargo.lock` (R50). The engine and the verifier call these functions on
+//! the same inputs, so they agree by construction.
+
+use std::collections::BTreeSet;
+
+use gix::bstr::ByteSlice;
+use gix_glob::Pattern;
 
 use super::classify::Flag;
-use crate::linediff::LineHunk;
-use crate::{Options, Repo};
+use crate::config::{compile, factor, matches, trim_leading_slashes};
+use crate::linediff::{LineHunk, lines};
+use crate::text::{Hidden, hidden_class};
+use crate::{Found, Options, Repo};
+
+/// The `@generated` marker counts in the first this many lines of the new file
+/// (R49).
+const MARKER_LINES: usize = 40;
+/// The marker text. Case-sensitive.
+const MARKER: &[u8] = b"@generated";
+/// Lines of the head `.gitattributes` that are read (R49). The rest are not.
+const MAX_ATTR_LINES: usize = 2000;
+/// The path of the attributes file in the head commit. Only the root file is
+/// read.
+const ATTRIBUTES_PATH: &str = ".gitattributes";
 
 /// What a line holds that a reader cannot see or that moves the cursor.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -17,37 +37,79 @@ pub(crate) struct CharFlags {
     pub control: bool,
 }
 
-/// The character flags of one line (with its terminator, if it has one).
-// RED stub: fails closed, every flag set.
-pub(crate) fn char_flags(_line: &[u8]) -> CharFlags {
-    CharFlags {
-        bidi: true,
-        zero_width: true,
-        control: true,
+/// The character flags of one line (with its terminator, if it has one). The
+/// line ending is a LF, or a CR and a LF, and is not a character to flag; a CR
+/// anywhere else is a control. Bytes that are not UTF-8 are skipped (the file is
+/// listed as `non_utf8` already). One pass over the line, no allocation.
+pub(crate) fn char_flags(line: &[u8]) -> CharFlags {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let mut flags = CharFlags::default();
+    for chunk in line.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match hidden_class(c) {
+                Some(Hidden::Bidi) => flags.bidi = true,
+                Some(Hidden::ZeroWidth) => flags.zero_width = true,
+                Some(Hidden::Control) => flags.control = true,
+                None => {}
+            }
+        }
+        if flags.bidi && flags.zero_width && flags.control {
+            break;
+        }
     }
+    flags
 }
 
 /// The flags each hunk gets from its added lines: the character flags and the
-/// `@generated` marker. One entry per hunk, in the order of `hunks`, which are
-/// the line hunks of the file in order. A hunk with no added line has none.
-// RED stub: fails closed, every flag for a hunk with added lines.
-pub(crate) fn hunk_content_flags(_new: &[u8], hunks: &[LineHunk]) -> Vec<Vec<Flag>> {
-    let all = char_flags(b"");
+/// `@generated` marker (`claims_generated`). One entry per hunk, in the order of
+/// `hunks`, each sorted by name. A hunk with no added line has none, and a hunk
+/// that lies outside `new` or out of order gets none: the text is read once, in
+/// order, and the work is linear in its size.
+pub(crate) fn hunk_content_flags(new: &[u8], hunks: &[LineHunk]) -> Vec<Vec<Flag>> {
+    let mut text = lines(new);
+    // The index of the line `text` yields next.
+    let mut at = 0usize;
     hunks
         .iter()
         .map(|h| {
+            if h.new_len == 0 || h.new_start < at {
+                return Vec::new();
+            }
+            // Skip the unchanged lines before the hunk.
+            let mut skip = h.new_start - at;
+            while skip > 0 && text.next().is_some() {
+                skip -= 1;
+                at += 1;
+            }
+            if skip > 0 {
+                return Vec::new();
+            }
+            let mut found = CharFlags::default();
+            let mut marker = false;
+            for _ in 0..h.new_len {
+                let Some(line) = text.next() else {
+                    break;
+                };
+                let seen = char_flags(line);
+                found.bidi |= seen.bidi;
+                found.zero_width |= seen.zero_width;
+                found.control |= seen.control;
+                marker |= at < MARKER_LINES && line.find(MARKER).is_some();
+                at += 1;
+            }
             let mut flags = Vec::new();
-            if h.new_len > 0 {
+            if found.bidi {
+                flags.push(Flag::Bidi);
+            }
+            if marker {
                 flags.push(Flag::ClaimsGenerated);
-                if all.bidi {
-                    flags.push(Flag::Bidi);
-                }
-                if all.control {
-                    flags.push(Flag::Control);
-                }
-                if all.zero_width {
-                    flags.push(Flag::ZeroWidth);
-                }
+            }
+            if found.control {
+                flags.push(Flag::Control);
+            }
+            if found.zero_width {
+                flags.push(Flag::ZeroWidth);
             }
             flags
         })
@@ -55,48 +117,129 @@ pub(crate) fn hunk_content_flags(_new: &[u8], hunks: &[LineHunk]) -> Vec<Vec<Fla
 }
 
 /// True if the file name is `Cargo.lock`, the one lockfile whose sources are
-/// read in M1.2.
+/// read in M1.2 (R50). The name is exact, like the lockfile content kind.
 pub(crate) fn is_cargo_lock(path: &[u8]) -> bool {
     path.rsplit(|&b| b == b'/').next() == Some(b"Cargo.lock".as_slice())
 }
 
-/// True if `new` has a `source` string that `old` lacks, for two `Cargo.lock`
-/// texts. A text that is not TOML flags nothing.
-// RED stub: fails closed.
-pub(crate) fn lock_new_source(_old: &[u8], _new: &[u8]) -> bool {
-    true
+/// The `source` strings of the `package` tables of a `Cargo.lock`, or `None` if
+/// the text is not TOML. Deep nesting is refused by the parser, and the text is
+/// within `max_blob_bytes` already.
+fn lock_sources(bytes: &[u8]) -> Option<BTreeSet<String>> {
+    let table: toml::Table = toml::from_slice(bytes).ok()?;
+    let mut sources = BTreeSet::new();
+    if let Some(toml::Value::Array(packages)) = table.get("package") {
+        for package in packages {
+            if let toml::Value::Table(t) = package
+                && let Some(toml::Value::String(source)) = t.get("source")
+            {
+                sources.insert(source.clone());
+            }
+        }
+    }
+    Some(sources)
 }
 
-/// The `linguist-generated` claims of the head `.gitattributes`, read as data.
+/// True if `new` has a `source` string that `old` lacks, for two `Cargo.lock`
+/// texts (R50). A text that is not TOML, on either side, flags nothing. An empty
+/// `old` (an added file) has no sources.
+pub(crate) fn lock_new_source(old: &[u8], new: &[u8]) -> bool {
+    match (lock_sources(old), lock_sources(new)) {
+        (Some(old), Some(new)) => new.iter().any(|s| !old.contains(s)),
+        _ => false,
+    }
+}
+
+/// The `linguist-generated` claims of the head `.gitattributes`, read as data:
+/// the lines that name the attribute, in order, and the work of matching them.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct HeadAttrs;
+pub(crate) struct HeadAttrs {
+    /// Each glob and the value the line gives the attribute.
+    claims: Vec<(Pattern, bool)>,
+    /// The sum of the work factors of the globs (R44).
+    factor: u64,
+}
 
 impl HeadAttrs {
-    /// The claims in the text of a `.gitattributes`: the first 2,000 lines, a
-    /// glob of at most 256 bytes and 8 wildcards, the last matching line wins.
-    // RED stub: no claims are read.
-    pub(crate) fn parse(_bytes: &[u8]) -> HeadAttrs {
-        HeadAttrs
+    /// The claims in the text of a `.gitattributes` (R49): the first 2,000
+    /// lines; a line is a glob and attributes separated by white space. A glob
+    /// over 256 bytes or with more than 8 wildcards, a glob that is negated,
+    /// quoted or ends in a slash, a comment and a macro are skipped, and so is
+    /// a line that does not name `linguist-generated`. On a line, the attribute
+    /// is true when set (`linguist-generated` or `=true`) and false when unset,
+    /// unspecified (`!`) or given any other value; the last one on the line
+    /// counts. Git's own attribute machinery is never run.
+    pub(crate) fn parse(bytes: &[u8]) -> HeadAttrs {
+        let mut attrs = HeadAttrs::default();
+        for line in lines(bytes).take(MAX_ATTR_LINES) {
+            let mut tokens = line
+                .split(|b| b.is_ascii_whitespace())
+                .filter(|t| !t.is_empty());
+            let Some(pattern) = tokens.next() else {
+                continue;
+            };
+            if matches!(pattern[0], b'#' | b'[' | b'"') {
+                continue;
+            }
+            let mut value = None;
+            for token in tokens {
+                value = match token {
+                    b"linguist-generated" | b"linguist-generated=true" => Some(true),
+                    b"-linguist-generated" | b"!linguist-generated" => Some(false),
+                    t if t.starts_with(b"linguist-generated=") => Some(false),
+                    _ => value,
+                };
+            }
+            let Some(value) = value else {
+                continue;
+            };
+            let Ok(text) = std::str::from_utf8(pattern) else {
+                continue;
+            };
+            // The bounds of a config glob apply: the work is the same.
+            let Ok(glob) = compile(text) else {
+                continue;
+            };
+            attrs.factor = attrs.factor.saturating_add(factor(text));
+            attrs.claims.push((glob, value));
+        }
+        attrs
     }
 
     /// The work units of matching the claims against a path of `path_len` bytes
-    /// (R44).
-    pub(crate) fn units(&self, _path_len: usize) -> u64 {
-        0
+    /// (R44): the wildcards of each glob plus one, times `path_len + 1`.
+    /// Saturating. Zero if there is no claim.
+    pub(crate) fn units(&self, path_len: usize) -> u64 {
+        self.factor
+            .saturating_mul((path_len as u64).saturating_add(1))
     }
 
-    /// Whether the claims make `path` generated: the last line that matches wins.
-    // RED stub: fails closed.
-    pub(crate) fn claims(&self, _path: &[u8]) -> bool {
-        true
+    /// Whether the claims make `path` generated: the last line that matches the
+    /// path wins, and the glob is case-sensitive, like git's without
+    /// `core.ignorecase`.
+    pub(crate) fn claims(&self, path: &[u8]) -> bool {
+        let path = trim_leading_slashes(path);
+        self.claims
+            .iter()
+            .rfind(|(glob, _)| matches(glob, path, false))
+            .is_some_and(|(_, value)| *value)
     }
 }
 
-/// Reads `.gitattributes` at the head commit, soft: no file, a symlink, a blob
-/// over `max_blob_bytes` or any error give no claims.
-// RED stub.
-pub(crate) fn read_head_attrs(_repo: &Repo, _head: gix::ObjectId, _opts: &Options) -> HeadAttrs {
-    HeadAttrs::parse(b"")
+/// Reads `.gitattributes` at the head commit, as data (I4: it is never a rule),
+/// and soft: no file, a symlink, a directory, a blob over `max_blob_bytes` or
+/// any error give no claims. The one reader of the engine and the verifier.
+pub(crate) fn read_head_attrs(repo: &Repo, head: gix::ObjectId, opts: &Options) -> HeadAttrs {
+    let Ok(Found::File(oid)) = repo.find_file(head, ATTRIBUTES_PATH) else {
+        return HeadAttrs::default();
+    };
+    match repo.blob_size(oid) {
+        Ok(size) if size <= opts.max_blob_bytes => {}
+        _ => return HeadAttrs::default(),
+    }
+    repo.read_blob(oid)
+        .map(|bytes| HeadAttrs::parse(&bytes))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

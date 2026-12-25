@@ -774,11 +774,14 @@ fn zero_line_hunk_rules_are_enforced() {
 #[test]
 fn a_line_hunk_on_a_binary_file_is_caught() {
     // Both blobs are one line long, so the hunk reconstructs byte for byte.
-    // Only the recompute knows the file is not analyzed.
+    // Only the recompute knows the file is not analyzed. The flag is the one the
+    // verifier finds in the line (its bytes are control characters), so that the
+    // model is consistent with the blobs in every other way.
     let m = tampered(|m| {
         let at = hunk_positions(m, file_idx(m, "blob.bin"));
         m.hunks[at[0]].old_len = 1;
         m.hunks[at[0]].new_len = 1;
+        m.hunks[at[0]].flags = vec![Flag::Control];
     });
     assert_caught(&m, "recompute");
 }
@@ -1795,8 +1798,8 @@ fn a_flags_mismatch_does_not_echo_the_model() {
     let mut m = build(&s);
     let path = "docs/notes.md";
     let file = file_idx(&m, path);
-    m.files[file].new_path = Some("ECHOED-\u{1b}[2J-\u{202e}".into());
     hunk_of(&mut m, path).flags.clear();
+    m.files[file].new_path = Some("ECHOED-\u{1b}[2J-\u{202e}".into());
     match check(&s, &m) {
         Err(Error::Conservation(message)) => {
             assert!(!message.contains("ECHOED"), "{message:?}");

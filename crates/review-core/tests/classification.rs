@@ -1018,7 +1018,7 @@ fn a_file_with_no_line_hunks_is_not_scanned() {
     };
     let m = build_with(&s, &opts);
     assert!(!m.hunks.is_empty());
-    assert!(m.hunks.iter().all(|h| is_zero_line(h)), "nothing is diffed");
+    assert!(m.hunks.iter().all(is_zero_line), "nothing is diffed");
     assert!(
         m.hunks
             .iter()

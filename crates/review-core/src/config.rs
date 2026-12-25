@@ -418,7 +418,7 @@ pub(crate) fn trim_leading_slashes(path: &[u8]) -> &[u8] {
 
 /// Whether `glob` matches the repo-relative `path` (a file). `*` and `?` do
 /// not cross `/`. `fold` ignores ASCII case.
-fn matches(glob: &Pattern, path: &[u8], fold: bool) -> bool {
+pub(crate) fn matches(glob: &Pattern, path: &[u8], fold: bool) -> bool {
     glob.matches_repo_relative_path(
         path.as_bstr(),
         path.rfind_byte(b'/').map(|i| i + 1),
@@ -533,7 +533,7 @@ fn has_dotdot_component(path: &str) -> bool {
 }
 
 /// The work factor of a glob: its wildcards plus one (R44).
-fn factor(text: &str) -> u64 {
+pub(crate) fn factor(text: &str) -> u64 {
     count_wildcards(text) as u64 + 1
 }
 
@@ -544,7 +544,7 @@ fn count_wildcards(text: &str) -> usize {
 }
 
 /// Check one glob against the bounds and the dialect, then compile it.
-fn compile(text: &str) -> Result<Pattern, ConfigError> {
+pub(crate) fn compile(text: &str) -> Result<Pattern, ConfigError> {
     if text.starts_with('!') {
         return Err(ConfigError::NegatedGlob);
     }
