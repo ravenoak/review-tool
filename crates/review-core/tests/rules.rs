@@ -45,10 +45,10 @@ fn rules_oids_have_no_repeats_when_the_commits_coincide() {
     assert_eq!(rev(&mut s, &base), base);
     let m = model(&s, None);
     assert_eq!(m.revisions.merge_base, base);
-    assert_eq!(m.rules.oids, [base.clone()]);
+    assert_eq!(m.rules.oids, std::slice::from_ref(&base));
     // An explicit rules commit that is `base`: all three coincide.
     let m = model(&s, Some(&base));
-    assert_eq!(m.rules.oids, [base.clone()]);
+    assert_eq!(m.rules.oids, std::slice::from_ref(&base));
     // An explicit rules commit that is `head`: head, then the merge base, which is `base`.
     let m = model(&s, Some(&head));
     assert_eq!(m.rules.oids, [head, base]);

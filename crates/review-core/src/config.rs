@@ -60,7 +60,7 @@ impl ConfigError {
 
 /// The glob work spent so far in one model, against its budget (R44).
 ///
-/// STUB (RED): never charges and never trips.
+/// It only counts; `RuleSet::tier_of_metered` does the charging.
 #[derive(Debug, Clone)]
 pub struct WorkMeter {
     budget: u64,
@@ -112,6 +112,9 @@ struct Rule {
     /// another spelling. A config glob and the built-in lockfile names keep
     /// the case they were written in.
     fold: bool,
+    /// The wildcards in the glob plus one: its share of the work units per
+    /// byte of path (R44).
+    factor: u64,
 }
 
 /// The tier globs, the generated globs and the governs entries in force.
@@ -216,14 +219,38 @@ impl RuleSet {
     }
 
     /// The units of work `tier_of_metered` charges for one path of `path_len`
-    /// bytes (R44). STUB: 0.
-    pub fn work_units(&self, _path_len: usize) -> u64 {
-        0
+    /// bytes (R44): for each tier glob of the rule set, the number of wildcards
+    /// in the glob plus one, times `path_len + 1`. Every glob is evaluated for
+    /// each path, so a literal glob is not free. Saturating, so no length can
+    /// overflow it.
+    pub fn work_units(&self, path_len: usize) -> u64 {
+        let factor = self
+            .rules
+            .iter()
+            .fold(0u64, |sum, rule| sum.saturating_add(rule.factor));
+        factor.saturating_mul((path_len as u64).saturating_add(1))
     }
 
-    /// `tier_of`, charged to `meter` (R44). STUB: never charges.
-    pub fn tier_of_metered(&self, path: &[u8], _meter: &mut WorkMeter) -> Tier {
-        self.tier_of(path)
+    /// `tier_of`, charged to `meter` (R44). If the charge for this path would
+    /// pass the meter's budget, or the meter is spent already, the path gets
+    /// `T0` (attention is only added, P4), the meter is marked spent and the
+    /// refused charge is not counted. A charge that brings the total to exactly
+    /// the budget passes. The charge is made before any glob runs.
+    pub fn tier_of_metered(&self, path: &[u8], meter: &mut WorkMeter) -> Tier {
+        if meter.spent {
+            return Tier::T0;
+        }
+        let charge = self.work_units(path.len());
+        match meter.used.checked_add(charge) {
+            Some(total) if total <= meter.budget => {
+                meter.used = total;
+                self.tier_of(path)
+            }
+            _ => {
+                meter.spent = true;
+                Tier::T0
+            }
+        }
     }
 
     /// Whether a `generated` glob of the config matches. Only the rules commit's
@@ -316,6 +343,7 @@ fn read(bytes: &[u8], origin: Origin) -> Result<RuleSet, ConfigError> {
                 tier,
                 origin,
                 fold,
+                factor: factor(text),
             });
         }
     }
@@ -339,6 +367,17 @@ fn read(bytes: &[u8], origin: Origin) -> Result<RuleSet, ConfigError> {
         generated,
         governs,
     })
+}
+
+/// The work factor of a glob: its wildcards plus one (R44).
+fn factor(text: &str) -> u64 {
+    count_wildcards(text) as u64 + 1
+}
+
+fn count_wildcards(text: &str) -> usize {
+    text.bytes()
+        .filter(|b| matches!(b, b'*' | b'?' | b'['))
+        .count()
 }
 
 /// Check one glob against the bounds and the dialect, then compile it.

@@ -63,13 +63,25 @@ fn every_hunk_has_a_tier_and_sorted_flags() {
             sorted.sort_unstable();
             sorted.dedup();
             assert_eq!(flags, sorted, "{name}: flags are sorted, without repeats");
-            // The new fields come after content_kind, in this order.
-            let keys: Vec<&String> = h.as_object().unwrap().keys().collect();
-            assert_eq!(
-                &keys[keys.len() - 3..],
-                ["content_kind", "tier", "flags"],
+        }
+        // In the text, `tier` and `flags` follow `content_kind`, in this order
+        // (a parsed value would sort the keys).
+        let text = build(&s).to_json();
+        let lines: Vec<&str> = text.lines().collect();
+        let tiers: Vec<usize> = (0..lines.len())
+            .filter(|&i| lines[i].trim_start().starts_with("\"tier\""))
+            .collect();
+        assert_eq!(
+            tiers.len(),
+            json["hunks"].as_array().unwrap().len(),
+            "{name}"
+        );
+        for i in tiers {
+            assert!(
+                lines[i - 1].trim_start().starts_with("\"content_kind\""),
                 "{name}"
             );
+            assert!(lines[i + 1].trim_start().starts_with("\"flags\""), "{name}");
         }
         seen += 1;
     }
@@ -115,7 +127,12 @@ fn flag_declaration_order_is_name_order() {
 /// A pure rename of the content in `from` to the path `to`, in one commit.
 fn rename(from: &str, to: &str) -> Scenario {
     let mut repo = RepoBuilder::new();
-    let text: String = (0..12).map(|i| format!("rename line {i}\n")).collect();
+    // A valid config, so that a rename of `.review-tool/config.toml` is not also
+    // a config error.
+    let text: String = "version = 1\n".to_owned()
+        + &(0..12)
+            .map(|i| format!("# rename line {i}\n"))
+            .collect::<String>();
     repo.write(from, text.as_bytes());
     let base = repo.commit("base");
     repo.remove(from);
@@ -173,24 +190,27 @@ fn a_rename_out_of_review_tool_is_rules_changed() {
     );
 }
 
-/// A file named `.review-tool` (the directory replaced by a file) is a change to
+/// A file named `.review-tool` (a file where the directory is) is a change to
 /// the rules too. A neighbor with a similar name is not.
 #[test]
 fn a_file_named_review_tool_is_rules_changed_and_a_lookalike_is_not() {
     let mut repo = RepoBuilder::new();
-    repo.write(".review-tool/config.toml", b"version = 1\n");
+    repo.write(".review-tool", b"a file\n");
     repo.write(".review-toolkit/x", b"one\n");
     let base = repo.commit("base");
-    repo.remove(".review-tool/config.toml");
-    repo.write(".review-tool", b"now a file\n");
+    repo.remove(".review-tool");
+    repo.write(".review-tool/other.toml", b"version = 1\n");
     repo.write(".review-toolkit/x", b"one\ntwo\n");
-    let head = repo.commit("replace the directory by a file");
+    let head = repo.commit("replace the file by a directory");
     let m = build(&Scenario { repo, base, head });
     assert_eq!(
         class_of(&m, ".review-tool"),
         (Tier::T0, vec![Flag::RulesChanged])
     );
-    assert_eq!(class_of(&m, CONFIG), (Tier::T0, vec![Flag::RulesChanged]));
+    assert_eq!(
+        class_of(&m, ".review-tool/other.toml"),
+        (Tier::T0, vec![Flag::RulesChanged])
+    );
     assert_eq!(class_of(&m, ".review-toolkit/x"), (Tier::T2, vec![]));
 }
 

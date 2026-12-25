@@ -1,12 +1,16 @@
 //! Tier and flags of each file, shared by the engine and the verifier (R40,
 //! R43, R44, ADR 0017).
 //!
-//! STUB (RED): every file is `t2` with no flags, and the work budget is never spent.
+//! One function classifies a whole model from its file paths, in file order,
+//! and both `build_model` and the verifier call it. So the recompute agrees by
+//! construction, and the verifier can check the tiers and flags of a model
+//! against its own paths without trusting any field of the model that the
+//! classification would produce.
 
 use serde::Serialize;
 
 use super::Config;
-use crate::{RuleSet, Tier};
+use crate::{GLOB_WORK_EXCEEDED, RuleSet, Tier, WorkMeter};
 
 /// An attention flag. A flag only adds attention (P4): it changes no tier, no
 /// content kind and no visibility except that it is shown.
@@ -41,29 +45,96 @@ pub(crate) struct Classified {
     pub work_exceeded: bool,
 }
 
-/// STUB.
-pub(crate) fn classify_files<'a>(
-    _rules: &RuleSet,
-    _budget: u64,
-    paths: impl Iterator<Item = (Option<&'a [u8]>, Option<&'a [u8]>)>,
-) -> Classified {
-    Classified {
-        files: paths
-            .map(|_| FileClass {
-                tier: Tier::T2,
+/// True for `.review-tool` and anything below it, with ASCII case folded (a
+/// case-insensitive checkout reads `.REVIEW-TOOL/config.toml` as the config).
+/// Leading slashes are ignored, as the matcher ignores them.
+fn is_rules_path(path: &[u8]) -> bool {
+    const DIR: &[u8] = b".review-tool";
+    let start = path.iter().take_while(|&&b| b == b'/').count();
+    let path = &path[start..];
+    path.len() >= DIR.len()
+        && path[..DIR.len()].eq_ignore_ascii_case(DIR)
+        && matches!(path.get(DIR.len()), None | Some(b'/'))
+}
+
+/// Tier and `rules_changed` of one file, with the old and new path (R40, R43).
+///
+/// A file with a path under `.review-tool/` is `t0` and `rules_changed`, and its
+/// globs are not evaluated (no charge). Otherwise the tier is the higher of the
+/// tiers of the old and the new path, each charged to `meter`; equal paths are
+/// charged once. If the meter is spent, the file is `t0`.
+fn classify_file(
+    rules: &RuleSet,
+    meter: &mut WorkMeter,
+    old: Option<&[u8]>,
+    new: Option<&[u8]>,
+) -> FileClass {
+    let paths = match (old, new) {
+        (Some(o), Some(n)) if o == n => [Some(o), None],
+        other => [other.0, other.1],
+    };
+    if paths.into_iter().flatten().any(is_rules_path) {
+        return FileClass {
+            tier: Tier::T0,
+            rules_changed: true,
+        };
+    }
+    let mut tier: Option<Tier> = None;
+    for path in paths.into_iter().flatten() {
+        let t = rules.tier_of_metered(path, meter);
+        if meter.spent() {
+            // This file and every later one: the top tier (R44).
+            return FileClass {
+                tier: Tier::T0,
                 rules_changed: false,
-            })
-            .collect(),
-        work_exceeded: false,
+            };
+        }
+        // `min` is the higher tier: T0 < T3.
+        tier = Some(tier.map_or(t, |u| u.min(t)));
+    }
+    FileClass {
+        tier: tier.unwrap_or(Tier::T2),
+        rules_changed: false,
     }
 }
 
-/// STUB: sets nothing. Returns whether every hunk carries `config_error`.
-pub(crate) fn finish_config(_config: &mut Config, _work_exceeded: bool) -> bool {
-    false
+/// Classifies every file of a model, in the order given (the model's file
+/// order, which is by path bytes), against one meter of `budget` units (R44).
+pub(crate) fn classify_files<'a>(
+    rules: &RuleSet,
+    budget: u64,
+    paths: impl Iterator<Item = (Option<&'a [u8]>, Option<&'a [u8]>)>,
+) -> Classified {
+    let mut meter = WorkMeter::new(budget);
+    let files = paths
+        .map(|(old, new)| classify_file(rules, &mut meter, old, new))
+        .collect();
+    Classified {
+        files,
+        work_exceeded: meter.spent(),
+    }
 }
 
-/// STUB: no flags.
-pub(crate) fn hunk_flags(_file: &FileClass, _config_error: bool) -> Vec<Flag> {
-    Vec::new()
+/// Sets `config.error` to `glob_work_exceeded` if the budget was spent and no
+/// error is set yet (the first one is kept). Returns whether every hunk
+/// carries `config_error`: the config has an error or was too large to read.
+pub(crate) fn finish_config(config: &mut Config, work_exceeded: bool) -> bool {
+    if work_exceeded && config.error.is_none() {
+        config.error = Some(GLOB_WORK_EXCEEDED.to_owned());
+    }
+    config.error.is_some() || config.reason.is_some()
+}
+
+/// The flags of every hunk of a file, sorted by name and without repeats.
+pub(crate) fn hunk_flags(file: &FileClass, config_error: bool) -> Vec<Flag> {
+    let mut flags = Vec::new();
+    if config_error {
+        flags.push(Flag::ConfigError);
+    }
+    if file.rules_changed {
+        flags.push(Flag::RulesChanged);
+    }
+    flags.sort();
+    flags.dedup();
+    flags
 }

@@ -336,10 +336,11 @@ fn explicit_rules_model_conserves() {
     }
     assert_eq!(explicit.rules.oids, expected);
     check(s, &explicit).expect("conserves");
-    // Claiming the rules were not explicit changes the recompute.
+    // Claiming the rules were not explicit is caught by the rule-sources check
+    // (R41), which now runs before the recompute: the oids are the explicit ones.
     let mut lie = explicit.clone();
     lie.rules.explicit = false;
-    assert_eq!(code_of(check(s, &lie)), "recompute");
+    assert_eq!(code_of(check(s, &lie)), "rules_oids");
     // Naming `base` as the rules commit is a valid model of its own, and says so.
     let named_base = build_model(
         s.repo.path(),
@@ -1584,7 +1585,10 @@ fn rules_oids_tampered_fails() {
 #[test]
 fn a_model_that_claims_no_glob_error_when_the_meter_would_trip_fails() {
     let s = governed();
-    let opts = work(20_000);
+    // Enough for the first two files that are charged, one unit short of the third.
+    let rules =
+        review_core::RuleSet::parse(review_testkit::GOVERNANCE_CONFIG_AT_BASE).expect("parses");
+    let opts = work(rules.work_units("AGENTS.md".len()) + rules.work_units("lib/a.rs".len()) - 1);
     let m = build_with(&s, &opts);
     assert_eq!(
         m.config.error.as_deref(),

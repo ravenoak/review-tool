@@ -180,7 +180,7 @@ impl Model {
 pub const CONFIG_PATH: &str = ".review-tool/config.toml";
 
 mod builder;
-mod classify;
+pub(crate) mod classify;
 mod not_analyzed;
 pub(crate) mod rules;
 mod version;
