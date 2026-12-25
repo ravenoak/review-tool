@@ -7,7 +7,7 @@ use std::rc::Rc;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::changes::{mode_kind, validate};
+use crate::changes::{entry_lies, mode_kind, validate};
 use crate::linediff::LineHunk;
 use crate::{
     Error, FileChange, Found, Options, Repo, Status, assign_ids, diff_lines,
@@ -469,8 +469,10 @@ fn pair_for(
     Ok(pair)
 }
 
-/// Classifies one file. A gitlink and a symlink are decided by mode, before
-/// any object is looked up (a gitlink's id is not in the object store). Sizes
+/// Classifies one file. A gitlink is decided by mode, before any object is
+/// looked up (its id is not in the object store). An entry whose object is not
+/// the kind its mode names is `bad_object`, decided from the object header
+/// before anything is read (R34). A symlink is decided by mode after that. Sizes
 /// come from the object header, before a blob is read. Two ids that are the
 /// same blob (a mode-only change, an exact rename) are read once and classified
 /// like any pair, and never diffed (R30, R33).
@@ -479,6 +481,16 @@ fn analyze(repo: &Repo, c: &FileChange, opts: &Options, work: &mut Work) -> Resu
     let kinds = [c.old_mode, c.new_mode].map(|m| m.map(mode_kind));
     if kinds.contains(&Some(Commit)) {
         return Ok(Unit::skipped(Reason::Submodule));
+    }
+    // An entry that lies about its object is never read (R34). This is before
+    // the symlink check: a symlink entry that names a tree is a lie too, and a
+    // plain diff of it would read the tree as text.
+    for (mode, oid) in [(c.old_mode, c.old_oid), (c.new_mode, c.new_oid)] {
+        if let (Some(mode), Some(oid)) = (mode, oid)
+            && entry_lies(repo, mode, oid)?
+        {
+            return Ok(Unit::skipped(Reason::BadObject));
+        }
     }
     if kinds.contains(&Some(Link)) {
         return Ok(Unit::skipped(Reason::Symlink));

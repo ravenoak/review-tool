@@ -142,6 +142,55 @@ fn class(mode: gix::objs::tree::EntryMode) -> u8 {
     }
 }
 
+/// Whether a tree entry lies about its object (R34): a directory mode whose
+/// object is not a tree, or a file mode or symlink mode whose object is not a
+/// blob. The mode is the tree's claim, and the kind comes from the object
+/// header, so nothing is read. A gitlink never lies: its id is not in the object
+/// store and is not looked up. An object that is missing is an `Error::Git`:
+/// that is a corrupt store, not a lying entry. The one place the engine and the
+/// verifier decide it.
+pub(crate) fn entry_lies(repo: &Repo, mode: u16, oid: gix::ObjectId) -> Result<bool, Error> {
+    use gix::object::Kind;
+    use gix::objs::tree::EntryKind;
+    let wanted = match mode_kind(mode) {
+        EntryKind::Commit => return Ok(false),
+        EntryKind::Tree => Kind::Tree,
+        EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => Kind::Blob,
+    };
+    Ok(repo.object_kind(oid)? != wanted)
+}
+
+/// The object store for the tree walk. The walk reads only trees, and it enters
+/// every entry with a directory mode, whatever the entry names. For an object
+/// that is not a tree it gets an empty tree instead, so a directory-mode entry
+/// that names a blob is a directory with nothing in it, and the walk goes on
+/// (R34). The entry itself is reported by `tree_changes` as a file that lies.
+/// A missing object is still an error.
+struct LenientTrees<'a, T> {
+    inner: &'a T,
+    hash: gix::hash::Kind,
+}
+
+impl<T: gix::objs::Find + gix::objs::FindHeader> gix::objs::Find for LenientTrees<'_, T> {
+    fn try_find<'b>(
+        &self,
+        id: &gix::oid,
+        buffer: &'b mut Vec<u8>,
+    ) -> gix::Result<Option<gix::objs::Data<'b>>> {
+        match self.inner.try_header(id)? {
+            Some(header) if header.kind != gix::object::Kind::Tree => {
+                buffer.clear();
+                Ok(Some(gix::objs::Data::new(
+                    buffer,
+                    gix::object::Kind::Tree,
+                    self.hash,
+                )))
+            }
+            _ => self.inner.try_find(id, buffer),
+        }
+    }
+}
+
 /// Refuses options that gix would read in an unintended way: NaN or a value
 /// outside 0.0..=1.0 makes unrelated files match, and a limit of 0 means
 /// unlimited.
@@ -389,14 +438,14 @@ fn tree_changes(
     search: Option<RenameSearch>,
 ) -> Result<(Vec<FileChange>, DiffStats), Error> {
     use gix_diff::tree::recorder::Change as Rec;
-    let repo = repo.gix();
+    let git = repo.gix();
     let lhs = base
-        .attach(repo)
+        .attach(git)
         .object()
         .and_then(|o| o.peel_to_tree())
         .map_err(git_error)?;
     let rhs = head
-        .attach(repo)
+        .attach(git)
         .object()
         .and_then(|o| o.peel_to_tree())
         .map_err(git_error)?;
@@ -407,7 +456,10 @@ fn tree_changes(
         gix::objs::TreeRefIter::from_bytes(&lhs.data, lhs.id.kind()),
         gix::objs::TreeRefIter::from_bytes(&rhs.data, rhs.id.kind()),
         gix_diff::tree::State::default(),
-        &repo.objects,
+        &LenientTrees {
+            inner: &git.objects,
+            hash: git.object_hash(),
+        },
         &mut recorder,
     )
     .map_err(git_error)?;
@@ -427,9 +479,12 @@ fn tree_changes(
         if !mode.is_blob() {
             return Ok(false);
         }
-        let size = repo.find_header(oid).map_err(git_error)?.size();
+        let size = git.find_header(oid).map_err(git_error)?.size();
         Ok(size > search.max_blob_bytes)
     };
+    // Whether a tree entry lies about its object (R34).
+    let lies =
+        |mode: gix::objs::tree::EntryMode, oid: gix::ObjectId| entry_lies(repo, mode.value(), oid);
     for record in recorder.records {
         match record {
             Rec::Modification {
@@ -439,8 +494,25 @@ fn tree_changes(
                 oid,
                 path,
             } => match (previous_entry_mode.is_tree(), entry_mode.is_tree()) {
-                // A directory whose contents changed: its files are listed.
-                (true, true) => {}
+                // A directory whose contents changed: its files are listed. A
+                // directory entry that lies about either side is a file of its
+                // own that does not hold (R34). The side that is a real tree
+                // (or none) is walked as usual, and the side that lies is
+                // walked as empty.
+                (true, true) => {
+                    if lies(previous_entry_mode, previous_oid)? || lies(entry_mode, oid)? {
+                        out.push(FileChange {
+                            status: Status::Modified,
+                            old_path: Some(path.clone().into()),
+                            new_path: Some(path.into()),
+                            old_mode: Some(previous_entry_mode.value()),
+                            new_mode: Some(entry_mode.value()),
+                            old_oid: Some(previous_oid),
+                            new_oid: Some(oid),
+                            similarity: None,
+                        });
+                    }
+                }
                 (false, false) => {
                     let status = if class(previous_entry_mode) == class(entry_mode) {
                         Status::Modified
@@ -474,12 +546,23 @@ fn tree_changes(
                 ..
             } => {
                 if entry_mode.is_tree() {
+                    // A directory entry that names no tree is a file of its
+                    // own (R34). A real directory is not listed: its files are.
+                    if lies(entry_mode, oid)? {
+                        out.push(added(path, entry_mode, oid));
+                    }
                     continue;
                 }
                 let Some(tracker) = tracker.as_mut() else {
                     out.push(added(path, entry_mode, oid));
                     continue;
                 };
+                // An entry that lies never enters the rename search, which
+                // would read the object as a blob (R34).
+                if lies(entry_mode, oid)? {
+                    out.push(added(path, entry_mode, oid));
+                    continue;
+                }
                 blob_adds += usize::from(entry_mode.is_blob());
                 if over_cap(entry_mode, oid)? {
                     big_adds.push(Big {
@@ -503,12 +586,19 @@ fn tree_changes(
                 ..
             } => {
                 if entry_mode.is_tree() {
+                    if lies(entry_mode, oid)? {
+                        out.push(deleted(path, entry_mode, oid));
+                    }
                     continue;
                 }
                 let Some(tracker) = tracker.as_mut() else {
                     out.push(deleted(path, entry_mode, oid));
                     continue;
                 };
+                if lies(entry_mode, oid)? {
+                    out.push(deleted(path, entry_mode, oid));
+                    continue;
+                }
                 blob_dels += usize::from(entry_mode.is_blob());
                 if over_cap(entry_mode, oid)? {
                     big_dels.push(Big {
@@ -544,9 +634,9 @@ fn tree_changes(
         out.extend(big_adds.into_iter().map(|b| added(b.path, b.mode, b.oid)));
         out.extend(big_dels.into_iter().map(|b| deleted(b.path, b.mode, b.oid)));
 
-        let mut platform = attribute_free_platform(repo.object_hash());
+        let mut platform = attribute_free_platform(git.object_hash());
         let metered = Metered {
-            inner: &repo.objects,
+            inner: &git.objects,
             largest: std::cell::Cell::new(0),
         };
         let outcome = tracker

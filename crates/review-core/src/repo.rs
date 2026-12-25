@@ -327,6 +327,13 @@ impl Repo {
         Ok(Found::Missing)
     }
 
+    /// The kind of object `id` (blob, tree, commit or tag), from its header:
+    /// the object is not read. A missing object is an `Error::Git`. Never pass
+    /// a gitlink's id.
+    pub(crate) fn object_kind(&self, id: gix::ObjectId) -> Result<gix::object::Kind, Error> {
+        Ok(self.repo.find_header(id).map_err(git_error)?.kind())
+    }
+
     /// The size of blob `id` in bytes, from its header: the blob is not read.
     /// An object that is not a blob (a tree or a commit named by a lying
     /// entry) is an `Error::Git`. Never pass a gitlink's id.
