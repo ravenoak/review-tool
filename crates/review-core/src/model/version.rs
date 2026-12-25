@@ -4,9 +4,10 @@ use sha2::{Digest, Sha256};
 
 use crate::Options;
 
-/// The built-in config, as far as it exists in M0b: a version constant. Config
-/// is not parsed until M1, and this changes when the built-in rules do.
-const BUILTIN_CONFIG: &[u8] = b"builtin-0";
+/// The built-in config file (ADR 0005, ADR 0020): its exact text. It changes
+/// when the built-in rules do. `build.rs` hashes it with the rest of `src/` as
+/// well, and the model names it here so that the dependence is on record.
+const BUILTIN_CONFIG: &[u8] = crate::config::BUILTIN_TOML.as_bytes();
 
 /// How many inputs the analyzer version hashes.
 const VERSION_INPUTS: usize = 8;
@@ -70,6 +71,19 @@ mod tests {
         let mut inputs = base();
         inputs[i] = bytes;
         version_of(inputs)
+    }
+
+    /// The built-in rules file is an input of the analyzer version, and it is
+    /// the text the parser reads: one include, not two that could differ.
+    #[test]
+    fn builtin_toml_is_in_analyzer_version() {
+        assert!(super::BUILTIN_CONFIG.starts_with(b"# The built-in rules"));
+        assert!(std::ptr::eq(
+            super::BUILTIN_CONFIG.as_ptr(),
+            crate::config::BUILTIN_TOML.as_ptr()
+        ));
+        // Input 3 is the built-in config: a changed byte gives a new version.
+        assert_ne!(with(3, b"version = 2"), version_of(base()));
     }
 
     #[test]

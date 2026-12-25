@@ -1,0 +1,61 @@
+# The built-in rules (ADR 0005, ADR 0020). A repo config extends these and can
+# never lower a path one of the globs below matches (R40). Read by config.rs
+# through include_str!, so the analyzer version covers it (ADR 0012).
+#
+# Globs are gitignore style: no slash matches the file name at any depth, a slash
+# anchors at the repo root, `**` crosses directories.
+version = 1
+
+[tiers]
+t0 = [
+    # Governance, and the tier config itself (ADR 0005, R43).
+    "CONSTITUTION.md",
+    "CHARTER.md",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "docs/adr/**",
+    "docs/**/specs/**",
+    ".review-tool/**",
+    # Agent config. The nested forms also cover a `.claude` or `.cursor`
+    # directory in a subtree.
+    "**/.claude/**",
+    "**/.cursor/**",
+    # CI and gate files, and the files that enforce I2 and I7.
+    ".github/workflows/**",
+    "Taskfile.yml",
+    "Makefile",
+    ".pre-commit-config.yaml",
+    "pytest.ini",
+    "conftest.py",
+    "deny.toml",
+    "clippy.toml",
+    # Build and toolchain files.
+    "**/.cargo/config.toml",
+    "build.rs",
+    "rust-toolchain.toml",
+    ".gitattributes",
+    ".gitmodules",
+    # Dependency manifests (not lockfiles).
+    "Cargo.toml",
+    "pyproject.toml",
+    "requirements*.txt",
+    "package.json",
+    # Security and policy files.
+    "SECURITY.md",
+    ".gitleaks.toml",
+    "policy/**",
+    "LICENSE",
+    "REUSE.toml",
+    "CODEOWNERS",
+]
+# The known lockfile names.
+t3 = [
+    "Cargo.lock",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "poetry.lock",
+    "uv.lock",
+    "Pipfile.lock",
+    "go.sum",
+]
