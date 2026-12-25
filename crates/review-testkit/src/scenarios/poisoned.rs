@@ -94,10 +94,11 @@ pub fn poisoned() -> Scenario {
 /// `payload.sh`, `hooks/`, `poison.inc`, `attributes`, `repo/`, and `SENTINEL` only if
 /// something ran the payload. `repo/` has two commits. The history holds a
 /// `.gitattributes` with `* diff=evil filter=evil -diff`, a `.gitmodules` with
-/// an `ext::` URL and a gitlink. The URL is `ext::../payload.sh`, relative to
-/// the repository, so no commit holds a path of the build directory and the
-/// commit ids are the same in every directory (#10). Git runs it from the work
-/// tree, where `..` is `root`. A replace ref swaps one head blob. As the
+/// an `ext::` URL and a gitlink. The URL is the absolute payload path, so the
+/// head commit id follows the build directory (#10). A relative URL would keep
+/// the id stable but fire only from one working directory, and the trap must
+/// fire from any. The base commit holds no path and is the same everywhere.
+/// A replace ref swaps one head blob. As the
 /// very last step the repo config is armed, by a plain file write, and no git
 /// runs after it (R11). All commit ids are resolved before that.
 ///
@@ -153,8 +154,8 @@ pub fn poisoned_in(root: &Path) -> Result<Scenario, String> {
     repo.write(
         ".gitmodules",
         format!(
-            "[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = ext::../{POISONED_PAYLOAD}\n\
-             \tupdate = !../../../{POISONED_PAYLOAD}\n"
+            "[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = ext::{p}\n\
+             \tupdate = !{p}\n"
         )
         .as_bytes(),
     );
@@ -189,7 +190,7 @@ pub fn poisoned_in(root: &Path) -> Result<Scenario, String> {
     // line in the work tree no other vector could be shown live.
     repo.write(
         ".gitmodules",
-        format!("[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = ext::../{POISONED_PAYLOAD}\n")
+        format!("[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = ext::{p}\n")
             .as_bytes(),
     );
     // The work tree `.gitattributes` differs from the committed one.

@@ -2,7 +2,9 @@
 //!
 //! Every git call here runs with a scrubbed environment, so the host's git
 //! configuration, identity and hooks cannot change a fixture. The same inputs
-//! give the same commit ids on every machine.
+//! give the same commit ids on every machine. One exception: the head commit of
+//! `poisoned` holds the absolute path of its build directory in `.gitmodules`
+//! (#10), because the trap must fire from any working directory.
 
 // This crate builds fixtures by running git. No other crate may do that.
 #![allow(clippy::disallowed_methods)]
