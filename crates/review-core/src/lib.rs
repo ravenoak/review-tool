@@ -8,6 +8,8 @@ pub mod model;
 pub mod options;
 pub mod repo;
 pub mod text;
+#[rustfmt::skip]
+mod text_tables;
 pub mod verify;
 
 pub use changes::{DiffStats, FileChange, Status, changed_paths, file_changes};
@@ -22,5 +24,5 @@ pub use linediff::{
 pub use model::{Model, analyzer_version, build_model};
 pub use options::Options;
 pub use repo::{Found, Repo};
-pub use text::escape_text;
+pub use text::{escape_text, is_combining_mark};
 pub use verify::check_conservation;

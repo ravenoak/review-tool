@@ -119,7 +119,9 @@ expression: redact(out.stdout_text())
   ],
   "not_analyzed": [
     {
+      "file": 0,
       "path": "assets/logo.bin",
+      "path_bytes_hex": "6173736574732f6c6f676f2e62696e",
       "reason": "binary"
     }
   ]

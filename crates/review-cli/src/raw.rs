@@ -975,7 +975,7 @@ mod tests {
                 old_path: Some(name.clone()),
                 new_path: Some(name.clone()),
                 old_path_bytes_hex: Some(hex.clone()),
-                new_path_bytes_hex: Some(hex),
+                new_path_bytes_hex: Some(hex.clone()),
                 old_mode: Some("100644".into()),
                 new_mode: Some("100644".into()),
                 old_oid: None,
@@ -994,7 +994,9 @@ mod tests {
                 content_kind: "code".into(),
             });
             model.not_analyzed.push(review_core::model::NotAnalyzed {
+                file: i,
                 path: name,
+                path_bytes_hex: hex,
                 reason: Reason::NonUtf8,
             });
         }
@@ -1028,7 +1030,9 @@ mod tests {
     fn reasons_by_path_matches_a_scan_of_the_list() {
         let mut model = synthetic(5);
         model.not_analyzed.push(review_core::model::NotAnalyzed {
+            file: 2,
             path: "d/000002.txt".into(),
+            path_bytes_hex: "642f3030303030322e747874".into(),
             reason: Reason::RenameLimitExceeded,
         });
         let map = reasons_by_path(&model);
@@ -1211,7 +1215,9 @@ mod tests {
         let s = binary_rename();
         let mut model = model_of(&s, &Options::default());
         model.not_analyzed.push(review_core::model::NotAnalyzed {
+            file: 0,
             path: "new.bin".into(),
+            path_bytes_hex: "6e65772e62696e".into(),
             reason: Reason::Binary,
         });
         let (text, _) = render_text(&s, &model, &Options::default());

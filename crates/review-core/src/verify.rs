@@ -74,7 +74,11 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 ///    paths of the file units differ from the paths a plain two-tree diff
 ///    without rename tracking lists). The same diff gives the modes: a file
 ///    with no line hunks must have them (`mode_mismatch`, step 3).
-/// 3. Per file, from the blobs named by the model. A file with one zero-line
+/// 3. `not_analyzed` against the files, with no repository read:
+///    `not_analyzed_file` (an index out of range), `not_analyzed_path` (the
+///    path is not the one that names that file) and `not_analyzed_hex` (the
+///    path bytes are not the file's).
+/// 4. Per file, from the blobs named by the model. A file with one zero-line
 ///    hunk must have no line changes (`zero_line_changed`): equal bytes, or a
 ///    symlink, submodule, bad-object, over-cap, binary or LFS-pointer file, or a claimed
 ///    `hunk_cap_exceeded` or `diff_budget_exceeded`. After a file that claims
@@ -90,7 +94,7 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 ///    the hunks to the old text does not give the new text, or the swapped
 ///    hunks do not give the old text back). `apply_hunks` runs only on hunks
 ///    that passed `validate_hunks`.
-/// 4. `recompute`: `build_model` over the revisions the model records (not
+/// 5. `recompute`: `build_model` over the revisions the model records (not
 ///    ref names) must give a model equal to this one. This catches everything
 ///    the checks above cannot see: fingerprints, ids, modes, oids of files
 ///    without line hunks, `not_analyzed`, the config.
@@ -106,12 +110,13 @@ pub fn check_conservation(repo_path: &Path, model: &Model, opts: &Options) -> Re
     recompute(repo_path, model, opts)
 }
 
-/// Steps 1 to 3: everything that does not rebuild the model. Its own function
+/// Steps 1 to 4: everything that does not rebuild the model. Its own function
 /// so that a test can show that a check fails on a tampered model by itself,
-/// and not only because the recompute (step 4) would refuse the model anyway.
+/// and not only because the recompute (step 5) would refuse the model anyway.
 fn independent_checks(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> {
     check_structure(model, opts, repo.hex_len())?;
     let modes = check_paths(repo, model)?;
+    check_not_analyzed(model)?;
     check_files(repo, model, opts, &modes)
 }
 
@@ -234,6 +239,32 @@ fn check_paths(repo: &Repo, model: &Model) -> Result<Sides, Error> {
         ));
     }
     Ok(modes)
+}
+
+/// `not_analyzed` names each file by its index and its path bytes (#17). The
+/// index must be in range (`not_analyzed_file`), the escaped path must be the
+/// one that names that file, the new path else the old one
+/// (`not_analyzed_path`), and the hex must be the exact bytes of that path
+/// (`not_analyzed_hex`), compared with what the file carries and not with the
+/// entry's own text. Runs after `check_paths`, which has vouched for the hex of
+/// every file. Which reasons a file has is the recompute's to check.
+fn check_not_analyzed(model: &Model) -> Result<(), Error> {
+    for (i, n) in model.not_analyzed.iter().enumerate() {
+        let Some(f) = model.files.get(n.file) else {
+            return Err(fail("not_analyzed_file", format!("entry {i}")));
+        };
+        if n.path != shown_path(f, n.file)? {
+            return Err(fail("not_analyzed_path", format!("entry {i}")));
+        }
+        let bytes = f
+            .new_path_bytes_hex
+            .as_ref()
+            .or(f.old_path_bytes_hex.as_ref());
+        if bytes != Some(&n.path_bytes_hex) {
+            return Err(fail("not_analyzed_hex", format!("entry {i}")));
+        }
+    }
+    Ok(())
 }
 
 /// The object id a model names for one side of a file, if it names one. An id
@@ -617,7 +648,7 @@ fn check_file(
     Ok(())
 }
 
-/// Step 4: the model rebuilt from the recorded revisions equals this one.
+/// Step 5: the model rebuilt from the recorded revisions equals this one.
 fn recompute(repo_path: &Path, model: &Model, opts: &Options) -> Result<(), Error> {
     // The rules commit is the one recorded, and only an explicit one is passed:
     // without `--rules` the rules come from `base` (R6).
@@ -1219,5 +1250,100 @@ mod tests {
         let mut m = model.clone();
         m.files[0].old_oid = None;
         assert_eq!(code_of(independent(&s.repo, &m, &opts)), "oid_mismatch");
+    }
+    // ---- #17: the file index and the path bytes of `not_analyzed` ----
+    //
+    // Each tampered entry below is also one the recompute would refuse. The
+    // tests stop before it, so that each check shows its own work.
+
+    /// `eq_classes` has a renamed binary (`bin_new.dat`, old path `bin_old.dat`)
+    /// and other listed files, so a path that names a file by its new path, and
+    /// an old path that must not be used.
+    fn listed_scenario() -> (review_testkit::Scenario, crate::Model) {
+        let s = review_testkit::eq_classes();
+        let m = build_model(s.repo.path(), &s.base, &s.head, None, &Options::default()).unwrap();
+        (s, m)
+    }
+
+    fn entry_of<'a>(m: &'a mut crate::Model, path: &str) -> &'a mut crate::model::NotAnalyzed {
+        m.not_analyzed
+            .iter_mut()
+            .find(|n| n.path == path)
+            .unwrap_or_else(|| panic!("no entry for {path}"))
+    }
+
+    #[test]
+    fn an_honest_not_analyzed_list_passes_the_independent_checks() {
+        let (s, m) = listed_scenario();
+        assert!(!m.not_analyzed.is_empty());
+        independent(&s.repo, &m, &Options::default()).expect("an honest model passes");
+    }
+
+    #[test]
+    fn a_not_analyzed_file_index_out_of_range_is_caught() {
+        let (s, mut m) = listed_scenario();
+        for bad in [m.files.len(), usize::MAX] {
+            entry_of(&mut m, "bin_new.dat").file = bad;
+            assert_eq!(
+                code_of(independent(&s.repo, &m, &Options::default())),
+                "not_analyzed_file",
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_not_analyzed_file_index_of_another_file_is_caught() {
+        let (s, mut m) = listed_scenario();
+        let other = m
+            .files
+            .iter()
+            .position(|f| f.new_path.as_deref() == Some("mode_bin.dat"))
+            .unwrap();
+        entry_of(&mut m, "bin_new.dat").file = other;
+        assert_eq!(
+            code_of(independent(&s.repo, &m, &Options::default())),
+            "not_analyzed_path"
+        );
+    }
+
+    #[test]
+    fn a_not_analyzed_path_that_is_not_the_files_is_caught() {
+        let (s, mut m) = listed_scenario();
+        // The old path of a renamed file does not name it: the new path does.
+        entry_of(&mut m, "bin_new.dat").path = "bin_old.dat".into();
+        assert_eq!(
+            code_of(independent(&s.repo, &m, &Options::default())),
+            "not_analyzed_path"
+        );
+    }
+
+    #[test]
+    fn a_not_analyzed_path_hex_that_is_not_the_files_is_caught() {
+        let (s, m) = listed_scenario();
+        let file = m
+            .files
+            .iter()
+            .find(|f| f.new_path.as_deref() == Some("bin_new.dat"))
+            .unwrap();
+        let old_hex = file.old_path_bytes_hex.clone().expect("a renamed file");
+        let tampers = [
+            ("the old path", old_hex),
+            ("empty", String::new()),
+            (
+                "upper case",
+                file.new_path_bytes_hex.clone().unwrap().to_uppercase(),
+            ),
+            ("not hex", "zz".into()),
+        ];
+        for (name, hex) in tampers {
+            let mut m = m.clone();
+            entry_of(&mut m, "bin_new.dat").path_bytes_hex = hex;
+            assert_eq!(
+                code_of(independent(&s.repo, &m, &Options::default())),
+                "not_analyzed_hex",
+                "{name}"
+            );
+        }
     }
 }

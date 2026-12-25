@@ -39,7 +39,8 @@ pub struct Rules {
 /// parse it (M1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Config {
-    /// `"base"` if the rules commit has the file, else `"builtin"`.
+    /// `"rules"` if the rules commit has the file (whether `--rules` was explicit
+    /// or defaulted to `base`), else `"builtin"`.
     pub source: String,
     pub path: String,
     pub oid: Option<String>,
@@ -123,10 +124,19 @@ pub enum Reason {
     BadObject,
 }
 
+/// One file that is not fully analyzed, and why. The fields serialize in the
+/// order they are declared here: `file`, `path`, `path_bytes_hex`, `reason`.
+/// The list is sorted by the raw path bytes, then by reason.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NotAnalyzed {
-    /// `escape_text` of the path.
+    /// Index into `files`: the join key. The escaped `path` is for people.
+    pub file: usize,
+    /// `escape_text` of the path that names the file: the new path, else the
+    /// old one.
     pub path: String,
+    /// The exact bytes of that path, lowercase hex. It equals the file's
+    /// `new_path_bytes_hex`, else its `old_path_bytes_hex`.
+    pub path_bytes_hex: String,
     pub reason: Reason,
 }
 
@@ -280,7 +290,7 @@ fn read_config(repo: &Repo, rules_commit: gix::ObjectId, opts: &Options) -> Resu
         if repo.blob_size(oid)? > opts.max_blob_bytes {
             config.reason = Some(Reason::TooLarge);
         } else {
-            config.source = "base".to_owned();
+            config.source = "rules".to_owned();
             config.oid = Some(oid.to_string());
         }
     }
@@ -584,7 +594,7 @@ pub fn build_model(
     };
     let merge_base = repo.merge_base(base_id, head_id)?;
 
-    let mut not_analyzed: Vec<(Vec<u8>, Reason)> = Vec::new();
+    let mut not_analyzed: Vec<(Vec<u8>, Reason, usize)> = Vec::new();
     let config = read_config(&repo, rules_id, opts)?;
 
     let (changes, stats) = file_changes(&repo, merge_base, head_id, opts)?;
@@ -594,12 +604,12 @@ pub fn build_model(
     for (index, c) in changes.iter().enumerate() {
         let unit = analyze(&repo, c, opts, &mut work)?;
         for reason in &unit.reasons {
-            not_analyzed.push((display_path(c).to_vec(), *reason));
+            not_analyzed.push((display_path(c).to_vec(), *reason, index));
         }
         // The rename search was cut short: an added or deleted file may be the
         // other half of a rename that was not found.
         if stats.rename_limit_exceeded && matches!(c.status, Status::Added | Status::Deleted) {
-            not_analyzed.push((display_path(c).to_vec(), Reason::RenameLimitExceeded));
+            not_analyzed.push((display_path(c).to_vec(), Reason::RenameLimitExceeded, index));
         }
 
         let modes = (c.old_mode.map(u32::from), c.new_mode.map(u32::from));
@@ -648,13 +658,16 @@ pub fn build_model(
         files.push(model_file(c));
     }
 
-    // By raw path bytes, then reason, without repeats.
+    // By raw path bytes, then reason, without repeats. A path belongs to one
+    // file, so the index never changes the order.
     not_analyzed.sort();
     not_analyzed.dedup();
     let not_analyzed = not_analyzed
         .into_iter()
-        .map(|(path, reason)| NotAnalyzed {
+        .map(|(path, reason, file)| NotAnalyzed {
+            file,
             path: escape_text(&path),
+            path_bytes_hex: hex(&path),
             reason,
         })
         .collect();

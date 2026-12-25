@@ -794,6 +794,38 @@ fn raw_tab_and_combining_mark_decisions() {
     assert!(!text.contains("+\u{301}"));
 }
 
+/// #6: every leading combining mark is escaped after the `+` or `-`, from the
+/// full Mn, Mc and Me tables and not a list of blocks: a Thai vowel sign, a
+/// Devanagari vowel sign, a grave accent and an enclosing circle. A plain
+/// letter at the start is not.
+#[test]
+fn raw_escapes_every_leading_combining_mark() {
+    let s = two_versions(
+        "m.txt",
+        b"old\n",
+        "\u{e31}thai\n\u{93e}deva\n\u{300}grave\n\u{20dd}circle\nletter\n".as_bytes(),
+    );
+    let out = run(&cmd_args("raw", &s, &[]));
+    assert_eq!(out.code, Some(0), "{}", out.stderr_text());
+    let text = out.stdout_text();
+    for want in [
+        "\n+\\u{e31}thai\n",
+        "\n+\\u{93e}deva\n",
+        "\n+\\u{300}grave\n",
+        "\n+\\u{20dd}circle\n",
+        "\n+letter\n",
+    ] {
+        assert!(text.contains(want), "{want:?} in {text:?}");
+    }
+    for mark in ['\u{e31}', '\u{93e}', '\u{300}', '\u{20dd}'] {
+        assert!(
+            !text.contains(&format!("+{mark}")),
+            "a bare leading mark U+{:04X}: {text:?}",
+            mark as u32
+        );
+    }
+}
+
 #[test]
 fn raw_describes_files_without_line_changes() {
     let text_of = |s: &Scenario| {
