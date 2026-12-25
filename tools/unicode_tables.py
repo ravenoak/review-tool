@@ -16,7 +16,9 @@ Two tables come out, both sorted, merged inclusive ranges of code points:
   Zl or Zp, every Zs but U+0020, and Default_Ignorable_Code_Point. The C0 and C1
   controls, DEL and the backslash are not in it: `escape_text` handles them in
   code, and this script refuses a table that holds one.
-- COMBINING_MARK_RANGES: general category Mn or Me, for `raw`.
+- COMBINING_MARK_RANGES: general category Mn, Mc or Me (every mark), for `raw`.
+  Mc is in because a spacing mark such as a Devanagari vowel sign also draws on
+  the character before it when it starts a text.
 
 The downloaded bytes are data, never code: they are parsed as text and nothing
 in them is run.
@@ -108,7 +110,7 @@ def build(unicode_data, derived):
         escape += cats.get(category, [])
     escape += property_ranges(derived, "Default_Ignorable_Code_Point")
     escape = merge(escape)
-    marks = merge(cats.get("Mn", []) + cats.get("Me", []))
+    marks = merge(cats.get("Mn", []) + cats.get("Mc", []) + cats.get("Me", []))
     for name, table in (("escape", escape), ("combining mark", marks)):
         if not table:
             sys.exit(f"the {name} table is empty")
@@ -148,8 +150,8 @@ def render(escape, marks, hashes):
     out += [
         "];",
         "",
-        f"/// General category Mn or Me (Unicode {VERSION}): the marks that draw on the",
-        "/// character before them.",
+        f"/// General category Mn, Mc or Me (Unicode {VERSION}): the marks that draw on",
+        "/// the character before them.",
         "pub(crate) const COMBINING_MARK_RANGES: &[(u32, u32)] = &[",
     ]
     out += [f"    (0x{lo:04x}, 0x{hi:04x})," for lo, hi in marks]

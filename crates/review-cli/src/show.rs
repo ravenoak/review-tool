@@ -3,34 +3,23 @@
 
 use std::io::Write;
 
-use review_core::escape_text;
-
-/// True for a code point in one of the Unicode blocks of combining marks.
-/// Block-based, not the full Mn and Me categories: the set is small and fixed,
-/// and a mark outside it (for example an Indic vowel sign) does not draw on a
-/// preceding `+`, `-` or space the way these do.
-fn is_combining(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x0300..=0x036f   // Combining Diacritical Marks
-        | 0x1ab0..=0x1aff // Combining Diacritical Marks Extended
-        | 0x1dc0..=0x1dff // Combining Diacritical Marks Supplement
-        | 0x20d0..=0x20ff // Combining Diacritical Marks for Symbols
-        | 0xfe20..=0xfe2f // Combining Half Marks
-    )
-}
+use review_core::{escape_text, is_combining_mark};
 
 /// `escape_text` of `bytes`, and a combining mark at the very start is written
-/// as `\u{hex}` as well. Printed after a prefix such as `+`, a leading mark
-/// would be drawn on the prefix and change how it looks. This only adds an
-/// escape, so it is the attention-adding direction, and the result stays
-/// injective: a backslash in the output always starts an escape.
+/// as `\u{hex}` as well. The marks are the full Mn, Mc and Me table of
+/// `review-core` (`is_combining_mark`), not a list of blocks. Printed after a
+/// prefix such as `+`, a leading mark would be drawn on the prefix and change
+/// how it looks. This only adds an escape, so it is the attention-adding
+/// direction, and the result stays injective: a backslash in the output always
+/// starts an escape.
 ///
 /// A tab is a control character, so `escape_text` writes it as `\x09`.
 pub fn show(bytes: &[u8]) -> String {
     let text = escape_text(bytes);
     match text.chars().next() {
-        Some(c) if is_combining(c) => format!("\\u{{{:x}}}{}", c as u32, &text[c.len_utf8()..]),
+        Some(c) if is_combining_mark(c) => {
+            format!("\\u{{{:x}}}{}", c as u32, &text[c.len_utf8()..])
+        }
         _ => text,
     }
 }

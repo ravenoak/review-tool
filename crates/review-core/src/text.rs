@@ -37,7 +37,7 @@ fn is_invisible(c: char) -> bool {
     in_ranges(ESCAPE_RANGES, c as u32)
 }
 
-/// Whether `c` is a combining mark: general category Mn or Me. A mark that
+/// Whether `c` is a combining mark: general category Mn, Mc or Me. A mark that
 /// starts a text is drawn on whatever precedes it, such as a `+` prefix, so the
 /// callers that print a prefix escape it.
 pub fn is_combining_mark(c: char) -> bool {
