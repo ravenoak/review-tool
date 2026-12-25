@@ -1,6 +1,6 @@
-# ADR 0018: M0b rulings and later (R0 to R34)
+# ADR 0018: M0b rulings and later (R0 to R35)
 
-Status: Accepted, 2026-12-19 (M0b). R34 added 2026-12-24 (M0 close-out).
+Status: Accepted, 2026-12-19 (M0b). R34 and R35 added 2026-12-24 (M0 close-out).
 
 ## Context
 M0b was built task by task, with an independent review after each task. The plan left some points open and was wrong or silent on others. Each point that review or an automated security scan raised got a numbered ruling, so the same question was not decided twice. Code comments, tests, ADRs 0008 to 0017 and the spec cite these numbers (`R5`, `R27`, and so on). Until now the list lived only in an untracked working file. This ADR is the record. The numbers are stable. Where a ruling is long in its source, this table keeps the decision and the reason.
@@ -50,13 +50,14 @@ Each row is a decision in force. "Undo" says what changes if it is reversed.
 | R32 | The `raw` plain-diff budget charges rendered bytes, cache hits included, before reading. A file it skips counts as not shown and the run exits 2. | An uncharged cache hit multiplied output. A skip must not exit 0. | none |
 | R33 | Files whose blob id is equal on both sides are read once under the cap and classified (binary, LFS pointer, non-UTF-8, too large). They are not line-diffed. | The first skip dropped their `not_analyzed` flags and broke P4. Found by the wave re-review. | none |
 | R34 | A tree entry in the diff that lies about its object (a file or symlink mode that names a non-blob, or a directory mode that names a non-tree) degrades that file, not the run: reason `bad_object`, one zero-line hunk, listed in `not_analyzed`, shown in `raw` by its ids. The config path of the rules commit stays an error: a lying config entry, or a directory on the way to it that names a non-tree, returns `Error::Git` (the second is from the review of R34: `find_file` used to report "no file", which let the built-in rules in unseen). | One hostile commit must not stop the review of everything else in the range (issue #25). The lens adds attention and drops nothing (P4). Built-in rules in place of an unreadable config would change governance unseen (I4), so that path still fails. | Return `Error::Git` again for a lying entry in the diff: drop `bad_object`, the lenient tree store and the kind check in `analyze`. For the config directory: return `Found::Missing` from `find_file` again. |
+| R35 | `Options.max_changed_files` (default 250,000, must be above 0) bounds the changed files. A change that lists more is refused with `Error::Usage` (exit 2, no model, no path in the text), by the engine, the verifier's own walk and the path list alike. It is counted while the tree diff is walked, in one visitor, and the walk stops when the count passes the limit, so at most the limit's records are kept. Counted: every entry the walk lists, before renames are paired (a rename counts twice), and every added or removed directory. Not counted: a modification of a directory by a directory where both objects really are trees. One where a side names a blob lies (R34), becomes a unit, and counts; it is told apart by the object header, as `entry_lies` does, and an unreadable header does not excuse it (the first version exempted all of them, and a hostile head carried any number past the limit; found by the security review). The message gives the limit and not the size, because the walk stops at the limit. | Measured: memory is linear in file entries, 2.2 to 3.0 KB each, so 1,000,000 files cost 2.1 to 3.0 GB, and the hunk cap did not help, because 995,000 of the 1,000,000 files were already zero-line units. Degrading would hold as many entries as building. Refusing hides nothing, because nothing is produced (P4), and the message names git diff as the way out (I6). | Raise the default, or add a summary unit later. |
 
 Rulings without a number, each recorded in the PR body for M0b:
 - A tree entry in file mode that names a non-blob makes `build_model` fail with `Error::Git`. It does not fall back to builtin rules. Reason: a corrupt object store is an honest failure, and silent builtin rules would change governance unseen. R34 narrows this: it now holds for the config path of the rules commit only. A lying entry in the diff degrades that file.
 - The `exec-check` counts every exec call-start line, failed attempts included, and requires exactly one.
 
 ## Consequences
-The numbers in code and docs resolve. A new ruling is added here in the same PR that cites it. Rulings made after M0b continue from R35.
+The numbers in code and docs resolve. A new ruling is added here in the same PR that cites it. Rulings made after M0b continue from R36.
 
 ## Undo
 Delete this file and the citations lose their target. Each row names its own undo.
