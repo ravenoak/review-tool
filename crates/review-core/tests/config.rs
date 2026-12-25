@@ -581,15 +581,48 @@ fn union_t0_adds_only_t0() {
 
 #[test]
 fn union_t0_does_not_add_what_the_other_took_from_the_builtins() {
-    // `other` is the built-ins plus its config. Adding its t0 globs twice is
-    // harmless, and nothing it lowers or raises beyond t0 leaks in.
-    let mut base = RuleSet::builtin().clone();
+    // `other` is the built-ins plus its config. Only its own t0 globs come in:
+    // not the built-ins it carries, and nothing it lowers or raises beyond t0.
+    let builtin = RuleSet::builtin();
+    let mut base = builtin.clone();
     let other =
         parse("version = 1\n[tiers]\nt0 = ['extra/**']\nt3 = ['Cargo.toml']\n").expect("other");
     base.union_t0(&other);
     assert_eq!(tier(&base, "extra/a"), Tier::T0, "the t0 glob is added");
     assert_eq!(tier(&base, "Cargo.toml"), Tier::T0);
     assert_eq!(tier(&base, "src/a.rs"), Tier::T2);
+    // The work is the built-ins' plus the one new glob: `extra/**` has two
+    // wildcards, so its factor is 3. The built-ins are not counted twice.
+    for len in [0usize, 9, 60] {
+        assert_eq!(
+            base.work_units(len),
+            builtin.work_units(len) + 3 * (len as u64 + 1),
+            "{len}"
+        );
+    }
+    // The same union again changes nothing.
+    let once = base.work_units(60);
+    base.union_t0(&other);
+    assert_eq!(base.work_units(60), once);
+}
+
+/// A merge base with the same config as `base` is the usual case: it must not
+/// charge the same globs a second time (F7).
+#[test]
+fn union_t0_of_the_same_config_adds_nothing() {
+    let cfg = "version = 1\n[tiers]\nt0 = ['old/**', 'Special.md']\nt1 = ['lib/**']\n";
+    let mut base = parse(cfg).expect("base");
+    let before = base.work_units(60);
+    base.union_t0(&parse(cfg).expect("same"));
+    assert_eq!(base.work_units(60), before);
+    assert_eq!(tier(&base, "old/a"), Tier::T0);
+    // A different glob text is added, a repeat of it is not, even within one config.
+    base.union_t0(&parse("version = 1\n[tiers]\nt0 = ['new/**', 'new/**']\n").expect("other"));
+    assert_eq!(base.work_units(60), before + 3 * 61);
+    // A t0 glob that a base config holds in a lower tier is still added: it raises.
+    let mut base = parse("version = 1\n[tiers]\nt1 = ['lib/**']\n").expect("base");
+    base.union_t0(&parse("version = 1\n[tiers]\nt0 = ['lib/**']\n").expect("other"));
+    assert_eq!(tier(&base, "lib/a"), Tier::T0);
 }
 
 /// The built-in file passes the same checks a config does.
