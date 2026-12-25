@@ -318,20 +318,30 @@ impl RuleSet {
     }
 }
 
-/// The code points above U+007F whose full Unicode case fold is plain ASCII,
-/// with that ASCII (F1). Sorted by code point. Derived with
+/// The code points above U+007F whose full Unicode case fold, or whose simple
+/// uppercase, is plain ASCII, with that ASCII (F1). Sorted by code point. It is
+/// the union of two lists, derived with
 ///
 /// ```text
 /// python3 -c "print([(hex(c), chr(c).casefold()) for c in range(0x80, 0x110000)
 ///   if chr(c).casefold().isascii() and chr(c).casefold().isalnum()])"
+/// python3 -c "print([(hex(c), chr(c).upper()) for c in range(0x80, 0x110000)
+///   if chr(c).upper().isascii() and chr(c).upper().isalpha()])"
 /// ```
 ///
-/// U+0130 folds to `i` and a combining dot, which is not ASCII, so it is not
-/// here. Of the characters here only U+212A has a canonical decomposition (to
-/// `K`, which the ASCII fold of the glob already matches), so a path in NFD
-/// needs nothing more.
-const FOLDS_TO_ASCII: [(char, &str); 11] = [
+/// The first gives U+00DF and U+1E9E (`ss`), U+017F (`s`), U+212A (`k`) and
+/// U+FB00 to U+FB06 (`ff`, `fi`, `fl`, `ffi`, `ffl`, `st`, `st`). The second adds
+/// only U+0131 (dotless i, `i`) to those. On the APFS volume of the development
+/// machine U+0131 does not name the ASCII file, so it is over-mapping that is
+/// kept as safe: it can only add attention, never hide it (P4). Every other
+/// entry was observed to collide with its ASCII name (a file created under both
+/// names was one file). U+0130 folds to `i` and a
+/// combining dot, which is not ASCII, so it is not here. Of the characters here
+/// only U+212A has a canonical decomposition (to `K`, which the ASCII fold
+/// already matches), so a path in NFD needs nothing more.
+const FOLDS_TO_ASCII: [(char, &str); 12] = [
     ('\u{DF}', "ss"),
+    ('\u{131}', "i"),
     ('\u{17F}', "s"),
     ('\u{1E9E}', "ss"),
     ('\u{212A}', "k"),
