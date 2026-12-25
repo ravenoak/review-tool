@@ -487,20 +487,45 @@ fn too_many_changed_files(limit: usize) -> Error {
 
 /// The tree walk's visitor: the recorder, behind a count that stops the walk
 /// when the number of entries passes `limit` (R35). Everything the walk lists
-/// counts, except a directory whose contents changed (a modification of a tree
-/// by a tree, which lists its children and holds no file of its own): files in
-/// every status, and directories that were added or removed, which can be units
-/// of their own when they lie (R34). A rename is not yet paired here, so it
-/// counts as its deletion and its addition. The entry that passes the limit is
-/// not recorded, so the records never number more than `limit`.
-struct Bounded {
+/// counts, except a directory whose contents changed: a modification of a tree
+/// by a tree where both objects really are trees. That entry lists its
+/// children, which count, and becomes no unit of its own. A tree-to-tree
+/// modification that has a side naming a blob lies (R34), becomes a file unit,
+/// and counts. So does every file, in every status, and every directory that
+/// was added or removed (it can lie too). Whether a side lies is read from the
+/// object header, as `entry_lies` does, with no content read, and a header that
+/// cannot be read does not excuse the entry. A rename is not yet paired here,
+/// so it counts as its deletion and its addition. The entry that passes the
+/// limit is not recorded, so the records never number more than `limit`.
+struct Bounded<'a> {
+    repo: &'a Repo,
     recorder: gix_diff::tree::Recorder,
     limit: usize,
     seen: usize,
     over: bool,
 }
 
-impl gix_diff::tree::Visit for Bounded {
+impl Bounded<'_> {
+    /// A modification of a directory by a directory that holds only trees.
+    fn is_real_directory_change(&self, change: &visit::Change) -> bool {
+        let visit::Change::Modification {
+            previous_entry_mode,
+            previous_oid,
+            entry_mode,
+            oid,
+        } = change
+        else {
+            return false;
+        };
+        previous_entry_mode.is_tree()
+            && entry_mode.is_tree()
+            && [(*previous_entry_mode, *previous_oid), (*entry_mode, *oid)]
+                .into_iter()
+                .all(|(mode, oid)| matches!(entry_lies(self.repo, mode.value(), oid), Ok(false)))
+    }
+}
+
+impl gix_diff::tree::Visit for Bounded<'_> {
     fn pop_front_tracked_path_and_set_current(&mut self) {
         self.recorder.pop_front_tracked_path_and_set_current();
     }
@@ -518,12 +543,7 @@ impl gix_diff::tree::Visit for Bounded {
     }
 
     fn visit(&mut self, change: visit::Change) -> visit::Action {
-        let directory_changed = matches!(
-            &change,
-            visit::Change::Modification { previous_entry_mode, entry_mode, .. }
-                if previous_entry_mode.is_tree() && entry_mode.is_tree()
-        );
-        if !directory_changed {
+        if !self.is_real_directory_change(&change) {
             self.seen = self.seen.saturating_add(1);
             if self.seen > self.limit {
                 self.over = true;
@@ -589,6 +609,7 @@ fn tree_changes(
         .map_err(git_error)?;
 
     let mut walk = Bounded {
+        repo,
         recorder: gix_diff::tree::Recorder::default()
             .track_location(Some(gix_diff::tree::recorder::Location::Path)),
         limit: max_entries,
