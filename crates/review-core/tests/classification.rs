@@ -933,14 +933,24 @@ fn lockfile_both_unparsable_is_flagged() {
     );
 }
 
-/// A removed lockfile has no new side, and only `Cargo.lock` is read.
+/// A removed lockfile has no new side, so there is nothing to flag.
 #[test]
-fn a_deleted_lockfile_and_other_lockfile_names_do_not_flag() {
+fn a_deleted_lockfile_does_not_flag() {
     let m = build(&review_testkit::lockfile_new_source());
     assert_eq!(flags_of(&m, "deleted/Cargo.lock"), []);
     assert_eq!(kind_of(&m, "deleted/Cargo.lock"), ContentKind::Lockfile);
+}
+
+/// This pins a gap, not a wish: only `Cargo.lock` is parsed in M1.2, so a new
+/// source in another lockfile format (here `yarn.lock`) is labeled `lockfile` at
+/// `t3` and its sources are not inspected. Issue #66 tracks it; when another
+/// format is read, this test changes with that work.
+#[test]
+fn other_lockfile_formats_are_not_inspected_yet() {
+    let m = build(&review_testkit::lockfile_new_source());
     assert_eq!(flags_of(&m, "other_names/yarn.lock"), []);
     assert_eq!(kind_of(&m, "other_names/yarn.lock"), ContentKind::Lockfile);
+    assert_eq!(class_of(&m, "other_names/yarn.lock").0, Tier::T3);
 }
 
 // ---- resource bounds of the flags ----
