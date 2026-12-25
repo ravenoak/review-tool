@@ -89,6 +89,8 @@ pub use scenarios::{
     eq_classes,
     file_to_symlink,
     governance_and_config_change,
+    hostile_config_at_explicit_base,
+    hostile_config_at_merge_base,
     hostile_config_entry,
     hostile_config_parent,
     hostile_dir_modes,

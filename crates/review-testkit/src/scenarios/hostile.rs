@@ -447,6 +447,82 @@ pub fn hostile_config_entry() -> Scenario {
     Scenario { repo, base, head }
 }
 
+/// A tree with `code.txt` (the blob `code`) and a `.review-tool/config.toml`
+/// entry that is `lie`: mode 100644 naming a tree (R34), or no config at all.
+fn config_tree(repo: &mut RepoBuilder, code: &str, lie: bool) -> String {
+    if !lie {
+        return literal_tree(repo, &[("100644", "code.txt", code)]);
+    }
+    let empty = literal_tree(repo, &[]);
+    let dir = literal_tree(repo, &[("100644", "config.toml", &empty)]);
+    // Entries are sorted by name: `.review-tool` before `code.txt`.
+    literal_tree(
+        repo,
+        &[
+            ("40000", ".review-tool", &dir),
+            ("100644", "code.txt", code),
+        ],
+    )
+}
+
+fn commit_tree(repo: &mut RepoBuilder, tree: &str, parent: Option<&str>, msg: &str) -> String {
+    let mut args = vec!["commit-tree", tree];
+    if let Some(p) = parent {
+        args.extend(["-p", p]);
+    }
+    args.extend(["-m", msg]);
+    repo.git(&args).trim().to_owned()
+}
+
+/// The config file entry lies in the merge base, and only there: `base` and
+/// `head` are clean children of one fork commit whose `.review-tool/config.toml`
+/// has mode 100644 and names a tree. The rules commit (`base`) has no config,
+/// so the lie is met only when the merge base's config is read for the union
+/// (R41). A model of this range must fail, never skip the merge base's config
+/// (R34, F5).
+///
+/// Exported by name only, like `hostile_config_entry`: every model of it is an
+/// error. It runs no program, and git is not called after the last write.
+pub fn hostile_config_at_merge_base() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    let blobs: Vec<String> = ["zero\n", "one\n", "two\n"]
+        .iter()
+        .map(|t| hash_blob(&mut repo, t.as_bytes()))
+        .collect();
+    let fork_tree = config_tree(&mut repo, &blobs[0], true);
+    let base_tree = config_tree(&mut repo, &blobs[1], false);
+    let head_tree = config_tree(&mut repo, &blobs[2], false);
+    let fork = commit_tree(&mut repo, &fork_tree, None, "fork");
+    let base = commit_tree(&mut repo, &base_tree, Some(&fork), "base");
+    let head = commit_tree(&mut repo, &head_tree, Some(&fork), "head");
+    Scenario { repo, base, head }
+}
+
+/// The config file entry lies in `base`, and the rules commit is another, clean
+/// commit: with an explicit `--rules` the config of `base` is read for the union
+/// (R41). Returns the scenario and the id of the clean rules commit, which is
+/// not a branch tip of `base` or `head` (they share only the fork). A model of
+/// `base`..`head` with `Some(rules)` must fail (R34, F5).
+///
+/// Exported by name only. It runs no program, and git is not called after the
+/// last write.
+pub fn hostile_config_at_explicit_base() -> (Scenario, String) {
+    let mut repo = RepoBuilder::new();
+    let blobs: Vec<String> = ["zero\n", "one\n", "two\n", "three\n"]
+        .iter()
+        .map(|t| hash_blob(&mut repo, t.as_bytes()))
+        .collect();
+    let fork_tree = config_tree(&mut repo, &blobs[0], false);
+    let base_tree = config_tree(&mut repo, &blobs[1], true);
+    let head_tree = config_tree(&mut repo, &blobs[2], false);
+    let rules_tree = config_tree(&mut repo, &blobs[3], false);
+    let fork = commit_tree(&mut repo, &fork_tree, None, "fork");
+    let base = commit_tree(&mut repo, &base_tree, Some(&fork), "base");
+    let head = commit_tree(&mut repo, &head_tree, Some(&fork), "head");
+    let rules = commit_tree(&mut repo, &rules_tree, Some(&fork), "rules");
+    (Scenario { repo, base, head }, rules)
+}
+
 /// The directory that holds the config file lies in the rules commit:
 /// `.review-tool` has mode 040000 and names a blob. `base` and `head` both
 /// carry it, and `code.txt` differs, so the diff is honest and only the config
