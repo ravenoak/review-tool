@@ -54,6 +54,16 @@ tasks:
       - gitleaks dir . --no-banner --redact
       - gitleaks git . --no-banner --redact
 
+  unicode:
+    desc: Needs the network, so it is NOT part of `task ci`. Regenerate the Unicode tables to a temp file and fail if it differs from crates/review-core/src/text_tables.rs
+    cmds:
+      - |
+        set -eu
+        T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+        python3 -I tools/unicode_tables.py --out "$T/text_tables.rs"
+        diff -u crates/review-core/src/text_tables.rs "$T/text_tables.rs"
+        echo "unicode: text_tables.rs matches the pinned Unicode data"
+
   privacy:
     desc: Local only. Scan tracked file names and contents and branch commit messages for private names
     cmds:
