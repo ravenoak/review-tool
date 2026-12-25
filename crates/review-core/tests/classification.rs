@@ -349,6 +349,18 @@ fn a_rename_charges_both_paths() {
     assert_eq!(m.config.error.as_deref(), Some(GLOB_WORK_EXCEEDED));
 }
 
+/// F2: the config's globs classified the files before the budget ran out, so
+/// the source stays `rules`. Only `config.error` says what happened.
+#[test]
+fn a_spent_budget_leaves_the_source_at_rules() {
+    let s = governance_and_config_change();
+    let m = build_with(&s, &work(1));
+    assert_eq!(m.config.error.as_deref(), Some(GLOB_WORK_EXCEEDED));
+    assert_eq!(m.config.source, "rules");
+    assert!(m.config.oid.is_some());
+    assert_eq!(m.config.reason, None);
+}
+
 /// An earlier error is kept: the first one wins (R44).
 #[test]
 fn a_spent_budget_keeps_an_earlier_config_error() {

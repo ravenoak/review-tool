@@ -328,6 +328,59 @@ mod tests {
         );
     }
 
+    /// The stderr text of `model` over `s` with `opts`.
+    fn model_stderr(s: &review_testkit::Scenario, opts: &Options) -> String {
+        let args: Vec<OsString> = [
+            "review-tool".as_ref(),
+            "model".as_ref(),
+            "--repo".as_ref(),
+            s.repo.path().as_os_str(),
+            "--base".as_ref(),
+            s.base.as_ref(),
+            "--head".as_ref(),
+            s.head.as_ref(),
+        ]
+        .iter()
+        .map(|a: &&std::ffi::OsStr| (*a).to_owned())
+        .collect();
+        let real = |path: &Path, model: &Model, opts: &Options| {
+            review_core::check_conservation(path, model, opts)
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_with_options(args, &mut out, &mut err, &real, opts);
+        let err = String::from_utf8(err).expect("stderr is UTF-8");
+        assert_eq!(code, 0, "{err}");
+        err
+    }
+
+    /// F2: a spent glob work budget leaves `source` at `rules`, because the
+    /// config's globs classified the earlier files. The line must not say that
+    /// the built-in rules apply: the later files are `t0`.
+    #[test]
+    fn a_spent_glob_budget_says_later_files_are_t0() {
+        let opts = Options {
+            max_glob_work: 1,
+            ..Options::default()
+        };
+        let err = model_stderr(&review_testkit::governance_and_config_change(), &opts);
+        let lines: Vec<&str> = err.lines().collect();
+        assert_eq!(lines.len(), 2, "{err}");
+        assert_eq!(lines[1], "config: glob_work_exceeded (later files are t0)");
+    }
+
+    /// F3 (#63): a config over the blob cap is not read, and the line says so.
+    #[test]
+    fn a_config_over_the_blob_cap_is_said_on_stderr() {
+        let opts = Options {
+            max_blob_bytes: 30,
+            ..Options::default()
+        };
+        let err = model_stderr(&review_testkit::stack(), &opts);
+        let lines: Vec<&str> = err.lines().collect();
+        assert_eq!(lines.len(), 2, "{err}");
+        assert_eq!(lines[1], "config: too_large (built-in rules apply)");
+    }
+
     /// R35: a change over the file limit is refused by every command with
     /// exit 2, nothing on stdout, no provenance line (no model was built) and
     /// one error line that gives the limit and names no path.
