@@ -1114,6 +1114,67 @@ fn a_diff_budget_claim_does_not_stand_in_for_the_real_reason() {
 }
 
 #[test]
+fn a_model_under_a_spent_line_bound_conserves() {
+    use review_core::model::Reason;
+    let (s, _) = shared();
+    // The fixture's text files are well over 10 lines: the bound is spent
+    // early, and later files degrade. The degraded model is still accounted for.
+    let opts = Options {
+        max_total_diff_lines: 10,
+        ..Options::default()
+    };
+    let m = build_with(s, &opts);
+    assert!(
+        m.not_analyzed
+            .iter()
+            .any(|n| n.reason == Reason::DiffWorkExceeded),
+        "{:#?}",
+        m.not_analyzed
+    );
+    check_with(s, &m, &opts).expect("a degraded model conserves");
+}
+
+#[test]
+fn a_line_bound_claim_on_a_file_that_was_analyzed_is_caught() {
+    use review_core::model::Reason;
+    // Like the byte budget: the claim cannot be derived from one file, so the
+    // recompute refuses it, and a file with line hunks after it is caught
+    // earlier by the order of the bound (`hunk_after_work`). gone.txt is the
+    // last text file that changes, and only the recompute can tell.
+    for path in ["gone.txt", "added.txt", "b.txt"] {
+        let m = tampered(|m| {
+            make_zero_line(m, path);
+            let entry = claim(m, path, Reason::DiffWorkExceeded);
+            m.not_analyzed.push(entry);
+            m.not_analyzed.sort_by(|a, b| a.path.cmp(&b.path));
+        });
+        let expected = if path == "gone.txt" {
+            "recompute"
+        } else {
+            "hunk_after_work"
+        };
+        assert_caught(&m, expected);
+    }
+}
+
+#[test]
+fn a_line_bound_claim_does_not_stand_in_for_the_real_reason() {
+    use review_core::model::Reason;
+    // blob.bin is binary. A model that says the bound was spent instead is a
+    // different model from the one the engine builds. Later files (gone.txt)
+    // have line hunks, so the order of the bound catches it first.
+    let m = tampered(|m| {
+        let entry = claim(m, "blob.bin", Reason::DiffWorkExceeded);
+        for n in &mut m.not_analyzed {
+            if n.path == "blob.bin" {
+                *n = entry.clone();
+            }
+        }
+    });
+    assert_caught(&m, "hunk_after_work");
+}
+
+#[test]
 fn files_with_no_line_changes_still_conserve() {
     // Controls for the check above: equal bytes on both sides, or a file that is
     // not analyzed, with one zero-line hunk.

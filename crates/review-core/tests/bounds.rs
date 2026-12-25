@@ -148,3 +148,273 @@ fn directory_entries_that_lie_and_change_are_counted_by_every_walk() {
     assert_refusal(check_conservation(s.repo.path(), &m, &limit(5)), 5);
     check_conservation(s.repo.path(), &m, &limit(6)).expect("at the limit");
 }
+
+// ---- R36: the line-diff work bound ----
+
+use review_core::line_count;
+use review_core::model::{Model, NotAnalyzed, Reason};
+use review_testkit::{eq_classes, with_timeout};
+use std::time::Duration;
+
+fn work(max_total_diff_lines: u64) -> Options {
+    Options {
+        max_total_diff_lines,
+        ..Options::default()
+    }
+}
+
+fn text30(tag: &str, edit: bool) -> Vec<u8> {
+    (0..30)
+        .map(|i| {
+            if edit && i == 15 {
+                format!("{tag} EDITED {i}\n")
+            } else {
+                format!("{tag} line {i}\n")
+            }
+        })
+        .collect::<String>()
+        .into_bytes()
+}
+
+/// `files` files `f1.txt`... of 30 lines each with one edit: 60 lines of old
+/// plus new for each pair, and a pair of its own for each file.
+fn edited(files: usize) -> Scenario {
+    let mut repo = RepoBuilder::new();
+    for i in 1..=files {
+        repo.write(format!("f{i}.txt"), &text30(&format!("file{i}"), false));
+    }
+    let base = repo.commit("base");
+    for i in 1..=files {
+        repo.write(format!("f{i}.txt"), &text30(&format!("file{i}"), true));
+    }
+    let head = repo.commit("head");
+    Scenario { repo, base, head }
+}
+
+fn build(s: &Scenario, opts: &Options) -> Model {
+    build_model(s.repo.path(), &s.base, &s.head, None, opts).expect("model")
+}
+
+/// The reasons the model lists, as (path, reason).
+fn listed(m: &Model) -> Vec<(&str, Reason)> {
+    m.not_analyzed
+        .iter()
+        .map(|n: &NotAnalyzed| (n.path.as_str(), n.reason))
+        .collect()
+}
+
+fn has_line_hunks(m: &Model, file: usize) -> bool {
+    m.hunks
+        .iter()
+        .any(|h| h.file == file && h.old_len + h.new_len > 0)
+}
+
+#[test]
+fn lines_are_counted_by_newline_bytes_and_a_last_line_without_one_counts() {
+    let cases: [(&[u8], u64); 8] = [
+        (b"", 0),
+        (b"\n", 1),
+        (b"a", 1),
+        (b"a\n", 1),
+        (b"a\nb", 2),
+        (b"a\nb\n", 2),
+        (b"\n\n\n", 3),
+        (b"a\r\nb\r\n", 2),
+    ];
+    for (bytes, lines) in cases {
+        assert_eq!(line_count(bytes), lines, "{bytes:?}");
+    }
+}
+
+#[test]
+fn the_files_after_the_pair_that_passes_the_line_bound_degrade() {
+    let s = edited(4);
+    // 60 lines a pair: one fits in 100, a second would make 120.
+    let opts = work(100);
+    let m = build(&s, &opts);
+    assert_eq!(m.files.len(), 4, "nothing is dropped");
+    assert!(has_line_hunks(&m, 0));
+    assert_eq!(
+        listed(&m),
+        [
+            ("f2.txt", Reason::DiffWorkExceeded),
+            ("f3.txt", Reason::DiffWorkExceeded),
+            ("f4.txt", Reason::DiffWorkExceeded),
+        ]
+    );
+    for file in 1..4 {
+        let own: Vec<_> = m.hunks.iter().filter(|h| h.file == file).collect();
+        assert_eq!(own.len(), 1, "file {file}");
+        assert_eq!(own[0].old_len + own[0].new_len, 0, "one zero-line hunk");
+    }
+    assert!(m.to_json().contains("\"diff_work_exceeded\""));
+    check_conservation(s.repo.path(), &m, &opts).expect("a degraded model conserves");
+}
+
+#[test]
+fn a_pair_that_fits_the_line_bound_exactly_is_diffed() {
+    let s = edited(4);
+    // Two pairs, 120 lines: the bound is passed by the third, not met by the second.
+    let m = build(&s, &work(120));
+    assert_eq!(
+        listed(&m),
+        [
+            ("f3.txt", Reason::DiffWorkExceeded),
+            ("f4.txt", Reason::DiffWorkExceeded),
+        ]
+    );
+    assert!(has_line_hunks(&m, 0) && has_line_hunks(&m, 1));
+}
+
+#[test]
+fn a_pair_seen_again_is_charged_once() {
+    // Paths a, b and c hold the same pair (60 lines). A bound of 90 covers
+    // that one charge and not two. A fourth path with a pair of its own needs
+    // a second charge and degrades.
+    let mut repo = RepoBuilder::new();
+    for p in ["a.txt", "b.txt", "c.txt"] {
+        repo.write(p, &text30("same", false));
+    }
+    repo.write("d.txt", &text30("other", false));
+    let base = repo.commit("base");
+    for p in ["a.txt", "b.txt", "c.txt"] {
+        repo.write(p, &text30("same", true));
+    }
+    repo.write("d.txt", &text30("other", true));
+    let head = repo.commit("head");
+    let s = Scenario { repo, base, head };
+    let m = build(&s, &work(90));
+    assert_eq!(listed(&m), [("d.txt", Reason::DiffWorkExceeded)]);
+    assert!([0, 1, 2].iter().all(|f| has_line_hunks(&m, *f)));
+}
+
+#[test]
+fn equal_blobs_are_not_charged_to_the_line_bound() {
+    // No diff runs for a pair of equal blobs, so a bound of 1 line does not
+    // degrade it.
+    let s = eq_classes();
+    let m = build(&s, &work(1));
+    assert!(
+        m.not_analyzed
+            .iter()
+            .all(|n| n.reason != Reason::DiffWorkExceeded),
+        "{:#?}",
+        m.not_analyzed
+    );
+}
+
+#[test]
+fn the_byte_budget_is_checked_before_the_line_bound() {
+    // Both are tiny and both would be passed by the first pair. The reason is
+    // the byte budget's: it is decided first, and only one of the two is ever
+    // spent.
+    let s = edited(3);
+    let opts = Options {
+        max_total_diff_bytes: 100,
+        max_total_diff_lines: 10,
+        ..Options::default()
+    };
+    let m = build(&s, &opts);
+    assert!(!m.not_analyzed.is_empty());
+    assert!(
+        m.not_analyzed
+            .iter()
+            .all(|n| n.reason == Reason::DiffBudgetExceeded),
+        "{:#?}",
+        m.not_analyzed
+    );
+    check_conservation(s.repo.path(), &m, &opts).expect("conserves");
+}
+
+#[test]
+fn the_hunk_cap_is_checked_before_the_line_bound() {
+    // Each file has three hunks; a cap of 4 is passed by f2. After that
+    // nothing is diffed, so the line bound is never reached and the reason is
+    // the cap's, for every later file.
+    let body = |edit: bool| -> Vec<u8> {
+        (0..30)
+            .map(|i| {
+                if edit && i % 10 == 5 {
+                    format!("EDITED {i}\n")
+                } else {
+                    format!("line {i}\n")
+                }
+            })
+            .collect::<String>()
+            .into_bytes()
+    };
+    let mut repo = RepoBuilder::new();
+    for p in ["f1.txt", "f2.txt", "f3.txt"] {
+        repo.write(p, &[format!("{p}\n").as_bytes(), &body(false)].concat());
+    }
+    let base = repo.commit("base");
+    for p in ["f1.txt", "f2.txt", "f3.txt"] {
+        repo.write(p, &[format!("{p}\n").as_bytes(), &body(true)].concat());
+    }
+    let head = repo.commit("head");
+    let s = Scenario { repo, base, head };
+    let opts = Options {
+        max_hunks: 4,
+        max_total_diff_lines: 130,
+        ..Options::default()
+    };
+    let m = build(&s, &opts);
+    assert_eq!(
+        listed(&m),
+        [
+            ("f2.txt", Reason::HunkCapExceeded),
+            ("f3.txt", Reason::HunkCapExceeded),
+        ]
+    );
+}
+
+#[test]
+fn a_line_bound_of_zero_is_a_usage_error() {
+    let s = edited(1);
+    match build_model(s.repo.path(), &s.base, &s.head, None, &work(0)) {
+        Err(Error::Usage(m)) => assert!(m.contains("max_total_diff_lines"), "{m}"),
+        other => panic!("expected a usage error, got {other:?}"),
+    }
+}
+
+/// The shape that is slowest per byte (#40): a low-cardinality file with its
+/// lines reversed, which defeats Histogram's chain limit. Sized small: the
+/// bound counts lines, so a few thousand lines show what 500,000 would.
+fn reversed(seed: usize) -> (Vec<u8>, Vec<u8>) {
+    let line = |i: usize| format!("{}\n", (b'A' + ((i * seed + seed) % 64) as u8) as char);
+    let old: Vec<String> = (0..3000).map(line).collect();
+    let new: Vec<String> = old.iter().rev().cloned().collect();
+    (old.concat().into_bytes(), new.concat().into_bytes())
+}
+
+#[test]
+fn reversed_low_cardinality_files_spend_the_line_bound_in_one_pair() {
+    let mut repo = RepoBuilder::new();
+    let files: Vec<_> = [3, 5, 7].iter().map(|s| reversed(*s)).collect();
+    for (i, (old, _)) in files.iter().enumerate() {
+        repo.write(format!("r{i}.txt"), old);
+    }
+    let base = repo.commit("base");
+    for (i, (_, new)) in files.iter().enumerate() {
+        repo.write(format!("r{i}.txt"), new);
+    }
+    let head = repo.commit("head");
+    let s = Scenario { repo, base, head };
+    // One pair is 6000 lines. The bound is exactly that, so the first pair is
+    // diffed and the others are not.
+    let opts = work(6000);
+    let (m, checked) = with_timeout(Duration::from_secs(60), "reversed files", move || {
+        let m = build(&s, &opts);
+        let checked = check_conservation(s.repo.path(), &m, &opts);
+        (m, checked)
+    });
+    assert!(has_line_hunks(&m, 0));
+    assert_eq!(
+        listed(&m),
+        [
+            ("r1.txt", Reason::DiffWorkExceeded),
+            ("r2.txt", Reason::DiffWorkExceeded),
+        ]
+    );
+    checked.expect("a degraded model conserves");
+}

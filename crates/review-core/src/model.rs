@@ -110,6 +110,10 @@ pub enum Reason {
     /// that names a blob. The object is never read. The file degrades to one
     /// zero-line unit and the rest of the model is built.
     BadObject,
+    /// The total lines the line diffs may read in one model were spent
+    /// (`Options::max_total_diff_lines`, R36). Like `DiffBudgetExceeded`: the
+    /// file degrades to one zero-line unit. The byte budget is checked first.
+    DiffWorkExceeded,
 }
 
 /// One file that is not fully analyzed, and why. The fields serialize in the

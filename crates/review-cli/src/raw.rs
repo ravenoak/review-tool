@@ -55,6 +55,7 @@ fn reason_name(reason: Reason) -> &'static str {
         Reason::HunkCapExceeded => "hunk_cap_exceeded",
         Reason::DiffBudgetExceeded => "diff_budget_exceeded",
         Reason::BadObject => "bad_object",
+        Reason::DiffWorkExceeded => "diff_work_exceeded",
     }
 }
 
@@ -249,7 +250,8 @@ fn push_sizes(buf: &mut String, repo: &Repo, file: &ModelFile) -> usize {
 ///   kind its mode says, so there is no size or text to show (R34). The modes
 ///   are in the notes above.
 /// * `binary`: `Binary files differ`.
-/// * `symlink`, `lfs_pointer`, `hunk_cap_exceeded`, `diff_budget_exceeded`:
+/// * `symlink`, `lfs_pointer`, `hunk_cap_exceeded`, `diff_budget_exceeded`,
+///   `diff_work_exceeded`:
 ///   both blobs through the capped reader and a line diff, marked with
 ///   `# not analyzed: <reason>, plain diff`. A symlink's blob is its target,
 ///   shown as a text line. A blob over the cap or unreadable is a marked
@@ -302,7 +304,8 @@ fn push_degraded(
         Reason::Symlink
         | Reason::LfsPointer
         | Reason::HunkCapExceeded
-        | Reason::DiffBudgetExceeded => {}
+        | Reason::DiffBudgetExceeded
+        | Reason::DiffWorkExceeded => {}
     }
     let key = (file.old_oid.clone(), file.new_oid.clone());
     // Decide before any read. A header that cannot be read is a read failure.
@@ -1228,6 +1231,98 @@ mod tests {
         let mut got = reads.borrow().clone();
         got.sort();
         assert_eq!(got, want, "only the one shown file is read");
+    }
+
+    #[test]
+    fn a_file_degraded_by_the_line_bound_shows_its_changes() {
+        let s = four_files();
+        // 60 lines a pair: one fits the model's bound, the other three degrade.
+        let opts = Options {
+            max_total_diff_lines: 100,
+            ..Options::default()
+        };
+        let model = model_of(&s, &opts);
+        let (text, missing) = render_text(&s, &model, &Options::default());
+        assert_eq!(missing, 0, "{text}");
+        assert_eq!(
+            text.matches("# not analyzed: diff_work_exceeded, plain diff\n")
+                .count(),
+            3,
+            "{text}"
+        );
+        assert!(text.contains("+file2 EDITED 15\n"), "{text}");
+        assert!(text.contains("+file4 EDITED 15\n"), "{text}");
+    }
+
+    #[test]
+    fn the_plain_diff_has_its_own_line_bound() {
+        // R36: every file is degraded (no hunks allowed) and the plain diffs
+        // may read 100 lines: one file is 60, so the second would pass it. The
+        // others are skipped and marked, counted as not shown, and still name
+        // their blobs.
+        let s = four_files();
+        let model_opts = Options {
+            max_hunks: 0,
+            ..Options::default()
+        };
+        let model = model_of(&s, &model_opts);
+        assert_eq!(model.not_analyzed.len(), 4);
+        let raw_opts = Options {
+            max_total_diff_lines: 100,
+            ..Options::default()
+        };
+        let (text, missing) = render_text(&s, &model, &raw_opts);
+        assert_eq!(missing, 3, "{text}");
+        assert_eq!(
+            text.matches("hunk_cap_exceeded, plain diff\n").count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("hunk_cap_exceeded, plain diff skipped: the diff work budget is spent\n")
+                .count(),
+            3,
+            "{text}"
+        );
+        assert!(text.contains("+file1 EDITED 5\n"), "{text}");
+        assert!(!text.contains("+file2 EDITED"), "{text}");
+        assert_eq!(text.matches("\n# old ").count(), 3, "{text}");
+    }
+
+    #[test]
+    fn paths_that_share_a_pair_are_charged_the_lines_for_every_rendering() {
+        // Like R32 for bytes: five paths, one blob pair of 2 lines. A bound of
+        // 5 shows two renderings (2, then 4). The others are skipped, marked
+        // and counted as not shown. A cache hit costs what it prints.
+        let s = shared_pair(5);
+        let opts = Options {
+            max_total_diff_lines: 5,
+            ..Options::default()
+        };
+        let model = model_of(&s, &Options::default());
+        let (text, missing) = render_text(&s, &model, &opts);
+        assert_eq!(missing, 3, "{text}");
+        assert_eq!(text.matches("symlink, plain diff\n").count(), 2, "{text}");
+        assert_eq!(
+            text.matches("symlink, plain diff skipped: the diff work budget is spent\n")
+                .count(),
+            3,
+            "{text}"
+        );
+        assert_eq!(text.matches("\n# old ").count(), 3, "{text}");
+    }
+
+    #[test]
+    fn a_bound_that_fits_every_rendering_shows_them_all() {
+        let s = shared_pair(5);
+        let opts = Options {
+            max_total_diff_lines: 10,
+            ..Options::default()
+        };
+        let model = model_of(&s, &Options::default());
+        let (text, missing) = render_text(&s, &model, &opts);
+        assert_eq!(missing, 0, "{text}");
+        assert_eq!(text.matches("-../old\n").count(), 5, "{text}");
     }
 
     /// `old.bin` becomes `new.bin` with the same bytes.
