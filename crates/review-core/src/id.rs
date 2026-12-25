@@ -107,7 +107,7 @@ fn fingerprint(
 /// carries over to a file whose identity changed. Build it with
 /// [`line_file_identity`] for a line hunk (the modes) and with
 /// [`empty_hunk_file_identity`] for a hunk with no lines (the modes and the
-/// oids). A hunk with no lines (a pure rename, a mode change, a file that is
+/// oids, length-framed). A hunk with no lines (a pure rename, a mode change, a file that is
 /// not analyzed) is `0, 0, 0, 0`. Without the oids, a binary file changed to
 /// other content would keep the same paths, modes and empty hunk, and so the
 /// same fingerprint. Oids stay out of line hunks: an oid changes when any hunk
@@ -166,22 +166,38 @@ pub fn line_file_identity(old_mode: Option<u32>, new_mode: Option<u32>) -> Vec<u
     modes(old_mode, new_mode).into_bytes()
 }
 
-/// `file_identity` for a hunk with no lines:
-/// `"{old_mode:o}:{new_mode:o}:{old_oid}:{new_oid}"`, with an empty string for
-/// an absent value. With no line content to tell versions apart, the oids do it.
+/// `file_identity` for a hunk with no lines. With no line content to tell
+/// versions apart, the oids do it. Length-framed like the fingerprint (R21), in
+/// this order, `u64` being 8 bytes little endian:
+///
+/// 1. the modes text `"{old_mode:o}:{new_mode:o}"` (empty for an absent mode),
+///    as a `u64` length and the bytes
+/// 2. the old oid: `0x00` if `None`, else `0x01`, `u64` length, the bytes
+/// 3. the new oid: the same
+///
+/// A missing oid differs from an empty one, and no text inside an oid can move
+/// a boundary. The callers pass lowercase hex oids.
 pub fn empty_hunk_file_identity(
     old_mode: Option<u32>,
     new_mode: Option<u32>,
     old_oid: Option<&str>,
     new_oid: Option<&str>,
 ) -> Vec<u8> {
-    format!(
-        "{}:{}:{}",
-        modes(old_mode, new_mode),
-        old_oid.unwrap_or_default(),
-        new_oid.unwrap_or_default()
-    )
-    .into_bytes()
+    let modes = modes(old_mode, new_mode);
+    let mut out = Vec::new();
+    out.extend_from_slice(&(modes.len() as u64).to_le_bytes());
+    out.extend_from_slice(modes.as_bytes());
+    for oid in [old_oid, new_oid] {
+        match oid {
+            None => out.push(0),
+            Some(oid) => {
+                out.push(1);
+                out.extend_from_slice(&(oid.len() as u64).to_le_bytes());
+                out.extend_from_slice(oid.as_bytes());
+            }
+        }
+    }
+    out
 }
 
 /// Id of one hunk: lowercase hex SHA-256 over these fields, in this order.

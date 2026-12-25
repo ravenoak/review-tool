@@ -6,19 +6,21 @@
 //! failure is an `Error::Conservation` whose message starts with a stable short
 //! code, the name of the check that failed (see `check_conservation`).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
-use crate::changes::{mode_kind, validate};
+use crate::changes::{Sides, changed_sides, entry_lies, mode_kind, validate};
 use crate::linediff::{LineHunk, lines};
 use crate::model::{ModelFile, ModelHunk, Reason, is_binary, is_lfs_pointer};
 use crate::repo::is_full_oid_hex;
-use crate::{Error, Model, Options, Repo, apply_hunks, build_model, changed_paths, validate_hunks};
+use crate::{Error, Model, Options, Repo, apply_hunks, build_model, validate_hunks};
 
 #[cfg(test)]
 thread_local! {
     /// How many times `check_conservation` called `apply_hunks` on this thread.
     pub(crate) static APPLY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many blobs `check_conservation` read on this thread.
+    pub(crate) static BLOB_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `apply_hunks`, counted in tests so that a test can show it is never reached
@@ -70,11 +72,18 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 /// 2. Tree completeness, with the paths the model names: `path_hex`,
 ///    `files_unsorted`, `path_duplicate`, and `path_set` (the old and new
 ///    paths of the file units differ from the paths a plain two-tree diff
-///    without rename tracking lists).
+///    without rename tracking lists). The same diff gives the modes: a file
+///    with no line hunks must have them (`mode_mismatch`, step 3).
 /// 3. Per file, from the blobs named by the model. A file with one zero-line
 ///    hunk must have no line changes (`zero_line_changed`): equal bytes, or a
-///    symlink, submodule, over-cap, binary or LFS-pointer file, or a claimed
-///    `hunk_cap_exceeded` or `diff_budget_exceeded`. A file with line hunks:
+///    symlink, submodule, bad-object, over-cap, binary or LFS-pointer file, or a claimed
+///    `hunk_cap_exceeded` or `diff_budget_exceeded`. After a file that claims
+///    `hunk_cap_exceeded`, a file with line hunks is `hunk_after_cap` and a
+///    changed text file with none that does not claim it is `cap_missing`. After
+///    a file that claims `diff_budget_exceeded` (the cap not spent first), a file
+///    with line hunks is `hunk_after_budget` and a changed text file with none
+///    that does not claim the budget is `budget_missing`. A
+///    file with line hunks:
 ///    `special_file`, `blob_oid`, `blob_unreadable`, `blob_too_large`, the
 ///    hunk problems of `validate_hunks` (`hunk_empty`, `hunk_range`,
 ///    `hunk_overlap`, `hunk_shift`, `hunk_tail`), and `reconstruct` (applying
@@ -93,10 +102,17 @@ pub fn check_conservation(repo_path: &Path, model: &Model, opts: &Options) -> Re
     // Opened first only to learn the length of an object id for this
     // repository's hash. The structure checks read nothing from it.
     let repo = Repo::open(repo_path)?;
-    check_structure(model, opts, repo.hex_len())?;
-    check_paths(&repo, model)?;
-    check_files(&repo, model, opts)?;
+    independent_checks(&repo, model, opts)?;
     recompute(repo_path, model, opts)
+}
+
+/// Steps 1 to 3: everything that does not rebuild the model. Its own function
+/// so that a test can show that a check fails on a tampered model by itself,
+/// and not only because the recompute (step 4) would refuse the model anyway.
+fn independent_checks(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> {
+    check_structure(model, opts, repo.hex_len())?;
+    let modes = check_paths(repo, model)?;
+    check_files(repo, model, opts, &modes)
 }
 
 /// Step 1. Linear in the size of the model, which is in memory already.
@@ -181,12 +197,13 @@ fn file_paths(f: &ModelFile, index: usize) -> Result<(RawPath, RawPath), Error> 
     Ok((old, new))
 }
 
-/// Step 2: tree completeness (ADR 0009, b).
-fn check_paths(repo: &Repo, model: &Model) -> Result<(), Error> {
+/// Step 2: tree completeness (ADR 0009, b). Returns the modes of the changed
+/// paths from the same diff, for the per-file checks.
+fn check_paths(repo: &Repo, model: &Model) -> Result<Sides, Error> {
     let base = repo.resolve_commit(&model.revisions.base)?;
     let head = repo.resolve_commit(&model.revisions.head)?;
     let merge_base = repo.merge_base(base, head)?;
-    let expected = changed_paths(repo, merge_base, head)?;
+    let modes = changed_sides(repo, merge_base, head)?;
 
     let mut named: BTreeSet<Vec<u8>> = BTreeSet::new();
     let mut previous: Option<(Vec<u8>, Option<Vec<u8>>)> = None;
@@ -210,13 +227,50 @@ fn check_paths(repo: &Repo, model: &Model) -> Result<(), Error> {
             }
         }
     }
-    if named != expected {
+    if named.len() != modes.len() || !named.iter().eq(modes.keys()) {
         return Err(fail(
             "path_set",
-            format!("{} named, {} changed", named.len(), expected.len()),
+            format!("{} named, {} changed", named.len(), modes.len()),
         ));
     }
-    Ok(())
+    Ok(modes)
+}
+
+/// The object id a model names for one side of a file, if it names one. An id
+/// that is not a full lowercase id for the repository's hash is `blob_oid`.
+fn parse_oid(
+    repo: &Repo,
+    oid: &Option<String>,
+    file: usize,
+) -> Result<Option<gix::ObjectId>, Error> {
+    let Some(hex) = oid else {
+        return Ok(None);
+    };
+    is_full_oid_hex(hex, repo.hex_len())
+        .then(|| gix::ObjectId::from_hex(hex.as_bytes()).ok())
+        .flatten()
+        .map(Some)
+        .ok_or_else(|| fail("blob_oid", format!("file {file}")))
+}
+
+/// Whether the tree entry of one side of a file lies about its object (R34):
+/// the mode names a kind of object and the repository holds another. Decided
+/// from the object header, the same fact the engine uses and no claim of the
+/// model, and nothing is read. A mode that does not parse is not a lie here,
+/// and the recompute rejects the model. A missing object is `blob_unreadable`.
+fn side_lies(
+    repo: &Repo,
+    mode: &Option<String>,
+    oid: &Option<String>,
+    file: usize,
+) -> Result<bool, Error> {
+    let Some(mode) = mode.as_deref().and_then(|m| u16::from_str_radix(m, 8).ok()) else {
+        return Ok(false);
+    };
+    let Some(id) = parse_oid(repo, oid, file)? else {
+        return Ok(false);
+    };
+    entry_lies(repo, mode, id).map_err(|_| fail("blob_unreadable", format!("file {file}")))
 }
 
 /// The blob a model names, if it names one: its id and its size from the
@@ -227,13 +281,9 @@ fn side_size(
     oid: &Option<String>,
     file: usize,
 ) -> Result<Option<(gix::ObjectId, u64)>, Error> {
-    let Some(hex) = oid else {
+    let Some(id) = parse_oid(repo, oid, file)? else {
         return Ok(None);
     };
-    let id = is_full_oid_hex(hex, repo.hex_len())
-        .then(|| gix::ObjectId::from_hex(hex.as_bytes()).ok())
-        .flatten()
-        .ok_or_else(|| fail("blob_oid", format!("file {file}")))?;
     let size = repo
         .blob_size(id)
         .map_err(|_| fail("blob_unreadable", format!("file {file}")))?;
@@ -254,6 +304,8 @@ fn read_side(
     if size > opts.max_blob_bytes {
         return Err(fail("blob_too_large", format!("file {file}")));
     }
+    #[cfg(test)]
+    BLOB_READS.with(|c| c.set(c.get() + 1));
     repo.read_blob(id)
         .map_err(|_| fail("blob_unreadable", format!("file {file}")))
 }
@@ -273,24 +325,59 @@ fn is_special(f: &ModelFile) -> bool {
     special(&f.old_mode) || special(&f.new_mode)
 }
 
+/// The files the model says lost their line hunks to the hunk cap or to the
+/// diff budget, by escaped path. These two reasons cannot be derived from a
+/// single file (they depend on the files before it), so they are read from the
+/// model, and the recompute checks the claim. What the order of files says about
+/// them is checked here (see `check_files`).
+struct Claims<'a> {
+    hunk_cap: HashSet<&'a str>,
+    diff_budget: HashSet<&'a str>,
+}
+
+/// The ids of the two blobs of a file, either of which may be absent.
+type PairKey = (Option<gix::ObjectId>, Option<gix::ObjectId>);
+
+/// What the verifier has worked out for a blob pair in this run (#22). Paths
+/// that hold the same two blobs are common (a copy, a vendored file), and each
+/// would be read and rebuilt again. Every entry is the verifier's own result
+/// from the repository, never a value of the model: a path is skipped only for
+/// the very pair and the very hunks that were verified before, and a model that
+/// names other hunks or another blob is checked in full. The cache holds no
+/// blob bytes, so its size is at most one entry per file.
+#[derive(Default)]
+struct Cache {
+    /// Pairs whose line hunks were validated and rebuild the text both ways,
+    /// with those hunks.
+    rebuilt: BTreeMap<PairKey, Vec<LineHunk>>,
+    /// Pairs with no line hunks: whether the bytes alone excuse it (equal,
+    /// binary or an LFS pointer), as opposed to changed text.
+    excused: BTreeMap<PairKey, bool>,
+}
+
 /// Step 3. The hunks are in file order and every file has hunks (step 1), so a
 /// file's hunks are one run.
-fn check_files(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> {
-    // The files the model says lost their line hunks to the hunk cap or to the
-    // diff budget. These two reasons cannot be derived from a single file (they
-    // depend on the files before it), so they are read from the model here, and
-    // the recompute checks the claim.
-    let capped: HashSet<&str> = model
-        .not_analyzed
-        .iter()
-        .filter(|n| {
-            matches!(
-                n.reason,
-                Reason::HunkCapExceeded | Reason::DiffBudgetExceeded
-            )
-        })
-        .map(|n| n.path.as_str())
-        .collect();
+///
+/// The hunk cap is spent at the first file whose line hunks would pass it. From
+/// then on the engine diffs nothing: every later changed text file has no line
+/// hunks and the reason `hunk_cap_exceeded` (before it looks at the diff
+/// budget). So once a file claims that reason, a later file with line hunks is
+/// `hunk_after_cap`, and a later zero-line file that is changed text without
+/// that reason is `cap_missing`. The first capped file is the first claim in
+/// file order: the one that spends the cap cannot be found without a diff, and
+/// the recompute checks it.
+fn check_files(repo: &Repo, model: &Model, opts: &Options, modes: &Sides) -> Result<(), Error> {
+    let claims = Claims {
+        hunk_cap: claimed(model, |r| r == Reason::HunkCapExceeded),
+        diff_budget: claimed(model, |r| r == Reason::DiffBudgetExceeded),
+    };
+    // An earlier file claims the hunk cap, or, if it is not spent, the diff
+    // budget. The engine can spend only one of them: once the cap is spent
+    // nothing is diffed and the budget cannot be, and once the budget is spent
+    // nothing is diffed and the cap cannot be.
+    let mut cap_spent = false;
+    let mut budget_spent = false;
+    let mut cache = Cache::default();
     let mut start = 0;
     while let Some(first) = model.hunks.get(start) {
         let file = first.file;
@@ -304,13 +391,83 @@ fn check_files(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> 
             .files
             .get(file)
             .ok_or_else(|| fail("hunk_file_range", format!("file {file}")))?;
+        check_sides(f, file, modes)?;
         // A file with no line hunks has its one zero-line hunk (step 1) and
         // nothing to rebuild, but it must really have no line changes.
         if group.iter().all(is_zero) {
-            check_no_line_changes(repo, f, file, opts, &capped)?;
+            let spent = Spent {
+                cap: cap_spent,
+                budget: budget_spent,
+            };
+            check_no_line_changes(repo, f, file, opts, &claims, spent, &mut cache)?;
         } else {
-            check_file(repo, f, group, file, opts)?;
+            if cap_spent {
+                return Err(fail("hunk_after_cap", format!("file {file}")));
+            }
+            if budget_spent {
+                return Err(fail("hunk_after_budget", format!("file {file}")));
+            }
+            check_file(repo, f, group, file, opts, &mut cache)?;
         }
+        if !cap_spent && !budget_spent && !claims.hunk_cap.is_empty() {
+            cap_spent = claims.hunk_cap.contains(shown_path(f, file)?.as_str());
+        }
+        if !cap_spent && !budget_spent && !claims.diff_budget.is_empty() {
+            budget_spent = claims.diff_budget.contains(shown_path(f, file)?.as_str());
+        }
+    }
+    Ok(())
+}
+
+/// The paths (escaped text) that `not_analyzed` lists with a reason that `pick`
+/// accepts.
+fn claimed(model: &Model, pick: impl Fn(Reason) -> bool) -> HashSet<&str> {
+    model
+        .not_analyzed
+        .iter()
+        .filter(|n| pick(n.reason))
+        .map(|n| n.path.as_str())
+        .collect()
+}
+
+/// The path a file is named by in `not_analyzed`: the escaped text of the new
+/// path, else the old one.
+fn shown_path(f: &ModelFile, file: usize) -> Result<String, Error> {
+    let (old_path, new_path) = file_paths(f, file)?;
+    Ok(crate::escape_text(
+        &new_path.or(old_path).unwrap_or_default(),
+    ))
+}
+
+/// The modes and the objects of a file must be the ones the tree holds, as the
+/// plain two-tree diff lists them for the file's own paths: the old side at the
+/// old path, the new side at the new path (`mode_mismatch`, `oid_mismatch`).
+/// Nothing else ties them to the tree before the recompute. For a file with no
+/// line hunks they are not read at all, and a tree oid on a side would pass as a
+/// lie of the tree (`bad_object`), the same blob on both sides as equal bytes.
+fn check_sides(f: &ModelFile, file: usize, sides: &Sides) -> Result<(), Error> {
+    let (old_path, new_path) = file_paths(f, file)?;
+    let in_tree = |path: &RawPath, old_side: bool| {
+        let (old, new) = path.as_ref().and_then(|p| sides.get(p))?;
+        if old_side { *old } else { *new }
+    };
+    // A mode that does not parse is not one the tree holds.
+    let mode_of = |mode: &Option<String>| match mode {
+        None => Ok(None),
+        Some(text) => u16::from_str_radix(text, 8)
+            .map(Some)
+            .map_err(|_| fail("mode_mismatch", format!("file {file}"))),
+    };
+    let (old, new) = (in_tree(&old_path, true), in_tree(&new_path, false));
+    if mode_of(&f.old_mode)? != old.map(|(mode, _)| mode)
+        || mode_of(&f.new_mode)? != new.map(|(mode, _)| mode)
+    {
+        return Err(fail("mode_mismatch", format!("file {file}")));
+    }
+    // Compared as text: the model's id need not parse for this to fail.
+    let id_of = |side: Option<(u16, gix::ObjectId)>| side.map(|(_, id)| id.to_string());
+    if f.old_oid != id_of(old) || f.new_oid != id_of(new) {
+        return Err(fail("oid_mismatch", format!("file {file}")));
     }
     Ok(())
 }
@@ -318,19 +475,38 @@ fn check_files(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> 
 /// A file whose one hunk has no lines must not hide a change. It passes if the
 /// two sides hold the same bytes (a pure rename, a mode change, an added empty
 /// file), or if the engine would not have line-diffed it: a symlink or a
-/// submodule, a blob over `max_blob_bytes`, a binary file or an LFS pointer.
+/// submodule, an entry that lies about its object (`bad_object`, R34), a blob
+/// over `max_blob_bytes`, a binary file or an LFS pointer.
 /// Each of those is derived here from the modes and the blobs, with the
 /// engine's own rules and order, and not taken from `not_analyzed`. The one
 /// reasons that cannot be derived are `hunk_cap_exceeded` and
 /// `diff_budget_exceeded`, which are read from the model and checked by the
 /// recompute.
+/// Which of the two bounds an earlier file in the model has claimed.
+#[derive(Clone, Copy)]
+struct Spent {
+    cap: bool,
+    budget: bool,
+}
+
 fn check_no_line_changes(
     repo: &Repo,
     f: &ModelFile,
     file: usize,
     opts: &Options,
-    capped: &HashSet<&str>,
+    claims: &Claims,
+    spent: Spent,
+    cache: &mut Cache,
 ) -> Result<(), Error> {
+    // An entry that lies about its object (R34) has nothing to read. It is
+    // found here from the repository, and not from the model's `not_analyzed`.
+    // It comes before the special files, as in the engine: the type bits make
+    // 040755 a directory, and only the type bits.
+    if side_lies(repo, &f.old_mode, &f.old_oid, file)?
+        || side_lies(repo, &f.new_mode, &f.new_oid, file)?
+    {
+        return Ok(());
+    }
     if is_special(f) {
         return Ok(());
     }
@@ -345,23 +521,41 @@ fn check_no_line_changes(
     {
         return Ok(());
     }
-    let old = read_side(repo, &f.old_oid, opts, file)?;
-    let new = read_side(repo, &f.new_oid, opts, file)?;
-    if old == new
-        || is_binary(&old)
-        || is_binary(&new)
-        || is_lfs_pointer(&old)
-        || is_lfs_pointer(&new)
-    {
+    let key = (old_size.map(|(id, _)| id), new_size.map(|(id, _)| id));
+    let excused = match cache.excused.get(&key) {
+        Some(excused) => *excused,
+        None => {
+            let old = read_side(repo, &f.old_oid, opts, file)?;
+            let new = read_side(repo, &f.new_oid, opts, file)?;
+            let excused = old == new
+                || is_binary(&old)
+                || is_binary(&new)
+                || is_lfs_pointer(&old)
+                || is_lfs_pointer(&new);
+            cache.excused.insert(key, excused);
+            excused
+        }
+    };
+    if excused {
         return Ok(());
     }
-    // Text that differs, with no line hunk: only a spent hunk cap allows it.
-    let (old_path, new_path) = file_paths(f, file)?;
-    let shown = new_path.or(old_path).unwrap_or_default();
-    if capped.contains(crate::escape_text(&shown).as_str()) {
+    // Text that differs, with no line hunk: only a spent hunk cap or a spent
+    // diff budget allows it. After the cap is spent it must be the cap, and
+    // after the budget is spent it must be the budget, as the engine gives them.
+    let shown = shown_path(f, file)?;
+    let capped = claims.hunk_cap.contains(shown.as_str());
+    let budgeted = claims.diff_budget.contains(shown.as_str());
+    let (excused, code) = if spent.cap {
+        (capped, "cap_missing")
+    } else if spent.budget {
+        (budgeted, "budget_missing")
+    } else {
+        (capped || budgeted, "zero_line_changed")
+    };
+    if excused {
         return Ok(());
     }
-    Err(fail("zero_line_changed", format!("file {file}")))
+    Err(fail(code, format!("file {file}")))
 }
 
 fn check_file(
@@ -370,12 +564,11 @@ fn check_file(
     group: &[ModelHunk],
     file: usize,
     opts: &Options,
+    cache: &mut Cache,
 ) -> Result<(), Error> {
     if is_special(f) {
         return Err(fail("special_file", format!("file {file}")));
     }
-    let old = read_side(repo, &f.old_oid, opts, file)?;
-    let new = read_side(repo, &f.new_oid, opts, file)?;
     let hunks: Vec<LineHunk> = group
         .iter()
         .map(|h| LineHunk {
@@ -385,6 +578,16 @@ fn check_file(
             new_len: h.new_len,
         })
         .collect();
+    let key = (
+        parse_oid(repo, &f.old_oid, file)?,
+        parse_oid(repo, &f.new_oid, file)?,
+    );
+    // The same blobs with the same hunks were rebuilt before.
+    if cache.rebuilt.get(&key) == Some(&hunks) {
+        return Ok(());
+    }
+    let old = read_side(repo, &f.old_oid, opts, file)?;
+    let new = read_side(repo, &f.new_oid, opts, file)?;
     validate_hunks(lines(&old).count(), lines(&new).count(), &hunks)
         .map_err(|e| fail(e.problem.code(), format!("file {file}, hunk {}", e.index)))?;
     // The hunks are valid: the output is the unchanged lines plus the lines the
@@ -410,6 +613,7 @@ fn check_file(
     if apply(&new, &old, &back) != old {
         return Err(fail("reconstruct", format!("file {file}, inverse")));
     }
+    cache.rebuilt.insert(key, hunks);
     Ok(())
 }
 
@@ -541,5 +745,479 @@ mod tests {
             );
             assert_eq!(calls(), 0, "{name}: apply_hunks ran on tampered hunks");
         }
+    }
+
+    // ---- #4: checks that do not lean on the recompute ----
+    //
+    // Each tampered model below is one the recompute would refuse (it differs
+    // from what the engine builds). The tests call `independent_checks`, which
+    // stops before the recompute, so that each shows its own check at work: with
+    // the check removed the tampered model passes.
+
+    fn independent(repo: &RepoBuilder, model: &crate::Model, opts: &Options) -> Result<(), Error> {
+        independent_checks(&Repo::open(repo.path()).unwrap(), model, opts)
+    }
+
+    fn code_of(result: Result<(), Error>) -> String {
+        match result {
+            Err(Error::Conservation(message)) => message.split(' ').next().unwrap().to_owned(),
+            other => panic!("expected a conservation failure, got {other:?}"),
+        }
+    }
+
+    /// Three files of 30 lines, each edited at the given lines (one hunk per
+    /// edit, as the edits are far apart). With `max_hunks` 3 the model has
+    /// `a.txt` with its two hunks, and `b.txt` and `c.txt` capped: `a` and `b`
+    /// would need four hunks, so `b` is the first capped file.
+    fn capped_repo() -> (RepoBuilder, String, String) {
+        let text = |tag: &str, edits: &[usize]| -> Vec<u8> {
+            (0..30)
+                .map(|i| {
+                    if edits.contains(&i) {
+                        format!("{tag} EDITED {i}\n")
+                    } else {
+                        format!("{tag} line {i}\n")
+                    }
+                })
+                .collect::<String>()
+                .into_bytes()
+        };
+        let mut repo = RepoBuilder::new();
+        for (name, tag) in [("a.txt", "a"), ("b.txt", "b"), ("c.txt", "c")] {
+            repo.write(name, &text(tag, &[]));
+        }
+        let base = repo.commit("base");
+        repo.write("a.txt", &text("a", &[5, 20]));
+        repo.write("b.txt", &text("b", &[5, 20]));
+        repo.write("c.txt", &text("c", &[5]));
+        let head = repo.commit("head");
+        (repo, base, head)
+    }
+
+    fn with_cap(max_hunks: usize) -> Options {
+        Options {
+            max_hunks,
+            ..Options::default()
+        }
+    }
+
+    #[test]
+    fn an_honest_capped_model_passes_the_independent_checks() {
+        let (repo, base, head) = capped_repo();
+        let opts = with_cap(3);
+        let model = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        let claimed: Vec<&str> = model.not_analyzed.iter().map(|n| n.path.as_str()).collect();
+        assert_eq!(claimed, ["b.txt", "c.txt"]);
+        independent(&repo, &model, &opts).expect("an honest model passes");
+    }
+
+    /// `c.txt` has its line hunks back although `b.txt` before it is capped.
+    /// The totals stay within the cap (2 + 1), the hunks are valid, and they
+    /// rebuild the text, so only the order of the cap says it is wrong.
+    #[test]
+    fn a_file_with_line_hunks_after_the_first_capped_file_is_caught() {
+        let (repo, base, head) = capped_repo();
+        let opts = with_cap(3);
+        let capped = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        let full = build_model(repo.path(), &base, &head, None, &Options::default()).unwrap();
+        let mut m = capped.clone();
+        m.hunks.retain(|h| h.file != 2);
+        m.hunks
+            .extend(full.hunks.iter().filter(|h| h.file == 2).cloned());
+        m.not_analyzed.retain(|n| n.path != "c.txt");
+        assert_eq!(code_of(independent(&repo, &m, &opts)), "hunk_after_cap");
+    }
+
+    /// `c.txt` is changed text with no line hunks after a capped file, and
+    /// claims the diff budget in place of the cap. That reason excuses a zero-line
+    /// changed file by itself, but once the cap is spent the engine gives every
+    /// later changed text file the cap first.
+    #[test]
+    fn a_later_changed_text_file_must_be_capped_too() {
+        let (repo, base, head) = capped_repo();
+        let opts = with_cap(3);
+        let mut m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        for n in &mut m.not_analyzed {
+            if n.path == "c.txt" {
+                n.reason = crate::model::Reason::DiffBudgetExceeded;
+            }
+        }
+        assert_eq!(code_of(independent(&repo, &m, &opts)), "cap_missing");
+    }
+
+    /// The three files of `capped_repo` with a diff budget that `a.txt` fits and
+    /// `b.txt` would pass: `b.txt` is the first file that claims
+    /// `diff_budget_exceeded`, and `c.txt` after it claims it too.
+    fn budget_options() -> Options {
+        Options {
+            max_total_diff_bytes: 700,
+            ..Options::default()
+        }
+    }
+
+    #[test]
+    fn an_honest_model_that_spent_the_diff_budget_passes_the_independent_checks() {
+        let (repo, base, head) = capped_repo();
+        let opts = budget_options();
+        let model = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        let claimed: Vec<(&str, crate::model::Reason)> = model
+            .not_analyzed
+            .iter()
+            .map(|n| (n.path.as_str(), n.reason))
+            .collect();
+        assert_eq!(
+            claimed,
+            [
+                ("b.txt", crate::model::Reason::DiffBudgetExceeded),
+                ("c.txt", crate::model::Reason::DiffBudgetExceeded)
+            ]
+        );
+        independent(&repo, &model, &opts).expect("an honest model passes");
+    }
+
+    /// `c.txt` has its line hunks back although `b.txt` before it claims the
+    /// budget. The hunks are valid and rebuild the text, so only the order of
+    /// the budget says it is wrong (F5).
+    #[test]
+    fn a_file_with_line_hunks_after_the_first_budget_claim_is_caught() {
+        let (repo, base, head) = capped_repo();
+        let opts = budget_options();
+        let spent = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        let full = build_model(repo.path(), &base, &head, None, &Options::default()).unwrap();
+        let mut m = spent.clone();
+        m.hunks.retain(|h| h.file != 2);
+        m.hunks
+            .extend(full.hunks.iter().filter(|h| h.file == 2).cloned());
+        m.not_analyzed.retain(|n| n.path != "c.txt");
+        assert_eq!(code_of(independent(&repo, &m, &opts)), "hunk_after_budget");
+    }
+
+    /// `c.txt` is changed text with no line hunks after the file that spent the
+    /// budget, and claims nothing, or claims the hunk cap. The engine gives
+    /// every later changed text file the budget (the cap cannot be spent once the
+    /// budget is: no pair is diffed any more).
+    #[test]
+    fn a_later_changed_text_file_must_claim_the_budget() {
+        let (repo, base, head) = capped_repo();
+        let opts = budget_options();
+        let honest = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        let mut none = honest.clone();
+        none.not_analyzed.retain(|n| n.path != "c.txt");
+        assert_eq!(code_of(independent(&repo, &none, &opts)), "budget_missing");
+        let mut capped = honest.clone();
+        for n in &mut capped.not_analyzed {
+            if n.path == "c.txt" {
+                n.reason = crate::model::Reason::HunkCapExceeded;
+            }
+        }
+        assert_eq!(
+            code_of(independent(&repo, &capped, &opts)),
+            "budget_missing"
+        );
+    }
+
+    fn tamper_mode(m: &mut crate::Model, path: &str, old: Option<&str>, new: Option<&str>) {
+        let f = m
+            .files
+            .iter_mut()
+            .find(|f| f.new_path.as_deref().or(f.old_path.as_deref()) == Some(path))
+            .unwrap();
+        if let Some(mode) = old {
+            f.old_mode = Some(mode.to_owned());
+        }
+        if let Some(mode) = new {
+            f.new_mode = Some(mode.to_owned());
+        }
+    }
+
+    /// A mode in the model that the tree does not hold, on a zero-line file.
+    /// No other check reads these modes: only the fingerprint holds them, and
+    /// the recompute is the one place that rebuilds a fingerprint.
+    #[test]
+    fn the_mode_of_a_zero_line_file_must_be_the_mode_in_the_tree() {
+        use review_testkit::{mode_only, rename_pure, symlink_added};
+        let opts = Options::default();
+        // (scenario, path, old mode to write, new mode to write)
+        type Case = (
+            review_testkit::Scenario,
+            &'static str,
+            Option<&'static str>,
+            Option<&'static str>,
+        );
+        let cases: Vec<Case> = vec![
+            // A mode change: the new side says it did not change.
+            (mode_only(), "mode.sh", None, Some("100644")),
+            // A pure rename: the old side.
+            (rename_pure(), "renamed_a.txt", Some("100755"), None),
+            // A symlink, which is never read: the mode is still the tree's.
+            (symlink_added(), "link", None, Some("120777")),
+        ];
+        for (s, path, old, new) in cases {
+            let mut m = build_model(s.repo.path(), &s.base, &s.head, None, &opts).unwrap();
+            independent(&s.repo, &m, &opts).expect("the honest model passes");
+            tamper_mode(&mut m, path, old, new);
+            assert_eq!(
+                code_of(independent(&s.repo, &m, &opts)),
+                "mode_mismatch",
+                "{path}"
+            );
+        }
+    }
+
+    // ---- #22: a blob pair is read and rebuilt once ----
+
+    fn reads() -> usize {
+        BLOB_READS.with(std::cell::Cell::get)
+    }
+
+    fn reset() {
+        APPLY_CALLS.with(|c| c.set(0));
+        BLOB_READS.with(|c| c.set(0));
+    }
+
+    /// 200 paths hold one pair of blobs, with three hunks each. The verifier
+    /// reads the pair and rebuilds the text once, forward and back, and not once
+    /// per path. Measured before the change (debug build, `lines` = 20,000):
+    /// `build_model` 0.87 s, `check_conservation` 4.86 s. After it,
+    /// `check_conservation` is little more than the recompute inside it, so a
+    /// time limit that fails the old code (5 s) leaves no margin over the new
+    /// one (about 1 s) on a slow runner: the test counts the work instead.
+    #[test]
+    fn paths_that_share_a_blob_pair_are_read_and_rebuilt_once() {
+        let s = review_testkit::shared_blob_pair(200, 2000);
+        let opts = Options::default();
+        let model = build_model(s.repo.path(), &s.base, &s.head, None, &opts).unwrap();
+        assert_eq!((model.files.len(), model.hunks.len()), (200, 600));
+        reset();
+        independent(&s.repo, &model, &opts).expect("an honest model passes");
+        assert_eq!(calls(), 2, "apply_hunks: forward and back, once");
+        assert_eq!(reads(), 2, "the old and the new blob, once");
+    }
+
+    /// The same for files with no line hunks: the hunk cap is spent at the first
+    /// file, so all 200 paths are changed text that claims the cap, and the
+    /// verifier classifies the pair once.
+    #[test]
+    fn zero_line_paths_that_share_a_blob_pair_are_read_once() {
+        let s = review_testkit::shared_blob_pair(200, 2000);
+        let opts = with_cap(1);
+        let model = build_model(s.repo.path(), &s.base, &s.head, None, &opts).unwrap();
+        assert_eq!((model.files.len(), model.hunks.len()), (200, 200));
+        reset();
+        independent(&s.repo, &model, &opts).expect("an honest model passes");
+        assert_eq!(reads(), 2, "the old and the new blob, once");
+    }
+
+    /// Three paths. `p.txt` goes from blob A to blob C. `q.txt` shares the old
+    /// blob with it and `r.txt` shares the new one, and each is given the hunk of
+    /// `p.txt`, which does not rebuild them. A cache that keyed on only one of
+    /// the two ids would take the hunk as verified.
+    fn pairs_sharing_one_side() -> (RepoBuilder, String, String) {
+        let mut repo = RepoBuilder::new();
+        repo.write("p.txt", b"a\nb\nc\n");
+        repo.write("q.txt", b"a\nb\nc\n");
+        repo.write("r.txt", b"a\nb1\nb2\nc\n");
+        let base = repo.commit("base");
+        repo.write("p.txt", b"a\nX\nc\n");
+        repo.write("q.txt", b"a\nY\nZ\nc\n");
+        repo.write("r.txt", b"a\nX\nc\n");
+        let head = repo.commit("head");
+        (repo, base, head)
+    }
+
+    #[test]
+    fn a_pair_that_shares_only_one_blob_is_not_taken_as_verified() {
+        let (repo, base, head) = pairs_sharing_one_side();
+        let opts = Options::default();
+        let model = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        independent(&repo, &model, &opts).expect("an honest model passes");
+        // p.txt (file 0) has one hunk, (1,1,1,1). The others get its numbers.
+        let p_hunk = model.hunks[0].clone();
+        assert_eq!((p_hunk.old_len, p_hunk.new_len), (1, 1));
+        for (name, file) in [("q.txt", 1), ("r.txt", 2)] {
+            let mut m = model.clone();
+            for h in m.hunks.iter_mut().filter(|h| h.file == file) {
+                (h.old_start, h.old_len, h.new_start, h.new_len) = (
+                    p_hunk.old_start,
+                    p_hunk.old_len,
+                    p_hunk.new_start,
+                    p_hunk.new_len,
+                );
+            }
+            // Two ids stay different: the duplicate-id check is not what is tested.
+            assert_eq!(
+                code_of(independent(&repo, &m, &opts)),
+                "hunk_tail",
+                "{name}"
+            );
+        }
+    }
+
+    /// The same pair with other hunks is verified on its own, not skipped.
+    #[test]
+    fn the_same_pair_with_other_hunks_is_verified_again() {
+        let s = review_testkit::shared_blob_pair(3, 2000);
+        let opts = Options::default();
+        let mut model = build_model(s.repo.path(), &s.base, &s.head, None, &opts).unwrap();
+        independent(&s.repo, &model, &opts).expect("an honest model passes");
+        // The third path (file 2) says its first hunk adds one more line.
+        let at = model.hunks.iter().position(|h| h.file == 2).unwrap();
+        model.hunks[at].new_len += 1;
+        assert!(independent(&s.repo, &model, &opts).is_err());
+    }
+
+    /// The pair of a path with no line hunks is classified from its own two
+    /// blobs. `p.txt` is a mode change (one blob on both sides, so the bytes
+    /// excuse it). `q.txt` is a real text edit that shares the old blob with it
+    /// (case one) or the new blob (case two), and is given a zero-line hunk.
+    #[test]
+    fn a_zero_line_pair_that_shares_one_blob_is_classified_on_its_own() {
+        use crate::model::ModelHunk;
+        for (name, q_old, q_new) in [
+            ("shared new blob", "old text\n", "same\n"),
+            ("shared old blob", "same\n", "new text\n"),
+        ] {
+            let mut repo = RepoBuilder::new();
+            repo.write("p.txt", b"same\n");
+            repo.write("q.txt", q_old.as_bytes());
+            let base = repo.commit("base");
+            repo.chmod_x("p.txt");
+            repo.write("q.txt", q_new.as_bytes());
+            let head = repo.commit("head");
+            let opts = Options::default();
+            let model = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+            independent(&repo, &model, &opts).expect("an honest model passes");
+            let mut m = model.clone();
+            let template = m.hunks.pop().expect("q.txt is the last file");
+            assert_eq!(template.file, 1);
+            m.hunks.push(ModelHunk {
+                id: "f".repeat(64),
+                fingerprint: "e".repeat(64),
+                old_start: 0,
+                old_len: 0,
+                new_start: 0,
+                new_len: 0,
+                ..template
+            });
+            assert_eq!(
+                code_of(independent(&repo, &m, &opts)),
+                "zero_line_changed",
+                "{name}"
+            );
+        }
+    }
+
+    /// The independent diff names a directory-type entry with permission bits
+    /// that names a blob, with its mode (F1).
+    #[test]
+    fn changed_sides_names_a_directory_mode_with_permission_bits_that_lies() {
+        let s = review_testkit::hostile_dir_modes();
+        let repo = Repo::open(s.repo.path()).unwrap();
+        let (base, head) = (
+            repo.resolve_commit(&s.base).unwrap(),
+            repo.resolve_commit(&s.head).unwrap(),
+        );
+        type Pair = (Option<u16>, Option<u16>);
+        let modes: Vec<(Vec<u8>, Pair)> = crate::changes::changed_sides(&repo, base, head)
+            .unwrap()
+            .into_iter()
+            .map(|(p, (o, n))| (p, (o.map(|s| s.0), n.map(|s| s.0))))
+            .collect();
+        let odd = Some(0o040755);
+        let expected: Vec<(Vec<u8>, Pair)> = vec![
+            (b"odd_add".to_vec(), (None, odd)),
+            (b"odd_del".to_vec(), (odd, None)),
+            (b"odd_mod".to_vec(), (odd, odd)),
+            (b"x.txt".to_vec(), (Some(0o100644), Some(0o100644))),
+        ];
+        assert_eq!(modes, expected);
+    }
+
+    // ---- F4: the oids of a file are the tree's ----
+
+    /// One text file edited, with its line hunks replaced by the one zero-line
+    /// hunk of a file with no changes. The two oids are what the test sets.
+    fn zero_line_edit(old: Option<&str>, new: Option<&str>) -> Result<(), Error> {
+        use crate::model::ModelHunk;
+        let mut repo = RepoBuilder::new();
+        repo.write("f.txt", b"one\ntwo\n");
+        let base = repo.commit("base");
+        repo.write("f.txt", b"one\nTWO\n");
+        let head = repo.commit("head");
+        let opts = Options::default();
+        let mut m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        independent(&repo, &m, &opts).expect("an honest model passes");
+        let template = m.hunks.pop().unwrap();
+        m.hunks = vec![ModelHunk {
+            old_start: 0,
+            old_len: 0,
+            new_start: 0,
+            new_len: 0,
+            ..template
+        }];
+        if let Some(old) = old {
+            m.files[0].old_oid = Some(old.to_owned());
+        }
+        if let Some(new) = new {
+            m.files[0].new_oid = Some(new.to_owned());
+        }
+        independent(&repo, &m, &opts)
+    }
+
+    /// A model that names other objects than the tree does, on a file with no
+    /// line hunks. Today the oid of such a file is checked by nothing before the
+    /// recompute: a tree oid on a side is taken for a lie of the tree (the file
+    /// has nothing to read), and the same blob on both sides has equal bytes.
+    #[test]
+    fn the_oids_of_a_zero_line_file_must_be_the_trees() {
+        let mut repo = RepoBuilder::new();
+        repo.write("f.txt", b"one\ntwo\n");
+        repo.commit("base");
+        let root_tree = repo.git(&["rev-parse", "HEAD^{tree}"]).trim().to_owned();
+        let old_blob = repo.git(&["rev-parse", "HEAD:f.txt"]).trim().to_owned();
+        // A tree oid on the new side.
+        assert_eq!(
+            code_of(zero_line_edit(None, Some(&root_tree))),
+            "oid_mismatch"
+        );
+        // The same blob on both sides: equal bytes, so nothing reads a change.
+        assert_eq!(
+            code_of(zero_line_edit(None, Some(&old_blob))),
+            "oid_mismatch"
+        );
+    }
+
+    #[test]
+    fn the_oids_of_a_renamed_file_are_checked_per_path() {
+        use review_testkit::rename_pure;
+        let mut s = rename_pure();
+        // Another blob that the repository holds.
+        s.repo.write("other.txt", b"another file\n");
+        let other = s
+            .repo
+            .git(&["hash-object", "-w", "other.txt"])
+            .trim()
+            .to_owned();
+        let opts = Options::default();
+        let model = build_model(s.repo.path(), &s.base, &s.head, None, &opts).unwrap();
+        independent(&s.repo, &model, &opts).expect("an honest model passes");
+        // The old and the new side each name the wrong object.
+        for side in [true, false] {
+            let mut m = model.clone();
+            if side {
+                m.files[0].old_oid = Some(other.clone());
+            } else {
+                m.files[0].new_oid = Some(other.clone());
+            }
+            assert_eq!(
+                code_of(independent(&s.repo, &m, &opts)),
+                "oid_mismatch",
+                "old side: {side}"
+            );
+        }
+        // A side that the file does not have.
+        let mut m = model.clone();
+        m.files[0].old_oid = None;
+        assert_eq!(code_of(independent(&s.repo, &m, &opts)), "oid_mismatch");
     }
 }

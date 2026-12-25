@@ -28,6 +28,10 @@ pub fn reject_repo_local(meta: &gix::config::file::Metadata) -> bool {
 /// error, and `core.commitGraph` is read from repo-local config, which the
 /// filter does not hide from gix's own lookup of that key.
 ///
+/// gix's own 16 MiB allocation limit for a repository owned by another user
+/// (reduced trust) stays on, on purpose (#45). Our `max_blob_bytes` checks blob
+/// headers only, so that limit is the only bound on a commit or a tree there.
+///
 /// Public (and hidden from docs) for the same reason as `reject_repo_local`:
 /// the tests open a repository with exactly these options.
 #[doc(hidden)]
@@ -177,10 +181,27 @@ impl Repo {
     /// refused with `Error::Usage` before gix opens it. Nothing is discovered
     /// upward from `path`.
     pub fn open(path: &Path) -> Result<Repo, Error> {
+        Self::open_with(path, hardened_options())
+    }
+
+    /// `open` with the trust level forced, as for a repository owned by
+    /// another user. A second user cannot be made in a test. The options are
+    /// still `hardened_options()`, so this only changes what gix does at that
+    /// trust level (#45).
+    ///
+    /// Public (and hidden from docs) only for the integration tests. This is
+    /// test support: production code must never call it, because it can lower
+    /// the trust that `open` gives a repository.
+    #[doc(hidden)]
+    pub fn open_enforcing_trust(path: &Path, trust: gix::sec::Trust) -> Result<Repo, Error> {
+        Self::open_with(path, hardened_options().with_enforced_trust(trust))
+    }
+
+    fn open_with(path: &Path, options: gix::open::Options) -> Result<Repo, Error> {
         if let Some(git_dir) = guess_git_dir(path) {
             refuse_unsupported(&git_dir)?;
         }
-        let repo = gix::open_opts(path, hardened_options()).map_err(git_error)?;
+        let repo = gix::open_opts(path, options).map_err(git_error)?;
         // The authoritative check, for layouts the guess does not cover.
         refuse_unsupported(repo.common_dir())?;
         Ok(Repo { repo })
@@ -253,7 +274,9 @@ impl Repo {
     /// What `path` names in `commit`'s tree, without reading the blob.
     ///
     /// A path that runs through a symlink, a submodule or a file is `Missing`.
-    /// Nothing is followed (a symlink target is never read, a gitlink id is
+    /// A directory entry on the way that names an object that is not a tree is
+    /// an `Error::Git` (R34): the tree and the object disagree, which is not "no
+    /// file". Nothing is followed (a symlink target is never read, a gitlink id is
     /// never looked up), so a caller that wants a fixed file treats such a path
     /// as "no file". `path` is split on `/`, and each part must match a name
     /// exactly (see `read_at`).
@@ -281,12 +304,23 @@ impl Repo {
                 // directory entry may name a blob. Check the kind from the
                 // header (no read), then convert with a fallible call. gix's
                 // `into_tree` panics on a wrong kind, so it is never used.
+                // A lie is an error and not "no file": a caller that reads
+                // rules through this path (the config, I4) must not fall back
+                // to built-in rules because the tree says one thing and the
+                // object another (R34).
                 let header = self
                     .repo
                     .find_header(entry.object_id())
                     .map_err(git_error)?;
                 if header.kind() != gix::object::Kind::Tree {
-                    return Ok(Found::Missing);
+                    return Err(Error::Git(shown(
+                        &format!(
+                            "a directory entry on the path {} names a {}, not a tree",
+                            shown(part, SPEC_CHARS),
+                            header.kind()
+                        ),
+                        CAUSE_CHARS,
+                    )));
                 }
                 let next = entry
                     .object()
@@ -306,6 +340,13 @@ impl Repo {
             }
         }
         Ok(Found::Missing)
+    }
+
+    /// The kind of object `id` (blob, tree, commit or tag), from its header:
+    /// the object is not read. A missing object is an `Error::Git`. Never pass
+    /// a gitlink's id.
+    pub(crate) fn object_kind(&self, id: gix::ObjectId) -> Result<gix::object::Kind, Error> {
+        Ok(self.repo.find_header(id).map_err(git_error)?.kind())
     }
 
     /// The size of blob `id` in bytes, from its header: the blob is not read.

@@ -1,18 +1,20 @@
 //! Trees that no git client writes, made with `hash-object --literally`.
 
-use super::unhex;
+use super::{hash_blob, unhex};
 use crate::{RepoBuilder, Scenario};
 
 // ---- hostile tree (Task 6 fix round) ----
 
 /// Name of the entry in `hostile_tree` that has a directory mode and names a
-/// blob. It is `.review-tool`, so the config path runs through it.
-pub const HOSTILE_DIR_ENTRY: &str = ".review-tool";
+/// blob. It was `.review-tool` until a lying directory on the config path became
+/// an error (R34): the registry needs a tree that builds a model, so the config
+/// path no longer runs through it (`hostile_config_parent` has that tree).
+pub const HOSTILE_DIR_ENTRY: &str = "fake_dir";
 /// Name of the entry in `hostile_tree` that has a file mode and names a tree.
 pub const HOSTILE_FILE_ENTRY: &str = "fake_blob";
 
 /// A tree no git client writes, made with `hash-object --literally`:
-/// `.review-tool` has mode 040000 and names a blob, and `fake_blob` has mode
+/// `fake_dir` has mode 040000 and names a blob, and `fake_blob` has mode
 /// 100644 and names a tree. `base` and `head` are two commits with this tree.
 /// Reading the tree with an unchecked conversion (a gix `into_tree`) panics.
 ///
@@ -31,9 +33,9 @@ pub fn hostile_tree() -> Scenario {
     // Entries in git's order: mode, space, name, NUL, raw id.
     let mut raw = Vec::new();
     for (mode, name, id) in [
-        ("40000", HOSTILE_DIR_ENTRY, &blob),
         ("100644", "code.txt", &code),
         ("100644", HOSTILE_FILE_ENTRY, &a_tree),
+        ("40000", HOSTILE_DIR_ENTRY, &blob),
     ] {
         raw.extend_from_slice(format!("{mode} {name}\0").as_bytes());
         raw.extend(unhex(id).expect("an object id is hex"));
@@ -65,7 +67,7 @@ pub fn hostile_tree() -> Scenario {
 /// Writes a tree object with `hash-object --literally` from `(mode, name, id)`
 /// entries, in the order given (git's order is the caller's job), and returns
 /// its id. Modes are octal text and can be any a tree may hold on disk.
-fn literal_tree(repo: &mut RepoBuilder, entries: &[(&str, &str, &str)]) -> String {
+pub(super) fn literal_tree(repo: &mut RepoBuilder, entries: &[(&str, &str, &str)]) -> String {
     let mut raw = Vec::new();
     for (mode, name, id) in entries {
         raw.extend_from_slice(format!("{mode} {name}\0").as_bytes());
@@ -113,6 +115,226 @@ pub fn odd_modes() -> Scenario {
             ("160001", "sub", &not_stored),
         ],
     );
+    let base = repo
+        .git(&["commit-tree", &before, "-m", "base"])
+        .trim()
+        .to_owned();
+    let head = repo
+        .git(&["commit-tree", &after, "-p", &base, "-m", "head"])
+        .trim()
+        .to_owned();
+    Scenario { repo, base, head }
+}
+
+/// Name of the entry in `hostile_tree_diff` that has a file mode and names a
+/// tree.
+pub const LYING_FILE_PATH: &str = "fake_blob";
+/// Name of the entry in `hostile_tree_diff` that has a directory mode and
+/// names a blob, where `base` has no such entry.
+pub const LYING_DIR_PATH: &str = "fake_dir";
+/// Name of the entry in `hostile_tree_diff` that has a directory mode and
+/// names a blob, where `base` has a real directory of that name.
+pub const LYING_MOVED_PATH: &str = "moved";
+/// The file under `moved` in `base`. It is gone in `head`.
+pub const LYING_MOVED_INNER: &str = "moved/inner.txt";
+
+/// `hostile_tree` with trees that differ, so the diff reaches the entries.
+/// `base` is an honest commit. `head` has, next to two ordinary changed files
+/// (`a_ok.txt`, `z_ok.txt`):
+/// * `fake_blob`, mode 100644, which names a tree (an addition);
+/// * `fake_dir`, mode 040000, which names a blob (an addition);
+/// * `moved`, mode 040000, which names a blob, where `base` has a real
+///   directory of that name with one file (`moved/inner.txt`) in it.
+///
+/// Not git-safe: git may refuse or misread such a tree, and a test must not
+/// run system git on it (R17b). It runs no program. Every oid is resolved
+/// here, and git is not called after the last write.
+pub fn hostile_tree_diff() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    repo.write("a_ok.txt", b"one\ntwo\n");
+    repo.write("z_ok.txt", b"alpha\nbeta\n");
+    repo.write(LYING_MOVED_INNER, b"inside\n");
+    repo.write("payload", b"not a tree\n");
+    let base = repo.commit("seed");
+    let resolve = |repo: &RepoBuilder, spec: &str| repo.git(&["rev-parse", spec]).trim().to_owned();
+    let payload = resolve(&repo, "HEAD:payload");
+    let a_tree = resolve(&repo, "HEAD:moved");
+    let a_new = hash_blob(&mut repo, b"one\nTWO\n");
+    let z_new = hash_blob(&mut repo, b"alpha\nBETA\n");
+    // Entries in git's order: a directory sorts as its name plus a slash.
+    let tree = literal_tree(
+        &mut repo,
+        &[
+            ("100644", "a_ok.txt", &a_new),
+            ("100644", LYING_FILE_PATH, &a_tree),
+            ("40000", LYING_DIR_PATH, &payload),
+            ("40000", LYING_MOVED_PATH, &payload),
+            ("100644", "payload", &payload),
+            ("100644", "z_ok.txt", &z_new),
+        ],
+    );
+    let head = repo
+        .git(&["commit-tree", &tree, "-p", &base, "-m", "lying entries"])
+        .trim()
+        .to_owned();
+    Scenario { repo, base, head }
+}
+
+/// A file becomes a directory-mode entry that names a blob, and the reverse, at
+/// the same path (R34). `base` has `swap_a` (a file) and `swap_b` (a directory
+/// mode that names a blob). `head` has `swap_a` as a directory mode that names
+/// a blob, `swap_b` as a file, and `moved_a.txt` with the bytes `swap_a` had,
+/// so a rename search would pair it with the file that went away. Both
+/// commits lie, so the lying entry is the only thing at its path on one side
+/// and a file is at the same path on the other.
+///
+/// Not git-safe, like `hostile_tree_diff` (R17b). It runs no program, and git
+/// is not called after the last write.
+pub fn hostile_tree_swap() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    let keep = hash_blob(&mut repo, b"keep\n");
+    let moved = hash_blob(&mut repo, b"moving content\nsecond line\n");
+    let other = hash_blob(&mut repo, b"other\n");
+    let before = literal_tree(
+        &mut repo,
+        &[
+            ("100644", "keep.txt", &keep),
+            ("100644", "swap_a", &moved),
+            ("40000", "swap_b", &keep),
+        ],
+    );
+    let after = literal_tree(
+        &mut repo,
+        &[
+            ("100644", "keep.txt", &keep),
+            ("100644", "moved_a.txt", &moved),
+            ("40000", "swap_a", &keep),
+            ("100644", "swap_b", &other),
+        ],
+    );
+    let base = repo
+        .git(&["commit-tree", &before, "-m", "base"])
+        .trim()
+        .to_owned();
+    let head = repo
+        .git(&["commit-tree", &after, "-p", &base, "-m", "head"])
+        .trim()
+        .to_owned();
+    Scenario { repo, base, head }
+}
+
+/// Names of the entries in `hostile_dir_modes` that have a directory type with
+/// permission bits (mode 040755) and name a blob.
+pub const ODD_DIR_ADDED: &str = "odd_add";
+pub const ODD_DIR_DELETED: &str = "odd_del";
+pub const ODD_DIR_MODIFIED: &str = "odd_mod";
+
+/// Directory entries whose mode is not exactly 040000 but has the directory
+/// type bits (040755), and that name a blob. git reads the type from the upper
+/// bits, so these are directories that do not hold: one added in `head`
+/// (`odd_add`), one deleted (`odd_del`), and one that names another blob in
+/// each commit (`odd_mod`). `x.txt` is an ordinary changed file.
+///
+/// Not git-safe, like `hostile_tree_diff` (R17b). It runs no program, and git
+/// is not called after the last write.
+pub fn hostile_dir_modes() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    let a = hash_blob(&mut repo, b"aaa\n");
+    let c = hash_blob(&mut repo, b"ccc\n");
+    let hidden = hash_blob(&mut repo, b"hidden payload\n");
+    let x1 = hash_blob(&mut repo, b"one\n");
+    let x2 = hash_blob(&mut repo, b"two\n");
+    let before = literal_tree(
+        &mut repo,
+        &[
+            ("40755", ODD_DIR_DELETED, &hidden),
+            ("40755", ODD_DIR_MODIFIED, &a),
+            ("100644", "x.txt", &x1),
+        ],
+    );
+    let after = literal_tree(
+        &mut repo,
+        &[
+            ("40755", ODD_DIR_ADDED, &hidden),
+            ("40755", ODD_DIR_MODIFIED, &c),
+            ("100644", "x.txt", &x2),
+        ],
+    );
+    let base = repo
+        .git(&["commit-tree", &before, "-m", "base"])
+        .trim()
+        .to_owned();
+    let head = repo
+        .git(&["commit-tree", &after, "-p", &base, "-m", "head"])
+        .trim()
+        .to_owned();
+    Scenario { repo, base, head }
+}
+
+/// The path of the lying entry in `hostile_config_entry`.
+pub const HOSTILE_CONFIG_PATH: &str = ".review-tool/config.toml";
+
+/// The config file entry of the rules commit lies: `.review-tool` is a real
+/// directory, and `config.toml` in it has mode 100644 and names a tree. `base`
+/// and `head` both carry it, and `code.txt` differs, so the diff itself is
+/// honest and only the config read meets the lie. A model of this range must
+/// fail, never fall back to the built-in rules unseen (R34).
+///
+/// Not git-safe, and not in `openable_scenarios`: every model of it is an
+/// error, and the registry loops build a model of each entry. Exported by name,
+/// like `shallow`. It runs no program, and git is not called after the last
+/// write.
+pub fn hostile_config_entry() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    let base_code = hash_blob(&mut repo, b"one\n");
+    let head_code = hash_blob(&mut repo, b"two\n");
+    // Any tree will do as the object the file-mode entry names.
+    let empty = literal_tree(&mut repo, &[]);
+    let dir = literal_tree(&mut repo, &[("100644", "config.toml", &empty)]);
+    let tree = |repo: &mut RepoBuilder, code: &str| {
+        literal_tree(
+            repo,
+            &[
+                ("40000", ".review-tool", &dir),
+                ("100644", "code.txt", code),
+            ],
+        )
+    };
+    let (before, after) = (tree(&mut repo, &base_code), tree(&mut repo, &head_code));
+    let base = repo
+        .git(&["commit-tree", &before, "-m", "base"])
+        .trim()
+        .to_owned();
+    let head = repo
+        .git(&["commit-tree", &after, "-p", &base, "-m", "head"])
+        .trim()
+        .to_owned();
+    Scenario { repo, base, head }
+}
+
+/// The directory that holds the config file lies in the rules commit:
+/// `.review-tool` has mode 040000 and names a blob. `base` and `head` both
+/// carry it, and `code.txt` differs, so the diff is honest and only the config
+/// read meets the lie. A model of this range must fail, never fall back to the
+/// built-in rules unseen (R34, I4).
+///
+/// Exported by name only, like `hostile_config_entry`: every model of it is an
+/// error. It runs no program, and git is not called after the last write.
+pub fn hostile_config_parent() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    let payload = hash_blob(&mut repo, b"[tiers]\n");
+    let base_code = hash_blob(&mut repo, b"one\n");
+    let head_code = hash_blob(&mut repo, b"two\n");
+    let tree = |repo: &mut RepoBuilder, code: &str| {
+        literal_tree(
+            repo,
+            &[
+                ("40000", ".review-tool", &payload),
+                ("100644", "code.txt", code),
+            ],
+        )
+    };
+    let (before, after) = (tree(&mut repo, &base_code), tree(&mut repo, &head_code));
     let base = repo
         .git(&["commit-tree", &before, "-m", "base"])
         .trim()

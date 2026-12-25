@@ -13,7 +13,8 @@ use review_testkit::{
     BIDI_PATH, CONFIG_PATH, RepoBuilder, Scenario, TRAP_SENTINEL, bidi, bidi_variant,
     binary_modified, config_gitlink_parent, config_in_base, config_moved_after_fork,
     config_only_in_head, config_symlinked_parent, diverged, empty_file_added, empty_file_renamed,
-    eq_classes, file_to_symlink, git_changed_paths, hostile_tree, identical, large_blob,
+    eq_classes, file_to_symlink, git_changed_paths, hostile_config_entry, hostile_config_parent,
+    hostile_dir_modes, hostile_tree, hostile_tree_diff, hostile_tree_swap, identical, large_blob,
     lfs_pointer, many_renames, mode_and_edit, mode_only, non_utf8, odd_modes, odd_paths,
     openable_scenarios, rename_pure, stack, submodule_added, symlink_added, unrelated,
 };
@@ -897,6 +898,209 @@ fn an_oversized_rules_config_is_not_a_file_of_the_diff() {
     assert_line_hunks(&m, CONFIG_PATH);
 }
 
+/// R34: a tree entry in the diff that lies about its object degrades that file
+/// and nothing else. `fake_blob` has a file mode and names a tree, `fake_dir`
+/// has a directory mode and names a blob, and `moved` is a directory in `base`
+/// and a directory-mode entry that names a blob in `head`. Before R34 the
+/// whole model failed with `Error::Git`.
+#[test]
+fn a_lying_entry_in_the_diff_degrades_that_file_and_keeps_the_rest() {
+    let s = hostile_tree_diff();
+    let m = build(&s);
+    let paths: Vec<&str> = m
+        .files
+        .iter()
+        .map(|f| f.new_path.as_deref().or(f.old_path.as_deref()).unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "a_ok.txt",
+            "fake_blob",
+            "fake_dir",
+            "moved",
+            "moved/inner.txt",
+            "z_ok.txt"
+        ]
+    );
+    // The lying files are listed, each with one zero-line hunk (R3).
+    for path in ["fake_blob", "fake_dir", "moved"] {
+        assert_one_zero_hunk(&m, path);
+        assert_eq!(reasons_of(&m, path), [Reason::BadObject], "{path}");
+    }
+    // Nothing else is degraded: P4, the lens only adds attention.
+    for path in ["a_ok.txt", "z_ok.txt", "moved/inner.txt"] {
+        assert_line_hunks(&m, path);
+        assert!(reasons_of(&m, path).is_empty(), "{path}");
+    }
+    assert_eq!(m.not_analyzed.len(), 3, "{:#?}", m.not_analyzed);
+    // The entries keep the modes and ids the tree gave them.
+    let at = |path: &str| &m.files[file_index(&m, path)];
+    assert_eq!(
+        (
+            at("fake_blob").status.as_str(),
+            at("fake_blob").new_mode.as_deref()
+        ),
+        ("added", Some("100644"))
+    );
+    assert_eq!(at("fake_dir").new_mode.as_deref(), Some("40000"));
+    assert_eq!(at("moved").status, "modified");
+    assert_eq!(
+        (
+            at("moved").old_mode.as_deref(),
+            at("moved").new_mode.as_deref()
+        ),
+        (Some("40000"), Some("40000"))
+    );
+    // The reason is in the JSON under its own name.
+    let json: serde_json::Value = serde_json::from_str(&m.to_json()).unwrap();
+    let reasons: Vec<&str> = json["not_analyzed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["reason"].as_str().unwrap())
+        .collect();
+    assert_eq!(reasons, ["bad_object"; 3]);
+}
+
+/// F1 of the review of R34: a directory entry whose mode has the directory
+/// type bits but is not exactly 040000 (040755) and names a blob is a lie like
+/// any other. The tree walk enters it (it goes by the type bits), so the
+/// engine must list it, never drop it: it was in no file of the model, and
+/// `check` agreed, which breaks I1 and P4.
+#[test]
+fn a_directory_entry_with_permission_bits_that_names_a_blob_is_listed() {
+    let s = hostile_dir_modes();
+    let m = build(&s);
+    let paths: Vec<&str> = m
+        .files
+        .iter()
+        .map(|f| f.new_path.as_deref().or(f.old_path.as_deref()).unwrap())
+        .collect();
+    assert_eq!(paths, ["odd_add", "odd_del", "odd_mod", "x.txt"]);
+    for path in ["odd_add", "odd_del", "odd_mod"] {
+        assert_one_zero_hunk(&m, path);
+        assert_eq!(reasons_of(&m, path), [Reason::BadObject], "{path}");
+    }
+    assert_line_hunks(&m, "x.txt");
+    let at = |path: &str| &m.files[file_index(&m, path)];
+    assert_eq!(
+        (
+            at("odd_add").status.as_str(),
+            at("odd_add").new_mode.as_deref()
+        ),
+        ("added", Some("40755"))
+    );
+    assert_eq!(
+        (
+            at("odd_del").status.as_str(),
+            at("odd_del").old_mode.as_deref()
+        ),
+        ("deleted", Some("40755"))
+    );
+    assert_eq!(
+        (
+            at("odd_mod").old_mode.as_deref(),
+            at("odd_mod").new_mode.as_deref()
+        ),
+        (Some("40755"), Some("40755"))
+    );
+    assert_eq!(m.not_analyzed.len(), 3, "{:#?}", m.not_analyzed);
+}
+
+/// R34: a file and a lying directory-mode entry at the same path, one on each
+/// side, are one unit at that path (a type change), not two. A path belongs to
+/// one file unit. The file that went away is not matched with `moved_a.txt`
+/// (a rename search would pair them): the unit at `swap_a` has both sides.
+#[test]
+fn a_lying_entry_at_the_path_of_a_file_is_one_type_change() {
+    let s = hostile_tree_swap();
+    let m = build(&s);
+    let paths: Vec<&str> = m
+        .files
+        .iter()
+        .map(|f| f.new_path.as_deref().or(f.old_path.as_deref()).unwrap())
+        .collect();
+    assert_eq!(paths, ["moved_a.txt", "swap_a", "swap_b"]);
+    let at = |path: &str| &m.files[file_index(&m, path)];
+    let modes = |path: &str| (at(path).old_mode.clone(), at(path).new_mode.clone());
+    assert_eq!(at("moved_a.txt").status, "added");
+    assert_line_hunks(&m, "moved_a.txt");
+    assert!(reasons_of(&m, "moved_a.txt").is_empty());
+    for path in ["swap_a", "swap_b"] {
+        assert_eq!(at(path).status, "type_change", "{path}");
+        assert_one_zero_hunk(&m, path);
+        assert_eq!(reasons_of(&m, path), [Reason::BadObject], "{path}");
+    }
+    assert_eq!(
+        modes("swap_a"),
+        (Some("100644".into()), Some("40000".into()))
+    );
+    assert_eq!(
+        modes("swap_b"),
+        (Some("40000".into()), Some("100644".into()))
+    );
+}
+
+/// The same model whichever way it is built (I5), and with a small cap, a
+/// lying entry is still `bad_object`: the object kind is looked at before its
+/// size, and a tree or a blob that would be over the cap is not "too large".
+#[test]
+fn a_lying_entry_is_bad_object_under_any_cap() {
+    let s = hostile_tree_diff();
+    let opts = Options {
+        max_blob_bytes: 1,
+        ..Options::default()
+    };
+    let m = build_with(&s, &opts);
+    for path in ["fake_blob", "fake_dir", "moved"] {
+        assert_eq!(reasons_of(&m, path), [Reason::BadObject], "{path}");
+    }
+    assert_eq!(build(&s), build(&s));
+}
+
+/// R34: a lying entry in the diff degrades one file, but a lying entry on the
+/// config path of the rules commit stays an error. Built-in rules in its place
+/// would change governance without a word (I4).
+#[test]
+fn a_lying_entry_on_the_config_path_is_an_error_not_builtin_rules() {
+    let s = hostile_config_entry();
+    let result = build_model(s.repo.path(), &s.base, &s.head, None, &Options::default());
+    match result {
+        Err(Error::Git(message)) => {
+            assert!(message.contains("a tree, not a blob"), "{message}");
+        }
+        other => panic!("expected Error::Git, got {other:?}"),
+    }
+}
+
+/// F2 of the review of R34: the directory that holds the config file lies
+/// (`.review-tool` is a directory mode that names a blob). That is the same
+/// hazard as a lying `config.toml`: built-in rules in place of a config that
+/// cannot be read would change governance without a word (I4). It is an error.
+#[test]
+fn a_lying_config_directory_is_an_error_not_builtin_rules() {
+    let s = hostile_config_parent();
+    let result = build_model(s.repo.path(), &s.base, &s.head, None, &Options::default());
+    match result {
+        Err(Error::Git(message)) => {
+            assert!(message.contains("a blob, not a tree"), "{message}");
+        }
+        other => panic!("expected Error::Git, got {other:?}"),
+    }
+}
+
+/// A config directory that is honestly absent is not an error: the model is
+/// built on the built-in rules, and says so.
+#[test]
+fn an_absent_config_directory_gives_the_builtin_rules() {
+    let s = rename_pure();
+    let m = build(&s);
+    assert_eq!(m.config.source, "builtin");
+    assert_eq!(m.config.oid, None);
+    assert_eq!(m.config.reason, None);
+}
+
 /// A config path that goes through a symlink or a gitlink means "no config":
 /// nothing is followed and nothing is looked up, and the model still builds.
 #[test]
@@ -910,8 +1114,9 @@ fn config_through_symlinked_parent_is_builtin() {
     }
 }
 
-/// The config's parent has a directory mode but names a blob (a tree no git
-/// client writes). That must be "no config", not a panic.
+/// A tree with a directory mode that names a blob and a file mode that names a
+/// tree, away from the config path, gives the built-in config and no panic. (On
+/// the config path it is an error: `a_lying_config_directory_is_an_error_not_builtin_rules`.)
 #[test]
 fn a_hostile_tree_gives_a_builtin_config() {
     let m = build(&hostile_tree());

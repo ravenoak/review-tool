@@ -24,8 +24,8 @@ use review_core::{
     empty_hunk_file_identity, file_fingerprints, line_file_identity,
 };
 use review_testkit::{
-    RepoBuilder, Scenario, git_changed_paths, git_safe_scenarios, many_renames, openable_scenarios,
-    submodule_added, symlink_added, with_timeout,
+    RepoBuilder, Scenario, git_changed_paths, git_safe_scenarios, hostile_tree_diff, many_renames,
+    openable_scenarios, submodule_added, symlink_added, with_timeout,
 };
 
 /// Seeds of failing proptest cases are saved here and replayed first on every
@@ -816,10 +816,10 @@ fn duplicate_hunk_id_is_caught() {
 
 #[test]
 fn edited_oid_is_caught() {
-    // A renamed file has one zero-line hunk. Its two sides must hold the same
-    // bytes, so one edited oid is caught by that read. Both sides edited to the
-    // same other blob keep the bytes equal: only the recompute can tell that
-    // the oids are not the real ones.
+    // A renamed file has one zero-line hunk. Each oid is compared with the
+    // tree's own, before anything is read (F4): an edited oid is caught
+    // as `oid_mismatch`, on one side or on both. (They were `zero_line_changed`
+    // and `recompute` before: the bytes read or the recompute caught them.)
     let other = shared().1.files[file_idx(&shared().1, "b.txt")]
         .new_oid
         .clone();
@@ -831,14 +831,14 @@ fn edited_oid_is_caught() {
                 _ => m.files[i].new_oid = other.clone(),
             }
         });
-        assert_caught(&m, "zero_line_changed");
+        assert_caught(&m, "oid_mismatch");
     }
     let m = tampered(|m| {
         let i = file_idx(m, "new_name.txt");
         m.files[i].old_oid = other.clone();
         m.files[i].new_oid = other.clone();
     });
-    assert_caught(&m, "recompute");
+    assert_caught(&m, "oid_mismatch");
 }
 
 /// Replaces the hunks of a file with the one zero-line hunk the engine writes
@@ -924,6 +924,52 @@ fn an_equal_length_edit_with_a_zero_line_hunk_is_caught() {
     let mut lie = m.clone();
     make_zero_line(&mut lie, "f.txt");
     assert_eq!(code_of(check(&s, &lie)), "zero_line_changed");
+}
+
+/// R34. A model with lying entries conserves. The verifier tells a lying entry
+/// from the repository (the kind of the object the tree names), not from the
+/// model: a model that leaves out `bad_object` is not refused by the per-file
+/// check, which accepts the zero-line hunk, but by the recompute. And a model
+/// that claims `bad_object` for a file that is honest gets no excuse.
+#[test]
+fn lying_entries_conserve_and_the_verifier_finds_the_lie_itself() {
+    use review_core::model::{NotAnalyzed, Reason};
+    let s = hostile_tree_diff();
+    let m = build(&s);
+    check(&s, &m).expect("a model with lying entries conserves");
+    let opts = Options::default();
+
+    // The reason is not in the model: the per-file check did not need it, so
+    // the first thing to refuse the model is the recompute.
+    let mut no_reason = m.clone();
+    no_reason
+        .not_analyzed
+        .retain(|n| n.reason != Reason::BadObject);
+    assert_eq!(code_of(check_with(&s, &no_reason, &opts)), "recompute");
+
+    // The wrong reason does not stand in for it.
+    let mut other = m.clone();
+    for n in &mut other.not_analyzed {
+        n.reason = Reason::Binary;
+    }
+    assert_eq!(code_of(check_with(&s, &other, &opts)), "recompute");
+
+    // `bad_object` on an honest text file, given its zero-line hunk, is no
+    // excuse: the bytes differ and the object is a blob.
+    let mut claim = m.clone();
+    make_zero_line(&mut claim, "a_ok.txt");
+    claim.not_analyzed.push(NotAnalyzed {
+        path: "a_ok.txt".into(),
+        reason: Reason::BadObject,
+    });
+    assert_eq!(code_of(check_with(&s, &claim, &opts)), "zero_line_changed");
+
+    // A lying file with line hunks is refused: there is nothing to read.
+    let mut hunks = m.clone();
+    let i = file_idx(&hunks, "fake_blob");
+    let at = hunks.hunks.iter().position(|h| h.file == i).unwrap();
+    hunks.hunks[at].new_len = 1;
+    assert_eq!(code_of(check_with(&s, &hunks, &opts)), "blob_unreadable");
 }
 
 #[test]
@@ -1013,7 +1059,10 @@ fn a_diff_budget_claim_on_a_file_that_was_analyzed_is_caught() {
     use review_core::model::{NotAnalyzed, Reason};
     // The claim cannot be derived from one file (it depends on the files
     // before it), so it passes the per-file check and the recompute refuses it:
-    // with the options the check runs under, the engine finds line hunks.
+    // with the options the check runs under, the engine finds line hunks. A file
+    // that has later files with line hunks in the order is caught earlier, by
+    // the order of the budget (F5, `hunk_after_budget`); gone.txt is the last
+    // text file that changes, and only the recompute can tell.
     for path in ["gone.txt", "added.txt", "b.txt"] {
         let m = tampered(|m| {
             make_zero_line(m, path);
@@ -1023,7 +1072,12 @@ fn a_diff_budget_claim_on_a_file_that_was_analyzed_is_caught() {
             });
             m.not_analyzed.sort_by(|a, b| a.path.cmp(&b.path));
         });
-        assert_caught(&m, "recompute");
+        let expected = if path == "gone.txt" {
+            "recompute"
+        } else {
+            "hunk_after_budget"
+        };
+        assert_caught(&m, expected);
     }
 }
 
@@ -1031,7 +1085,8 @@ fn a_diff_budget_claim_on_a_file_that_was_analyzed_is_caught() {
 fn a_diff_budget_claim_does_not_stand_in_for_the_real_reason() {
     use review_core::model::{NotAnalyzed, Reason};
     // blob.bin is binary. A model that says the budget was spent instead is a
-    // different model from the one the engine builds.
+    // different model from the one the engine builds. Later files (gone.txt)
+    // have line hunks, so the order of the budget catches it first (F5).
     let m = tampered(|m| {
         for n in &mut m.not_analyzed {
             if n.path == "blob.bin" {
@@ -1042,7 +1097,7 @@ fn a_diff_budget_claim_does_not_stand_in_for_the_real_reason() {
             }
         }
     });
-    assert_caught(&m, "recompute");
+    assert_caught(&m, "hunk_after_budget");
 }
 
 #[test]
@@ -1076,21 +1131,22 @@ fn files_with_no_line_changes_still_conserve() {
 
 #[test]
 fn edited_oid_of_a_text_file_is_caught() {
-    // The oid of another real blob, with a different number of lines: the
-    // hunks are out of range for it.
+    // The oid of another real blob: it is not the tree's (F4, `oid_mismatch`;
+    // the hunks were out of range for it, `hunk_range`, before).
     let m = tampered(|m| {
         let other = m.files[file_idx(m, "b.txt")].new_oid.clone();
         let i = file_idx(m, "a.txt");
         m.files[i].new_oid = other;
     });
-    assert_caught(&m, "hunk_range");
+    assert_caught(&m, "oid_mismatch");
     // The oid of the old text: the hunks still rebuild "new" from it (they
-    // only copy lines that are the same), so only the recompute can tell.
+    // only copy lines that are the same), so only the tree can tell (it was
+    // the recompute before F4).
     let m = tampered(|m| {
         let i = file_idx(m, "a.txt");
         m.files[i].new_oid = m.files[i].old_oid.clone();
     });
-    assert_caught(&m, "recompute");
+    assert_caught(&m, "oid_mismatch");
 }
 
 #[test]
@@ -1103,12 +1159,16 @@ fn an_oid_that_is_not_a_blob_is_caught() {
     for bad in [tree, s.head.clone(), "0".repeat(40), "ab".repeat(20)] {
         let mut m = m0.clone();
         m.files[i].new_oid = Some(bad.clone());
-        assert_eq!(code_of(check(&s, &m)), "blob_unreadable", "{bad}");
+        // The tree's own oid is compared first (F4). `blob_unreadable` was the
+        // code here before: it is reached now only through a tree that names
+        // an object that is missing (`lying_entries_conserve_and_the_verifier_finds_the_lie_itself`).
+        assert_eq!(code_of(check(&s, &m)), "oid_mismatch", "{bad}");
     }
     for bad in ["zz".repeat(20), "abc".into(), String::new()] {
         let mut m = m0.clone();
         m.files[i].new_oid = Some(bad.clone());
-        assert_eq!(code_of(check(&s, &m)), "blob_oid", "{bad}");
+        // An oid that does not parse is not the tree's either (was `blob_oid`).
+        assert_eq!(code_of(check(&s, &m)), "oid_mismatch", "{bad}");
     }
 }
 
@@ -1141,14 +1201,13 @@ fn tampered_fingerprint_is_caught() {
 #[test]
 fn any_other_edit_is_caught_by_the_recompute() {
     type Edit = fn(&mut Model);
-    let edits: [(&str, Edit); 8] = [
+    let edits: [(&str, Edit); 7] = [
         ("analyzer_version", |m| m.analyzer_version.push('0')),
         ("schema_version", |m| m.schema_version = 1),
         ("config", |m| m.config.source = "base".into()),
         ("not_analyzed", |m| m.not_analyzed.clear()),
         ("not_analyzed", |m| m.not_analyzed[0].path = "x".into()),
         ("files", |m| m.files[0].status = "added".into()),
-        ("files", |m| m.files[0].old_mode = Some("100755".into())),
         ("hunks", |m| m.hunks[0].change_kind = "move".into()),
     ];
     for (section, edit) in edits {
@@ -1160,6 +1219,14 @@ fn any_other_edit_is_caught_by_the_recompute() {
             other => panic!("{section}: {other:?}"),
         }
     }
+}
+
+/// A mode that is not the tree's is caught on the file, before the recompute
+/// (it was `recompute (files)` for a file with line hunks until F4).
+#[test]
+fn an_edited_mode_of_a_file_with_line_hunks_is_a_mode_mismatch() {
+    let m = tampered(|m| m.files[0].old_mode = Some("100755".into()));
+    assert_caught(&m, "mode_mismatch");
 }
 
 #[test]

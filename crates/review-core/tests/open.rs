@@ -208,6 +208,77 @@ fn reduced_trust_keeps_the_config_filter() {
     );
 }
 
+/// A blob of 17 MiB that compresses to a few KiB, committed to a fresh repo.
+/// Returns the repo and the blob's hex id. gix's reduced-trust limit is 16 MiB.
+fn repo_with_17_mib_blob() -> (RepoBuilder, String, u64) {
+    let size: u64 = 17 << 20;
+    let mut bytes = vec![b'a'; usize::try_from(size).unwrap() - 1];
+    bytes.push(b'\n');
+    let mut repo = RepoBuilder::new();
+    repo.write("big.txt", &bytes);
+    repo.commit("big blob");
+    let hex = repo.git(&["rev-parse", "HEAD:big.txt"]).trim().to_owned();
+    (repo, hex, size)
+}
+
+/// At reduced trust gix limits every object allocation to 16 MiB (#45). That
+/// is deliberate and stays: `max_blob_bytes` bounds blob reads from the object
+/// header, but nothing of ours bounds a commit or a tree, so gix's limit is
+/// the only defense for those in a repository owned by another user. Turning
+/// it off (`gitoxide.objects.allocLimitIfReducedTrust=0`) was tried and
+/// dropped. The price: a raised `max_blob_bytes` cannot read a blob over 16 MiB
+/// at reduced trust. It fails with a bounded `Error::Git`, with no big
+/// allocation and no panic. Known and accepted. No CLI flag raises the cap.
+#[test]
+fn reduced_trust_keeps_gix_allocation_limit_for_big_objects() {
+    let (repo, hex, size) = repo_with_17_mib_blob();
+    let reduced = Repo::open_enforcing_trust(repo.path(), gix::sec::Trust::Reduced).expect("open");
+    // Not `expect_err`: on success its message would print the whole blob.
+    match reduced.read_blob_capped(&hex, size) {
+        Err(Error::Git(message)) => assert!(message.len() < 2048, "unbounded: {message}"),
+        Err(other) => panic!("expected Error::Git, got {other:?}"),
+        Ok(bytes) => panic!(
+            "gix's reduced-trust limit was lifted: read {} bytes, and trees and commits \
+             would be unbounded too",
+            bytes.len()
+        ),
+    }
+    // Control: the same blob at full trust reads, so the fixture is sound and
+    // the refusal above comes from the trust level and nothing else.
+    let full = Repo::open_enforcing_trust(repo.path(), gix::sec::Trust::Full).expect("open");
+    assert_eq!(
+        u64::try_from(full.read_blob_capped(&hex, size).unwrap().len()).unwrap(),
+        size
+    );
+}
+
+/// A normal-size blob still reads at reduced trust.
+#[test]
+fn reduced_trust_reads_a_small_blob() {
+    let scenario = annotated_tag();
+    let hex = scenario.repo.git(&["rev-parse", "HEAD:dir/b.txt"]);
+    let reduced =
+        Repo::open_enforcing_trust(scenario.repo.path(), gix::sec::Trust::Reduced).expect("open");
+    assert_eq!(
+        reduced.read_blob_capped(hex.trim(), READ_CAP).unwrap(),
+        b"two\n"
+    );
+}
+
+/// Our cap bounds a read at every trust level.
+#[test]
+fn reduced_trust_still_refuses_a_blob_over_our_cap() {
+    let (repo, hex, size) = repo_with_17_mib_blob();
+    for trust in [gix::sec::Trust::Reduced, gix::sec::Trust::Full] {
+        let opened = Repo::open_enforcing_trust(repo.path(), trust).expect("open");
+        let e = opened.read_blob_capped(&hex, size - 1).unwrap_err();
+        assert!(
+            matches!(&e, Error::Git(m) if m.contains("over the cap")),
+            "{trust:?}: {e:?}"
+        );
+    }
+}
+
 #[test]
 fn alternates_refused() {
     let scenario = with_alternates();
@@ -614,18 +685,28 @@ fn read_blob_capped_rejects_anything_but_a_full_lowercase_id() {
 }
 
 /// A tree entry with a directory mode that names a blob is not a directory.
-/// gix's `into_tree` panics on it, so the walk must check the kind and treat
-/// the path as missing: no panic and no error (a path through a non-directory
-/// means no file).
+/// gix's `into_tree` panics on it, so the walk must check the kind: no panic,
+/// and an `Error::Git` that says what the entry names. (Until R34's review it
+/// was `Found::Missing`, "no file", which let the config read fall back to the
+/// built-in rules without a word, so a lie on the way to the file is an error
+/// now.)
 #[test]
 fn a_directory_entry_that_names_a_blob_is_not_entered() {
     let s = hostile_tree();
     let repo = open(s.repo.path());
     let base = oid(&s.base);
     let through = format!("{HOSTILE_DIR_ENTRY}/config.toml");
-    assert_eq!(repo.find_file(base, &through).unwrap(), Found::Missing);
-    assert!(matches!(repo.read_at(base, &through, READ_CAP), Ok(None)));
-    // The entry itself is a directory by its mode, and is not read.
+    for err in [
+        repo.find_file(base, &through).unwrap_err(),
+        repo.read_at(base, &through, READ_CAP).unwrap_err(),
+    ] {
+        let msg = message(err);
+        assert_clean("lying directory", &msg);
+        assert!(msg.contains("names a blob, not a tree"), "{msg}");
+    }
+    // The entry itself is a directory by its mode, and is not read. (Only a
+    // component that the path goes through is checked: the last one is what the
+    // caller asked about.)
     assert_eq!(
         repo.find_file(base, HOSTILE_DIR_ENTRY).unwrap(),
         Found::NotAFile("a directory")

@@ -54,6 +54,7 @@ fn reason_name(reason: Reason) -> &'static str {
         Reason::RenameLimitExceeded => "rename_limit_exceeded",
         Reason::HunkCapExceeded => "hunk_cap_exceeded",
         Reason::DiffBudgetExceeded => "diff_budget_exceeded",
+        Reason::BadObject => "bad_object",
     }
 }
 
@@ -244,6 +245,9 @@ fn push_sizes(buf: &mut String, repo: &Repo, file: &ModelFile) -> usize {
 ///
 /// * `submodule`: the two commit ids, never looked up.
 /// * `too_large`: the ids and the sizes from the headers, nothing read.
+/// * `bad_object`: the ids the tree names, nothing read. The object is not the
+///   kind its mode says, so there is no size or text to show (R34). The modes
+///   are in the notes above.
 /// * `binary`: `Binary files differ`.
 /// * `symlink`, `lfs_pointer`, `hunk_cap_exceeded`, `diff_budget_exceeded`:
 ///   both blobs through the capped reader and a line diff, marked with
@@ -286,6 +290,15 @@ fn push_degraded(
             return Ok(push_sizes(buf, repo, file));
         }
         Reason::NonUtf8 | Reason::RenameLimitExceeded => return Ok(0),
+        Reason::BadObject => {
+            push(buf, &format!("# not analyzed: {name}"));
+            for (side, oid) in [("old", &file.old_oid), ("new", &file.new_oid)] {
+                if let Some(oid) = oid {
+                    push(buf, &format!("# {side} {}", oid_text(Some(oid))));
+                }
+            }
+            return Ok(0);
+        }
         Reason::Symlink
         | Reason::LfsPointer
         | Reason::HunkCapExceeded
@@ -537,7 +550,9 @@ fn file_chunk(
 mod tests {
     use super::*;
     use review_core::build_model;
-    use review_testkit::{RepoBuilder, Scenario, large_blob, submodule_added, symlink_added};
+    use review_testkit::{
+        RepoBuilder, Scenario, hostile_tree_diff, large_blob, submodule_added, symlink_added,
+    };
 
     fn model_of(s: &Scenario, opts: &Options) -> Model {
         build_model(s.repo.path(), &s.base, &s.head, None, opts).expect("model")
@@ -802,6 +817,47 @@ mod tests {
             text.contains(&format!("# new {new} {new_size} bytes\n")),
             "{text}"
         );
+    }
+
+    /// R34: a file whose entry lies about its object prints its ids and no
+    /// content, like a `too_large` file prints its ids and sizes. The object
+    /// is never read, so there is no size either, and the file counts as shown.
+    #[test]
+    fn a_bad_object_prints_its_ids_and_reads_nothing() {
+        let s = hostile_tree_diff();
+        let model = model_of(&s, &Options::default());
+        let (text, missing) = render_text(&s, &model, &Options::default());
+        assert_eq!(missing, 0, "{text}");
+        let find = |path: &str| {
+            model
+                .files
+                .iter()
+                .find(|f| f.new_path.as_deref().or(f.old_path.as_deref()) == Some(path))
+                .expect("the file is in the model")
+        };
+        // Each file starts with its `---` line.
+        let section = |path: &str| -> String {
+            text.split("--- ")
+                .find(|c| c.contains(&format!("+++ b/{path}\n")))
+                .unwrap_or_else(|| panic!("no section for {path}: {text}"))
+                .to_owned()
+        };
+        // `fake_blob` is an addition: a new side only.
+        let new = find("fake_blob").new_oid.clone().unwrap();
+        let s1 = section("fake_blob");
+        assert!(s1.contains("# not analyzed: bad_object\n"), "{s1}");
+        assert!(s1.contains(&format!("# new {new}\n")), "{s1}");
+        assert!(!s1.contains("# old "), "{s1}");
+        assert!(!s1.contains("bytes"), "{s1}");
+        // `moved` has both sides, and a directory mode on each.
+        let (old, new) = (
+            find("moved").old_oid.clone().unwrap(),
+            find("moved").new_oid.clone().unwrap(),
+        );
+        let s2 = section("moved");
+        assert!(s2.contains("# not analyzed: bad_object\n"), "{s2}");
+        assert!(s2.contains(&format!("# old {old}\n")), "{s2}");
+        assert!(s2.contains(&format!("# new {new}\n")), "{s2}");
     }
 
     #[test]

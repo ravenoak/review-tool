@@ -13,8 +13,9 @@ use std::process::Command;
 use review_core::escape_text;
 use review_testkit::{
     RepoBuilder, Scenario, TRAP_SENTINEL, bidi, binary_modified, config_trap, empty_file_added,
-    mode_only, non_utf8, odd_paths, openable_scenarios, rename_edit, rename_pure, shallow, stack,
-    symlink_added, unrelated, with_alternates, with_grafts,
+    hostile_config_entry, hostile_config_parent, hostile_tree_diff, mode_only, non_utf8, odd_paths,
+    openable_scenarios, rename_edit, rename_pure, shallow, stack, symlink_added, unrelated,
+    with_alternates, with_grafts,
 };
 
 const TOOL: &str = env!("CARGO_BIN_EXE_review-tool");
@@ -252,6 +253,79 @@ fn assert_usage_error(what: &str, args: &[OsString]) -> Out {
     );
     assert_terminal_safe(what, &out.stderr);
     out
+}
+
+/// R34: a lying entry in the diff degrades that file. `model`, `check` and
+/// `raw` all exit 0, not 2, and say what was not analyzed.
+#[test]
+fn a_lying_entry_in_the_diff_exits_0() {
+    let s = hostile_tree_diff();
+    let model = run(&cmd_args("model", &s, &[]));
+    assert_eq!(model.code, Some(0), "{}", model.stderr_text());
+    let json: serde_json::Value = serde_json::from_slice(&model.stdout).expect("JSON");
+    let listed: Vec<(&str, &str)> = json["not_analyzed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| (n["path"].as_str().unwrap(), n["reason"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("fake_blob", "bad_object"),
+            ("fake_dir", "bad_object"),
+            ("moved", "bad_object")
+        ]
+    );
+
+    let check = run(&cmd_args("check", &s, &[]));
+    assert_eq!(check.code, Some(0), "{}", check.stderr_text());
+    assert_eq!(
+        check.stdout_text(),
+        "conservation: ok (6 files, 6 hunks, 3 not analyzed)\n"
+    );
+
+    let raw = run(&cmd_args("raw", &s, &[]));
+    assert_eq!(raw.code, Some(0), "{}", raw.stderr_text());
+    let text = raw.stdout_text();
+    assert_eq!(
+        text.matches("# not analyzed: bad_object\n").count(),
+        3,
+        "{text}"
+    );
+    // The rest of the range is still shown.
+    assert!(text.contains("+TWO\n"), "{text}");
+    assert!(text.contains("+BETA\n"), "{text}");
+    assert!(text.contains("-inside\n"), "{text}");
+}
+
+/// R34: a lying entry on the config path of the rules commit is an error
+/// (exit 2) for `model` and `check`, not a model built on built-in rules.
+#[test]
+fn a_lying_config_entry_is_an_error_for_model_and_check() {
+    let s = hostile_config_entry();
+    for cmd in ["model", "check"] {
+        let out = assert_usage_error(cmd, &cmd_args(cmd, &s, &[]));
+        assert!(
+            out.stderr_text().contains("a tree, not a blob"),
+            "{cmd}: {}",
+            out.stderr_text()
+        );
+    }
+}
+
+/// The same for a lying directory that holds the config file.
+#[test]
+fn a_lying_config_directory_is_an_error_for_model_and_check() {
+    let s = hostile_config_parent();
+    for cmd in ["model", "check"] {
+        let out = assert_usage_error(cmd, &cmd_args(cmd, &s, &[]));
+        assert!(
+            out.stderr_text().contains("a blob, not a tree"),
+            "{cmd}: {}",
+            out.stderr_text()
+        );
+    }
 }
 
 #[test]

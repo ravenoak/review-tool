@@ -13,9 +13,9 @@ use review_core::{
 use review_testkit::{
     EMPTY_BLOB_OID, GITLINK_OID, Scenario, TRAP_SENTINEL, attributes_in_base, basename_and_limit,
     binary_modified, config_trap, deleted, dir_file_swap, directory_rename, empty_file_added,
-    empty_file_renamed, file_to_symlink, git_changed_paths, git_safe_scenarios, many_renames,
-    mode_and_edit, mode_only, openable_scenarios, raw_byte_path, rename_edit, rename_pure,
-    submodule_added, symlink_added,
+    empty_file_renamed, file_to_symlink, git_changed_paths, git_safe_scenarios, hostile_dir_modes,
+    hostile_tree_diff, hostile_tree_swap, many_renames, mode_and_edit, mode_only,
+    openable_scenarios, raw_byte_path, rename_edit, rename_pure, submodule_added, symlink_added,
 };
 
 const REG: u16 = 0o100644;
@@ -541,6 +541,128 @@ fn agrees_with_git_name_status() {
     assert_eq!(checked, total);
     // The allowlist is not allowed to shrink silently.
     assert!(total >= 22, "only {total} scenarios are git-safe");
+}
+
+/// R34: an entry that lies about its object is a change like any other, with
+/// the mode and the id the tree gave it. Before R34 the walk failed with
+/// `Error::Git` (a directory mode that names a blob cannot be entered) and
+/// stopped every other change with it. No git runs here: the scenario is a
+/// trap (R17b).
+#[test]
+fn a_lying_entry_is_a_change_and_not_an_error() {
+    let s = hostile_tree_diff();
+    let (changes, _) = run(&s);
+    let got: Vec<(String, Status, Option<u16>, Option<u16>)> = changes
+        .iter()
+        .map(|c| {
+            (
+                String::from_utf8(c.new_path.clone().or(c.old_path.clone()).unwrap()).unwrap(),
+                c.status,
+                c.old_mode,
+                c.new_mode,
+            )
+        })
+        .collect();
+    let expected = [
+        ("a_ok.txt", Status::Modified, Some(REG), Some(REG)),
+        ("fake_blob", Status::Added, None, Some(REG)),
+        ("fake_dir", Status::Added, None, Some(TREE)),
+        ("moved", Status::Modified, Some(TREE), Some(TREE)),
+        ("moved/inner.txt", Status::Deleted, Some(REG), None),
+        ("z_ok.txt", Status::Modified, Some(REG), Some(REG)),
+    ]
+    .map(|(p, s, o, n)| (p.to_owned(), s, o, n));
+    assert_eq!(got, expected);
+    // Every change names the object the tree named, on the sides it has.
+    for c in &changes {
+        assert_eq!(c.old_oid.is_some(), c.old_mode.is_some(), "{c:?}");
+        assert_eq!(c.new_oid.is_some(), c.new_mode.is_some(), "{c:?}");
+    }
+}
+
+/// A path is one change. A file and a lying directory-mode entry at the same
+/// path, one on each side, make a type change, and the file is not paired with
+/// another path by the rename search.
+#[test]
+fn a_file_and_a_lying_entry_at_one_path_are_one_type_change() {
+    let s = hostile_tree_swap();
+    let (changes, _) = run(&s);
+    let got: Vec<(String, Status, Option<u16>, Option<u16>)> = changes
+        .iter()
+        .map(|c| {
+            (
+                String::from_utf8(c.new_path.clone().or(c.old_path.clone()).unwrap()).unwrap(),
+                c.status,
+                c.old_mode,
+                c.new_mode,
+            )
+        })
+        .collect();
+    let expected = [
+        ("moved_a.txt", Status::Added, None, Some(REG)),
+        ("swap_a", Status::TypeChange, Some(REG), Some(TREE)),
+        ("swap_b", Status::TypeChange, Some(TREE), Some(REG)),
+    ]
+    .map(|(p, s, o, n)| (p.to_owned(), s, o, n));
+    assert_eq!(got, expected);
+    // A path is named by one change only, as the verifier requires: the three
+    // changes name four paths (`swap_a` and `swap_b` once each, on both sides).
+    let mut named: Vec<Vec<u8>> = Vec::new();
+    for c in &changes {
+        let own: BTreeSet<&Vec<u8>> = c.old_path.iter().chain(c.new_path.iter()).collect();
+        named.extend(own.into_iter().cloned());
+    }
+    let unique: BTreeSet<&Vec<u8>> = named.iter().collect();
+    assert_eq!(named.len(), unique.len(), "{named:?}");
+}
+
+/// A directory type with permission bits (040755) that names a blob is walked
+/// like a directory, so it must be reported like any entry that lies, on the
+/// side or sides it is on (F1).
+#[test]
+fn a_directory_mode_with_permission_bits_that_lies_is_a_change() {
+    let s = hostile_dir_modes();
+    let (changes, _) = run(&s);
+    let got: Vec<(String, Status, Option<u16>, Option<u16>)> = changes
+        .iter()
+        .map(|c| {
+            (
+                String::from_utf8(c.new_path.clone().or(c.old_path.clone()).unwrap()).unwrap(),
+                c.status,
+                c.old_mode,
+                c.new_mode,
+            )
+        })
+        .collect();
+    let odd = 0o040755;
+    let expected = [
+        ("odd_add", Status::Added, None, Some(odd)),
+        ("odd_del", Status::Deleted, Some(odd), None),
+        ("odd_mod", Status::Modified, Some(odd), Some(odd)),
+        ("x.txt", Status::Modified, Some(REG), Some(REG)),
+    ]
+    .map(|(p, s, o, n)| (p.to_owned(), s, o, n));
+    assert_eq!(got, expected);
+    assert_eq!(
+        paths_of(&s),
+        paths(&["odd_add", "odd_del", "odd_mod", "x.txt"])
+    );
+}
+
+#[test]
+fn changed_paths_names_the_lying_entries() {
+    let s = hostile_tree_diff();
+    assert_eq!(
+        paths_of(&s),
+        paths(&[
+            "a_ok.txt",
+            "fake_blob",
+            "fake_dir",
+            "moved",
+            "moved/inner.txt",
+            "z_ok.txt"
+        ])
+    );
 }
 
 // ---- changed_paths: the tree diff with rename tracking off (ADR 0009, b) ----

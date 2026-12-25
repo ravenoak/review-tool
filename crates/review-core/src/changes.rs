@@ -8,6 +8,8 @@
 //! (I2). Ours is built by hand with no attributes and no drivers, so no driver
 //! can ever be selected (see `attribute_free_platform`).
 
+use std::collections::BTreeMap;
+
 use gix::prelude::ObjectIdExt;
 use gix_diff::{
     Rewrites,
@@ -142,6 +144,57 @@ fn class(mode: gix::objs::tree::EntryMode) -> u8 {
     }
 }
 
+/// Whether a tree entry lies about its object (R34): a directory mode whose
+/// object is not a tree, or a file mode or symlink mode whose object is not a
+/// blob. The mode is the tree's claim, and the kind comes from the object
+/// header, so nothing is read. The mode is read by its type bits alone, like the
+/// tree walk reads it (`EntryMode::is_tree`): 040755 is a directory and 100664 a
+/// file, whatever the permission bits. A gitlink, or a type that is none of
+/// the three, never lies: its id is not in the object store and is not looked
+/// up. An object that is missing is an `Error::Git`:
+/// that is a corrupt store, not a lying entry. The one place the engine and the
+/// verifier decide it.
+pub(crate) fn entry_lies(repo: &Repo, mode: u16, oid: gix::ObjectId) -> Result<bool, Error> {
+    use gix::object::Kind;
+    let wanted = match mode & 0o170000 {
+        0o040000 => Kind::Tree,
+        0o100000 | 0o120000 => Kind::Blob,
+        _ => return Ok(false),
+    };
+    Ok(repo.object_kind(oid)? != wanted)
+}
+
+/// The object store for the tree walk. The walk reads only trees, and it enters
+/// every entry with a directory mode, whatever the entry names. For an object
+/// that is not a tree it gets an empty tree instead, so a directory-mode entry
+/// that names a blob is a directory with nothing in it, and the walk goes on
+/// (R34). The entry itself is reported by `tree_changes` as a file that lies.
+/// A missing object is still an error.
+struct LenientTrees<'a, T> {
+    inner: &'a T,
+    hash: gix::hash::Kind,
+}
+
+impl<T: gix::objs::Find + gix::objs::FindHeader> gix::objs::Find for LenientTrees<'_, T> {
+    fn try_find<'b>(
+        &self,
+        id: &gix::oid,
+        buffer: &'b mut Vec<u8>,
+    ) -> gix::Result<Option<gix::objs::Data<'b>>> {
+        match self.inner.try_header(id)? {
+            Some(header) if header.kind != gix::object::Kind::Tree => {
+                buffer.clear();
+                Ok(Some(gix::objs::Data::new(
+                    buffer,
+                    gix::object::Kind::Tree,
+                    self.hash,
+                )))
+            }
+            _ => self.inner.try_find(id, buffer),
+        }
+    }
+}
+
 /// Refuses options that gix would read in an unintended way: NaN or a value
 /// outside 0.0..=1.0 makes unrelated files match, and a limit of 0 means
 /// unlimited.
@@ -235,12 +288,35 @@ pub fn changed_paths(
     base: gix::ObjectId,
     head: gix::ObjectId,
 ) -> Result<std::collections::BTreeSet<Vec<u8>>, Error> {
+    Ok(changed_sides(repo, base, head)?.into_keys().collect())
+}
+
+/// One side of a changed path: the mode and the object the tree names.
+pub(crate) type Side = (u16, gix::ObjectId);
+
+/// The old and new side of each changed path.
+pub(crate) type Sides = BTreeMap<Vec<u8>, (Option<Side>, Option<Side>)>;
+
+/// The old and new mode and object of each path that `changed_paths` lists:
+/// from the same plain two-tree diff with rename tracking off, so a renamed
+/// file's old path has only an old side and its new path only a new one. The
+/// independent source of modes and ids for the verifier (ADR 0017).
+pub(crate) fn changed_sides(
+    repo: &Repo,
+    base: gix::ObjectId,
+    head: gix::ObjectId,
+) -> Result<Sides, Error> {
     let (changes, _) = tree_changes(repo, base, head, None)?;
-    Ok(changes
-        .into_iter()
-        .flat_map(|c| [c.old_path, c.new_path])
-        .flatten()
-        .collect())
+    let mut sides = Sides::new();
+    for c in changes {
+        if let Some(path) = c.old_path {
+            sides.entry(path).or_default().0 = c.old_mode.zip(c.old_oid);
+        }
+        if let Some(path) = c.new_path {
+            sides.entry(path).or_default().1 = c.new_mode.zip(c.new_oid);
+        }
+    }
+    Ok(sides)
 }
 
 /// `Tracker::try_push_change` may refuse a change and give it back. For an
@@ -266,6 +342,38 @@ fn refuse_if_not_kept<T>(refused: Option<T>) -> Result<(), Error> {
 struct RenameSearch {
     rewrites: Rewrites,
     max_blob_bytes: u64,
+}
+
+/// A directory-mode entry that lies about its object, with the sides it is on
+/// (R34). A file at the same path on the other side is added to it.
+#[derive(Default)]
+struct Lying {
+    old: Option<(gix::objs::tree::EntryMode, gix::ObjectId)>,
+    new: Option<(gix::objs::tree::EntryMode, gix::ObjectId)>,
+}
+
+/// A backstop for the walk (R34). The walk enters a directory entry by its type
+/// bits, and `lying` was built from the same entries by the object kind. A
+/// directory entry that is not in `lying` must name a tree. If it does not, the
+/// two disagree and the entry would be dropped without a word, so stop with an
+/// error instead (I1, P4).
+fn real_trees_or_listed(
+    repo: &Repo,
+    lying: &BTreeMap<gix::bstr::BString, Lying>,
+    path: &gix::bstr::BString,
+    oids: &[gix::ObjectId],
+) -> Result<(), Error> {
+    if lying.contains_key(path) {
+        return Ok(());
+    }
+    for oid in oids {
+        if repo.object_kind(*oid)? != gix::object::Kind::Tree {
+            return Err(git_error(gix::error::message(
+                "a directory entry does not name a tree and was not listed",
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// An object store that remembers the size of the biggest blob read through it.
@@ -314,6 +422,8 @@ fn file_name(path: &[u8]) -> &[u8] {
 /// no read: the same id is the same bytes, so this is an exact rename and
 /// needs no size or content (R29). One to one, destinations in path order,
 /// and a source with the same file name wins, like the tracker's exact pass.
+/// Every `Big` is a blob mode (`over_cap`), so there is no class check: the
+/// same blob id with two blob modes is a rename, with or without a chmod.
 /// Returns the renames and the additions and deletions left over.
 fn pair_big_exact(adds: Vec<Big>, dels: Vec<Big>) -> (Vec<FileChange>, Vec<Big>, Vec<Big>) {
     let mut adds = adds;
@@ -329,7 +439,7 @@ fn pair_big_exact(adds: Vec<Big>, dels: Vec<Big>) -> (Vec<FileChange>, Vec<Big>,
         let mut best: Option<(usize, bool)> = None;
         for (i, del) in dels.iter().enumerate() {
             let Some(del) = del else { continue };
-            if del.oid != add.oid || class(del.mode) != class(add.mode) {
+            if del.oid != add.oid {
                 continue;
             }
             let same_name = file_name(&del.path) == file_name(&add.path);
@@ -387,14 +497,14 @@ fn tree_changes(
     search: Option<RenameSearch>,
 ) -> Result<(Vec<FileChange>, DiffStats), Error> {
     use gix_diff::tree::recorder::Change as Rec;
-    let repo = repo.gix();
+    let git = repo.gix();
     let lhs = base
-        .attach(repo)
+        .attach(git)
         .object()
         .and_then(|o| o.peel_to_tree())
         .map_err(git_error)?;
     let rhs = head
-        .attach(repo)
+        .attach(git)
         .object()
         .and_then(|o| o.peel_to_tree())
         .map_err(git_error)?;
@@ -405,7 +515,10 @@ fn tree_changes(
         gix::objs::TreeRefIter::from_bytes(&lhs.data, lhs.id.kind()),
         gix::objs::TreeRefIter::from_bytes(&rhs.data, rhs.id.kind()),
         gix_diff::tree::State::default(),
-        &repo.objects,
+        &LenientTrees {
+            inner: &git.objects,
+            hash: git.object_hash(),
+        },
         &mut recorder,
     )
     .map_err(git_error)?;
@@ -425,9 +538,55 @@ fn tree_changes(
         if !mode.is_blob() {
             return Ok(false);
         }
-        let size = repo.find_header(oid).map_err(git_error)?.size();
+        let size = git.find_header(oid).map_err(git_error)?.size();
         Ok(size > search.max_blob_bytes)
     };
+    // Whether a tree entry lies about its object (R34).
+    let lies =
+        |mode: gix::objs::tree::EntryMode, oid: gix::ObjectId| entry_lies(repo, mode.value(), oid);
+    // The directory entries that lie about their object, by path, with the
+    // sides each has (R34). The walk shows a directory entry only as a change
+    // of the directory, and reads the object it names as an empty tree, so these
+    // are found here and become file units of their own. A file at the same path
+    // on the other side joins the unit in the loop below.
+    let mut lying: BTreeMap<gix::bstr::BString, Lying> = BTreeMap::new();
+    for record in &recorder.records {
+        let (path, old, new) = match record {
+            Rec::Addition {
+                entry_mode,
+                oid,
+                path,
+                ..
+            } if entry_mode.is_tree() => (path, None, Some((*entry_mode, *oid))),
+            Rec::Deletion {
+                entry_mode,
+                oid,
+                path,
+                ..
+            } if entry_mode.is_tree() => (path, Some((*entry_mode, *oid)), None),
+            Rec::Modification {
+                previous_entry_mode,
+                previous_oid,
+                entry_mode,
+                oid,
+                path,
+            } if previous_entry_mode.is_tree() && entry_mode.is_tree() => (
+                path,
+                Some((*previous_entry_mode, *previous_oid)),
+                Some((*entry_mode, *oid)),
+            ),
+            _ => continue,
+        };
+        let mut lie = false;
+        for (mode, oid) in old.into_iter().chain(new) {
+            lie |= lies(mode, oid)?;
+        }
+        if lie {
+            let entry = lying.entry(path.clone()).or_default();
+            entry.old = entry.old.or(old);
+            entry.new = entry.new.or(new);
+        }
+    }
     for record in recorder.records {
         match record {
             Rec::Modification {
@@ -437,8 +596,12 @@ fn tree_changes(
                 oid,
                 path,
             } => match (previous_entry_mode.is_tree(), entry_mode.is_tree()) {
-                // A directory whose contents changed: its files are listed.
-                (true, true) => {}
+                // A directory whose contents changed: its files are listed. One
+                // that lies about either side is a unit of its own, built from
+                // `lying` (R34).
+                (true, true) => {
+                    real_trees_or_listed(repo, &lying, &path, &[previous_oid, oid])?;
+                }
                 (false, false) => {
                     let status = if class(previous_entry_mode) == class(entry_mode) {
                         Status::Modified
@@ -471,13 +634,31 @@ fn tree_changes(
                 path,
                 ..
             } => {
+                // A real directory is not listed: its files are. One that lies
+                // is a unit of its own, built from `lying` (R34).
                 if entry_mode.is_tree() {
+                    real_trees_or_listed(repo, &lying, &path, &[oid])?;
+                    continue;
+                }
+                // The other side of a lying directory entry at this path: one
+                // change with both sides, never a second one at the same path,
+                // and never paired by the rename search (R34).
+                if let Some(l) = lying.get_mut(&path)
+                    && l.new.is_none()
+                {
+                    l.new = Some((entry_mode, oid));
                     continue;
                 }
                 let Some(tracker) = tracker.as_mut() else {
                     out.push(added(path, entry_mode, oid));
                     continue;
                 };
+                // An entry that lies never enters the rename search, which
+                // would read the object as a blob (R34).
+                if lies(entry_mode, oid)? {
+                    out.push(added(path, entry_mode, oid));
+                    continue;
+                }
                 blob_adds += usize::from(entry_mode.is_blob());
                 if over_cap(entry_mode, oid)? {
                     big_adds.push(Big {
@@ -501,12 +682,23 @@ fn tree_changes(
                 ..
             } => {
                 if entry_mode.is_tree() {
+                    real_trees_or_listed(repo, &lying, &path, &[oid])?;
+                    continue;
+                }
+                if let Some(l) = lying.get_mut(&path)
+                    && l.old.is_none()
+                {
+                    l.old = Some((entry_mode, oid));
                     continue;
                 }
                 let Some(tracker) = tracker.as_mut() else {
                     out.push(deleted(path, entry_mode, oid));
                     continue;
                 };
+                if lies(entry_mode, oid)? {
+                    out.push(deleted(path, entry_mode, oid));
+                    continue;
+                }
                 blob_dels += usize::from(entry_mode.is_blob());
                 if over_cap(entry_mode, oid)? {
                     big_dels.push(Big {
@@ -526,7 +718,41 @@ fn tree_changes(
         }
     }
 
+    // One unit per lying entry, with both sides if the path has both (a file on
+    // the other side, a directory that was a directory before).
+    for (path, l) in lying {
+        out.push(match (l.old, l.new) {
+            (Some(old), Some(new)) => {
+                let status = if class(old.0) == class(new.0) {
+                    Status::Modified
+                } else {
+                    Status::TypeChange
+                };
+                FileChange {
+                    status,
+                    old_path: Some(path.clone().into()),
+                    new_path: Some(path.into()),
+                    old_mode: Some(old.0.value()),
+                    new_mode: Some(new.0.value()),
+                    old_oid: Some(old.1),
+                    new_oid: Some(new.1),
+                    similarity: None,
+                }
+            }
+            (Some(old), None) => deleted(path, old.0, old.1),
+            (None, Some(new)) => added(path, new.0, new.1),
+            (None, None) => continue,
+        });
+    }
+
     if let (Some(mut tracker), Some(_)) = (tracker, search) {
+        // `over_cap` is true only for a blob mode (100644, 100755 or any other
+        // mode with the regular-file type bits), so every `Big` is one and a
+        // pair never crosses classes: there is no class check in the pairing.
+        debug_assert!(
+            big_adds.iter().chain(&big_dels).all(|b| b.mode.is_blob()),
+            "a big entry that is not a blob"
+        );
         let (renames, big_adds, big_dels) = pair_big_exact(big_adds, big_dels);
         out.extend(renames);
         // A big file with a possible partner that the search did not look at.
@@ -535,9 +761,9 @@ fn tree_changes(
         out.extend(big_adds.into_iter().map(|b| added(b.path, b.mode, b.oid)));
         out.extend(big_dels.into_iter().map(|b| deleted(b.path, b.mode, b.oid)));
 
-        let mut platform = attribute_free_platform(repo.object_hash());
+        let mut platform = attribute_free_platform(git.object_hash());
         let metered = Metered {
-            inner: &repo.objects,
+            inner: &git.objects,
             largest: std::cell::Cell::new(0),
         };
         let outcome = tracker
