@@ -358,7 +358,9 @@ mod tests {
             assert_eq!(err.lines().count(), 1, "{cmd}: {err}");
             assert!(
                 err.starts_with("error: ")
-                    && err.contains("more than the limit of 2 changed files"),
+                    && err.contains(
+                        "more than the limit of 2 changed entries (files, and directories added or removed)"
+                    ),
                 "{cmd}: {err}"
             );
             assert!(err.contains("use git diff"), "{cmd}: {err}");

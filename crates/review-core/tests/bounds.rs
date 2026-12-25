@@ -42,7 +42,9 @@ fn assert_refusal(result: Result<impl std::fmt::Debug, Error>, limit: usize) {
     match result {
         Err(Error::Usage(message)) => {
             assert!(
-                message.contains(&format!("more than the limit of {limit} changed files")),
+                message.contains(&format!(
+                    "more than the limit of {limit} changed entries (files, and directories added or removed)"
+                )),
                 "{message}"
             );
             assert!(message.contains("use git diff"), "{message}");
@@ -147,6 +149,88 @@ fn directory_entries_that_lie_and_change_are_counted_by_every_walk() {
     // The units and the count agree: the verifier refuses the same change.
     assert_refusal(check_conservation(s.repo.path(), &m, &limit(5)), 5);
     check_conservation(s.repo.path(), &m, &limit(6)).expect("at the limit");
+}
+
+#[test]
+fn the_count_is_of_entries_so_a_new_directory_counts_with_its_files() {
+    // R35 (wording, F2): `x/a.txt` and `y/b.txt` added in new directories are
+    // four entries, two files and two added directories. Added and removed
+    // directories count: a hostile head could add millions of empty trees.
+    let mut repo = RepoBuilder::new();
+    repo.write("keep.txt", b"keep\n");
+    let base = repo.commit("base");
+    repo.write("x/a.txt", b"a\n");
+    repo.write("y/b.txt", b"b\n");
+    let head = repo.commit("head");
+    let s = Scenario { repo, base, head };
+    assert_refusal(
+        build_model(s.repo.path(), &s.base, &s.head, None, &limit(3)),
+        3,
+    );
+    let m = build_model(s.repo.path(), &s.base, &s.head, None, &limit(4)).expect("four entries");
+    assert_eq!(m.files.len(), 2);
+}
+
+// ---- R38: the depth of the tree walk ----
+
+fn depth(max_tree_depth: usize) -> Options {
+    Options {
+        max_tree_depth,
+        ..Options::default()
+    }
+}
+
+/// The refusal for depth: a usage error (exit 2) that gives the limit and a way
+/// out, and names no path.
+fn assert_too_deep(result: Result<impl std::fmt::Debug, Error>, limit: usize) {
+    match result {
+        Err(Error::Usage(message)) => {
+            assert_eq!(
+                message,
+                format!(
+                    "a path is nested more than the limit of {limit} directories; use git diff for a change this size"
+                )
+            );
+        }
+        other => panic!("expected a usage error, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_path_nested_over_the_depth_limit_is_refused_by_every_walk() {
+    // The file is 6 directories down.
+    let s = review_testkit::deep_chain(6);
+    let (repo, base, head) = ids(&s);
+    assert_too_deep(file_changes(&repo, base, head, &depth(5)), 5);
+    assert_too_deep(changed_paths(&repo, base, head, &depth(5)), 5);
+    assert_too_deep(
+        build_model(s.repo.path(), &s.base, &s.head, None, &depth(5)),
+        5,
+    );
+    // Exactly at the limit it is built, and the verifier agrees with both.
+    let opts = depth(6);
+    let m = build_model(s.repo.path(), &s.base, &s.head, None, &opts).expect("at the limit");
+    assert_eq!(m.files.len(), 1);
+    check_conservation(s.repo.path(), &m, &opts).expect("at the limit");
+    assert_too_deep(check_conservation(s.repo.path(), &m, &depth(5)), 5);
+}
+
+#[test]
+fn the_default_depth_limit_refuses_a_chain_of_1100_directories() {
+    let s = review_testkit::deep_chain(1100);
+    assert_too_deep(
+        build_model(s.repo.path(), &s.base, &s.head, None, &Options::default()),
+        1024,
+    );
+}
+
+#[test]
+fn a_depth_limit_of_zero_is_a_usage_error() {
+    let s = n_added(1);
+    match build_model(s.repo.path(), &s.base, &s.head, None, &depth(0)) {
+        Err(Error::Usage(m)) => assert!(m.contains("max_tree_depth"), "{m}"),
+        other => panic!("expected a usage error, got {other:?}"),
+    }
 }
 
 // ---- R36: the line-diff work bound ----

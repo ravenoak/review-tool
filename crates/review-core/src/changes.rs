@@ -997,6 +997,77 @@ mod tests {
         assert!(kept <= 5, "{kept} records kept for a limit of 5");
     }
 
+    /// R38: a chain of directories with one changed file at the bottom is one
+    /// entry. The walk must not keep a record, and a path, for each level: the
+    /// records are within the limit however deep the chain is.
+    #[test]
+    fn a_deep_chain_with_one_changed_file_keeps_one_record_and_not_one_per_level() {
+        let s = review_testkit::deep_chain(3000);
+        let open = Repo::open(s.repo.path()).unwrap();
+        let (base, head) = (
+            open.resolve_commit(&s.base).unwrap(),
+            open.resolve_commit(&s.head).unwrap(),
+        );
+        let opts = Options {
+            max_changed_files: 2,
+            max_tree_depth: 10_000,
+            ..Options::default()
+        };
+        RECORDED.with(|c| c.set(0));
+        let sides = changed_sides(&open, base, head, &opts).expect("one changed file");
+        assert_eq!(sides.len(), 1);
+        let kept = RECORDED.with(std::cell::Cell::get);
+        assert!(kept <= 2, "{kept} records kept for a limit of 2");
+    }
+
+    /// R38: the walk stops at the depth limit, and keeps nothing for the levels.
+    #[test]
+    fn the_walk_stops_at_the_depth_limit() {
+        let s = review_testkit::deep_chain(200);
+        let open = Repo::open(s.repo.path()).unwrap();
+        let (base, head) = (
+            open.resolve_commit(&s.base).unwrap(),
+            open.resolve_commit(&s.head).unwrap(),
+        );
+        let opts = Options {
+            max_tree_depth: 20,
+            ..Options::default()
+        };
+        RECORDED.with(|c| c.set(0));
+        assert!(matches!(
+            changed_sides(&open, base, head, &opts),
+            Err(Error::Usage(m)) if m.contains("nested more than the limit of 20 directories")
+        ));
+        let kept = RECORDED.with(std::cell::Cell::get);
+        assert!(kept <= 1, "{kept} records kept");
+    }
+
+    /// R35, F1: the same directory written `40000` in one commit and `040000` in
+    /// the other, many times over. Whatever gix makes of the spelling, it must
+    /// not make records or units of them: the subtree is the same object.
+    #[test]
+    fn a_wide_root_of_directories_that_differ_only_in_the_mode_spelling_makes_no_units() {
+        let s = review_testkit::mode_spellings(50);
+        let open = Repo::open(s.repo.path()).unwrap();
+        let (base, head) = (
+            open.resolve_commit(&s.base).unwrap(),
+            open.resolve_commit(&s.head).unwrap(),
+        );
+        let opts = Options {
+            max_changed_files: 3,
+            ..Options::default()
+        };
+        RECORDED.with(|c| c.set(0));
+        let result = changed_sides(&open, base, head, &opts);
+        let kept = RECORDED.with(std::cell::Cell::get);
+        assert!(kept <= 3, "{kept} records kept for a limit of 3");
+        match result {
+            Ok(sides) => assert!(sides.is_empty(), "{} units from one directory", sides.len()),
+            Err(Error::Git(_)) => {}
+            Err(other) => panic!("a refusal of the count, not of the tree: {other}"),
+        }
+    }
+
     /// R35, from the review of the first count: a directory-mode entry that
     /// names a blob and changes between the two commits is listed as a
     /// modification of a directory by a directory, and it becomes a file unit of

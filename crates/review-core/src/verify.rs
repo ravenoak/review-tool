@@ -834,7 +834,7 @@ mod tests {
             ..Options::default()
         };
         match independent(&repo, &model, &few) {
-            Err(Error::Usage(m)) => assert!(m.contains("limit of 2 changed files"), "{m}"),
+            Err(Error::Usage(m)) => assert!(m.contains("limit of 2 changed entries"), "{m}"),
             other => panic!("expected a usage error, got {other:?}"),
         }
         let exact = Options {

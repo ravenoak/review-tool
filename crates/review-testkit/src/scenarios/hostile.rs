@@ -304,6 +304,66 @@ pub fn lying_dir_modifications(n: usize) -> Scenario {
     Scenario { repo, base, head }
 }
 
+/// A chain of `depth` nested directories (`d/d/d/.../f.txt`) with one file at
+/// the bottom, whose content changes between `base` and `head`. A change of one
+/// file, `depth` directories deep (R38). The tree is written with plumbing, in
+/// a few git calls, because no file system holds a path this long.
+///
+/// Git-safe: the tree is an ordinary one. It runs no program of the reviewed
+/// repository.
+pub fn deep_chain(depth: usize) -> Scenario {
+    let mut repo = RepoBuilder::new();
+    let path = format!("{}f.txt", "d/".repeat(depth));
+    let commit = |repo: &mut RepoBuilder, content: &[u8], parent: Option<&str>| {
+        let blob = hash_blob(repo, content);
+        repo.git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{blob},{path}"),
+        ]);
+        let tree = repo.git(&["write-tree"]).trim().to_owned();
+        let mut args = vec!["commit-tree", &tree, "-m", "chain"];
+        if let Some(parent) = parent {
+            args.extend(["-p", parent]);
+        }
+        repo.git(&args).trim().to_owned()
+    };
+    let base = commit(&mut repo, b"one\n", None);
+    let head = commit(&mut repo, b"two\n", Some(&base));
+    Scenario { repo, base, head }
+}
+
+/// `n` directory entries that name the same real subtree in both commits, once
+/// with the mode written `40000` and once `040000` (a leading zero git does not
+/// write). The trees differ in bytes, and the entries are the same directory.
+/// Whatever the diff makes of them, it must not make files of them (R35).
+///
+/// Not git-safe, like `hostile_dir_modes` (R17b), and exported by name only.
+pub fn mode_spellings(n: usize) -> Scenario {
+    let mut repo = RepoBuilder::new();
+    let blob = hash_blob(&mut repo, b"inside\n");
+    let sub = literal_tree(&mut repo, &[("100644", "x.txt", &blob)]);
+    let names: Vec<String> = (0..n).map(|i| format!("dir{i:03}")).collect();
+    let tree = |repo: &mut RepoBuilder, mode: &str| {
+        let entries: Vec<(&str, &str, &str)> = names
+            .iter()
+            .map(|name| (mode, name.as_str(), sub.as_str()))
+            .collect();
+        literal_tree(repo, &entries)
+    };
+    let (before, after) = (tree(&mut repo, "40000"), tree(&mut repo, "040000"));
+    let base = repo
+        .git(&["commit-tree", &before, "-m", "base"])
+        .trim()
+        .to_owned();
+    let head = repo
+        .git(&["commit-tree", &after, "-p", &base, "-m", "head"])
+        .trim()
+        .to_owned();
+    Scenario { repo, base, head }
+}
+
 /// The path of the lying entry in `hostile_config_entry`.
 pub const HOSTILE_CONFIG_PATH: &str = ".review-tool/config.toml";
 

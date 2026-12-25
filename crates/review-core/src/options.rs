@@ -36,6 +36,12 @@ pub struct Options {
     /// entry, so a degraded model would hold as many as a full one. Must be
     /// above 0.
     pub max_changed_files: usize,
+    /// Most directories above any entry the tree diff may list (a file at
+    /// `a/b/c.txt` has two), counted while the diff is walked. A change that
+    /// lists an entry nested deeper is refused with `Error::Usage` and no model
+    /// is built (R38): a path is copied at every level, so the time of a walk
+    /// grows with the square of the depth. Must be above 0.
+    pub max_tree_depth: usize,
 }
 
 impl Default for Options {
@@ -48,6 +54,7 @@ impl Default for Options {
             max_total_diff_bytes: 64 * 1024 * 1024,
             max_total_diff_lines: 4_000_000,
             max_changed_files: 250_000,
+            max_tree_depth: 1024,
         }
     }
 }
