@@ -1,6 +1,6 @@
-# ADR 0018: M0b rulings (R0 to R33)
+# ADR 0018: M0b rulings and later (R0 to R34)
 
-Status: Accepted, 2026-12-19 (M0b)
+Status: Accepted, 2026-12-19 (M0b). R34 added 2026-12-24 (M0 close-out).
 
 ## Context
 M0b was built task by task, with an independent review after each task. The plan left some points open and was wrong or silent on others. Each point that review or an automated security scan raised got a numbered ruling, so the same question was not decided twice. Code comments, tests, ADRs 0008 to 0017 and the spec cite these numbers (`R5`, `R27`, and so on). Until now the list lived only in an untracked working file. This ADR is the record. The numbers are stable. Where a ruling is long in its source, this table keeps the decision and the reason.
@@ -49,13 +49,14 @@ Each row is a decision in force. "Undo" says what changes if it is reversed.
 | R31 | An LFS pointer is exactly the three canonical lines, byte for byte, under 1 KiB, LF only. No extension lines. One function serves the model and the verifier. | The first parse was spoofable (security scan, final review). A pointer with extension lines gets a text diff, which adds attention (P4). | none |
 | R32 | The `raw` plain-diff budget charges rendered bytes, cache hits included, before reading. A file it skips counts as not shown and the run exits 2. | An uncharged cache hit multiplied output. A skip must not exit 0. | none |
 | R33 | Files whose blob id is equal on both sides are read once under the cap and classified (binary, LFS pointer, non-UTF-8, too large). They are not line-diffed. | The first skip dropped their `not_analyzed` flags and broke P4. Found by the wave re-review. | none |
+| R34 | A tree entry in the diff that lies about its object (a file or symlink mode that names a non-blob, or a directory mode that names a non-tree) degrades that file, not the run: reason `bad_object`, one zero-line hunk, listed in `not_analyzed`, shown in `raw` by its ids. The config path of the rules commit stays an error: a lying config entry returns `Error::Git`. | One hostile commit must not stop the review of everything else in the range (issue #25). The lens adds attention and drops nothing (P4). Built-in rules in place of an unreadable config would change governance unseen (I4), so that path still fails. | Return `Error::Git` again for a lying entry in the diff: drop `bad_object`, the lenient tree store and the kind check in `analyze`. |
 
 Rulings without a number, each recorded in the PR body for M0b:
-- A tree entry in file mode that names a non-blob makes `build_model` fail with `Error::Git`. It does not fall back to builtin rules. Reason: a corrupt object store is an honest failure, and silent builtin rules would change governance unseen.
+- A tree entry in file mode that names a non-blob makes `build_model` fail with `Error::Git`. It does not fall back to builtin rules. Reason: a corrupt object store is an honest failure, and silent builtin rules would change governance unseen. R34 narrows this: it now holds for the config path of the rules commit only. A lying entry in the diff degrades that file.
 - The `exec-check` counts every exec call-start line, failed attempts included, and requires exactly one.
 
 ## Consequences
-The numbers in code and docs resolve. A new ruling is added here in the same PR that cites it. Rulings made after M0b continue from R34.
+The numbers in code and docs resolve. A new ruling is added here in the same PR that cites it. Rulings made after M0b continue from R35.
 
 ## Undo
 Delete this file and the citations lose their target. Each row names its own undo.
