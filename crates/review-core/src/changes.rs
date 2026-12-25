@@ -220,6 +220,11 @@ pub(crate) fn validate(opts: &Options) -> Result<(), Error> {
             "max_total_diff_lines must be above 0: a model needs some lines to diff".into(),
         ));
     }
+    if opts.max_tree_depth == 0 {
+        return Err(Error::Usage(
+            "max_tree_depth must be above 0: a limit of 0 would refuse every change".into(),
+        ));
+    }
     if opts.max_changed_files == 0 {
         return Err(Error::Usage(
             "max_changed_files must be above 0: a limit of 0 would refuse every change".into(),
@@ -276,7 +281,14 @@ pub fn file_changes(
         rewrites,
         max_blob_bytes: opts.max_blob_bytes,
     };
-    let (mut out, stats) = tree_changes(repo, base, head, Some(search), opts.max_changed_files)?;
+    let (mut out, stats) = tree_changes(
+        repo,
+        base,
+        head,
+        Some(search),
+        opts.max_changed_files,
+        opts.max_tree_depth,
+    )?;
     out.sort_by(|a, b| {
         sort_key(a)
             .cmp(sort_key(b))
@@ -323,7 +335,14 @@ pub(crate) fn changed_sides(
     opts: &Options,
 ) -> Result<Sides, Error> {
     validate(opts)?;
-    let (changes, _) = tree_changes(repo, base, head, None, opts.max_changed_files)?;
+    let (changes, _) = tree_changes(
+        repo,
+        base,
+        head,
+        None,
+        opts.max_changed_files,
+        opts.max_tree_depth,
+    )?;
     let mut sides = Sides::new();
     for c in changes {
         if let Some(path) = c.old_path {
@@ -486,7 +505,14 @@ fn pair_big_exact(adds: Vec<Big>, dels: Vec<Big>) -> (Vec<FileChange>, Vec<Big>,
 /// stops when it passes the limit, so the size is not known.
 fn too_many_changed_files(limit: usize) -> Error {
     Error::Usage(format!(
-        "more than the limit of {limit} changed files; use git diff for a change this size"
+        "more than the limit of {limit} changed entries (files, and directories added or removed); use git diff for a change this size"
+    ))
+}
+
+/// The refusal of R38, with the limit and no path.
+fn too_deep(limit: usize) -> Error {
+    Error::Usage(format!(
+        "a path is nested more than the limit of {limit} directories; use git diff for a change this size"
     ))
 }
 
@@ -502,12 +528,33 @@ fn too_many_changed_files(limit: usize) -> Error {
 /// cannot be read does not excuse the entry. A rename is not yet paired here,
 /// so it counts as its deletion and its addition. The entry that passes the
 /// limit is not recorded, so the records never number more than `limit`.
+///
+/// A modification of a real directory is not recorded: it is no unit and holds
+/// no file, and the recorder stores a full path for each change, so a chain of
+/// D nested directories would keep D paths for one changed file (R38). Its
+/// children are listed and counted. The walk's own path bookkeeping goes through
+/// the other methods and is not affected.
+///
+/// The depth is the number of directories above the entries of the tree being
+/// listed, counted as the walk queues and dequeues trees (the walk is breadth
+/// first and calls `push_back_tracked_path_component` once for each tree it
+/// will list and `pop_front_tracked_path_and_set_current` once as it starts it,
+/// in the same order). The first change listed in a tree deeper than
+/// `max_depth` stops the walk. gix gives no hook that can stop it earlier: the
+/// path methods return nothing, so the stop comes at the next `visit`, which is
+/// the first entry of the too-deep tree.
 struct Bounded<'a> {
     repo: &'a Repo,
     recorder: gix_diff::tree::Recorder,
     limit: usize,
     seen: usize,
     over: bool,
+    max_depth: usize,
+    /// The directories above the tree being listed.
+    level: usize,
+    /// The level of each tree that is queued, in queue order.
+    queued: std::collections::VecDeque<usize>,
+    too_deep: bool,
 }
 
 impl Bounded<'_> {
@@ -532,10 +579,12 @@ impl Bounded<'_> {
 
 impl gix_diff::tree::Visit for Bounded<'_> {
     fn pop_front_tracked_path_and_set_current(&mut self) {
+        self.level = self.queued.pop_front().unwrap_or(self.level);
         self.recorder.pop_front_tracked_path_and_set_current();
     }
 
     fn push_back_tracked_path_component(&mut self, component: &gix::bstr::BStr) {
+        self.queued.push_back(self.level.saturating_add(1));
         self.recorder.push_back_tracked_path_component(component);
     }
 
@@ -548,12 +597,17 @@ impl gix_diff::tree::Visit for Bounded<'_> {
     }
 
     fn visit(&mut self, change: visit::Change) -> visit::Action {
-        if !self.is_real_directory_change(&change) {
-            self.seen = self.seen.saturating_add(1);
-            if self.seen > self.limit {
-                self.over = true;
-                return std::ops::ControlFlow::Break(());
-            }
+        if self.level > self.max_depth {
+            self.too_deep = true;
+            return std::ops::ControlFlow::Break(());
+        }
+        if self.is_real_directory_change(&change) {
+            return std::ops::ControlFlow::Continue(());
+        }
+        self.seen = self.seen.saturating_add(1);
+        if self.seen > self.limit {
+            self.over = true;
+            return std::ops::ControlFlow::Break(());
         }
         self.recorder.visit(change)
     }
@@ -599,6 +653,7 @@ fn tree_changes(
     head: gix::ObjectId,
     search: Option<RenameSearch>,
     max_entries: usize,
+    max_depth: usize,
 ) -> Result<(Vec<FileChange>, DiffStats), Error> {
     use gix_diff::tree::recorder::Change as Rec;
     let git = repo.gix();
@@ -620,6 +675,10 @@ fn tree_changes(
         limit: max_entries,
         seen: 0,
         over: false,
+        max_depth,
+        level: 0,
+        queued: std::collections::VecDeque::new(),
+        too_deep: false,
     };
     let walked = gix_diff::tree(
         gix::objs::TreeRefIter::from_bytes(&lhs.data, lhs.id.kind()),
@@ -635,6 +694,9 @@ fn tree_changes(
     RECORDED.with(|c| c.set(walk.recorder.records.len()));
     if walk.over {
         return Err(too_many_changed_files(max_entries));
+    }
+    if walk.too_deep {
+        return Err(too_deep(max_depth));
     }
     walked.map_err(git_error)?;
     let recorder = walk.recorder;
@@ -1002,21 +1064,28 @@ mod tests {
     /// records are within the limit however deep the chain is.
     #[test]
     fn a_deep_chain_with_one_changed_file_keeps_one_record_and_not_one_per_level() {
-        let s = review_testkit::deep_chain(3000);
-        let open = Repo::open(s.repo.path()).unwrap();
-        let (base, head) = (
-            open.resolve_commit(&s.base).unwrap(),
-            open.resolve_commit(&s.head).unwrap(),
+        // About 5 s on a laptop, nearly all of it git writing 3000 trees twice.
+        let kept = review_testkit::with_timeout(
+            std::time::Duration::from_secs(90),
+            "a chain of 3000 directories",
+            || {
+                let s = review_testkit::deep_chain(3000);
+                let open = Repo::open(s.repo.path()).unwrap();
+                let (base, head) = (
+                    open.resolve_commit(&s.base).unwrap(),
+                    open.resolve_commit(&s.head).unwrap(),
+                );
+                let opts = Options {
+                    max_changed_files: 2,
+                    max_tree_depth: 10_000,
+                    ..Options::default()
+                };
+                RECORDED.with(|c| c.set(0));
+                let sides = changed_sides(&open, base, head, &opts).expect("one changed file");
+                assert_eq!(sides.len(), 1);
+                RECORDED.with(std::cell::Cell::get)
+            },
         );
-        let opts = Options {
-            max_changed_files: 2,
-            max_tree_depth: 10_000,
-            ..Options::default()
-        };
-        RECORDED.with(|c| c.set(0));
-        let sides = changed_sides(&open, base, head, &opts).expect("one changed file");
-        assert_eq!(sides.len(), 1);
-        let kept = RECORDED.with(std::cell::Cell::get);
         assert!(kept <= 2, "{kept} records kept for a limit of 2");
     }
 

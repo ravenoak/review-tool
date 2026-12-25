@@ -28,10 +28,11 @@ pub struct Options {
     /// twice. Files after the one that would pass it degrade as
     /// `diff_work_exceeded`, like the byte budget. Must be above 0.
     pub max_total_diff_lines: u64,
-    /// Most entries the tree diff may list, counted while it is read: every
-    /// added, deleted or modified file, and every directory that was added or
-    /// removed, before renames are paired (so a rename counts as two, and the
-    /// number can be a little above the file count). A change past it is
+    /// Most changed entries the tree diff may list, counted while it is read:
+    /// every added, deleted or modified file, and every directory that was added
+    /// or removed, before renames are paired (so a rename counts as two, and
+    /// `x/a.txt` added in a new directory counts as two). A change of two files
+    /// in two new directories is four entries. A change past it is
     /// refused with `Error::Usage` and no model is built (R35): the cost is per
     /// entry, so a degraded model would hold as many as a full one. Must be
     /// above 0.
