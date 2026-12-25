@@ -1089,6 +1089,152 @@ mod tests {
         assert!(text.contains("+file4 EDITED 25\n"), "{text}");
     }
 
+    // ---- R37: a blob of a file with hunks is read once by raw's own passes ----
+
+    /// Renders with a read seam that counts the reads of each blob id. Returns
+    /// the text, the count of files not shown, and the reads.
+    fn render_counting(
+        s: &Scenario,
+        model: &Model,
+        opts: &Options,
+        fail_after: Option<(&str, usize)>,
+    ) -> (String, usize, std::collections::BTreeMap<String, usize>) {
+        let reads = std::cell::RefCell::new(std::collections::BTreeMap::<String, usize>::new());
+        let read = |repo: &Repo, hex: &str, cap: u64| {
+            let n = {
+                let mut reads = reads.borrow_mut();
+                let n = reads.entry(hex.to_owned()).or_insert(0);
+                *n += 1;
+                *n
+            };
+            match fail_after {
+                Some((victim, after)) if victim == hex && n > after => {
+                    Err(Error::Git("object vanished".into()))
+                }
+                _ => repo.read_blob_capped(hex, cap),
+            }
+        };
+        let mut out = Chunks::default();
+        let missing = render_with(s.repo.path(), model, opts, &mut out, &read)
+            .unwrap_or_else(|_| panic!("render failed"));
+        let text: String = out
+            .0
+            .iter()
+            .map(|c| String::from_utf8_lossy(c).into_owned())
+            .collect();
+        (text, missing, reads.into_inner())
+    }
+
+    #[test]
+    fn each_blob_of_a_file_with_hunks_is_read_once() {
+        // Validation reads a file's blobs and streaming used to read them
+        // again (#20). The bytes are kept between the two passes, so each blob
+        // is read once by raw. The model's own read is another, not counted here.
+        let s = four_files();
+        let opts = Options::default();
+        let model = model_of(&s, &opts);
+        let (text, missing, reads) = render_counting(&s, &model, &opts, None);
+        assert_eq!(missing, 0, "{text}");
+        assert_eq!(reads.len(), 8, "{reads:?}");
+        for (oid, n) in &reads {
+            assert_eq!(*n, 1, "{oid} was read {n} times");
+        }
+        assert_eq!(text, raw_of(&s, &opts), "the output is the same");
+    }
+
+    #[test]
+    fn a_blob_that_vanishes_after_validation_is_not_read_again() {
+        // R37: a file with hunks streams from the bytes validation read, so a
+        // blob that goes away between the passes cannot fail it. The plain-diff
+        // path, which reads at stream time, can still fail and is marked.
+        let s = four_files();
+        let opts = Options::default();
+        let model = model_of(&s, &opts);
+        let victim = model.files[1].new_oid.clone().unwrap();
+        let (text, missing, reads) = render_counting(&s, &model, &opts, Some((&victim, 1)));
+        assert_eq!(missing, 0, "{text}");
+        assert_eq!(reads[&victim], 1);
+        assert!(!text.contains("# not shown"), "{text}");
+        assert!(text.contains("+file2 EDITED 15\n"), "{text}");
+    }
+
+    #[test]
+    fn paths_that_share_a_pair_with_hunks_read_it_once() {
+        let text = |edit: bool| -> Vec<u8> {
+            (0..30)
+                .map(|i| {
+                    if edit && i == 15 {
+                        format!("same EDITED {i}\n")
+                    } else {
+                        format!("same line {i}\n")
+                    }
+                })
+                .collect::<String>()
+                .into_bytes()
+        };
+        let mut repo = RepoBuilder::new();
+        for p in ["a.txt", "b.txt", "c.txt"] {
+            repo.write(p, &text(false));
+        }
+        let base = repo.commit("base");
+        for p in ["a.txt", "b.txt", "c.txt"] {
+            repo.write(p, &text(true));
+        }
+        let head = repo.commit("head");
+        let s = Scenario { repo, base, head };
+        let opts = Options::default();
+        let model = model_of(&s, &opts);
+        let (text, missing, reads) = render_counting(&s, &model, &opts, None);
+        assert_eq!(missing, 0, "{text}");
+        assert_eq!(reads.len(), 2, "{reads:?}");
+        assert!(reads.values().all(|n| *n == 1), "{reads:?}");
+        assert_eq!(text.matches("+same EDITED 15\n").count(), 3, "{text}");
+    }
+
+    #[test]
+    fn the_kept_bytes_are_bounded_by_the_diff_budget_and_the_rest_are_read_again() {
+        // The bytes kept between the passes never pass `max_total_diff_bytes`:
+        // the model admits no more, and a model that held more would not be
+        // kept in memory. A file that does not fit is read again at stream
+        // time, as before, and the output does not change.
+        let s = four_files();
+        let model = model_of(&s, &Options::default());
+        let repo = Repo::open(s.repo.path()).unwrap();
+        let one_file: u64 = [&model.files[0].old_oid, &model.files[0].new_oid]
+            .into_iter()
+            .flatten()
+            .map(|oid| repo.blob_size_by_hex(oid).unwrap())
+            .sum();
+        let small = Options {
+            max_total_diff_bytes: one_file + one_file / 2,
+            ..Options::default()
+        };
+        let (text, missing, reads) = render_counting(&s, &model, &small, None);
+        assert_eq!(missing, 0, "{text}");
+        let once = reads.values().filter(|n| **n == 1).count();
+        let twice = reads.values().filter(|n| **n == 2).count();
+        assert_eq!((once, twice), (2, 6), "{reads:?}");
+        assert_eq!(
+            text,
+            raw_of(&s, &Options::default()),
+            "the output is the same"
+        );
+    }
+
+    #[test]
+    fn a_plain_diff_reads_each_blob_once_at_stream_time() {
+        let s = four_files();
+        let opts = Options {
+            max_hunks: 0,
+            ..Options::default()
+        };
+        let model = model_of(&s, &opts);
+        let (text, missing, reads) = render_counting(&s, &model, &opts, None);
+        assert_eq!(missing, 0, "{text}");
+        assert_eq!(reads.len(), 8, "{reads:?}");
+        assert!(reads.values().all(|n| *n == 1), "{reads:?}");
+    }
+
     /// A model of `n` files with no line changes and one `non_utf8` note each.
     /// No blob is read for such a file, so only the lookup of notes costs.
     fn synthetic(n: usize) -> Model {
