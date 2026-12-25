@@ -115,12 +115,18 @@ struct Rule {
     /// The wildcards in the glob plus one: its share of the work units per
     /// byte of path (R44).
     factor: u64,
+    /// The glob as written, to leave a repeat out of the union (F7).
+    text: String,
 }
 
 /// The tier globs, the generated globs and the governs entries in force.
 #[derive(Debug, Clone)]
 pub struct RuleSet {
     rules: Vec<Rule>,
+    /// The sum of `factor` over `rules`, and over the `fold` rules alone. Kept
+    /// with the list (`parse`, `union_t0`), so a charge does not walk it (R44).
+    glob_factor: u64,
+    fold_factor: u64,
     generated: Vec<Pattern>,
     governs: Vec<(String, Vec<String>)>,
 }
@@ -183,6 +189,8 @@ impl RuleSet {
     pub fn parse(bytes: &[u8]) -> Result<RuleSet, ConfigError> {
         let own = read(bytes, Origin::Config)?;
         let mut set = RuleSet::builtin().clone();
+        set.glob_factor = set.glob_factor.saturating_add(own.glob_factor);
+        set.fold_factor = set.fold_factor.saturating_add(own.fold_factor);
         set.rules.extend(own.rules);
         set.generated = own.generated;
         set.governs = own.governs;
@@ -232,11 +240,8 @@ impl RuleSet {
     /// each path, so a literal glob is not free. Saturating, so no length can
     /// overflow it.
     pub fn work_units(&self, path_len: usize) -> u64 {
-        let factor = self
-            .rules
-            .iter()
-            .fold(0u64, |sum, rule| sum.saturating_add(rule.factor));
-        factor.saturating_mul((path_len as u64).saturating_add(1))
+        self.glob_factor
+            .saturating_mul((path_len as u64).saturating_add(1))
     }
 
     /// The units `tier_of_metered` charges for `path`: `work_units` for the
@@ -249,12 +254,10 @@ impl RuleSet {
         let Some(mapped) = ascii_fold_map(path) else {
             return units;
         };
-        let folded = self
-            .rules
-            .iter()
-            .filter(|rule| rule.fold)
-            .fold(0u64, |sum, rule| sum.saturating_add(rule.factor));
-        units.saturating_add(folded.saturating_mul((mapped.len() as u64).saturating_add(1)))
+        units.saturating_add(
+            self.fold_factor
+                .saturating_mul((mapped.len() as u64).saturating_add(1)),
+        )
     }
 
     /// `tier_of`, charged to `meter` (R44). If the charge for this path would
@@ -292,14 +295,26 @@ impl RuleSet {
     }
 
     /// Add the `t0` globs of another config, and nothing else (R41): union only
-    /// adds attention (ADR 0010).
+    /// adds attention (ADR 0010). A glob that is here already as a config `t0`
+    /// glob, with the same text, is not added again: a merge base with the same
+    /// config as `base` is the usual case, and each copy would be charged to the
+    /// meter for every path (F7). The built-ins `other` carries are not added,
+    /// either: they are here already.
     pub fn union_t0(&mut self, other: &RuleSet) {
-        let added = other
-            .rules
-            .iter()
-            .filter(|rule| rule.origin == Origin::Config && rule.tier == Tier::T0)
-            .cloned();
-        self.rules.extend(added);
+        for rule in &other.rules {
+            if rule.origin != Origin::Config || rule.tier != Tier::T0 {
+                continue;
+            }
+            let repeat = self
+                .rules
+                .iter()
+                .any(|r| r.origin == Origin::Config && r.tier == Tier::T0 && r.text == rule.text);
+            if repeat {
+                continue;
+            }
+            self.glob_factor = self.glob_factor.saturating_add(rule.factor);
+            self.rules.push(rule.clone());
+        }
     }
 }
 
@@ -420,6 +435,7 @@ fn read(bytes: &[u8], origin: Origin) -> Result<RuleSet, ConfigError> {
                 origin,
                 fold,
                 factor: factor(text),
+                text: text.clone(),
             });
         }
     }
@@ -438,8 +454,17 @@ fn read(bytes: &[u8], origin: Origin) -> Result<RuleSet, ConfigError> {
         }
         governs.push((entry.doc, entry.paths));
     }
+    let glob_factor = rules
+        .iter()
+        .fold(0u64, |sum, r| sum.saturating_add(r.factor));
+    let fold_factor = rules
+        .iter()
+        .filter(|r| r.fold)
+        .fold(0u64, |sum, r| sum.saturating_add(r.factor));
     Ok(RuleSet {
         rules,
+        glob_factor,
+        fold_factor,
         generated,
         governs,
     })
@@ -495,6 +520,27 @@ mod tests {
         ('\u{FB05}', "st"),
         ('\u{FB06}', "st"),
     ];
+
+    /// The cached factor sums are the sums of the rules' factors, after a parse
+    /// and after a union (F9).
+    #[test]
+    fn the_cached_factors_are_the_sums() {
+        fn check(set: &RuleSet) {
+            let all: u64 = set.rules.iter().map(|r| r.factor).sum();
+            let folded: u64 = set.rules.iter().filter(|r| r.fold).map(|r| r.factor).sum();
+            assert_eq!((set.glob_factor, set.fold_factor), (all, folded));
+        }
+        let builtin = RuleSet::builtin();
+        check(builtin);
+        assert!(builtin.fold_factor > 0 && builtin.fold_factor < builtin.glob_factor);
+        let mut set =
+            RuleSet::parse(b"version = 1\n[tiers]\nt0 = ['a/**']\nt1 = ['b?']\n").expect("parses");
+        check(&set);
+        set.union_t0(
+            &RuleSet::parse(b"version = 1\n[tiers]\nt0 = ['c*', 'a/**']\n").expect("parses"),
+        );
+        check(&set);
+    }
 
     #[test]
     fn every_code_point_that_folds_to_ascii_is_mapped() {
