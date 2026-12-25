@@ -27,6 +27,16 @@ pub struct PoisonedPaths {
 /// plus one more line, so the file differs from what head holds.
 const POISONED_WORKTREE_ATTRIBUTES_EXTRA: &str = "*.md diff=conv\n";
 
+/// A file of attributes that `core.attributesFile` names. It sits in the temp
+/// root, and assigns the merge driver that `.git/info/attributes` also names.
+const POISONED_ATTRIBUTES_FILE: &str = "attributes";
+const POISONED_ATTRIBUTES_FILE_BODY: &str = "*.py merge=evilmerge\n";
+
+/// The URL of the `hascfg` remote, and the pattern of the `hasconfig` include
+/// that matches it.
+const HASCONFIG_URL: &str = "https://example.invalid/hasconfig.git";
+const HASCONFIG_PATTERN: &str = "https://example.invalid/**";
+
 /// Hooks that git runs on commit, checkout, merge and push, among others.
 const POISONED_HOOKS: &[&str] = &[
     "applypatch-msg",
@@ -81,7 +91,7 @@ pub fn poisoned() -> Scenario {
 /// sentinel, so the sentinel's absence after a run is the proof.
 ///
 /// Layout under `root` (the directory is created if missing, and must be empty):
-/// `payload.sh`, `hooks/`, `poison.inc`, `repo/`, and `SENTINEL` only if
+/// `payload.sh`, `hooks/`, `poison.inc`, `attributes`, `repo/`, and `SENTINEL` only if
 /// something ran the payload. `repo/` has two commits. The history holds a
 /// `.gitattributes` with `* diff=evil filter=evil -diff`, a `.gitmodules` with
 /// an `ext::` URL and a gitlink. The URL is `ext::../payload.sh`, relative to
@@ -142,8 +152,11 @@ pub fn poisoned_in(root: &Path) -> Result<Scenario, String> {
     repo.write("b.py", b"x = 1\n");
     repo.write(
         ".gitmodules",
-        format!("[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = ext::../{POISONED_PAYLOAD}\n")
-            .as_bytes(),
+        format!(
+            "[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = ext::../{POISONED_PAYLOAD}\n\
+             \tupdate = !../../../{POISONED_PAYLOAD}\n"
+        )
+        .as_bytes(),
     );
     repo.git(&["add", "--all"]);
     stage_entry(&mut repo, "160000", GITLINK_OID, b"vendor/lib");
@@ -171,6 +184,14 @@ pub fn poisoned_in(root: &Path) -> Result<Scenario, String> {
         ".git/info/attributes",
         b"*.txt diff=conv\n*.py diff=ext merge=evilmerge\n",
     );
+    // The work tree `.gitmodules` lacks the committed `update = !cmd` line. Git
+    // refuses to run that line, and dies when it reads the file, so with the
+    // line in the work tree no other vector could be shown live.
+    repo.write(
+        ".gitmodules",
+        format!("[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = ext::../{POISONED_PAYLOAD}\n")
+            .as_bytes(),
+    );
     // The work tree `.gitattributes` differs from the committed one.
     repo.write(
         ".gitattributes",
@@ -182,6 +203,9 @@ pub fn poisoned_in(root: &Path) -> Result<Scenario, String> {
     let ext_url = format!("ext::{p}");
     let root_s = root.display().to_string();
     let include = root.join("poison.inc");
+    let attributes_file = root.join(POISONED_ATTRIBUTES_FILE);
+    fs::write(&attributes_file, POISONED_ATTRIBUTES_FILE_BODY)
+        .map_err(|e| format!("cannot write the attributes file: {e}"))?;
     let vectors: Vec<(String, &str, String)> = vec![
         ("core".into(), "fsmonitor", p.clone()),
         ("core".into(), "hooksPath", hooks_dir.display().to_string()),
@@ -200,6 +224,21 @@ pub fn poisoned_in(root: &Path) -> Result<Scenario, String> {
         ("diff".into(), "external", p.clone()),
         ("merge \"evilmerge\"".into(), "driver", p.clone()),
         ("gpg".into(), "program", p.clone()),
+        ("gpg \"ssh\"".into(), "program", p.clone()),
+        ("gpg \"x509\"".into(), "program", p.clone()),
+        (
+            "core".into(),
+            "attributesFile",
+            attributes_file.display().to_string(),
+        ),
+        ("core".into(), "editor", p.clone()),
+        ("sequence".into(), "editor", p.clone()),
+        // Runs nothing by itself: it picks the argument style for ssh.
+        ("ssh".into(), "variant", "ssh".into()),
+        ("alias".into(), "evil", format!("!{p}")),
+        ("difftool \"evil\"".into(), "cmd", p.clone()),
+        ("mergetool \"evil\"".into(), "cmd", p.clone()),
+        ("submodule \"lib\"".into(), "update", format!("!{p}")),
         ("uploadpack".into(), "packObjectsHook", p.clone()),
         (
             format!("url \"{ext_url}\""),
@@ -214,15 +253,35 @@ pub fn poisoned_in(root: &Path) -> Result<Scenario, String> {
             .map(|(section, key, value)| format!("[{section}]\n\t{key} = {value}\n"))
             .collect()
     };
+    // Keys that only the repo config holds. A `remote.*.url` must not sit in a
+    // file that a `hasconfig:remote.*.url:` include reads: git refuses that.
+    let config_only: Vec<(String, &str, String)> = vec![
+        // A local remote with an upload-pack program: `ls-remote` runs it.
+        (
+            "remote \"evil\"".into(),
+            "url",
+            root.join(POISONED_REPO_DIR).display().to_string(),
+        ),
+        ("remote \"evil\"".into(), "uploadpack", p.clone()),
+        // The URL that the `hasconfig` include below matches.
+        ("remote \"hascfg\"".into(), "url", HASCONFIG_URL.into()),
+    ];
     // The include file holds the same keys. The repo config includes it.
     fs::write(&include, blocks(&vectors)).map_err(|e| format!("cannot write poison.inc: {e}"))?;
+    let inc = include.display();
     let includes = format!(
-        "[include]\n\tpath = {inc}\n[includeIf \"gitdir:{root_s}/\"]\n\tpath = {inc}\n",
-        inc = include.display()
+        "[include]\n\tpath = {inc}\n\
+         [includeIf \"gitdir:{root_s}/\"]\n\tpath = {inc}\n\
+         [includeIf \"onbranch:main\"]\n\tpath = {inc}\n\
+         [includeIf \"hasconfig:remote.*.url:{HASCONFIG_PATTERN}\"]\n\tpath = {inc}\n"
     );
 
     // The last step: arm the repo config.
-    let config = format!("\n# poisoned config below\n{}{includes}", blocks(&vectors));
+    let config = format!(
+        "\n# poisoned config below\n{}{}{includes}",
+        blocks(&vectors),
+        blocks(&config_only)
+    );
     let mut file = OpenOptions::new()
         .append(true)
         .open(repo.path().join(".git/config"))
