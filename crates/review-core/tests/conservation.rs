@@ -2106,3 +2106,160 @@ fn the_verifier_agrees_on_an_unread_exact_rename_into_the_lockfile_name() {
         );
     }
 }
+
+// ---- review of the lockfile baseline (F1, F4, F5 of the second review) ----
+
+/// A symlink whose target is `#` and a file that holds `#` are one blob. Renamed
+/// exactly into `Cargo.lock` names, the symlink is never read (the engine flags
+/// it) and the file is read and parsed (`#` is a comment: no source, no flag). The
+/// verifier must not let the answer for the symlink answer for the file, in
+/// either path order.
+#[test]
+fn a_symlink_and_a_file_that_share_a_blob_get_their_own_answer_in_either_order() {
+    for (link_dir, file_dir) in [("a", "z"), ("z", "a")] {
+        let mut repo = RepoBuilder::new();
+        repo.symlink("l/x", "#");
+        repo.write("f/y", b"#");
+        let base = repo.commit("base");
+        repo.remove("l/x");
+        repo.remove("f/y");
+        repo.symlink(format!("{link_dir}/Cargo.lock"), "#");
+        repo.write(format!("{file_dir}/Cargo.lock"), b"#");
+        let head = repo.commit("head");
+        let s = Scenario { repo, base, head };
+        let mut m = build(&s);
+        assert_eq!(
+            hunk_of(&mut m, &format!("{link_dir}/Cargo.lock")).flags,
+            [Flag::LockfileNewSource],
+            "the symlink is never read"
+        );
+        assert_eq!(
+            hunk_of(&mut m, &format!("{file_dir}/Cargo.lock")).flags,
+            [],
+            "a comment has no source"
+        );
+        check(&s, &m).unwrap_or_else(|e| panic!("{link_dir} {file_dir}: {e}"));
+    }
+}
+
+/// The same with a gitlink whose id is the id of an existing blob.
+#[test]
+fn a_gitlink_and_a_file_that_share_an_oid_get_their_own_answer_in_either_order() {
+    for (link_dir, file_dir) in [("a", "z"), ("z", "a")] {
+        let mut repo = RepoBuilder::new();
+        repo.write("f/y", b"#");
+        repo.write("keep", b"k");
+        repo.commit("first");
+        let blob = repo.git(&["rev-parse", "HEAD:f/y"]).trim().to_owned();
+        repo.git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{blob},g/sub"),
+        ]);
+        repo.git(&["commit", "--quiet", "-m", "gitlink"]);
+        let base = repo.git(&["rev-parse", "HEAD"]).trim().to_owned();
+        repo.git(&["rm", "--quiet", "--cached", "g/sub"]);
+        repo.git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{blob},{link_dir}/Cargo.lock"),
+        ]);
+        std::fs::create_dir_all(repo.path().join(file_dir)).unwrap();
+        repo.git(&["mv", "f/y", &format!("{file_dir}/Cargo.lock")]);
+        repo.git(&["commit", "--quiet", "-m", "head"]);
+        let head = repo.git(&["rev-parse", "HEAD"]).trim().to_owned();
+        let s = Scenario { repo, base, head };
+        let mut m = build(&s);
+        assert_eq!(
+            hunk_of(&mut m, &format!("{link_dir}/Cargo.lock")).flags,
+            [Flag::LockfileNewSource],
+            "a gitlink is never read"
+        );
+        assert_eq!(
+            hunk_of(&mut m, &format!("{file_dir}/Cargo.lock")).flags,
+            [],
+            "{link_dir} {file_dir}"
+        );
+        check(&s, &m).unwrap_or_else(|e| panic!("{link_dir} {file_dir}: {e}"));
+    }
+}
+
+/// A gitlink exactly renamed into the lockfile's name, with an id that no object
+/// store holds, is flagged and the model passes `check` (F4: it kills the mutant
+/// that drops `Submodule` from the engine's list of unread kinds).
+#[test]
+fn a_gitlink_with_an_absent_oid_renamed_into_the_lockfile_name_is_flagged() {
+    let absent = review_testkit::GITLINK_OID;
+    let mut repo = RepoBuilder::new();
+    repo.write("keep", b"k");
+    repo.commit("first");
+    repo.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("160000,{absent},g/sub"),
+    ]);
+    repo.git(&["commit", "--quiet", "-m", "gitlink"]);
+    let base = repo.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    repo.git(&["rm", "--quiet", "--cached", "g/sub"]);
+    repo.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("160000,{absent},h/Cargo.lock"),
+    ]);
+    repo.git(&["commit", "--quiet", "-m", "head"]);
+    let head = repo.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    let s = Scenario { repo, base, head };
+    let mut m = build(&s);
+    assert_eq!(
+        hunk_of(&mut m, "h/Cargo.lock").flags,
+        [Flag::LockfileNewSource]
+    );
+    check(&s, &m).expect("the honest model passes");
+    hunk_of(&mut m, "h/Cargo.lock").flags.clear();
+    assert_eq!(code_of(check(&s, &m)), "flags_mismatch");
+}
+
+/// F5: a blob pair shared by a rename from another name and an in-place edit, in
+/// which the old-blob baseline flags too. The verifier keeps one answer for each
+/// baseline; with the rename path sorted first, a cache that used one slot for
+/// both would give the later path the answer of the empty baseline (here the same
+/// `true`) and the other way round on the next pair.
+#[test]
+fn a_shared_pair_where_the_old_baseline_flags_is_checked_for_each_in_either_order() {
+    for (renamed, modified) in [
+        ("a/Cargo.lock", "z/Cargo.lock"),
+        ("z/Cargo.lock", "a/Cargo.lock"),
+    ] {
+        let old = b"version = 3\n# s\n\n[[package]]\nname = \"p\"\nversion = \"1\"\nsource = \"registry+a\"\n\n[[package]]\nname = \"q\"\nversion = \"1\"\nsource = \"registry+a\"\n\n[[package]]\nname = \"r\"\nversion = \"1\"\nsource = \"registry+a\"\n";
+        let new = [
+            old.as_slice(),
+            b"\n[[package]]\nname = \"s\"\nversion = \"1\"\nsource = \"registry+evil\"\n",
+        ]
+        .concat();
+        let mut repo = RepoBuilder::new();
+        repo.write(modified, old);
+        repo.write("v/s.toml", old);
+        let base = repo.commit("base");
+        repo.write(modified, &new);
+        repo.remove("v/s.toml");
+        repo.write(renamed, &new);
+        let head = repo.commit("head");
+        let s = Scenario { repo, base, head };
+        let mut m = build(&s);
+        // Both flag, for two different reasons: a new source against the old
+        // blob, and a source against the empty baseline.
+        assert_eq!(hunk_of(&mut m, modified).flags, [Flag::LockfileNewSource]);
+        assert_eq!(hunk_of(&mut m, renamed).flags, [Flag::LockfileNewSource]);
+        check(&s, &m).unwrap_or_else(|e| panic!("{renamed} {modified}: {e}"));
+        // And a forged absence on either is caught, so neither answer is lost.
+        for path in [renamed, modified] {
+            let mut lie = m.clone();
+            hunk_of(&mut lie, path).flags.clear();
+            assert_eq!(code_of(check(&s, &lie)), "flags_mismatch", "{path}");
+        }
+    }
+}
