@@ -457,5 +457,10 @@ mod tests {
                 .contains("3 file(s) could not be shown in full"),
             "{e}"
         );
+        // An incomplete raw run is not a git error, so it has no `git:` label.
+        assert_eq!(
+            e.to_string(),
+            "raw: 3 file(s) could not be shown in full; they are marked in the output"
+        );
     }
 }

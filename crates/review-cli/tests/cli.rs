@@ -1132,7 +1132,7 @@ fn raw_exits_2_when_a_file_could_not_be_shown() {
     );
     assert!(
         out.stderr_text()
-            .contains("error: git: raw: 1 file(s) could not be shown in full"),
+            .contains("error: raw: 1 file(s) could not be shown in full"),
         "{}",
         out.stderr_text()
     );
