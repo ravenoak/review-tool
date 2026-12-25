@@ -215,6 +215,11 @@ pub(crate) fn validate(opts: &Options) -> Result<(), Error> {
             "max_total_diff_bytes must be above 0: a model needs some bytes to diff".into(),
         ));
     }
+    if opts.max_total_diff_lines == 0 {
+        return Err(Error::Usage(
+            "max_total_diff_lines must be above 0: a model needs some lines to diff".into(),
+        ));
+    }
     if opts.max_changed_files == 0 {
         return Err(Error::Usage(
             "max_changed_files must be above 0: a limit of 0 would refuse every change".into(),

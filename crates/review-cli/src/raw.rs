@@ -10,7 +10,8 @@
 //! line-diff (a symlink, an LFS pointer, a file past the hunk cap or the diff
 //! budget): it runs the same line diff on the two blobs and prints it under
 //! `# not analyzed: <reason>, plain diff` (I6, R28). Those plain diffs have
-//! their own byte budget (R32), and a file left out is marked and makes the
+//! their own byte budget (R32) and
+//! their own line bound (R36), and a file left out is marked and makes the
 //! run exit 2.
 //!
 //! Format, per file in the model's order:
@@ -36,7 +37,9 @@ use std::path::Path;
 use std::rc::Rc;
 
 use review_core::model::{Model, ModelFile, ModelHunk, Reason};
-use review_core::{Error, LineHunk, Options, Repo, diff_lines, split_lines, validate_hunks};
+use review_core::{
+    Error, LineHunk, Options, Repo, diff_lines, line_count, split_lines, validate_hunks,
+};
 
 use crate::Stop;
 use crate::show::{core_text, show};
@@ -200,11 +203,22 @@ type PairKey = (Option<String>, Option<String>);
 ///   is charged, so a rendering that is longer than its estimate (escapes
 ///   grow a line) can overshoot by at most one file.
 /// * A pair is diffed once.
+///
+/// They have a second bound, on the work and not on the output (R36): the
+/// lines the plain diffs read, old plus new, against
+/// `Options::max_total_diff_lines`. A diff is cheap or dear by its input, and a
+/// file can read a million lines and print ten. The lines of a pair are counted
+/// after its blobs are read and before the diff runs, by newline bytes, and a
+/// pair seen again is charged again, as the bytes are, from the count of its
+/// first reading and before anything is read. A file left out is marked and
+/// counted as not shown, like the byte bound's.
 #[derive(Default)]
 struct Plain {
     used: u64,
-    /// For each pair shown: its hunks and the bytes its rendering took.
-    pairs: HashMap<PairKey, (Rc<Vec<LineHunk>>, u64)>,
+    lines_used: u64,
+    /// For each pair shown: its hunks, the bytes its rendering took, and the
+    /// lines of the two blobs.
+    pairs: HashMap<PairKey, (Rc<Vec<LineHunk>>, u64, u64)>,
 }
 
 /// The oid of one side for a `#` line, escaped.
@@ -310,7 +324,7 @@ fn push_degraded(
     let key = (file.old_oid.clone(), file.new_oid.clone());
     // Decide before any read. A header that cannot be read is a read failure.
     let cost = match plain.pairs.get(&key) {
-        Some((_, rendered)) => *rendered,
+        Some((_, rendered, _)) => *rendered,
         None => {
             let mut total: u64 = 0;
             for oid in [&file.old_oid, &file.new_oid].into_iter().flatten() {
@@ -340,12 +354,23 @@ fn push_degraded(
         // Not shown, like a read failure: the run says so and exits nonzero.
         return Ok(1);
     }
+    // A pair seen again has its line count already: decide before any read.
+    let seen_lines = plain.pairs.get(&key).map(|(_, _, lines)| *lines);
+    if seen_lines.is_some_and(|lines| over_work(plain, lines, opts)) {
+        return Ok(skipped_for_work(buf, repo, file, name));
+    }
     let (old, new) = match (read(file.old_oid.as_deref()), read(file.new_oid.as_deref())) {
         (Ok(old), Ok(new)) => (old, new),
         (Err(e), _) | (_, Err(e)) => return Ok(unavailable(buf, name, &e)),
     };
+    // A new pair is counted after its blobs are read and before it is diffed.
+    let lines = seen_lines.unwrap_or_else(|| line_count(&old).saturating_add(line_count(&new)));
+    if seen_lines.is_none() && over_work(plain, lines, opts) {
+        return Ok(skipped_for_work(buf, repo, file, name));
+    }
+    plain.lines_used = plain.lines_used.saturating_add(lines);
     let hunks = match plain.pairs.get(&key) {
-        Some((done, _)) => Rc::clone(done),
+        Some((done, _, _)) => Rc::clone(done),
         None => Rc::new(diff_lines(&old, &new)),
     };
     let before = buf.len();
@@ -356,8 +381,25 @@ fn push_degraded(
     }
     let rendered = (buf.len() - before) as u64;
     plain.used = plain.used.saturating_add(rendered);
-    plain.pairs.entry(key).or_insert((hunks, rendered));
+    plain.pairs.entry(key).or_insert((hunks, rendered, lines));
     Ok(0)
+}
+
+/// Whether charging `lines` more would pass the line bound of the plain diffs.
+fn over_work(plain: &Plain, lines: u64, opts: &Options) -> bool {
+    plain.lines_used.saturating_add(lines) > opts.max_total_diff_lines
+}
+
+/// The marker for a plain diff left out because the line bound is spent. Like
+/// the byte bound's: the blobs are named, the file counts as not shown, and the
+/// run exits 2.
+fn skipped_for_work(buf: &mut String, repo: &Repo, file: &ModelFile, name: &str) -> usize {
+    push(
+        buf,
+        &format!("# not analyzed: {name}, plain diff skipped: the diff work budget is spent"),
+    );
+    push_sizes(buf, repo, file);
+    1
 }
 
 /// The line for a file whose plain diff could not be read. It counts as not

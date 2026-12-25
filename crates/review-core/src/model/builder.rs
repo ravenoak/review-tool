@@ -12,7 +12,8 @@ use crate::changes::{entry_lies, mode_kind, validate};
 use crate::linediff::LineHunk;
 use crate::{
     Error, FileChange, Found, Options, Repo, Status, assign_ids, diff_lines,
-    empty_hunk_file_identity, escape_text, file_changes, file_fingerprints, line_file_identity,
+    empty_hunk_file_identity, escape_text, file_changes, file_fingerprints, line_count,
+    line_file_identity,
 };
 
 fn hex(bytes: &[u8]) -> String {
@@ -101,6 +102,12 @@ fn read_config(repo: &Repo, rules_commit: gix::ObjectId, opts: &Options) -> Resu
 ///   (old plus new, when a pair is diffed). After the first pair that would
 ///   pass it, every file that has line changes degrades the same way, as
 ///   `diff_budget_exceeded` (R30).
+/// * The lines the line diff reads are counted against `max_total_diff_lines`
+///   (old plus new, counted by newline bytes, when a pair is diffed and before
+///   the diff runs). After the first pair that would pass it, every file that
+///   has line changes degrades as `diff_work_exceeded` (R36). The byte budget
+///   is checked first, and a pair that passes it is not charged lines. Only one
+///   of the three bounds is ever spent: once one is, nothing is diffed.
 /// * The result for a pair of blob ids is kept, so paths that point at the same
 ///   two blobs are read and diffed once, and counted once.
 #[derive(Default)]
@@ -109,6 +116,8 @@ struct Work {
     hunks_spent: bool,
     diff_bytes_used: u64,
     diff_spent: bool,
+    diff_lines_used: u64,
+    work_spent: bool,
     pairs: HashMap<(Option<gix::ObjectId>, Option<gix::ObjectId>), Rc<Pair>>,
 }
 
@@ -205,13 +214,19 @@ fn pair_for(
         // listed, not hidden.
         pair.non_utf8 = std::str::from_utf8(&old).is_err() || std::str::from_utf8(new_ref).is_err();
         // Equal bytes (a pure rename, a mode change) have no line changes and
-        // need no diff. After either bound is spent nothing is diffed.
-        if !pair.equal && !work.hunks_spent && !work.diff_spent {
+        // need no diff. After any bound is spent nothing is diffed. A pair is
+        // charged only when it is diffed: the bytes first, and if they fit, the
+        // lines, both before the diff runs.
+        if !pair.equal && !work.hunks_spent && !work.diff_spent && !work.work_spent {
             let bytes = (old.len() as u64).saturating_add(new.len() as u64);
+            let lines = line_count(&old).saturating_add(line_count(&new));
             if work.diff_bytes_used.saturating_add(bytes) > opts.max_total_diff_bytes {
                 work.diff_spent = true;
+            } else if work.diff_lines_used.saturating_add(lines) > opts.max_total_diff_lines {
+                work.work_spent = true;
             } else {
                 work.diff_bytes_used += bytes;
+                work.diff_lines_used += lines;
                 let hunks = diff(&old, &new);
                 pair.diffed = Some(Diffed {
                     old: Rc::new(old),
@@ -280,9 +295,17 @@ fn analyze(repo: &Repo, c: &FileChange, opts: &Options, work: &mut Work) -> Resu
         });
     }
     // The hunk cap is checked first, as before the budget existed, then the
-    // diff budget. Both stay spent for every later file.
+    // diff budget, then the line bound (R36). Each stays spent for every later
+    // file, and only one of them is ever spent.
     if work.hunks_spent {
         reasons.push(Reason::HunkCapExceeded);
+        return Ok(Unit {
+            reasons,
+            ..unchanged
+        });
+    }
+    if work.work_spent && !work.diff_spent {
+        reasons.push(Reason::DiffWorkExceeded);
         return Ok(Unit {
             reasons,
             ..unchanged
