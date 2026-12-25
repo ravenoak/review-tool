@@ -60,6 +60,20 @@ pub fn is_combining_mark(c: char) -> bool {
 /// back to exactly one byte sequence, so the mapping is injective. Hex is
 /// lowercase.
 pub fn escape_text(bytes: &[u8]) -> String {
+    escape(bytes, true)
+}
+
+/// `escape_text` with a backslash left as it is. For text that is escaped
+/// already, such as a message built with `escape_text`: it shows no raw control
+/// or invisible character, and a backslash that starts an escape is not
+/// doubled. It is a backstop, not an encoding: the result is not injective.
+/// It is the same rule as `escape_text` (one table, one code path) for every
+/// character but the backslash.
+pub fn escape_controls(bytes: &[u8]) -> String {
+    escape(bytes, false)
+}
+
+fn escape(bytes: &[u8], escape_backslash: bool) -> String {
     let mut out = String::with_capacity(bytes.len());
     let mut rest = bytes;
     while !rest.is_empty() {
@@ -74,7 +88,7 @@ pub fn escape_text(bytes: &[u8]) -> String {
         };
         for c in valid.chars() {
             match c {
-                '\\' => out.push_str("\\\\"),
+                '\\' if escape_backslash => out.push_str("\\\\"),
                 '\0'..='\x1f' | '\x7f' => {
                     let _ = write!(out, "\\x{:02x}", c as u32);
                 }
@@ -130,6 +144,30 @@ mod tests {
     #[test]
     fn backslash_is_escaped() {
         assert_eq!(escape_text(b"a\\b"), "a\\\\b");
+    }
+
+    /// `escape_controls` is `escape_text` with the backslash left alone (#18):
+    /// every other character is escaped by the same rule, for every code point.
+    #[test]
+    fn escape_controls_differs_from_escape_text_only_at_the_backslash() {
+        for cp in 0..=0x10_ffffu32 {
+            let Some(c) = char::from_u32(cp) else {
+                continue;
+            };
+            let one = c.to_string();
+            let want = if c == '\\' {
+                one.clone()
+            } else {
+                escape_text(one.as_bytes())
+            };
+            assert_eq!(escape_controls(one.as_bytes()), want, "U+{cp:04X}");
+        }
+        // Text that is escaped already passes unchanged.
+        assert_eq!(escape_controls(b"a\\x1bb \\u{202e}"), "a\\x1bb \\u{202e}");
+        // Raw bytes are escaped once, and invalid UTF-8 too.
+        assert_eq!(escape_controls(b"\x1b\n"), "\\x1b\\x0a");
+        assert_eq!(escape_controls("\u{202e}".as_bytes()), "\\u{202e}");
+        assert_eq!(escape_controls(&[b'a', 0xff]), "a\\xff");
     }
 
     #[test]
@@ -240,6 +278,33 @@ mod tests {
             })
             .unwrap();
         println!("escaping_has_a_left_inverse: {} cases run", run.get());
+        assert!(run.get() >= CASES, "{} cases ran", run.get());
+    }
+
+    /// Text that is escaped already is a fixed point of `escape_controls` (F5):
+    /// it holds no raw control or invisible character, and the backslash is not
+    /// touched. So the CLI's backstop never changes a correct core message.
+    #[test]
+    fn escape_controls_leaves_escaped_text_alone() {
+        const CASES: u32 = 512;
+        let mut runner = TestRunner::new(Config {
+            cases: CASES,
+            failure_persistence: Some(Box::new(FileFailurePersistence::Direct(REGRESSIONS))),
+            ..Config::default()
+        });
+        let run = std::cell::Cell::new(0u32);
+        runner
+            .run(&tricky_bytes(), |a| {
+                run.set(run.get() + 1);
+                let once = escape_text(&a);
+                prop_assert_eq!(escape_controls(once.as_bytes()), once);
+                Ok(())
+            })
+            .unwrap();
+        println!(
+            "escape_controls_leaves_escaped_text_alone: {} cases run",
+            run.get()
+        );
         assert!(run.get() >= CASES, "{} cases ran", run.get());
     }
 

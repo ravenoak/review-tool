@@ -357,13 +357,23 @@ fn is_special(f: &ModelFile) -> bool {
 }
 
 /// The files the model says lost their line hunks to the hunk cap or to the
-/// diff budget, by escaped path. These two reasons cannot be derived from a
-/// single file (they depend on the files before it), so they are read from the
-/// model, and the recompute checks the claim. What the order of files says about
-/// them is checked here (see `check_files`).
-struct Claims<'a> {
-    hunk_cap: HashSet<&'a str>,
-    diff_budget: HashSet<&'a str>,
+/// diff budget, by file index (`not_analyzed.file`, #50). These two reasons
+/// cannot be derived from a single file (they depend on the files before it),
+/// so they are read from the model, and the recompute checks the claim. What the
+/// order of files says about them is checked here (see `check_files`).
+struct Claims {
+    hunk_cap: Vec<bool>,
+    diff_budget: Vec<bool>,
+}
+
+impl Claims {
+    fn hunk_cap(&self, file: usize) -> bool {
+        self.hunk_cap.get(file).copied().unwrap_or(false)
+    }
+
+    fn diff_budget(&self, file: usize) -> bool {
+        self.diff_budget.get(file).copied().unwrap_or(false)
+    }
 }
 
 /// The ids of the two blobs of a file, either of which may be absent.
@@ -440,25 +450,27 @@ fn check_files(repo: &Repo, model: &Model, opts: &Options, modes: &Sides) -> Res
             }
             check_file(repo, f, group, file, opts, &mut cache)?;
         }
-        if !cap_spent && !budget_spent && !claims.hunk_cap.is_empty() {
-            cap_spent = claims.hunk_cap.contains(shown_path(f, file)?.as_str());
+        if !cap_spent && !budget_spent {
+            cap_spent = claims.hunk_cap(file);
         }
-        if !cap_spent && !budget_spent && !claims.diff_budget.is_empty() {
-            budget_spent = claims.diff_budget.contains(shown_path(f, file)?.as_str());
+        if !cap_spent && !budget_spent {
+            budget_spent = claims.diff_budget(file);
         }
     }
     Ok(())
 }
 
-/// The paths (escaped text) that `not_analyzed` lists with a reason that `pick`
-/// accepts.
-fn claimed(model: &Model, pick: impl Fn(Reason) -> bool) -> HashSet<&str> {
-    model
-        .not_analyzed
-        .iter()
-        .filter(|n| pick(n.reason))
-        .map(|n| n.path.as_str())
-        .collect()
+/// The files (by index) that `not_analyzed` lists with a reason that `pick`
+/// accepts. One slot per file of the model. An index out of range is skipped:
+/// `check_not_analyzed` has already rejected it.
+fn claimed(model: &Model, pick: impl Fn(Reason) -> bool) -> Vec<bool> {
+    let mut claimed = vec![false; model.files.len()];
+    for n in model.not_analyzed.iter().filter(|n| pick(n.reason)) {
+        if let Some(slot) = claimed.get_mut(n.file) {
+            *slot = true;
+        }
+    }
+    claimed
 }
 
 /// The path a file is named by in `not_analyzed`: the escaped text of the new
@@ -573,9 +585,8 @@ fn check_no_line_changes(
     // Text that differs, with no line hunk: only a spent hunk cap or a spent
     // diff budget allows it. After the cap is spent it must be the cap, and
     // after the budget is spent it must be the budget, as the engine gives them.
-    let shown = shown_path(f, file)?;
-    let capped = claims.hunk_cap.contains(shown.as_str());
-    let budgeted = claims.diff_budget.contains(shown.as_str());
+    let capped = claims.hunk_cap(file);
+    let budgeted = claims.diff_budget(file);
     let (excused, code) = if spent.cap {
         (capped, "cap_missing")
     } else if spent.budget {
@@ -874,6 +885,28 @@ mod tests {
             }
         }
         assert_eq!(code_of(independent(&repo, &m, &opts)), "cap_missing");
+    }
+
+    /// A claim belongs to the file the entry names by index (#50), not to the
+    /// file whose escaped path equals the entry's text. The entry for `c.txt`
+    /// (file 2) carries a wrong path text. `not_analyzed_path` rejects it on its
+    /// own (`check_not_analyzed`); `check_files` must still give the claim to
+    /// file 2, as the join does not rest on the text.
+    #[test]
+    fn a_claim_is_joined_to_its_file_by_index_and_not_by_path_text() {
+        let (repo, base, head) = capped_repo();
+        let opts = with_cap(3);
+        let mut m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        let entry = m.not_analyzed.iter_mut().find(|n| n.file == 2).unwrap();
+        entry.path = "elsewhere.txt".into();
+        let open = Repo::open(repo.path()).unwrap();
+        assert_eq!(
+            code_of(independent(&repo, &m, &opts)),
+            "not_analyzed_path",
+            "the text is checked on its own"
+        );
+        let modes = check_paths(&open, &m).unwrap();
+        check_files(&open, &m, &opts, &modes).expect("file 2 claims the cap by its index");
     }
 
     /// The three files of `capped_repo` with a diff budget that `a.txt` fits and

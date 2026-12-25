@@ -443,7 +443,18 @@ fn flag_like_revisions_are_usage_errors() {
             if flag == "--rules" {
                 args.push(format!("--rules={value}").into());
             }
-            assert_usage_error(&format!("{flag}={value}"), &args);
+            // The CLI's own check refuses the value, and clap says so. Core
+            // refuses it too (`cannot use ... as a commit`), so only this
+            // message shows that the CLI's check is there (#24).
+            let out = assert_usage_error(&format!("{flag}={value}"), &args);
+            let want = format!(
+                "invalid value '{value}' for '{flag} <REV>': a revision cannot start with '-'"
+            );
+            assert!(
+                out.stderr_text().contains(&want),
+                "{flag}={value}: {}",
+                out.stderr_text()
+            );
         }
     }
     // The value as a separate argument, and after `--`.
@@ -468,6 +479,10 @@ fn flag_like_revisions_are_usage_errors() {
 
 #[test]
 fn stderr_escapes_hostile_error_text() {
+    // Since #24 every case below holds a control character (ESC or a line
+    // feed) and is refused by the CLI before clap or core see it, with a
+    // message that shows the argument escaped. What core builds from text that
+    // is not a control character is covered by `an_error_is_escaped_once`.
     let s = rename_edit();
     let p = path_of(&s);
     let hostile = "\u{1b}[31m\u{202e}y";
@@ -534,6 +549,62 @@ fn stderr_escapes_hostile_error_text() {
     }
 }
 
+/// #18: core escapes the text of its errors, and the CLI prints it as it is.
+/// U+202E is not a control character, so it reaches core, which shows it as
+/// `\u{202e}`. One backslash, not two. Text that clap builds (an unknown flag,
+/// or the message of this crate's own value parser) echoes the argument and is
+/// escaped exactly once, by the CLI.
+#[test]
+fn an_error_is_escaped_once() {
+    let s = rename_edit();
+    let p = path_of(&s);
+    let out = assert_usage_error(
+        "core error",
+        &os(&[
+            "model",
+            "--repo",
+            &p,
+            "--base=\u{202e}nope",
+            "--head",
+            &s.head,
+        ]),
+    );
+    let text = out.stderr_text();
+    assert!(
+        text.contains("cannot use \\u{202e}nope as a commit"),
+        "{text}"
+    );
+
+    // ESC and a line feed are refused before clap runs (#24). A character
+    // that is not a control character passes that check and reaches clap, which
+    // builds the message and echoes it: the CLI escapes that text once. Each
+    // case is shown as an escape, never raw and never doubled (F1).
+    for (c, shown) in [
+        ('\u{202e}', "\\u{202e}"),
+        ('\u{2028}', "\\u{2028}"),
+        ('\u{200b}', "\\u{200b}"),
+    ] {
+        // clap's unknown flag echoes the argument.
+        let out = assert_usage_error("clap flag", &os(&["model", &format!("--x{c}y")]));
+        let text = out.stderr_text();
+        assert!(text.contains(&format!("--x{shown}y")), "{text}");
+        assert!(!text.contains(c), "raw {c:?}: {text:?}");
+        assert!(!text.contains(&format!("\\{shown}")), "doubled: {text}");
+        // The value parser of this crate (`revision`) fails, and clap wraps its
+        // message and the value.
+        let out = assert_usage_error("revision()", &os(&["model", &format!("--base=-{c}y")]));
+        let text = out.stderr_text();
+        assert!(
+            text.contains(&format!(
+                "invalid value '-{shown}y' for '--base <REV>': a revision cannot start with '-'"
+            )),
+            "{text}"
+        );
+        assert!(!text.contains(c), "raw {c:?}: {text:?}");
+        assert!(!text.contains(&format!("\\{shown}")), "doubled: {text}");
+    }
+}
+
 #[test]
 fn stdout_is_empty_on_error() {
     let s = rename_edit();
@@ -575,6 +646,140 @@ fn help_lists_the_exit_codes() {
         "{}",
         out.stdout_text()
     );
+}
+
+/// The usage line of help is the name the program is called by, from a fixed
+/// set, never `argv[0]` as typed (#24). `--help` goes to stdout, so a control
+/// byte in `argv[0]` would reach the terminal unescaped.
+#[test]
+fn help_names_the_program_by_a_fixed_name() {
+    use std::os::unix::process::CommandExt;
+    let hostile = "evil\u{1b}[31mname";
+    for (exe, arg0, want) in [
+        (TOOL, hostile, "Usage: review-tool "),
+        (RVT, hostile, "Usage: review-tool "),
+        (TOOL, "/some/dir/rvt", "Usage: rvt "),
+        (RVT, "rvt", "Usage: rvt "),
+        (TOOL, "review-tool", "Usage: review-tool "),
+    ] {
+        #[allow(clippy::disallowed_methods)]
+        let out = Command::new(exe)
+            .env_clear()
+            .arg0(arg0)
+            .arg("--help")
+            .output()
+            .expect("cannot run the binary");
+        let text = String::from_utf8(out.stdout).expect("UTF-8");
+        assert_eq!(out.status.code(), Some(0), "{arg0:?}");
+        assert!(text.contains(want), "{arg0:?}: {text}");
+        assert!(!text.contains('\u{1b}'), "{arg0:?}: {text:?}");
+    }
+}
+
+/// A control character in an argument is refused before clap sees it, so that
+/// clap cannot echo it into a forged line (#24). One line on stderr, exit 2.
+#[test]
+fn a_control_character_in_an_argument_is_refused_in_one_line() {
+    let s = rename_edit();
+    let p = path_of(&s);
+    let bytes = |b: &[u8]| OsStr::from_bytes(b).to_owned();
+    let cases: Vec<(&str, Vec<OsString>)> = vec![
+        (
+            "newline in a value",
+            os(&[
+                "model",
+                "--repo",
+                &p,
+                "--base",
+                "a\nerror: forged",
+                "--head",
+                "b",
+            ]),
+        ),
+        ("newline in a flag", os(&["model", "--x\nerror: forged"])),
+        ("escape", os(&["model", "--base=\u{1b}[2J", "--head", "b"])),
+        ("tab", os(&["model", "--base=a\tb"])),
+        ("delete", os(&["model", "--base=a\u{7f}b"])),
+        ("c1", os(&["model", "--base=a\u{85}b"])),
+        ("a subcommand", os(&["mod\nel"])),
+        ("with --help", os(&["--help", "x\ny"])),
+        (
+            "not UTF-8",
+            vec!["model".into(), bytes(b"--base=\xff\x1b[2J")],
+        ),
+    ];
+    for (what, args) in cases {
+        let out = assert_usage_error(what, &args);
+        let text = out.stderr_text();
+        assert_eq!(text.lines().count(), 1, "{what}: {text:?}");
+        assert!(text.ends_with('\n'), "{what}: {text:?}");
+        assert!(text.contains("control character"), "{what}: {text:?}");
+    }
+    // The argument is shown, escaped, and a plain argument is not touched.
+    let out = assert_usage_error("shown", &os(&["model", "--base=a\u{1b}b"]));
+    assert!(
+        out.stderr_text().contains("--base=a\\x1bb"),
+        "{}",
+        out.stderr_text()
+    );
+    // A non-ASCII, non-control argument still goes to clap.
+    let out = run(&os(&["model", "--base=h\u{e9}llo"]));
+    assert!(!out.stderr_text().contains("control character"));
+}
+
+/// The control-character check reads the argument as lossy UTF-8, so a C1
+/// control next to a byte that is not UTF-8 is still found (F2).
+#[test]
+fn a_c1_control_next_to_invalid_utf8_is_refused() {
+    let bytes = |b: &[u8]| OsStr::from_bytes(b).to_owned();
+    for (what, arg) in [
+        ("c1 then invalid", &b"--base=/x\xc2\x9b\xff"[..]),
+        ("invalid then c1", &b"--base=\xff\xc2\x85y"[..]),
+    ] {
+        let out = assert_usage_error(what, &["model".into(), bytes(arg)]);
+        let text = out.stderr_text();
+        assert_eq!(text.lines().count(), 1, "{what}: {text:?}");
+        assert!(text.contains("control character"), "{what}: {text:?}");
+    }
+    // Invalid UTF-8 alone is not a control character: clap sees it.
+    let out = run(&["model".into(), bytes(b"--base=\xff")]);
+    assert!(!out.stderr_text().contains("control character"));
+}
+
+/// Every subcommand's help has the exit-code table and the note that each
+/// revision is resolved once (#24). So has `--version`, which names the program.
+#[test]
+fn subcommand_help_has_the_exit_codes_and_the_resolved_once_note() {
+    for sub in ["model", "raw", "check"] {
+        for flag in ["--help", "-h"] {
+            let out = run(&os(&[sub, flag]));
+            assert_eq!(out.code, Some(0), "{sub} {flag}");
+            assert!(out.stderr.is_empty());
+            let help = out.stdout_text();
+            for line in [
+                "Exit codes:",
+                "0  success",
+                "1  conservation failure",
+                "2  usage or environment error",
+                "resolved once",
+            ] {
+                assert!(help.contains(line), "{sub} {flag}: no {line:?} in {help}");
+            }
+        }
+    }
+}
+
+#[test]
+fn version_names_the_program_and_its_version() {
+    let version = env!("CARGO_PKG_VERSION");
+    for (exe, name) in [(TOOL, "review-tool"), (RVT, "rvt")] {
+        for flag in ["--version", "-V"] {
+            let out = run_in(exe, None, &os(&[flag]));
+            assert_eq!(out.code, Some(0), "{name} {flag}: {}", out.stderr_text());
+            assert!(out.stderr.is_empty());
+            assert_eq!(out.stdout_text(), format!("{name} {version}\n"), "{flag}");
+        }
+    }
 }
 
 // ---- the provenance line on stderr ----
@@ -969,7 +1174,7 @@ fn raw_exits_2_when_a_file_could_not_be_shown() {
     );
     assert!(
         out.stderr_text()
-            .contains("error: git: raw: 1 file(s) could not be shown in full"),
+            .contains("error: raw: 1 file(s) could not be shown in full"),
         "{}",
         out.stderr_text()
     );

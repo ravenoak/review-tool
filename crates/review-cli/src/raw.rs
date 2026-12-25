@@ -39,7 +39,7 @@ use review_core::model::{Model, ModelFile, ModelHunk, Reason};
 use review_core::{Error, LineHunk, Options, Repo, diff_lines, split_lines, validate_hunks};
 
 use crate::Stop;
-use crate::show::show;
+use crate::show::{core_text, show};
 
 /// The name of a reason, as the model JSON writes it. No catch-all arm: a new
 /// reason breaks the build until it is described here.
@@ -230,7 +230,7 @@ fn push_sizes(buf: &mut String, repo: &Repo, file: &ModelFile) -> usize {
                     &format!(
                         "# {name} {} size unavailable: {}",
                         show(oid.as_bytes()),
-                        show(e.to_string().as_bytes())
+                        core_text(&e.to_string())
                     ),
                 );
             }
@@ -364,7 +364,7 @@ fn unavailable(buf: &mut String, name: &str, e: &Error) -> usize {
         buf,
         &format!(
             "# not analyzed: {name}, plain diff unavailable: {}",
-            show(e.to_string().as_bytes())
+            core_text(&e.to_string())
         ),
     );
     1
@@ -441,19 +441,20 @@ fn render_with(
     // file prints `# not shown: <error>`, the later files still print, and the
     // count comes back so that the command exits 2. Nothing is cut short
     // without a mark.
-    let reasons = reasons_by_path(model);
+    let reasons = reasons_by_file(model);
     let mut plain = Plain::default();
     let mut missing = 0;
-    for (file, hunks) in model.files.iter().zip(&by_file) {
+    for ((file, hunks), reasons) in model.files.iter().zip(&by_file).zip(&reasons) {
         let mut chunk = String::new();
         match file_chunk(
-            &mut chunk, &repo, file, hunks, &reasons, opts, &read, &mut plain,
+            &mut chunk, &repo, file, hunks, reasons, opts, &read, &mut plain,
         ) {
             Ok(unshown) => missing += unshown,
             Err(e) => {
+                // Core's message is escaped already (I3, #18).
                 push(
                     &mut chunk,
-                    &format!("# not shown: {}", show(e.to_string().as_bytes())),
+                    &format!("# not shown: {}", core_text(&e.to_string())),
                 );
                 missing += 1;
             }
@@ -472,14 +473,17 @@ fn line_hunk(h: &ModelHunk) -> LineHunk {
     }
 }
 
-/// The reasons of `not_analyzed`, by the escaped path the model names a file
-/// with, built once for the whole run.
-fn reasons_by_path(model: &Model) -> HashMap<&str, Vec<Reason>> {
-    let mut map: HashMap<&str, Vec<Reason>> = HashMap::new();
+/// The reasons of `not_analyzed`, by the file index the entry names
+/// (`not_analyzed.file`, #50), built once for the whole run. An index out of
+/// range is skipped: the join never rests on the path text.
+fn reasons_by_file(model: &Model) -> Vec<Vec<Reason>> {
+    let mut by_file: Vec<Vec<Reason>> = vec![Vec::new(); model.files.len()];
     for n in &model.not_analyzed {
-        map.entry(n.path.as_str()).or_default().push(n.reason);
+        if let Some(slot) = by_file.get_mut(n.file) {
+            slot.push(n.reason);
+        }
     }
-    map
+    by_file
 }
 
 /// The text of one file of the raw diff. Returns how many files it could not
@@ -490,7 +494,7 @@ fn file_chunk(
     repo: &Repo,
     file: &ModelFile,
     hunks: &[&ModelHunk],
-    reasons: &HashMap<&str, Vec<Reason>>,
+    reasons: &[Reason],
     opts: &Options,
     read: ReadSide,
     plain: &mut Plain,
@@ -509,11 +513,6 @@ fn file_chunk(
     for note in file_notes(file) {
         push(buf, &note);
     }
-    // `not_analyzed` names a file by the same escaped text as the model.
-    let display = file.new_path.as_ref().or(file.old_path.as_ref());
-    let reasons: &[Reason] = display
-        .and_then(|d| reasons.get(d.as_str()))
-        .map_or(&[], Vec::as_slice);
     for reason in reasons {
         if matches!(reason, Reason::NonUtf8 | Reason::RenameLimitExceeded) {
             push(buf, &format!("# note: {}", reason_name(*reason)));
@@ -860,6 +859,23 @@ mod tests {
         assert!(s2.contains(&format!("# new {new}\n")), "{s2}");
     }
 
+    /// The reasons of a file are the ones whose entry names it by index (#50),
+    /// not the ones whose path text equals the file's. The entry's text is wrong
+    /// here, and the symlink is still shown as not analyzed.
+    #[test]
+    fn a_reason_is_joined_to_its_file_by_index_and_not_by_path_text() {
+        let s = symlink_added();
+        let mut model = model_of(&s, &Options::default());
+        assert_eq!(model.not_analyzed.len(), 1);
+        model.not_analyzed[0].path = "elsewhere".into();
+        let (text, missing) = render_text(&s, &model, &Options::default());
+        assert_eq!(missing, 0, "{text}");
+        assert!(
+            text.contains("# not analyzed: symlink, plain diff\n"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn a_blob_that_cannot_be_read_is_a_marked_line_not_silence() {
         let s = symlink_added();
@@ -920,6 +936,74 @@ mod tests {
             out.0.is_empty(),
             "{} writes before the failure",
             out.0.len()
+        );
+    }
+
+    /// The `# not shown:` line carries a core error as core wrote it, already
+    /// escaped (#18): a backslash in it is not escaped a second time.
+    #[test]
+    fn a_core_error_in_a_not_shown_line_is_not_escaped_twice() {
+        let s = four_files();
+        let opts = Options::default();
+        let model = model_of(&s, &opts);
+        let victim = model.files[1].new_oid.clone().unwrap();
+        let seen = std::cell::Cell::new(0);
+        let read = |repo: &Repo, hex: &str, cap: u64| {
+            if hex == victim {
+                seen.set(seen.get() + 1);
+                if seen.get() > 1 {
+                    return Err(Error::Git("object a\\x1bb".into()));
+                }
+            }
+            repo.read_blob_capped(hex, cap)
+        };
+        let mut out = Chunks::default();
+        render_with(s.repo.path(), &model, &opts, &mut out, &read)
+            .unwrap_or_else(|_| panic!("render failed"));
+        let text: String = out
+            .0
+            .iter()
+            .map(|c| String::from_utf8_lossy(c).into_owned())
+            .collect();
+        assert!(
+            text.contains("# not shown: git: object a\\x1bb\n"),
+            "{text}"
+        );
+    }
+
+    /// The backstop of I3 for the lines of raw that carry a core message: a raw
+    /// control character is escaped once and cannot forge a line.
+    #[test]
+    fn a_raw_control_character_in_a_core_error_is_escaped_in_a_not_shown_line() {
+        let s = four_files();
+        let opts = Options::default();
+        let model = model_of(&s, &opts);
+        let victim = model.files[1].new_oid.clone().unwrap();
+        let seen = std::cell::Cell::new(0);
+        let read = |repo: &Repo, hex: &str, cap: u64| {
+            if hex == victim {
+                seen.set(seen.get() + 1);
+                if seen.get() > 1 {
+                    return Err(Error::Git("a\u{1b}b\n# forged \u{202e}c".into()));
+                }
+            }
+            repo.read_blob_capped(hex, cap)
+        };
+        let mut out = Chunks::default();
+        render_with(s.repo.path(), &model, &opts, &mut out, &read)
+            .unwrap_or_else(|_| panic!("render failed"));
+        let text: String = out
+            .0
+            .iter()
+            .map(|c| String::from_utf8_lossy(c).into_owned())
+            .collect();
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{202e}'),
+            "{text:?}"
+        );
+        assert!(
+            text.contains("# not shown: git: a\\x1bb\\x0a# forged \\u{202e}c\n"),
+            "{text:?}"
         );
     }
 
@@ -1027,7 +1111,7 @@ mod tests {
     }
 
     #[test]
-    fn reasons_by_path_matches_a_scan_of_the_list() {
+    fn reasons_by_file_matches_a_scan_of_the_list() {
         let mut model = synthetic(5);
         model.not_analyzed.push(review_core::model::NotAnalyzed {
             file: 2,
@@ -1035,16 +1119,16 @@ mod tests {
             path_bytes_hex: "642f3030303030322e747874".into(),
             reason: Reason::RenameLimitExceeded,
         });
-        let map = reasons_by_path(&model);
-        for f in &model.files {
-            let path = f.new_path.as_ref().unwrap();
+        let map = reasons_by_file(&model);
+        assert_eq!(map.len(), model.files.len());
+        for (i, reasons) in map.iter().enumerate() {
             let scanned: Vec<Reason> = model
                 .not_analyzed
                 .iter()
-                .filter(|n| &n.path == path)
+                .filter(|n| n.file == i)
                 .map(|n| n.reason)
                 .collect();
-            assert_eq!(map.get(path.as_str()).cloned().unwrap_or_default(), scanned);
+            assert_eq!(reasons, &scanned);
         }
     }
 

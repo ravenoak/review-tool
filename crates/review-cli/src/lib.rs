@@ -3,15 +3,19 @@
 //! stdout is the data stream: the model JSON, the raw diff or the check line.
 //! Nothing is printed there until the model is built (and, for `check`,
 //! verified). stderr gets the provenance line (ADR 0010) once the model is
-//! built, then any error. Every line on either stream is escaped (I3), and
-//! the tool runs no program (I2).
+//! built, then any error. Every line on either stream is escaped once (I3):
+//! core escapes its own error messages, and the CLI escapes the text that it
+//! or clap builds. Core's text is not escaped again (#18): it only goes through
+//! a backstop that escapes a raw control or invisible character, never the
+//! backslash. The tool runs no
+//! program (I2).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::Path;
 
-use clap::Parser;
 use clap::error::ErrorKind;
+use clap::{CommandFactory, FromArgMatches};
 use review_core::{Error, Model, Options, build_model};
 
 mod args;
@@ -22,7 +26,7 @@ mod show;
 pub use exit::exit_code;
 
 use args::{Cli, Command};
-use show::report;
+use show::{report, report_escaped, show};
 
 /// What `check` calls to verify a model.
 type Verify<'a> = &'a dyn Fn(&Path, &Model, &Options) -> Result<(), Error>;
@@ -62,8 +66,13 @@ fn provenance(model: &Model) -> String {
 /// Why a command stopped.
 #[derive(Debug)]
 pub(crate) enum Stop {
-    /// An error to print on stderr, with its exit code.
+    /// An error to print on stderr, with its exit code, as it is. Core has
+    /// escaped its messages already (I3), and the CLI's own fixed texts hold
+    /// nothing that needs it (#18).
     Failed(Error),
+    /// An error whose text the CLI built from something outside core, such as
+    /// the message of an I/O error. It is escaped when printed.
+    Own(Error),
     /// The reader of stdout went away (a closed pipe). Exit 2 and print
     /// nothing: the reader already knows.
     Quiet,
@@ -77,12 +86,12 @@ impl From<Error> for Stop {
 
 impl Stop {
     /// A failed write to stdout. A closed pipe is quiet; anything else is an
-    /// error that does not claim to come from git.
+    /// error that does not claim to come from git. The OS text is escaped.
     pub(crate) fn write(e: std::io::Error) -> Stop {
         if e.kind() == std::io::ErrorKind::BrokenPipe {
             Stop::Quiet
         } else {
-            Stop::Failed(Error::Usage(format!("cannot write the output: {e}")))
+            Stop::Own(Error::Usage(format!("cannot write the output: {e}")))
         }
     }
 }
@@ -93,7 +102,7 @@ fn finish_raw(missing: usize) -> Result<(), Stop> {
     if missing == 0 {
         return Ok(());
     }
-    Err(Stop::Failed(Error::Git(format!(
+    Err(Stop::Failed(Error::Usage(format!(
         "raw: {missing} file(s) could not be shown in full; they are marked in the output"
     ))))
 }
@@ -141,7 +150,19 @@ fn execute(
 /// Runs one command line (the program name first) with the given streams and
 /// verifier, and returns the exit code (see `exit::EXIT_CODES_HELP`).
 fn run_with(args: Vec<OsString>, out: &mut dyn Write, err: &mut dyn Write, verify: Verify) -> u8 {
-    let cli = match Cli::try_parse_from(args) {
+    if let Some(message) = control_character_in(&args) {
+        report_escaped(err, "error: ", &message);
+        return 2;
+    }
+    // The program name is one of two fixed names, never `argv[0]` as typed:
+    // clap would print it in help (stdout) and in usage lines.
+    let name = program_name(args.first().map(OsString::as_os_str));
+    let parsed = Cli::command()
+        .bin_name(name)
+        .display_name(name)
+        .try_get_matches_from(args)
+        .and_then(|matches| Cli::from_arg_matches(&matches));
+    let cli = match parsed {
         Ok(cli) => cli,
         Err(e) => return clap_failure(&e, out, err),
     };
@@ -149,12 +170,52 @@ fn run_with(args: Vec<OsString>, out: &mut dyn Write, err: &mut dyn Write, verif
         Ok(()) => 0,
         Err(Stop::Quiet) => 2,
         Err(Stop::Failed(e)) => {
-            // Core escaped the message already. It goes through the escape
-            // again: a message may carry text that no one escaped.
+            // Core escaped the message already: print it as it is, so that a
+            // backslash is not escaped a second time (#18).
+            report_escaped(err, "error: ", &e.to_string());
+            exit_code(&e)
+        }
+        Err(Stop::Own(e)) => {
             report(err, "error: ", &e.to_string());
             exit_code(&e)
         }
     }
+}
+
+/// `rvt` if the program was started by that name, else `review-tool` (ADR 0007).
+/// Only the file name of `argv[0]` is compared, and only two fixed strings come
+/// out, so nothing typed reaches the output.
+fn program_name(argv0: Option<&OsStr>) -> &'static str {
+    let is_rvt = argv0.and_then(|a| Path::new(a).file_name()) == Some(OsStr::new("rvt"));
+    if is_rvt { "rvt" } else { "review-tool" }
+}
+
+/// The message for the first argument (after the program name) that holds a
+/// control character, or `None`. clap echoes an argument it rejects, and a line
+/// feed in it would forge a line. The argument in the message is escaped and
+/// cut, so the message is one line. A byte that is not UTF-8 is not a control
+/// character, but C0, DEL and C1 are, also in an argument that is not valid
+/// UTF-8 as a whole (it is read lossily).
+fn control_character_in(args: &[OsString]) -> Option<String> {
+    /// The most bytes of an argument that the message repeats.
+    const SHOWN_BYTES: usize = 200;
+    let has_control = |arg: &OsStr| {
+        let bytes = arg.as_encoded_bytes();
+        bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
+            || String::from_utf8_lossy(bytes).chars().any(char::is_control)
+    };
+    let (i, arg) = args
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, a)| has_control(a))?;
+    let bytes = arg.as_encoded_bytes();
+    let cut = bytes.len() > SHOWN_BYTES;
+    Some(format!(
+        "argument {i} contains a control character: {}{}",
+        show(&bytes[..bytes.len().min(SHOWN_BYTES)]),
+        if cut { "..." } else { "" }
+    ))
 }
 
 /// What to do with clap's own failure. Help goes to stdout with exit 0. Any
@@ -219,6 +280,84 @@ mod tests {
         );
     }
 
+    /// Core escapes its error text (I3), and the CLI prints it as it is (#18).
+    /// The verifier here returns text as core writes it: a control byte already
+    /// shown as `\x1b`. The CLI must not escape the backslash again.
+    #[test]
+    fn a_core_error_is_printed_as_core_escaped_it() {
+        let s = rename_edit();
+        let args: Vec<OsString> = [
+            "review-tool".as_ref(),
+            "check".as_ref(),
+            "--repo".as_ref(),
+            s.repo.path().as_os_str(),
+            "--base".as_ref(),
+            s.base.as_ref(),
+            "--head".as_ref(),
+            s.head.as_ref(),
+        ]
+        .iter()
+        .map(|a: &&std::ffi::OsStr| (*a).to_owned())
+        .collect();
+        let failing = |_: &Path, _: &Model, _: &Options| -> Result<(), Error> {
+            Err(Error::Conservation("path a\\x1bb\\x0ac".into()))
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_with(args, &mut out, &mut err, &failing);
+        let err = String::from_utf8(err).expect("stderr is UTF-8");
+        assert_eq!(code, 1, "{err}");
+        assert!(
+            err.ends_with("error: conservation: path a\\x1bb\\x0ac\n"),
+            "{err}"
+        );
+    }
+
+    /// A backstop for I3: if core ever let a raw control or invisible character
+    /// into a message, the CLI escapes it once (not the backslash). Raw ESC, a
+    /// raw line feed and a raw U+202E must not reach stderr, and the line feed
+    /// must not forge a line.
+    #[test]
+    fn raw_control_characters_in_a_core_error_are_escaped_once() {
+        let s = rename_edit();
+        let args: Vec<OsString> = [
+            "review-tool".as_ref(),
+            "check".as_ref(),
+            "--repo".as_ref(),
+            s.repo.path().as_os_str(),
+            "--base".as_ref(),
+            s.base.as_ref(),
+            "--head".as_ref(),
+            s.head.as_ref(),
+        ]
+        .iter()
+        .map(|a: &&std::ffi::OsStr| (*a).to_owned())
+        .collect();
+        let failing = |_: &Path, _: &Model, _: &Options| -> Result<(), Error> {
+            Err(Error::Conservation(
+                "a\u{1b}[2J\nerror: forged \u{202e}z and \\x1bb".into(),
+            ))
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_with(args, &mut out, &mut err, &failing);
+        let err = String::from_utf8(err).expect("stderr is UTF-8");
+        assert_eq!(code, 1, "{err}");
+        assert!(
+            !err.contains('\u{1b}') && !err.contains('\u{202e}'),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.lines().count(),
+            2,
+            "provenance and one error line: {err:?}"
+        );
+        assert!(
+            err.ends_with(
+                "error: conservation: a\\x1b[2J\\x0aerror: forged \\u{202e}z and \\x1bb\n"
+            ),
+            "{err:?}"
+        );
+    }
+
     /// A writer that always fails with this kind of error.
     struct Broken(std::io::ErrorKind);
 
@@ -269,6 +408,44 @@ mod tests {
         assert!(!err.contains("git:"), "{err}");
     }
 
+    /// A failed write of the data is never blamed on git, whichever command
+    /// wrote it (#24). A closed pipe stays quiet, with exit 2.
+    #[test]
+    fn a_failed_write_has_neutral_wording_for_every_command() {
+        let s = rename_edit();
+        for cmd in ["model", "raw", "check"] {
+            for (kind, quiet) in [
+                (std::io::ErrorKind::BrokenPipe, true),
+                (std::io::ErrorKind::PermissionDenied, false),
+            ] {
+                let args: Vec<OsString> = [
+                    cmd.as_ref(),
+                    "--repo".as_ref(),
+                    s.repo.path().as_os_str(),
+                    "--base".as_ref(),
+                    s.base.as_ref(),
+                    "--head".as_ref(),
+                    s.head.as_ref(),
+                ]
+                .iter()
+                .map(|a: &&std::ffi::OsStr| (*a).to_owned())
+                .collect();
+                let args = [vec![OsString::from("review-tool")], args].concat();
+                let ok = |_: &Path, _: &Model, _: &Options| -> Result<(), Error> { Ok(()) };
+                let mut err = Vec::new();
+                let code = run_with(args, &mut Broken(kind), &mut err, &ok);
+                let err = String::from_utf8(err).expect("stderr is UTF-8");
+                assert_eq!(code, 2, "{cmd} {kind:?}: {err}");
+                assert!(!err.contains("git:"), "{cmd} {kind:?}: {err}");
+                assert_eq!(
+                    err.contains("error: cannot write the output"),
+                    !quiet,
+                    "{cmd} {kind:?}: {err}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_raw_run_that_could_not_show_every_file_exits_2_with_a_message() {
         assert!(finish_raw(0).is_ok());
@@ -280,6 +457,11 @@ mod tests {
             e.to_string()
                 .contains("3 file(s) could not be shown in full"),
             "{e}"
+        );
+        // An incomplete raw run is not a git error, so it has no `git:` label.
+        assert_eq!(
+            e.to_string(),
+            "raw: 3 file(s) could not be shown in full; they are marked in the output"
         );
     }
 }

@@ -26,7 +26,7 @@ Any dependency bump changes the analyzer version, and stored review state record
 None needed. Narrow the hash if cache misses cost too much.
 
 ## Update
-Updated: 2026-12-19, M0b. `analyzer_version` is implemented in `crates/review-core/src/model.rs` and `build.rs`.
+Updated: 2026-12-19, M0b. `analyzer_version` is implemented in `crates/review-core/src/model/version.rs` and `build.rs`.
 
 **What is hashed.** SHA-256 over eight inputs, in this order, each framed as an 8-byte little-endian length and then its bytes (issue #16 added the last three):
 1. `Cargo.lock` at the workspace root.
@@ -38,7 +38,7 @@ Updated: 2026-12-19, M0b. `analyzer_version` is implemented in `crates/review-co
 7. The workspace `Cargo.toml`: build profiles.
 8. `crates/review-core/build.rs`.
 
-Inputs 6 to 8 are `include_bytes!` in `model.rs`, not folded into the `build.rs` hash: cargo rebuilds when they change, and the existing `version_of` tests cover them. The inputs the Decision names that do not exist yet (parse budget, lexicon version, query files) are not hashed. The length framing means a byte moved from one input to the next changes the version.
+Inputs 6 to 8 are `include_bytes!` in `model/version.rs`, not folded into the `build.rs` hash: cargo rebuilds when they change, and the existing `version_of` tests cover them. The inputs the Decision names that do not exist yet (parse budget, lexicon version, query files) are not hashed. The length framing means a byte moved from one input to the next changes the version.
 
 **What is not hashed.** The other crates (`review-cli`, `review-testkit`). They do not shape the model.
 
