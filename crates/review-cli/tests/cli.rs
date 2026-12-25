@@ -12,10 +12,10 @@ use std::process::Command;
 
 use review_core::escape_text;
 use review_testkit::{
-    RepoBuilder, Scenario, TRAP_SENTINEL, bidi, binary_modified, config_trap, empty_file_added,
-    hostile_config_entry, hostile_config_parent, hostile_tree_diff, mode_only, non_utf8, odd_paths,
-    openable_scenarios, rename_edit, rename_pure, shallow, stack, symlink_added, unrelated,
-    with_alternates, with_grafts,
+    BAD_CONFIG_CODES, RepoBuilder, Scenario, TRAP_SENTINEL, bad_config, bidi, binary_modified,
+    config_trap, empty_file_added, hostile_config_entry, hostile_config_parent, hostile_tree_diff,
+    mode_only, non_utf8, odd_paths, openable_scenarios, rename_edit, rename_pure, shallow, stack,
+    symlink_added, unrelated, with_alternates, with_grafts,
 };
 
 const TOOL: &str = env!("CARGO_BIN_EXE_review-tool");
@@ -797,6 +797,36 @@ fn oids(model: &serde_json::Value) -> (String, String, String, Vec<String>) {
             .map(text)
             .collect(),
     )
+}
+
+/// A config that exists but is not applied is said on stderr, one line after the
+/// provenance line, with its code (R42). A good config adds no line.
+#[test]
+fn a_rejected_config_is_said_on_stderr() {
+    for code in BAD_CONFIG_CODES {
+        for command in ["model", "check"] {
+            let out = run(&cmd_args(command, &bad_config(code), &[]));
+            assert_eq!(out.code, Some(0), "{code} {command}: {}", out.stderr_text());
+            let lines: Vec<&str> = out.stderr_text().lines().collect();
+            assert_eq!(lines.len(), 2, "{code} {command}: {:?}", out.stderr_text());
+            assert!(lines[0].starts_with("base="), "{code}: {}", lines[0]);
+            assert_eq!(lines[1], format!("config: {code} (built-in rules apply)"));
+        }
+    }
+    let good = run(&cmd_args("model", &stack(), &[]));
+    assert_eq!(
+        good.stderr_text().lines().count(),
+        1,
+        "{}",
+        good.stderr_text()
+    );
+    // The same line is printed for the model of a scenario whose config is fine.
+    let governed = run(&cmd_args(
+        "model",
+        &review_testkit::governance_and_config_change(),
+        &[],
+    ));
+    assert_eq!(governed.stderr_text().lines().count(), 1);
 }
 
 #[test]
