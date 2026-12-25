@@ -119,7 +119,11 @@ pub fn escape_text(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use proptest::prelude::*;
-    use proptest::test_runner::{Config, TestRunner};
+    use proptest::test_runner::{Config, FileFailurePersistence, TestRunner};
+
+    /// Seeds of failing proptest cases are saved here and replayed first on
+    /// every run (#27). Commit the file when a failure adds a line to it.
+    const REGRESSIONS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/proptest-regressions/text.txt");
 
     #[test]
     fn plain_ascii_unchanged() {
@@ -223,7 +227,7 @@ mod tests {
         const CASES: u32 = 512;
         let mut runner = TestRunner::new(Config {
             cases: CASES,
-            failure_persistence: None,
+            failure_persistence: Some(Box::new(FileFailurePersistence::Direct(REGRESSIONS))),
             ..Config::default()
         });
         let bytes = tricky_bytes;
@@ -237,7 +241,7 @@ mod tests {
             })
             .unwrap();
         println!("escaping_is_injective: {} cases run", run.get());
-        assert_eq!(run.get(), CASES);
+        assert!(run.get() >= CASES, "{} cases ran", run.get());
     }
 
     #[test]
@@ -245,7 +249,7 @@ mod tests {
         const CASES: u32 = 512;
         let mut runner = TestRunner::new(Config {
             cases: CASES,
-            failure_persistence: None,
+            failure_persistence: Some(Box::new(FileFailurePersistence::Direct(REGRESSIONS))),
             ..Config::default()
         });
         let run = std::cell::Cell::new(0u32);
@@ -258,7 +262,7 @@ mod tests {
             })
             .unwrap();
         println!("escaping_has_a_left_inverse: {} cases run", run.get());
-        assert_eq!(run.get(), CASES);
+        assert!(run.get() >= CASES, "{} cases ran", run.get());
     }
 
     #[test]

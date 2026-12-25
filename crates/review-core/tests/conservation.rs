@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use proptest::prelude::*;
-use proptest::test_runner::{Config, TestRunner};
+use proptest::test_runner::{Config, FileFailurePersistence, TestRunner};
 use review_core::model::{Model, ModelHunk};
 use review_core::{
     Error, Options, Repo, assign_ids, build_model, changed_paths, check_conservation,
@@ -27,6 +27,14 @@ use review_testkit::{
     RepoBuilder, Scenario, git_changed_paths, git_safe_scenarios, many_renames, openable_scenarios,
     submodule_added, symlink_added, with_timeout,
 };
+
+/// Seeds of failing proptest cases are saved here and replayed first on every
+/// run (#27). Commit the file when a failure adds a line to it. The path is
+/// fixed at build time, so it does not depend on the directory of the run.
+const REGRESSIONS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/proptest-regressions/conservation.txt"
+);
 
 // ---- helpers ----
 
@@ -1275,7 +1283,7 @@ fn random_blob_pairs_conserve() {
     let blob = prop::collection::vec(byte, 0..90);
     let mut runner = TestRunner::new(Config {
         cases: CASES,
-        failure_persistence: None,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(REGRESSIONS))),
         ..Config::default()
     });
     runner
@@ -1304,6 +1312,6 @@ fn random_blob_pairs_conserve() {
         run.get(),
         with_hunks.get()
     );
-    assert_eq!(run.get(), CASES);
+    assert!(run.get() >= CASES, "{} cases ran", run.get());
     assert!(with_hunks.get() > CASES / 4, "{}", with_hunks.get());
 }

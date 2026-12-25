@@ -5,13 +5,21 @@
 //! reviewed mark is allowed to survive (ADR 0013).
 
 use proptest::prelude::*;
-use proptest::test_runner::{Config, TestRunner};
+use proptest::test_runner::{Config, FileFailurePersistence, TestRunner};
 use review_core::{
     LineHunk, apply_hunks, assign_ids, diff_lines, empty_hunk_file_identity, file_fingerprints,
     hunk_fingerprint, hunk_id, line_file_identity, split_lines, validate_hunks,
 };
 use review_testkit::with_timeout;
 use std::time::Duration;
+
+/// Seeds of failing proptest cases are saved here and replayed first on every
+/// run (#27). Commit the file when a failure adds a line to it. The path is
+/// fixed at build time, so it does not depend on the directory of the run.
+const REGRESSIONS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/proptest-regressions/linediff.txt"
+);
 
 // --- Reconstruction -------------------------------------------------------
 
@@ -226,7 +234,7 @@ fn reconstruction() {
     const CASES: u32 = 512;
     let mut runner = TestRunner::new(Config {
         cases: CASES,
-        failure_persistence: None,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(REGRESSIONS))),
         ..Config::default()
     });
     let run = std::cell::Cell::new(0u32);
@@ -248,7 +256,7 @@ fn reconstruction() {
         run.get(),
         with_hunks.get()
     );
-    assert_eq!(run.get(), CASES);
+    assert!(run.get() >= CASES, "{} cases ran", run.get());
     // The generator must produce real diffs, not only identical inputs.
     assert!(
         with_hunks.get() > CASES / 2,
@@ -1009,7 +1017,7 @@ fn validate_accepts_what_diff_lines_makes() {
     const CASES: u32 = 512;
     let mut runner = TestRunner::new(Config {
         cases: CASES,
-        failure_persistence: None,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(REGRESSIONS))),
         ..Config::default()
     });
     let run = std::cell::Cell::new(0u32);
@@ -1029,7 +1037,7 @@ fn validate_accepts_what_diff_lines_makes() {
         })
         .unwrap();
     println!("validate_hunks accepts diff_lines: {} cases run", run.get());
-    assert_eq!(run.get(), CASES);
+    assert!(run.get() >= CASES, "{} cases ran", run.get());
 }
 
 #[test]
@@ -1191,7 +1199,7 @@ fn validate_never_panics_and_what_it_accepts_is_well_formed() {
     const CASES: u32 = 4096;
     let mut runner = TestRunner::new(Config {
         cases: CASES,
-        failure_persistence: None,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(REGRESSIONS))),
         ..Config::default()
     });
     let run = std::cell::Cell::new(0u32);
@@ -1229,7 +1237,7 @@ fn validate_never_panics_and_what_it_accepts_is_well_formed() {
         run.get(),
         accepted.get()
     );
-    assert_eq!(run.get(), CASES);
+    assert!(run.get() >= CASES, "{} cases ran", run.get());
     // The generator must reach the accepting branch, or the property is empty.
     assert!(accepted.get() > 50, "only {} accepted", accepted.get());
 }
