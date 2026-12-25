@@ -970,4 +970,38 @@ mod tests {
         let kept = RECORDED.with(std::cell::Cell::get);
         assert!(kept <= 5, "{kept} records kept for a limit of 5");
     }
+
+    /// R35, from the review of the first count: a directory-mode entry that
+    /// names a blob and changes between the two commits is listed as a
+    /// modification of a directory by a directory, and it becomes a file unit of
+    /// its own (R34). It must count, or a hostile head carries any number of
+    /// them past the limit. The bound is on what the walk keeps, not only on
+    /// the error: the records never number more than the limit.
+    #[test]
+    fn lying_directory_modifications_count_and_do_not_pile_up() {
+        let s = review_testkit::lying_dir_modifications(40);
+        let open = Repo::open(s.repo.path()).unwrap();
+        let (base, head) = (
+            open.resolve_commit(&s.base).unwrap(),
+            open.resolve_commit(&s.head).unwrap(),
+        );
+        let limit = 5;
+        let opts = Options {
+            max_changed_files: limit,
+            ..Options::default()
+        };
+        RECORDED.with(|c| c.set(0));
+        assert!(matches!(
+            changed_sides(&open, base, head, &opts),
+            Err(Error::Usage(_))
+        ));
+        let kept = RECORDED.with(std::cell::Cell::get);
+        assert!(kept <= limit, "{kept} records kept for a limit of {limit}");
+        // At the limit they are all there: each is one unit.
+        let at = Options {
+            max_changed_files: 40,
+            ..Options::default()
+        };
+        assert_eq!(file_changes(&open, base, head, &at).unwrap().0.len(), 40);
+    }
 }

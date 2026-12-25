@@ -271,6 +271,39 @@ pub fn hostile_dir_modes() -> Scenario {
     Scenario { repo, base, head }
 }
 
+/// `n` directory entries (mode 040755) that name a blob in both commits, a
+/// different blob in each, so each is a modification of a "directory" that is
+/// not one (R34). The diff lists them as tree-to-tree modifications, and each
+/// becomes a file unit of its own. A hostile head can carry any number of them,
+/// so the count of changed files has to count them (R35). The entries are
+/// `lie00`, `lie01`, and so on.
+///
+/// Not git-safe, like `hostile_dir_modes` (R17b), and exported by name only.
+/// It runs no program, and git is not called after the last write.
+pub fn lying_dir_modifications(n: usize) -> Scenario {
+    let mut repo = RepoBuilder::new();
+    let a = hash_blob(&mut repo, b"aaa\n");
+    let c = hash_blob(&mut repo, b"ccc\n");
+    let names: Vec<String> = (0..n).map(|i| format!("lie{i:02}")).collect();
+    let tree = |repo: &mut RepoBuilder, id: &str| {
+        let entries: Vec<(&str, &str, &str)> = names
+            .iter()
+            .map(|name| ("40755", name.as_str(), id))
+            .collect();
+        literal_tree(repo, &entries)
+    };
+    let (before, after) = (tree(&mut repo, &a), tree(&mut repo, &c));
+    let base = repo
+        .git(&["commit-tree", &before, "-m", "base"])
+        .trim()
+        .to_owned();
+    let head = repo
+        .git(&["commit-tree", &after, "-p", &base, "-m", "head"])
+        .trim()
+        .to_owned();
+    Scenario { repo, base, head }
+}
+
 /// The path of the lying entry in `hostile_config_entry`.
 pub const HOSTILE_CONFIG_PATH: &str = ".review-tool/config.toml";
 

@@ -128,3 +128,23 @@ fn a_limit_of_zero_is_a_usage_error() {
     named(file_changes(&repo, base, head, &zero).map(|_| ()));
     named(changed_paths(&repo, base, head, &zero).map(|_| ()));
 }
+
+#[test]
+fn directory_entries_that_lie_and_change_are_counted_by_every_walk() {
+    // R35: each of these 040755 entries names a blob, and each changes. They
+    // are modifications of a directory by a directory in the tree diff, and one
+    // file unit each in the model. They count once per unit.
+    let s = review_testkit::lying_dir_modifications(6);
+    let (repo, base, head) = ids(&s);
+    assert_refusal(file_changes(&repo, base, head, &limit(5)), 5);
+    assert_refusal(changed_paths(&repo, base, head, &limit(5)), 5);
+    assert_refusal(
+        build_model(s.repo.path(), &s.base, &s.head, None, &limit(5)),
+        5,
+    );
+    let m = build_model(s.repo.path(), &s.base, &s.head, None, &limit(6)).expect("at the limit");
+    assert_eq!(m.files.len(), 6);
+    // The units and the count agree: the verifier refuses the same change.
+    assert_refusal(check_conservation(s.repo.path(), &m, &limit(5)), 5);
+    check_conservation(s.repo.path(), &m, &limit(6)).expect("at the limit");
+}
