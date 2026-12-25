@@ -161,14 +161,15 @@ fn head_attributes_cannot_hide_a_file() {
 
 #[test]
 fn poisoned_in_a_chosen_root_builds_a_readable_repo() {
-    // The fixture bin builds in a directory it is given. Neither commit holds
-    // a path of the build directory (the `.gitmodules` URL is relative), so
-    // both ids are the same everywhere (#10).
+    // The fixture bin builds in a directory it is given. The base commit has
+    // no path in it, so it is the same everywhere. The head holds the payload
+    // path in `.gitmodules`, so it follows the directory. That is on purpose
+    // (#10, review F1): a relative URL fires only from one working directory.
     let dir = tempfile::tempdir().unwrap();
     let a = poisoned_in(&dir.path().join("one")).expect("build one");
     let b = poisoned();
     assert_eq!(a.base, b.base);
-    assert_eq!(a.head, b.head);
+    assert_ne!(a.head, b.head);
     let repo = Repo::open(a.repo.path()).expect("open");
     for rev in [&a.base, &a.head] {
         let id = repo.resolve_commit(rev).expect("resolve");
@@ -759,6 +760,23 @@ mod positive_control {
         |s, p, work| {
             let url = gitmodules_url(work);
             git(work, &["ls-remote", &url], b"");
+        }
+    );
+    // The URL must fire from any directory, not only from the lab: a relative
+    // path in `.gitmodules` would resolve against whatever directory a
+    // careless engine ran git in (review F1). Run it from the temp root, which
+    // is no repository, with the protocol allowed on the command line.
+    vector!(
+        ext_gitmodules_url_is_live_from_any_directory,
+        arm(&[]),
+        false,
+        |s, p, work| {
+            let url = gitmodules_url(work);
+            git(
+                &p.root,
+                &["-c", "protocol.ext.allow=always", "ls-remote", &url],
+                b"",
+            );
         }
     );
     vector!(
