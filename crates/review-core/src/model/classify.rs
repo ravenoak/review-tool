@@ -1,0 +1,148 @@
+//! Tier and flags of each file, shared by the engine and the verifier (R40,
+//! R43, R44, ADR 0017).
+//!
+//! One function classifies a whole model from its file paths, in file order,
+//! and both `build_model` and the verifier call it. So the recompute agrees by
+//! construction, and the verifier can check the tiers and flags of a model
+//! against its own paths without trusting any field of the model that the
+//! classification would produce.
+
+use serde::Serialize;
+
+use super::Config;
+use crate::config::ascii_fold_map;
+use crate::{GLOB_WORK_EXCEEDED, RuleSet, Tier, WorkMeter};
+
+/// An attention flag. A flag only adds attention (P4): it changes no tier, no
+/// content kind and no visibility except that it is shown.
+///
+/// The variants are declared in the order of their JSON names, so the derived
+/// `Ord` is the name order and `flags` sorted by `Ord` is sorted by name.
+/// `flag_declaration_order_is_name_order` pins that. M1.1 emits `ConfigError`
+/// and `RulesChanged`; the others arrive with M1.2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Flag {
+    Bidi,
+    ClaimsGenerated,
+    ConfigError,
+    Control,
+    LockfileNewSource,
+    RulesChanged,
+    ZeroWidth,
+}
+
+/// What classification says about one file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileClass {
+    pub tier: Tier,
+    pub rules_changed: bool,
+}
+
+/// The result for a whole model.
+pub(crate) struct Classified {
+    pub files: Vec<FileClass>,
+    /// True if the glob work budget was spent (R44).
+    pub work_exceeded: bool,
+}
+
+/// True for `.review-tool` and anything below it, with ASCII case folded (a
+/// case-insensitive checkout reads `.REVIEW-TOOL/config.toml` as the config) and
+/// with the characters that fold to ASCII mapped (none of them is in the name
+/// today, so the map changes nothing now).
+/// Leading slashes are ignored, as the matcher ignores them.
+fn is_rules_path(path: &[u8]) -> bool {
+    let start = path.iter().take_while(|&&b| b == b'/').count();
+    let path = &path[start..];
+    // The spelling a filesystem may fold to ASCII is tried too (F1).
+    is_rules_dir(path) || ascii_fold_map(path).is_some_and(|m| is_rules_dir(&m))
+}
+
+fn is_rules_dir(path: &[u8]) -> bool {
+    const DIR: &[u8] = b".review-tool";
+    path.len() >= DIR.len()
+        && path[..DIR.len()].eq_ignore_ascii_case(DIR)
+        && matches!(path.get(DIR.len()), None | Some(b'/'))
+}
+
+/// Tier and `rules_changed` of one file, with the old and new path (R40, R43).
+///
+/// A file with a path under `.review-tool/` is `t0` and `rules_changed`, and its
+/// globs are not evaluated (no charge). Otherwise the tier is the higher of the
+/// tiers of the old and the new path, each charged to `meter`; equal paths are
+/// charged once. If the meter is spent, the file is `t0`.
+fn classify_file(
+    rules: &RuleSet,
+    meter: &mut WorkMeter,
+    old: Option<&[u8]>,
+    new: Option<&[u8]>,
+) -> FileClass {
+    let paths = match (old, new) {
+        (Some(o), Some(n)) if o == n => [Some(o), None],
+        other => [other.0, other.1],
+    };
+    if paths.into_iter().flatten().any(is_rules_path) {
+        return FileClass {
+            tier: Tier::T0,
+            rules_changed: true,
+        };
+    }
+    let mut tier: Option<Tier> = None;
+    for path in paths.into_iter().flatten() {
+        let t = rules.tier_of_metered(path, meter);
+        if meter.spent() {
+            // This file and every later one: the top tier (R44).
+            return FileClass {
+                tier: Tier::T0,
+                rules_changed: false,
+            };
+        }
+        // `min` is the higher tier: T0 < T3.
+        tier = Some(tier.map_or(t, |u| u.min(t)));
+    }
+    FileClass {
+        tier: tier.unwrap_or(Tier::T2),
+        rules_changed: false,
+    }
+}
+
+/// Classifies every file of a model, in the order given (the model's file
+/// order, which is by path bytes), against one meter of `budget` units (R44).
+pub(crate) fn classify_files<'a>(
+    rules: &RuleSet,
+    budget: u64,
+    paths: impl Iterator<Item = (Option<&'a [u8]>, Option<&'a [u8]>)>,
+) -> Classified {
+    let mut meter = WorkMeter::new(budget);
+    let files = paths
+        .map(|(old, new)| classify_file(rules, &mut meter, old, new))
+        .collect();
+    Classified {
+        files,
+        work_exceeded: meter.spent(),
+    }
+}
+
+/// Sets `config.error` to `glob_work_exceeded` if the budget was spent and no
+/// error is set yet (the first one is kept). Returns whether every hunk
+/// carries `config_error`: the config has an error or was too large to read.
+pub(crate) fn finish_config(config: &mut Config, work_exceeded: bool) -> bool {
+    if work_exceeded && config.error.is_none() {
+        config.error = Some(GLOB_WORK_EXCEEDED.to_owned());
+    }
+    config.error.is_some() || config.reason.is_some()
+}
+
+/// The flags of every hunk of a file, sorted by name and without repeats.
+pub(crate) fn hunk_flags(file: &FileClass, config_error: bool) -> Vec<Flag> {
+    let mut flags = Vec::new();
+    if config_error {
+        flags.push(Flag::ConfigError);
+    }
+    if file.rules_changed {
+        flags.push(Flag::RulesChanged);
+    }
+    flags.sort();
+    flags.dedup();
+    flags
+}

@@ -17,6 +17,12 @@ gix-diff = { version = "=0.71.0", default-features = false, features = ["blob", 
 gix-filter = { version = "=0.37.0", default-features = false }
 gix-worktree = { version = "=0.60.0", default-features = false, features = ["attributes"] }
 sha2 = { version = "0.11.3", default-features = false }
+# Config file parser (ADR 0020). `parse` and `serde` only: no `display` (the writer), so
+# nothing here writes TOML. Pure Rust, no build script.
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde"] }
+# Gitignore-style glob matching for the config tiers (ADR 0020). Already in the tree
+# through gix; named here because `config.rs` calls it. Pinned like the other gix crates.
+gix-glob = "=0.30.0"
 # The model and the options are serialized to JSON. `derive` pulls in serde_derive,
 # a proc macro that runs at build time and reads only our own source.
 serde = { version = "1.0.230", default-features = false, features = ["derive", "std"] }

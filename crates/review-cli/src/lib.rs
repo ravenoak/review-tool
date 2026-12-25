@@ -16,7 +16,8 @@ use std::path::Path;
 
 use clap::error::ErrorKind;
 use clap::{CommandFactory, FromArgMatches};
-use review_core::{Error, Model, Options, build_model};
+use review_core::model::Reason;
+use review_core::{Error, GLOB_WORK_EXCEEDED, Model, Options, build_model};
 
 mod args;
 mod exit;
@@ -124,6 +125,22 @@ fn execute(
     };
     let model = build_model(&revs.repo, &revs.base, &revs.head, rules, opts)?;
     report(err, "", &provenance(&model));
+    // A config that exists but is not applied (R42), or a budget that ran out
+    // (R44): the reader should not have to find that in the JSON. A config over
+    // the blob cap is not read (#63). After `glob_work_exceeded` the config's
+    // own globs did classify the earlier files, so the line says what is t0.
+    if model.config.reason == Some(Reason::TooLarge) {
+        report(err, "", "config: too_large (built-in rules apply)");
+    }
+    match model.config.error.as_deref() {
+        Some(GLOB_WORK_EXCEEDED) => report(
+            err,
+            "",
+            &format!("config: {GLOB_WORK_EXCEEDED} (later files are t0)"),
+        ),
+        Some(code) => report(err, "", &format!("config: {code} (built-in rules apply)")),
+        None => {}
+    }
     let data = match command {
         Command::Model { .. } => model.to_json(),
         // The hunks come from `build_model`: `raw` only prints them.
@@ -321,6 +338,59 @@ mod tests {
             err.ends_with("error: conservation: path a\\x1bb\\x0ac\n"),
             "{err}"
         );
+    }
+
+    /// The stderr text of `model` over `s` with `opts`.
+    fn model_stderr(s: &review_testkit::Scenario, opts: &Options) -> String {
+        let args: Vec<OsString> = [
+            "review-tool".as_ref(),
+            "model".as_ref(),
+            "--repo".as_ref(),
+            s.repo.path().as_os_str(),
+            "--base".as_ref(),
+            s.base.as_ref(),
+            "--head".as_ref(),
+            s.head.as_ref(),
+        ]
+        .iter()
+        .map(|a: &&std::ffi::OsStr| (*a).to_owned())
+        .collect();
+        let real = |path: &Path, model: &Model, opts: &Options| {
+            review_core::check_conservation(path, model, opts)
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_with_options(args, &mut out, &mut err, &real, opts);
+        let err = String::from_utf8(err).expect("stderr is UTF-8");
+        assert_eq!(code, 0, "{err}");
+        err
+    }
+
+    /// F2: a spent glob work budget leaves `source` at `rules`, because the
+    /// config's globs classified the earlier files. The line must not say that
+    /// the built-in rules apply: the later files are `t0`.
+    #[test]
+    fn a_spent_glob_budget_says_later_files_are_t0() {
+        let opts = Options {
+            max_glob_work: 1,
+            ..Options::default()
+        };
+        let err = model_stderr(&review_testkit::governance_and_config_change(), &opts);
+        let lines: Vec<&str> = err.lines().collect();
+        assert_eq!(lines.len(), 2, "{err}");
+        assert_eq!(lines[1], "config: glob_work_exceeded (later files are t0)");
+    }
+
+    /// F3 (#63): a config over the blob cap is not read, and the line says so.
+    #[test]
+    fn a_config_over_the_blob_cap_is_said_on_stderr() {
+        let opts = Options {
+            max_blob_bytes: 30,
+            ..Options::default()
+        };
+        let err = model_stderr(&review_testkit::stack(), &opts);
+        let lines: Vec<&str> = err.lines().collect();
+        assert_eq!(lines.len(), 2, "{err}");
+        assert_eq!(lines[1], "config: too_large (built-in rules apply)");
     }
 
     /// R35: a change over the file limit is refused by every command with

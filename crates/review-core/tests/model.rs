@@ -145,6 +145,10 @@ fn analyzer_version_changes_with_options() {
             max_total_diff_bytes: 1000,
             ..Options::default()
         },
+        Options {
+            max_glob_work: 1000,
+            ..Options::default()
+        },
     ];
     for opts in other {
         assert_ne!(analyzer_version(&opts), default, "{opts:?}");
@@ -801,7 +805,8 @@ fn rules_none_reads_config_from_base_not_merge_base() {
     assert_eq!(m.revisions.merge_base, fork);
     assert_ne!(m.revisions.merge_base, m.revisions.base);
     assert!(!m.rules.explicit);
-    assert_eq!(m.rules.oids, std::slice::from_ref(&m.revisions.base));
+    // R41: the rules commit (`base`), then the merge base, which is another commit here.
+    assert_eq!(m.rules.oids, [m.revisions.base.clone(), fork]);
     assert_eq!(m.config.source, "rules");
     assert_eq!(m.config.oid.as_deref(), Some(at_base.as_str()));
     assert_ne!(m.config.oid.as_deref(), Some(at_fork.as_str()));
@@ -823,7 +828,8 @@ fn explicit_rules_win_over_stack_parent() {
     )
     .expect("model");
     assert!(m.rules.explicit);
-    assert_eq!(m.rules.oids, [trunk]);
+    // R41: the rules commit, then the merge base, which is the parent tip, `base`.
+    assert_eq!(m.rules.oids, [trunk, m.revisions.base.clone()]);
     assert_eq!(m.config.source, "rules");
     assert_eq!(m.config.oid.as_deref(), Some(trunk_config.as_str()));
     // The diff itself is still parent..child.

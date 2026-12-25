@@ -1352,6 +1352,8 @@ mod tests {
                 new_len: 0,
                 change_kind: "edit".into(),
                 content_kind: "code".into(),
+                tier: review_core::Tier::T2,
+                flags: Vec::new(),
             });
             model.not_analyzed.push(review_core::model::NotAnalyzed {
                 file: i,

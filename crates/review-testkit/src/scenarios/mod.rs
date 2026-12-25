@@ -19,12 +19,14 @@ mod config;
 mod hostile;
 mod open;
 mod poisoned;
+mod rules;
 
 pub use changes::*;
 pub use config::*;
 pub use hostile::*;
 pub use open::*;
 pub use poisoned::*;
+pub use rules::*;
 
 /// Path and bytes at `head` in `sha256`, `reftable`, `annotated_tag` and the
 /// other two-commit scenarios.

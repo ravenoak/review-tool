@@ -69,7 +69,9 @@ expression: redact(out.stdout_text())
       "new_start": 1,
       "new_len": 1,
       "change_kind": "edit",
-      "content_kind": "code"
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
     },
     {
       "id": "961547f95cce420388f3d947f5f8023880e6269da31247d3bdff2f6a0ec3a890",
@@ -80,7 +82,9 @@ expression: redact(out.stdout_text())
       "new_start": 1,
       "new_len": 1,
       "change_kind": "edit",
-      "content_kind": "code"
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
     },
     {
       "id": "8fb46a4c3449143feff5ba5fc0426830d8180c3b8583ee00c7135b691fc573e5",
@@ -91,7 +95,9 @@ expression: redact(out.stdout_text())
       "new_start": 1,
       "new_len": 1,
       "change_kind": "edit",
-      "content_kind": "code"
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
     }
   ],
   "not_analyzed": []

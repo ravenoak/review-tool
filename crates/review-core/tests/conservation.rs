@@ -20,7 +20,7 @@ use proptest::prelude::*;
 use proptest::test_runner::{Config, FileFailurePersistence, TestRunner};
 use review_core::model::{Model, ModelHunk};
 use review_core::{
-    Error, Options, Repo, assign_ids, build_model, changed_paths, check_conservation,
+    Error, Flag, Options, Repo, Tier, assign_ids, build_model, changed_paths, check_conservation,
     empty_hunk_file_identity, file_fingerprints, line_file_identity,
 };
 use review_testkit::{
@@ -327,12 +327,20 @@ fn explicit_rules_model_conserves() {
     )
     .expect("build");
     assert!(explicit.rules.explicit);
-    assert_eq!(explicit.rules.oids, vec![s.head.clone()]);
+    // R41: the rules commit, then the merge base, then `base` (without repeats).
+    let mut expected = vec![s.head.clone()];
+    for oid in [&explicit.revisions.merge_base, &s.base] {
+        if !expected.contains(oid) {
+            expected.push(oid.clone());
+        }
+    }
+    assert_eq!(explicit.rules.oids, expected);
     check(s, &explicit).expect("conserves");
-    // Claiming the rules were not explicit changes the recompute.
+    // Claiming the rules were not explicit is caught by the rule-sources check
+    // (R41), which now runs before the recompute: the oids are the explicit ones.
     let mut lie = explicit.clone();
     lie.rules.explicit = false;
-    assert_eq!(code_of(check(s, &lie)), "recompute");
+    assert_eq!(code_of(check(s, &lie)), "rules_oids");
     // Naming `base` as the rules commit is a valid model of its own, and says so.
     let named_base = build_model(
         s.repo.path(),
@@ -896,6 +904,8 @@ fn make_zero_line(m: &mut Model, path: &str) {
     .remove(0);
     let id = assign_ids(std::slice::from_ref(&fingerprint)).remove(0);
     let at = hunk_positions(m, i)[0];
+    // The file keeps its tier and flags.
+    let (tier, flags) = (m.hunks[at].tier, m.hunks[at].flags.clone());
     m.hunks.retain(|h| h.file != i);
     m.hunks.insert(
         at,
@@ -909,6 +919,8 @@ fn make_zero_line(m: &mut Model, path: &str) {
             new_len: 0,
             change_kind: "edit".into(),
             content_kind: "code".into(),
+            tier,
+            flags,
         },
     );
 }
@@ -1457,4 +1469,170 @@ fn random_blob_pairs_conserve() {
     );
     assert!(run.get() >= CASES, "{} cases ran", run.get());
     assert!(with_hunks.get() > CASES / 4, "{}", with_hunks.get());
+}
+
+// ---- tiers, flags and the glob work budget (R40, R43, R44) ----
+
+fn governed() -> Scenario {
+    review_testkit::governance_and_config_change()
+}
+
+fn work(max_glob_work: u64) -> Options {
+    Options {
+        max_glob_work,
+        ..Options::default()
+    }
+}
+
+fn hunk_of<'a>(m: &'a mut Model, path: &str) -> &'a mut ModelHunk {
+    let file = file_idx(m, path);
+    m.hunks
+        .iter_mut()
+        .find(|h| h.file == file)
+        .unwrap_or_else(|| panic!("no hunk for {path}"))
+}
+
+#[test]
+fn honest_models_pass_with_tiers() {
+    // The registry, under the default budget, a budget that is spent early and
+    // one that is spent late, and small caps.
+    let small = Options {
+        max_blob_bytes: 10,
+        max_hunks: 2,
+        ..Options::default()
+    };
+    for opts in [Options::default(), work(1), work(30_000), small] {
+        let seen = each_scenario(|name, s| {
+            let m = build_with(s, &opts);
+            check_with(s, &m, &opts).unwrap_or_else(|e| panic!("{name} {opts:?}: {e}"));
+        });
+        assert!(seen >= 30, "{seen}");
+    }
+    // A spent budget and a bad config, on the scenarios made for them.
+    let s = governed();
+    for budget in [1, 20_000, u64::MAX] {
+        let opts = work(budget);
+        let m = build_with(&s, &opts);
+        check_with(&s, &m, &opts).unwrap_or_else(|e| panic!("{budget}: {e}"));
+    }
+    for code in review_testkit::BAD_CONFIG_CODES {
+        let s = review_testkit::bad_config(code);
+        let m = build(&s);
+        check(&s, &m).unwrap_or_else(|e| panic!("{code}: {e}"));
+    }
+}
+
+#[test]
+fn tampered_tier_fails() {
+    let s = governed();
+    let mut m = build(&s);
+    hunk_of(&mut m, "AGENTS.md").tier = Tier::T3;
+    assert_eq!(code_of(check(&s, &m)), "tier_mismatch");
+    let mut m = build(&s);
+    hunk_of(&mut m, "src/b.rs").tier = Tier::T0;
+    assert_eq!(code_of(check(&s, &m)), "tier_mismatch");
+}
+
+#[test]
+fn tampered_flags_fail() {
+    let s = governed();
+    let mut m = build(&s);
+    hunk_of(&mut m, "src/b.rs").flags = vec![Flag::Bidi];
+    assert_eq!(code_of(check(&s, &m)), "flags_mismatch");
+    // Not sorted, or repeated: not the engine's flags.
+    let mut m = build(&s);
+    hunk_of(&mut m, ".review-tool/config.toml").flags =
+        vec![Flag::RulesChanged, Flag::RulesChanged];
+    assert_eq!(code_of(check(&s, &m)), "flags_mismatch");
+}
+
+/// No tampering can hide attention: a flag the verifier computes and the model
+/// lacks is a failure.
+#[test]
+fn flag_removed_fails() {
+    let s = governed();
+    let mut m = build(&s);
+    hunk_of(&mut m, ".review-tool/config.toml").flags.clear();
+    assert_eq!(code_of(check(&s, &m)), "flags_mismatch");
+    // And the config_error flag of a bad config, on any one hunk.
+    let s = review_testkit::bad_config("unknown_key");
+    let mut m = build(&s);
+    hunk_of(&mut m, "lib/a.rs").flags.clear();
+    assert_eq!(code_of(check(&s, &m)), "flags_mismatch");
+}
+
+#[test]
+fn rules_oids_tampered_fails() {
+    let s = review_testkit::rules_union();
+    let m = build(&s);
+    assert_eq!(m.rules.oids.len(), 2);
+    // Another valid commit id in place of the merge base.
+    let mut other = m.clone();
+    other.rules.oids[1] = other.revisions.head.clone();
+    assert_eq!(code_of(check(&s, &other)), "rules_oids");
+    // The merge base dropped: the union would not have been read.
+    let mut dropped = m.clone();
+    dropped.rules.oids.truncate(1);
+    assert_eq!(code_of(check(&s, &dropped)), "rules_oids");
+    // The order swapped.
+    let mut swapped = m.clone();
+    swapped.rules.oids.swap(0, 1);
+    assert_eq!(code_of(check(&s, &swapped)), "rules_oids");
+}
+
+/// A model that claims no error while the meter would trip is refused, and
+/// so is the reverse.
+#[test]
+fn a_model_that_claims_no_glob_error_when_the_meter_would_trip_fails() {
+    let s = governed();
+    // Enough for AGENTS.md and one unit short for lib/a.rs: the budget is spent
+    // on the second charged file, and `src/b.rs` after it is t0 too.
+    let rules =
+        review_core::RuleSet::parse(review_testkit::GOVERNANCE_CONFIG_AT_BASE).expect("parses");
+    let opts = work(rules.work_units("AGENTS.md".len()) + rules.work_units("lib/a.rs".len()) - 1);
+    let m = build_with(&s, &opts);
+    assert_eq!(
+        m.config.error.as_deref(),
+        Some("glob_work_exceeded"),
+        "the fixture trips"
+    );
+    check_with(&s, &m, &opts).expect("the honest model passes");
+    let mut lie = m.clone();
+    lie.config.error = None;
+    assert_eq!(
+        code_of(check_with(&s, &lie, &opts)),
+        "config_error_mismatch"
+    );
+    // Claimed although nothing trips.
+    let fine = build(&s);
+    let mut lie = fine.clone();
+    lie.config.error = Some("glob_work_exceeded".into());
+    assert_eq!(code_of(check(&s, &lie)), "config_error_mismatch");
+    // Another code in its place.
+    let mut other = m.clone();
+    other.config.error = Some("parse_error".into());
+    assert_eq!(
+        code_of(check_with(&s, &other, &opts)),
+        "config_error_mismatch"
+    );
+}
+
+/// F8: a failure message names what the verifier computed, not text the model
+/// controls (a model may be hostile).
+#[test]
+fn a_config_error_mismatch_does_not_echo_the_model() {
+    let s = governed();
+    let mut m = build(&s);
+    m.config.error = Some("ECHOED-\u{1b}[2J-\u{202e}-text".into());
+    match check(&s, &m) {
+        Err(Error::Conservation(message)) => {
+            assert!(message.starts_with("config_error_mismatch"), "{message}");
+            assert!(
+                !message.contains("ECHOED") && !message.contains('\u{1b}'),
+                "{message:?}"
+            );
+            assert!(!message.contains('\u{202e}'), "{message:?}");
+        }
+        other => panic!("expected a conservation failure, got {other:?}"),
+    }
 }

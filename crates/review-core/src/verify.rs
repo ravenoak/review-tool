@@ -11,6 +11,8 @@ use std::path::Path;
 
 use crate::changes::{Sides, changed_sides, entry_lies, mode_kind, validate};
 use crate::linediff::{LineHunk, lines};
+use crate::model::classify::{classify_files, finish_config, hunk_flags};
+use crate::model::rules::read_rule_sources;
 use crate::model::{ModelFile, ModelHunk, Reason, is_binary, is_lfs_pointer};
 use crate::repo::is_full_oid_hex;
 use crate::{Error, Model, Options, Repo, apply_hunks, build_model, validate_hunks};
@@ -63,8 +65,8 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 ///
 /// 1. Structure, which reads nothing from the repository (it is opened first
 ///    only to learn how long an object id is for its hash):
-///    `rules_oids` (not exactly one rules commit in M0b), `revision_format`
-///    (a revision that is not a full lowercase object id), `hunk_count` (more
+///    `rules_oids` (no rules commit, more than three, or a repeat, R41), `revision_format`
+///    (a revision, merge base or rules oid that is not a full lowercase object id), `hunk_count` (more
 ///    line hunks than `max_hunks`; zero-line hunks are not counted, R27),
 ///    `hunk_file_range`, `hunk_order` (not sorted by file and start),
 ///    `hunk_missing` (a file with no hunk), `hunk_zero_mix` (a zero-line hunk
@@ -97,7 +99,11 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 ///    the hunks to the old text does not give the new text, or the swapped
 ///    hunks do not give the old text back). `apply_hunks` runs only on hunks
 ///    that passed `validate_hunks`.
-/// 5. `recompute`: `build_model` over the revisions the model records (not
+/// 5. The rule sources, `config.error`, and the tier and flags of each hunk,
+///    recomputed from the model's own paths with the function the engine uses
+///    (R40 to R44): `rules_oids`, `config_error_mismatch`, `tier_mismatch`,
+///    `flags_mismatch`.
+/// 6. `recompute`: `build_model` over the revisions the model records (not
 ///    ref names) must give a model equal to this one. This catches everything
 ///    the checks above cannot see: fingerprints, ids, modes, oids of files
 ///    without line hunks, `not_analyzed`, the config.
@@ -120,21 +126,95 @@ fn independent_checks(repo: &Repo, model: &Model, opts: &Options) -> Result<(), 
     check_structure(model, opts, repo.hex_len())?;
     let modes = check_paths(repo, model, opts)?;
     check_not_analyzed(model)?;
-    check_files(repo, model, opts, &modes)
+    check_files(repo, model, opts, &modes)?;
+    check_classification(repo, model, opts)
+}
+
+/// Step 5: the rule sources, the tiers, the flags and `config.error` (R40 to
+/// R44), recomputed from the model's own paths and the rules read from the
+/// repository by the shared reader, and not from any field the classification
+/// produces. A tier or flag the model lacks is a failure, so no tampering can
+/// hide attention (P4). `config.error` is the rules commit's own error, or
+/// `glob_work_exceeded` if the meter, run over the model's files in their
+/// order, is spent. Codes: `rules_oids` (the list is not the one the commits
+/// and `--rules` give), `config_error_mismatch`, `tier_mismatch` and
+/// `flags_mismatch`.
+///
+/// The commits are resolved from the recorded revisions and the merge base is
+/// computed again, not read from the model. Linear in the files and hunks of the
+/// model, plus the rule sources, which have a size bound of their own.
+fn check_classification(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> {
+    let base = repo.resolve_commit(&model.revisions.base)?;
+    let head = repo.resolve_commit(&model.revisions.head)?;
+    let merge_base = repo.merge_base(base, head)?;
+    // Only an explicit rules commit is taken from the model (R6); the others
+    // come from the repository.
+    let rules = if model.rules.explicit {
+        repo.resolve_commit(&model.rules.oids[0])?
+    } else {
+        base
+    };
+    let sources = read_rule_sources(repo, rules, base, merge_base, model.rules.explicit, opts)?;
+    let expected: Vec<String> = sources.oids.iter().map(|o| o.to_string()).collect();
+    if model.rules.oids != expected {
+        return Err(fail(
+            "rules_oids",
+            "not the rule sources of these revisions",
+        ));
+    }
+
+    let mut paths = Vec::with_capacity(model.files.len());
+    for (i, f) in model.files.iter().enumerate() {
+        paths.push(file_paths(f, i)?);
+    }
+    let classified = classify_files(
+        &sources.rules,
+        opts.max_glob_work,
+        paths
+            .iter()
+            .map(|(old, new)| (old.as_deref(), new.as_deref())),
+    );
+    let mut config = sources.config;
+    let config_error = finish_config(&mut config, classified.work_exceeded);
+    if model.config.error != config.error {
+        // The message names the computed error, never the model's own text.
+        return Err(fail(
+            "config_error_mismatch",
+            format!("expected {}", config.error.as_deref().unwrap_or("none")),
+        ));
+    }
+    for (i, h) in model.hunks.iter().enumerate() {
+        // `hunk_file_range` was checked with the structure.
+        let Some(file) = classified.files.get(h.file) else {
+            return Err(fail("hunk_file_range", format!("hunk {i}")));
+        };
+        if h.tier != file.tier {
+            return Err(fail("tier_mismatch", format!("hunk {i}")));
+        }
+        if h.flags != hunk_flags(file, config_error) {
+            return Err(fail("flags_mismatch", format!("hunk {i}")));
+        }
+    }
+    Ok(())
 }
 
 /// Step 1. Linear in the size of the model, which is in memory already.
 fn check_structure(model: &Model, opts: &Options, hex_len: usize) -> Result<(), Error> {
-    if model.rules.oids.len() != 1 {
-        return Err(fail("rules_oids", model.rules.oids.len()));
+    // The rules commit, the merge base and, when explicit, `base`: at most
+    // three, without repeats (R41). Which ones they are is the recompute's.
+    let oids = &model.rules.oids;
+    if oids.is_empty()
+        || oids.len() > 3
+        || oids.iter().enumerate().any(|(i, o)| oids[..i].contains(o))
+    {
+        return Err(fail("rules_oids", oids.len()));
     }
     let mut revisions = vec![
         ("base", &model.revisions.base),
         ("head", &model.revisions.head),
+        ("merge_base", &model.revisions.merge_base),
     ];
-    if model.rules.explicit {
-        revisions.push(("rules", &model.rules.oids[0]));
-    }
+    revisions.extend(oids.iter().map(|o| ("rules", o)));
     for (name, rev) in revisions {
         if !is_full_oid_hex(rev, hex_len) {
             return Err(fail("revision_format", name));

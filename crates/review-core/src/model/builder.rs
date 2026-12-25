@@ -4,16 +4,17 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
+use super::classify::{classify_files, finish_config, hunk_flags};
+use super::rules::read_rule_sources;
 use super::{
-    CONFIG_PATH, Config, Model, ModelFile, ModelHunk, NotAnalyzed, Reason, Revisions, Rules,
-    SCHEMA_VERSION, analyzer_version, is_binary, is_lfs_pointer,
+    Model, ModelFile, ModelHunk, NotAnalyzed, Reason, Revisions, Rules, SCHEMA_VERSION,
+    analyzer_version, is_binary, is_lfs_pointer,
 };
 use crate::changes::{entry_lies, mode_kind, validate};
 use crate::linediff::LineHunk;
 use crate::{
-    Error, FileChange, Found, Options, Repo, Status, assign_ids, diff_lines,
-    empty_hunk_file_identity, escape_text, file_changes, file_fingerprints, line_count,
-    line_file_identity,
+    Error, FileChange, Options, Repo, Status, assign_ids, diff_lines, empty_hunk_file_identity,
+    escape_text, file_changes, file_fingerprints, line_count, line_file_identity,
 };
 
 fn hex(bytes: &[u8]) -> String {
@@ -62,35 +63,6 @@ fn model_file(c: &FileChange) -> ModelFile {
         new_oid: c.new_oid.map(|o| o.to_string()),
         similarity_percent,
     }
-}
-
-/// The config at the rules commit. M0b records the blob id and nothing else:
-/// the file is not parsed until M1, so it is not even read.
-///
-/// "No config" (`builtin`, no oid) is a path that holds nothing, a path that
-/// runs through a symlink or a gitlink, and an entry that is not a regular file
-/// (a directory, a symlink, a submodule). Nothing is followed and nothing is
-/// executed. A config over `max_blob_bytes` is also "no config", and `config`
-/// says `reason: too_large` (R26), so that M1 can read the file with the same
-/// cap and the model does not change meaning. It is not a file of the diff, so
-/// it never goes in `not_analyzed`. Config in `head` or in the work tree is
-/// never consulted: only the rules commit's tree is.
-fn read_config(repo: &Repo, rules_commit: gix::ObjectId, opts: &Options) -> Result<Config, Error> {
-    let mut config = Config {
-        source: "builtin".to_owned(),
-        path: CONFIG_PATH.to_owned(),
-        oid: None,
-        reason: None,
-    };
-    if let Found::File(oid) = repo.find_file(rules_commit, CONFIG_PATH)? {
-        if repo.blob_size(oid)? > opts.max_blob_bytes {
-            config.reason = Some(Reason::TooLarge);
-        } else {
-            config.source = "rules".to_owned();
-            config.oid = Some(oid.to_string());
-        }
-    }
-    Ok(config)
 }
 
 /// The bounds on work in one `build_model` call, and what it has reused.
@@ -369,9 +341,19 @@ pub fn build_model(
     let merge_base = repo.merge_base(base_id, head_id)?;
 
     let mut not_analyzed: Vec<(Vec<u8>, Reason, usize)> = Vec::new();
-    let config = read_config(&repo, rules_id, opts)?;
+    let sources = read_rule_sources(&repo, rules_id, base_id, merge_base, rules.is_some(), opts)?;
 
     let (changes, stats) = file_changes(&repo, merge_base, head_id, opts)?;
+    // Tier and flags are decided per file, in file order, before the hunks (R44).
+    let classified = classify_files(
+        &sources.rules,
+        opts.max_glob_work,
+        changes
+            .iter()
+            .map(|c| (c.old_path.as_deref(), c.new_path.as_deref())),
+    );
+    let mut config = sources.config;
+    let config_error = finish_config(&mut config, classified.work_exceeded);
     let mut files = Vec::with_capacity(changes.len());
     let mut hunks = Vec::new();
     let mut work = Work::default();
@@ -427,6 +409,8 @@ pub fn build_model(
                 new_len: h.new_len,
                 change_kind: "edit".to_owned(),
                 content_kind: "code".to_owned(),
+                tier: classified.files[index].tier,
+                flags: hunk_flags(&classified.files[index], config_error),
             });
         }
         files.push(model_file(c));
@@ -456,7 +440,7 @@ pub fn build_model(
         },
         rules: Rules {
             explicit: rules.is_some(),
-            oids: vec![rules_id.to_string()],
+            oids: sources.oids.iter().map(|o| o.to_string()).collect(),
         },
         config,
         files,

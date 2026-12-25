@@ -27,3 +27,6 @@ More hunks sit at the top in repos that keep agent config in git. That is the po
 
 ## Undo
 Edit the base-branch config, or the built-in list, in a new ADR.
+
+## Update
+Updated: 2026-12-25, M1.1. Tiers below the top are defined by ADR 0020 (R40). They are `t0` (this list) to `t3`. A path no glob matches is `t2`, and the built-in `t3` is the known lockfile names. A base config may raise any path, and may lower only a path no built-in glob matches, so the list above is a floor. The "config_error" flag on a parse error or unknown version is R42. The built-in top-tier globs match with ASCII case folded, because macOS and Windows checkouts are case-insensitive (R40). A path with a character that a filesystem folds to ASCII (U+017F, U+212A, the ligatures U+FB00 to U+FB06) is matched a second time with that character replaced, so `\u{17F}ECURITY.md` counts as `SECURITY.md` (ADR 0020, R40). Four paths join the top tier (ADR 0020): `.github/actions/**` (composite actions run in CI like workflows), `.github/dependabot.yml`, `renovate.json` and `.github/renovate.json`; `.github/CODEOWNERS` was already covered by `CODEOWNERS`. A `.claude`, `.cursor` or `.cargo/config.toml` below the root counts too. Not all of `.github/**`: issue templates would be noise.

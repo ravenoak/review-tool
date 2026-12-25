@@ -12,10 +12,10 @@ use std::process::Command;
 
 use review_core::escape_text;
 use review_testkit::{
-    RepoBuilder, Scenario, TRAP_SENTINEL, bidi, binary_modified, config_trap, empty_file_added,
-    hostile_config_entry, hostile_config_parent, hostile_tree_diff, mode_only, non_utf8, odd_paths,
-    openable_scenarios, rename_edit, rename_pure, shallow, stack, symlink_added, unrelated,
-    with_alternates, with_grafts,
+    BAD_CONFIG_CODES, RepoBuilder, Scenario, TRAP_SENTINEL, bad_config, bidi, binary_modified,
+    config_trap, empty_file_added, hostile_config_entry, hostile_config_parent, hostile_tree_diff,
+    mode_only, non_utf8, odd_paths, openable_scenarios, rename_edit, rename_pure, shallow, stack,
+    symlink_added, unrelated, with_alternates, with_grafts,
 };
 
 const TOOL: &str = env!("CARGO_BIN_EXE_review-tool");
@@ -192,6 +192,10 @@ fn model_snapshots() {
         ("mixed", mixed()),
         ("odd_paths", odd_paths()),
         ("bidi", bidi()),
+        (
+            "governance_and_config_change",
+            review_testkit::governance_and_config_change(),
+        ),
     ] {
         let out = run(&cmd_args("model", &scenario, &[]));
         assert_eq!(out.code, Some(0), "{name}: {}", out.stderr_text());
@@ -799,6 +803,36 @@ fn oids(model: &serde_json::Value) -> (String, String, String, Vec<String>) {
     )
 }
 
+/// A config that exists but is not applied is said on stderr, one line after the
+/// provenance line, with its code (R42). A good config adds no line.
+#[test]
+fn a_rejected_config_is_said_on_stderr() {
+    for code in BAD_CONFIG_CODES {
+        for command in ["model", "check"] {
+            let out = run(&cmd_args(command, &bad_config(code), &[]));
+            assert_eq!(out.code, Some(0), "{code} {command}: {}", out.stderr_text());
+            let lines: Vec<&str> = out.stderr_text().lines().collect();
+            assert_eq!(lines.len(), 2, "{code} {command}: {:?}", out.stderr_text());
+            assert!(lines[0].starts_with("base="), "{code}: {}", lines[0]);
+            assert_eq!(lines[1], format!("config: {code} (built-in rules apply)"));
+        }
+    }
+    let good = run(&cmd_args("model", &stack(), &[]));
+    assert_eq!(
+        good.stderr_text().lines().count(),
+        1,
+        "{}",
+        good.stderr_text()
+    );
+    // A scenario whose config is valid and applied prints the provenance line only.
+    let governed = run(&cmd_args(
+        "model",
+        &review_testkit::governance_and_config_change(),
+        &[],
+    ));
+    assert_eq!(governed.stderr_text().lines().count(), 1);
+}
+
 #[test]
 fn rules_line_on_stderr() {
     let s = stack();
@@ -812,7 +846,9 @@ fn rules_line_on_stderr() {
         assert_eq!(model_out.code, Some(0), "{}", model_out.stderr_text());
         let model: serde_json::Value = serde_json::from_slice(&model_out.stdout).expect("JSON");
         let (base, head, merge_base, rules) = oids(&model);
-        assert_eq!(rules.len(), 1);
+        // R41: the rules commit, then the merge base (which is `base` here, so
+        // without --rules it is not repeated).
+        assert_eq!(rules.len(), if how == "explicit" { 2 } else { 1 });
         let want = format!(
             "base={base} head={head} merge_base={merge_base} rules={} ({how})\n",
             rules.join(",")
@@ -821,6 +857,7 @@ fn rules_line_on_stderr() {
         if how == "explicit" {
             assert_eq!(rules[0], trunk, "--rules names the trunk");
             assert_ne!(rules[0], base);
+            assert_eq!(rules[1], merge_base);
         } else {
             assert_eq!(rules[0], base, "the rules default to --base");
         }

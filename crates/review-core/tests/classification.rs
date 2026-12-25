@@ -1,0 +1,409 @@
+//! Tests for tiers and flags on hunks (R40, R43, R44, ADR 0020).
+
+use review_core::model::{Model, ModelHunk};
+use review_core::{Error, Flag, GLOB_WORK_EXCEEDED, Options, RuleSet, Tier, build_model};
+use review_testkit::{
+    GOVERNANCE_CONFIG_AT_BASE, RepoBuilder, Scenario, bad_config, governance_and_config_change,
+    openable_scenarios, stack,
+};
+
+fn build_with(s: &Scenario, opts: &Options) -> Model {
+    build_model(s.repo.path(), &s.base, &s.head, None, opts)
+        .unwrap_or_else(|e| panic!("build_model: {e}"))
+}
+
+fn build(s: &Scenario) -> Model {
+    build_with(s, &Options::default())
+}
+
+fn hunks_of<'a>(m: &'a Model, path: &str) -> Vec<&'a ModelHunk> {
+    let index = m
+        .files
+        .iter()
+        .position(|f| f.new_path.as_deref().or(f.old_path.as_deref()) == Some(path))
+        .unwrap_or_else(|| panic!("no file {path:?} in {:?}", m.files));
+    let found: Vec<_> = m.hunks.iter().filter(|h| h.file == index).collect();
+    assert!(!found.is_empty(), "{path} has no hunk");
+    found
+}
+
+/// The one tier and flag set of a file: every hunk of a file carries the same.
+fn class_of(m: &Model, path: &str) -> (Tier, Vec<Flag>) {
+    let hunks = hunks_of(m, path);
+    let first = (hunks[0].tier, hunks[0].flags.clone());
+    for h in &hunks {
+        assert_eq!((h.tier, h.flags.clone()), first, "{path}");
+    }
+    first
+}
+
+const CONFIG: &str = ".review-tool/config.toml";
+
+#[test]
+fn every_hunk_has_a_tier_and_sorted_flags() {
+    let mut seen = 0;
+    for (name, s) in openable_scenarios() {
+        if name == "unrelated" {
+            continue;
+        }
+        let json: serde_json::Value =
+            serde_json::from_str(&build(&s).to_json()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        for h in json["hunks"].as_array().expect("hunks") {
+            assert!(
+                ["t0", "t1", "t2", "t3"].contains(&h["tier"].as_str().unwrap()),
+                "{name}"
+            );
+            let flags: Vec<&str> = h["flags"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{name}: no flags in {h}"))
+                .iter()
+                .map(|f| f.as_str().unwrap())
+                .collect();
+            let mut sorted = flags.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            assert_eq!(flags, sorted, "{name}: flags are sorted, without repeats");
+        }
+        // In the text, `tier` and `flags` follow `content_kind`, in this order
+        // (a parsed value would sort the keys).
+        let text = build(&s).to_json();
+        let lines: Vec<&str> = text.lines().collect();
+        let tiers: Vec<usize> = (0..lines.len())
+            .filter(|&i| lines[i].trim_start().starts_with("\"tier\""))
+            .collect();
+        assert_eq!(
+            tiers.len(),
+            json["hunks"].as_array().unwrap().len(),
+            "{name}"
+        );
+        for i in tiers {
+            assert!(
+                lines[i - 1].trim_start().starts_with("\"content_kind\""),
+                "{name}"
+            );
+            assert!(lines[i + 1].trim_start().starts_with("\"flags\""), "{name}");
+        }
+        seen += 1;
+    }
+    assert!(seen >= 30, "{seen}");
+    // And the values are the rules' (the base config raises lib/**).
+    let m = build(&governance_and_config_change());
+    assert_eq!(class_of(&m, "AGENTS.md"), (Tier::T0, vec![]));
+    assert_eq!(class_of(&m, "lib/a.rs"), (Tier::T1, vec![]));
+    assert_eq!(class_of(&m, "src/b.rs"), (Tier::T2, vec![]));
+}
+
+/// The JSON names are sorted by name because the variants are declared in name
+/// order and `flags` is sorted by `Ord`. This pins the declaration order.
+#[test]
+fn flag_declaration_order_is_name_order() {
+    let all = [
+        Flag::Bidi,
+        Flag::ClaimsGenerated,
+        Flag::ConfigError,
+        Flag::Control,
+        Flag::LockfileNewSource,
+        Flag::RulesChanged,
+        Flag::ZeroWidth,
+    ];
+    let names: Vec<String> = all
+        .iter()
+        .map(|f| {
+            serde_json::to_value(f)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(names, sorted);
+    assert!(all.windows(2).all(|w| w[0] < w[1]));
+    assert_eq!(names[2], "config_error");
+    assert_eq!(names[5], "rules_changed");
+}
+
+/// A pure rename of the content in `from` to the path `to`, in one commit.
+fn rename(from: &str, to: &str) -> Scenario {
+    let mut repo = RepoBuilder::new();
+    // A valid config, so that a rename of `.review-tool/config.toml` is not also
+    // a config error.
+    let text: String = "version = 1\n".to_owned()
+        + &(0..12)
+            .map(|i| format!("# rename line {i}\n"))
+            .collect::<String>();
+    repo.write(from, text.as_bytes());
+    let base = repo.commit("base");
+    repo.remove(from);
+    repo.write(to, text.as_bytes());
+    let head = repo.commit("rename");
+    Scenario { repo, base, head }
+}
+
+#[test]
+fn a_rename_takes_the_higher_tier() {
+    // Into a top-tier path, and out of one: either way the hunk is t0.
+    for (from, to) in [("src/x.rs", ".claude/x.rs"), (".claude/y.rs", "src/y.rs")] {
+        let m = build(&rename(from, to));
+        assert_eq!(m.files[0].status, "renamed", "{from} to {to}");
+        assert_eq!(class_of(&m, to), (Tier::T0, vec![]), "{from} to {to}");
+    }
+    // Between two paths of one config tier: that tier. Lockfile t3 to unmatched t2.
+    let m = build(&rename("old/Cargo.lock", "src/c.txt"));
+    assert_eq!(class_of(&m, "src/c.txt").0, Tier::T2);
+    let m = build(&rename("src/c.txt", "new/Cargo.lock"));
+    assert_eq!(class_of(&m, "new/Cargo.lock").0, Tier::T2);
+}
+
+#[test]
+fn a_change_under_review_tool_is_t0_and_rules_changed() {
+    let m = build(&governance_and_config_change());
+    assert_eq!(class_of(&m, CONFIG), (Tier::T0, vec![Flag::RulesChanged]));
+    // The flag is on every hunk of the file, and on no other file.
+    for path in ["AGENTS.md", "lib/a.rs", "src/b.rs"] {
+        assert!(
+            !class_of(&m, path).1.contains(&Flag::RulesChanged),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn a_rename_out_of_review_tool_is_rules_changed() {
+    let m = build(&rename(CONFIG, "elsewhere/config.toml"));
+    assert_eq!(
+        class_of(&m, "elsewhere/config.toml"),
+        (Tier::T0, vec![Flag::RulesChanged])
+    );
+    // And into it.
+    let m = build(&rename("elsewhere/new.toml", ".review-tool/new.toml"));
+    assert_eq!(
+        class_of(&m, ".review-tool/new.toml"),
+        (Tier::T0, vec![Flag::RulesChanged])
+    );
+    // On a case-insensitive checkout `.REVIEW-TOOL` is the same directory.
+    let m = build(&rename("src/a.toml", ".REVIEW-TOOL/a.toml"));
+    assert_eq!(
+        class_of(&m, ".REVIEW-TOOL/a.toml"),
+        (Tier::T0, vec![Flag::RulesChanged])
+    );
+}
+
+/// A file named `.review-tool` (a file where the directory is) is a change to
+/// the rules too. A neighbor with a similar name is not.
+#[test]
+fn a_file_named_review_tool_is_rules_changed_and_a_lookalike_is_not() {
+    let mut repo = RepoBuilder::new();
+    repo.write(".review-tool", b"a file\n");
+    repo.write(".review-toolkit/x", b"one\n");
+    let base = repo.commit("base");
+    repo.remove(".review-tool");
+    repo.write(".review-tool/other.toml", b"version = 1\n");
+    repo.write(".review-toolkit/x", b"one\ntwo\n");
+    let head = repo.commit("replace the file by a directory");
+    let m = build(&Scenario { repo, base, head });
+    assert_eq!(
+        class_of(&m, ".review-tool"),
+        (Tier::T0, vec![Flag::RulesChanged])
+    );
+    assert_eq!(
+        class_of(&m, ".review-tool/other.toml"),
+        (Tier::T0, vec![Flag::RulesChanged])
+    );
+    assert_eq!(class_of(&m, ".review-toolkit/x"), (Tier::T2, vec![]));
+}
+
+#[test]
+fn config_error_flags_every_hunk() {
+    for code in review_testkit::BAD_CONFIG_CODES {
+        let m = build(&bad_config(code));
+        assert_eq!(m.config.error.as_deref(), Some(code));
+        assert!(!m.hunks.is_empty());
+        for h in &m.hunks {
+            assert!(h.flags.contains(&Flag::ConfigError), "{code}: {h:?}");
+        }
+        // The built-in rules applied.
+        assert_eq!(class_of(&m, "AGENTS.md").0, Tier::T0, "{code}");
+        assert_eq!(class_of(&m, "lib/a.rs").0, Tier::T2, "{code}");
+    }
+    // The config file over the cap is a degraded classification too (R42).
+    let opts = Options {
+        max_blob_bytes: 30,
+        ..Options::default()
+    };
+    let m = build_with(&stack(), &opts);
+    assert_eq!(m.config.error, None);
+    assert!(
+        m.hunks.iter().all(|h| h.flags == [Flag::ConfigError]),
+        "{:?}",
+        m.hunks
+    );
+}
+
+#[test]
+fn no_flag_when_the_config_is_fine() {
+    let m = build(&governance_and_config_change());
+    assert_eq!(m.config.error, None);
+    for h in &m.hunks {
+        assert!(!h.flags.contains(&Flag::ConfigError), "{h:?}");
+    }
+    assert_eq!(m.config.source, "rules");
+}
+
+// ---- R44: the glob work budget ----
+
+/// The rules the governance scenario classifies with: the built-ins and its
+/// base config.
+fn governance_rules() -> RuleSet {
+    RuleSet::parse(GOVERNANCE_CONFIG_AT_BASE).expect("parses")
+}
+
+/// The units the three files that are charged cost, in file order. The config
+/// file is under `.review-tool/`, so it is not charged: its tier is fixed.
+fn units() -> [u64; 3] {
+    let rules = governance_rules();
+    ["AGENTS.md", "lib/a.rs", "src/b.rs"].map(|p| rules.work_units(p.len()))
+}
+
+fn work(max_glob_work: u64) -> Options {
+    Options {
+        max_glob_work,
+        ..Options::default()
+    }
+}
+
+#[test]
+fn a_budget_exactly_spent_passes_and_one_unit_less_trips() {
+    let s = governance_and_config_change();
+    let [a, l, b] = units();
+    assert!(a > 0 && l > 0 && b > 0, "the charges are positive");
+    let total = a + l + b;
+    // Exactly at the budget: nothing trips.
+    let m = build_with(&s, &work(total));
+    assert_eq!(m.config.error, None);
+    assert_eq!(class_of(&m, "lib/a.rs"), (Tier::T1, vec![]));
+    assert_eq!(class_of(&m, "src/b.rs"), (Tier::T2, vec![]));
+    // One unit less: the last file trips.
+    let m = build_with(&s, &work(total - 1));
+    assert_eq!(m.config.error.as_deref(), Some(GLOB_WORK_EXCEEDED));
+    assert_eq!(GLOB_WORK_EXCEEDED, "glob_work_exceeded");
+    assert_eq!(
+        class_of(&m, "src/b.rs"),
+        (Tier::T0, vec![Flag::ConfigError])
+    );
+}
+
+#[test]
+fn a_budget_spent_mid_model_makes_the_later_files_t0_and_not_the_earlier() {
+    let s = governance_and_config_change();
+    let [a, l, _b] = units();
+    // Enough for AGENTS.md, one unit short for lib/a.rs.
+    let m = build_with(&s, &work(a + l - 1));
+    assert_eq!(m.config.error.as_deref(), Some("glob_work_exceeded"));
+    // Earlier files keep the tier their globs give; later ones, and the file
+    // that tripped, are t0. Every hunk has the flag.
+    assert_eq!(
+        class_of(&m, CONFIG),
+        (Tier::T0, vec![Flag::ConfigError, Flag::RulesChanged])
+    );
+    assert_eq!(
+        class_of(&m, "AGENTS.md"),
+        (Tier::T0, vec![Flag::ConfigError])
+    );
+    assert_eq!(
+        class_of(&m, "lib/a.rs"),
+        (Tier::T0, vec![Flag::ConfigError])
+    );
+    assert_eq!(
+        class_of(&m, "src/b.rs"),
+        (Tier::T0, vec![Flag::ConfigError])
+    );
+    // A budget that spends on the last file only leaves the middle one alone.
+    let m = build_with(&s, &work(a + l));
+    assert_eq!(
+        class_of(&m, "lib/a.rs"),
+        (Tier::T1, vec![Flag::ConfigError])
+    );
+    assert_eq!(
+        class_of(&m, "src/b.rs"),
+        (Tier::T0, vec![Flag::ConfigError])
+    );
+}
+
+/// The old and the new path are both charged. A rename of a long path costs the
+/// sum of the two, so a budget for one of them trips.
+#[test]
+fn a_rename_charges_both_paths() {
+    let from = "aaaa/bbbb/cccc/dddd/old_name.txt";
+    let to = "eeee/ffff/gggg/new_name_is_longer.txt";
+    let s = rename(from, to);
+    let rules = RuleSet::builtin();
+    let (old, new) = (rules.work_units(from.len()), rules.work_units(to.len()));
+    let m = build_with(&s, &work(old + new));
+    assert_eq!(m.config.error, None);
+    let m = build_with(&s, &work(old + new - 1));
+    assert_eq!(m.config.error.as_deref(), Some(GLOB_WORK_EXCEEDED));
+    // Enough for the new path alone, not for both.
+    let m = build_with(&s, &work(new));
+    assert_eq!(m.config.error.as_deref(), Some(GLOB_WORK_EXCEEDED));
+}
+
+/// F2: the config's globs classified the files before the budget ran out, so
+/// the source stays `rules`. Only `config.error` says what happened.
+#[test]
+fn a_spent_budget_leaves_the_source_at_rules() {
+    let s = governance_and_config_change();
+    let m = build_with(&s, &work(1));
+    assert_eq!(m.config.error.as_deref(), Some(GLOB_WORK_EXCEEDED));
+    assert_eq!(m.config.source, "rules");
+    assert!(m.config.oid.is_some());
+    assert_eq!(m.config.reason, None);
+}
+
+/// An earlier error is kept: the first one wins (R44).
+#[test]
+fn a_spent_budget_keeps_an_earlier_config_error() {
+    let m = build_with(&bad_config("unknown_key"), &work(1));
+    assert_eq!(m.config.error.as_deref(), Some("unknown_key"));
+    assert!(m.hunks.iter().all(|h| h.tier == Tier::T0), "{:?}", m.hunks);
+    assert!(m.hunks.iter().all(|h| h.flags.contains(&Flag::ConfigError)));
+}
+
+#[test]
+fn the_same_model_is_built_twice() {
+    let s = governance_and_config_change();
+    let [a, l, _] = units();
+    for budget in [u64::MAX, a + l - 1, 1] {
+        assert_eq!(build_with(&s, &work(budget)), build_with(&s, &work(budget)));
+    }
+}
+
+#[test]
+fn a_glob_work_of_zero_is_a_usage_error() {
+    let s = governance_and_config_change();
+    match build_model(s.repo.path(), &s.base, &s.head, None, &work(0)) {
+        Err(Error::Usage(m)) => assert!(m.contains("max_glob_work"), "{m}"),
+        other => panic!("expected a usage error, got {other:?}"),
+    }
+}
+
+/// An honest change stays under the default: 250,000 files with 60-byte paths
+/// against the built-ins and a config of 100 globs of two wildcards each.
+#[test]
+fn an_honest_change_stays_under_the_default_budget() {
+    let globs: Vec<String> = (0..100).map(|i| format!("'pkg{i}/**'")).collect();
+    let config = format!("version = 1\n[tiers]\nt1 = [{}]\n", globs.join(","));
+    let rules = RuleSet::parse(config.as_bytes()).expect("parses");
+    let per_path = rules.work_units(60);
+    // The 100 config globs alone cost 3 units each for each of the 61 bytes
+    // plus one, so the charge is not zero.
+    assert!(per_path >= 100 * 3 * 61, "per path {per_path}");
+    let total = per_path.saturating_mul(250_000);
+    let budget = Options::default().max_glob_work;
+    // Less than 70 percent of the budget: an honest change is not close to it.
+    assert!(
+        total < budget / 10 * 7,
+        "{total} units of {budget} (per path {per_path})"
+    );
+}
