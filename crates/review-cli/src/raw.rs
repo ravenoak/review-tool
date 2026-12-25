@@ -860,6 +860,23 @@ mod tests {
         assert!(s2.contains(&format!("# new {new}\n")), "{s2}");
     }
 
+    /// The reasons of a file are the ones whose entry names it by index (#50),
+    /// not the ones whose path text equals the file's. The entry's text is wrong
+    /// here, and the symlink is still shown as not analyzed.
+    #[test]
+    fn a_reason_is_joined_to_its_file_by_index_and_not_by_path_text() {
+        let s = symlink_added();
+        let mut model = model_of(&s, &Options::default());
+        assert_eq!(model.not_analyzed.len(), 1);
+        model.not_analyzed[0].path = "elsewhere".into();
+        let (text, missing) = render_text(&s, &model, &Options::default());
+        assert_eq!(missing, 0, "{text}");
+        assert!(
+            text.contains("# not analyzed: symlink, plain diff\n"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn a_blob_that_cannot_be_read_is_a_marked_line_not_silence() {
         let s = symlink_added();

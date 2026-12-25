@@ -876,6 +876,28 @@ mod tests {
         assert_eq!(code_of(independent(&repo, &m, &opts)), "cap_missing");
     }
 
+    /// A claim belongs to the file the entry names by index (#50), not to the
+    /// file whose escaped path equals the entry's text. The entry for `c.txt`
+    /// (file 2) carries a wrong path text. `not_analyzed_path` rejects it on its
+    /// own (`check_not_analyzed`); `check_files` must still give the claim to
+    /// file 2, as the join does not rest on the text.
+    #[test]
+    fn a_claim_is_joined_to_its_file_by_index_and_not_by_path_text() {
+        let (repo, base, head) = capped_repo();
+        let opts = with_cap(3);
+        let mut m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        let entry = m.not_analyzed.iter_mut().find(|n| n.file == 2).unwrap();
+        entry.path = "elsewhere.txt".into();
+        let open = Repo::open(repo.path()).unwrap();
+        assert_eq!(
+            code_of(independent(&repo, &m, &opts)),
+            "not_analyzed_path",
+            "the text is checked on its own"
+        );
+        let modes = check_paths(&open, &m).unwrap();
+        check_files(&open, &m, &opts, &modes).expect("file 2 claims the cap by its index");
+    }
+
     /// The three files of `capped_repo` with a diff budget that `a.txt` fits and
     /// `b.txt` would pass: `b.txt` is the first file that claims
     /// `diff_budget_exceeded`, and `c.txt` after it claims it too.
