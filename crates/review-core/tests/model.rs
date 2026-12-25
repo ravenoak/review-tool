@@ -1231,8 +1231,13 @@ fn every_hunk_has_kinds_and_ids() {
             let file = &m.files[h.file];
             let path = file.new_path.as_deref().or(file.old_path.as_deref());
             let path = path.expect("a path");
-            let want = if path.starts_with(".review-tool/") || path == "AGENTS.md" {
+            let want = if path.starts_with(".review-tool/")
+                || path.starts_with("docs/adr/")
+                || path == "AGENTS.md"
+            {
                 ContentKind::Governance
+            } else if path.ends_with("Cargo.lock") {
+                ContentKind::Lockfile
             } else if path.ends_with(".txt") || path.ends_with(".md") {
                 ContentKind::Prose
             } else {
