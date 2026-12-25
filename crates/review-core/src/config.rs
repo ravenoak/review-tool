@@ -10,6 +10,15 @@ use serde::{Deserialize, Serialize};
 /// names this text as an input as well (ADR 0012).
 pub(crate) const BUILTIN_TOML: &str = include_str!("builtin.toml");
 
+/// Most globs one config may hold, over `tiers`, `generated` and the `governs`
+/// paths and docs together (ADR 0020). Past it the config is `too_many_globs`.
+pub const MAX_CONFIG_GLOBS: usize = 2048;
+/// Longest glob, or `governs` doc, in bytes. Past it the config is `invalid_glob`.
+pub const MAX_GLOB_BYTES: usize = 256;
+/// Most wildcards in one glob: each `*`, `?` and `[` counts, so `**` is two.
+/// Past it the config is `invalid_glob`.
+pub const MAX_GLOB_WILDCARDS: usize = 8;
+
 /// How much attention a path needs: `T0` the most, `T3` the least (R40).
 /// `T0 < T1 < T2 < T3`, so the smaller value is the higher tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -58,6 +67,12 @@ struct Rule {
     glob: Pattern,
     tier: Tier,
     origin: Origin,
+    /// Match with ASCII case folded. Set for the built-in `t0` globs only
+    /// (R40): macOS and Windows checkouts are case-insensitive, so `agents.md`
+    /// is `AGENTS.md` there, and a head could add the governance file under
+    /// another spelling. A config glob and the built-in lockfile names keep
+    /// the case they were written in.
+    fold: bool,
 }
 
 /// The tier globs, the generated globs and the governs entries in force.
@@ -109,13 +124,27 @@ impl RuleSet {
         BUILTIN.get_or_init(|| {
             // The text is compiled in, not repository data. A test parses it
             // (`builtin_parses`), so this cannot fire in a released build.
-            load(BUILTIN_TOML.as_bytes(), Origin::Builtin).expect("builtin.toml is a valid config")
+            read(BUILTIN_TOML.as_bytes(), Origin::Builtin).expect("builtin.toml is a valid config")
         })
     }
 
-    /// Parse one config file. STUB: returns the built-in rules for any input.
-    pub fn parse(_bytes: &[u8]) -> Result<RuleSet, ConfigError> {
-        Ok(RuleSet::builtin().clone())
+    /// Parse one config file and add it to the built-in rules (ADR 0020). The
+    /// result is the full rule set of that config: the built-ins, which a
+    /// config cannot lower, plus its own globs. An error means the config is
+    /// not usable and the caller applies `RuleSet::builtin()` instead (R42).
+    ///
+    /// The checks run in this order: TOML syntax (`parse_error`), `version`
+    /// (`unknown_version`, or `parse_error` if missing or not an integer), the
+    /// key names (`unknown_key`) and types, the glob count (`too_many_globs`),
+    /// then each glob (`negated_glob`, `invalid_glob`). The counts and lengths
+    /// are checked before any glob is compiled.
+    pub fn parse(bytes: &[u8]) -> Result<RuleSet, ConfigError> {
+        let own = read(bytes, Origin::Config)?;
+        let mut set = RuleSet::builtin().clone();
+        set.rules.extend(own.rules);
+        set.generated = own.generated;
+        set.governs = own.governs;
+        Ok(set)
     }
 
     /// The tier of a repo-relative path (R40): the highest tier any glob gives
@@ -126,7 +155,7 @@ impl RuleSet {
         let mut builtin: Option<Tier> = None;
         let mut config: Option<Tier> = None;
         for rule in &self.rules {
-            if !matches(&rule.glob, path) {
+            if !matches(&rule.glob, path, rule.fold) {
                 continue;
             }
             let slot = match rule.origin {
@@ -134,10 +163,6 @@ impl RuleSet {
                 Origin::Config => &mut config,
             };
             *slot = Some(slot.map_or(rule.tier, |t| t.min(rule.tier)));
-            if rule.tier == Tier::T0 {
-                // Nothing is higher than the top tier.
-                return Tier::T0;
-            }
         }
         match (builtin, config) {
             // The floor: the config's tier cannot be lower than the built-in
@@ -155,7 +180,7 @@ impl RuleSet {
     /// config can say so (ADR 0011).
     pub fn is_generated(&self, path: &[u8]) -> bool {
         let path = trim_leading_slashes(path);
-        self.generated.iter().any(|glob| matches(glob, path))
+        self.generated.iter().any(|glob| matches(glob, path, false))
     }
 
     /// The `[[governs]]` entries as (doc, paths).
@@ -165,7 +190,14 @@ impl RuleSet {
 
     /// Add the `t0` globs of another config, and nothing else (R41): union only
     /// adds attention (ADR 0010).
-    pub fn union_t0(&mut self, _other: &RuleSet) {}
+    pub fn union_t0(&mut self, other: &RuleSet) {
+        let added = other
+            .rules
+            .iter()
+            .filter(|rule| rule.origin == Origin::Config && rule.tier == Tier::T0)
+            .cloned();
+        self.rules.extend(added);
+    }
 }
 
 fn trim_leading_slashes(path: &[u8]) -> &[u8] {
@@ -173,23 +205,53 @@ fn trim_leading_slashes(path: &[u8]) -> &[u8] {
     &path[start..]
 }
 
-/// Whether `glob` matches the repo-relative `path` (a file), case-sensitively.
-/// `*` and `?` do not cross `/`.
-fn matches(glob: &Pattern, path: &[u8]) -> bool {
+/// Whether `glob` matches the repo-relative `path` (a file). `*` and `?` do
+/// not cross `/`. `fold` ignores ASCII case.
+fn matches(glob: &Pattern, path: &[u8], fold: bool) -> bool {
     glob.matches_repo_relative_path(
         path.as_bstr(),
         path.rfind_byte(b'/').map(|i| i + 1),
         Some(false),
-        Case::Sensitive,
+        if fold { Case::Fold } else { Case::Sensitive },
         wildmatch::Mode::NO_MATCH_SLASH_LITERAL,
     )
 }
 
-/// Read a config file into rules, with no checks beyond the file shape.
-/// The checks of R39 to R42 come with `parse`.
-fn load(bytes: &[u8], origin: Origin) -> Result<RuleSet, ConfigError> {
-    let raw: RawConfig = toml::from_slice(bytes).map_err(|_| ConfigError::Parse)?;
-    let mut rules = Vec::new();
+/// Read one config file into its own rules (no built-ins), with every check of
+/// R39 to R42. `origin` is `Builtin` for `builtin.toml` and `Config` for a
+/// repository's file.
+fn read(bytes: &[u8], origin: Origin) -> Result<RuleSet, ConfigError> {
+    // Syntax first. A table is read so that `version` can be checked before the
+    // keys: a file from a newer format is `unknown_version`, not a list of
+    // unknown keys.
+    let table: toml::Table = toml::from_slice(bytes).map_err(|_| ConfigError::Parse)?;
+    match table.get("version") {
+        Some(toml::Value::Integer(1)) => {}
+        Some(toml::Value::Integer(_)) => return Err(ConfigError::UnknownVersion),
+        _ => return Err(ConfigError::Parse),
+    }
+    let raw: RawConfig = table.try_into().map_err(|e: toml::de::Error| {
+        // serde words the refusal of a field "unknown field `x`, expected ...".
+        // A test pins the wording for the pinned toml version.
+        if e.message().starts_with("unknown field") {
+            ConfigError::UnknownKey
+        } else {
+            ConfigError::Parse
+        }
+    })?;
+
+    // Count before compiling anything.
+    let count = raw.tiers.t0.len()
+        + raw.tiers.t1.len()
+        + raw.tiers.t2.len()
+        + raw.tiers.t3.len()
+        + raw.generated.len()
+        + raw.governs.iter().map(|g| 1 + g.paths.len()).sum::<usize>();
+    if count > MAX_CONFIG_GLOBS {
+        return Err(ConfigError::TooManyGlobs);
+    }
+
+    let mut rules = Vec::with_capacity(count);
     for (tier, globs) in [
         (Tier::T0, &raw.tiers.t0),
         (Tier::T1, &raw.tiers.t1),
@@ -197,10 +259,13 @@ fn load(bytes: &[u8], origin: Origin) -> Result<RuleSet, ConfigError> {
         (Tier::T3, &raw.tiers.t3),
     ] {
         for text in globs {
+            // Only the built-in `t0` globs fold case (R40).
+            let fold = origin == Origin::Builtin && tier == Tier::T0;
             rules.push(Rule {
                 glob: compile(text)?,
                 tier,
                 origin,
+                fold,
             });
         }
     }
@@ -209,7 +274,16 @@ fn load(bytes: &[u8], origin: Origin) -> Result<RuleSet, ConfigError> {
         .iter()
         .map(|t| compile(t))
         .collect::<Result<_, _>>()?;
-    let governs = raw.governs.into_iter().map(|g| (g.doc, g.paths)).collect();
+    let mut governs = Vec::with_capacity(raw.governs.len());
+    for entry in raw.governs {
+        if entry.doc.is_empty() || entry.doc.len() > MAX_GLOB_BYTES {
+            return Err(ConfigError::InvalidGlob);
+        }
+        for path in &entry.paths {
+            compile(path)?;
+        }
+        governs.push((entry.doc, entry.paths));
+    }
     Ok(RuleSet {
         rules,
         generated,
@@ -217,6 +291,20 @@ fn load(bytes: &[u8], origin: Origin) -> Result<RuleSet, ConfigError> {
     })
 }
 
+/// Check one glob against the bounds and the dialect, then compile it.
 fn compile(text: &str) -> Result<Pattern, ConfigError> {
+    if text.starts_with('!') {
+        return Err(ConfigError::NegatedGlob);
+    }
+    let wildcards = text
+        .bytes()
+        .filter(|b| matches!(b, b'*' | b'?' | b'['))
+        .count();
+    // A trailing slash names a directory, and a file path never is one.
+    if text.len() > MAX_GLOB_BYTES || wildcards > MAX_GLOB_WILDCARDS || text.ends_with('/') {
+        return Err(ConfigError::InvalidGlob);
+    }
+    // `None` for an empty or blank glob. No leading `!` reaches here, so the
+    // text is kept exactly.
     Pattern::from_bytes_without_negation(text.as_bytes()).ok_or(ConfigError::InvalidGlob)
 }

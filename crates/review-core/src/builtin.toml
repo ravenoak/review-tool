@@ -3,7 +3,8 @@
 # through include_str!, so the analyzer version covers it (ADR 0012).
 #
 # Globs are gitignore style: no slash matches the file name at any depth, a slash
-# anchors at the repo root, `**` crosses directories.
+# anchors at the repo root, `**` crosses directories. The t0 globs here match
+# with ASCII case folded (R40); every other glob is case-sensitive.
 version = 1
 
 [tiers]
@@ -22,6 +23,12 @@ t0 = [
     "**/.cursor/**",
     # CI and gate files, and the files that enforce I2 and I7.
     ".github/workflows/**",
+    # Composite actions run in CI like workflows. Dependency bots decide what
+    # gets updated. (`.github/CODEOWNERS` is the CODEOWNERS glob below.)
+    ".github/actions/**",
+    ".github/dependabot.yml",
+    "renovate.json",
+    ".github/renovate.json",
     "Taskfile.yml",
     "Makefile",
     ".pre-commit-config.yaml",
