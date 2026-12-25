@@ -196,6 +196,10 @@ fn model_snapshots() {
             "governance_and_config_change",
             review_testkit::governance_and_config_change(),
         ),
+        (
+            "lockfile_and_generated",
+            review_testkit::lockfile_and_generated(),
+        ),
     ] {
         let out = run(&cmd_args("model", &scenario, &[]));
         assert_eq!(out.code, Some(0), "{name}: {}", out.stderr_text());

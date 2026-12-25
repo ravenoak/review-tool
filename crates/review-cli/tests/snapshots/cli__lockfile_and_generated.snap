@@ -1,0 +1,183 @@
+---
+source: crates/review-cli/tests/cli.rs
+expression: redact(out.stdout_text())
+---
+{
+  "schema_version": 0,
+  "analyzer_version": "[redacted]",
+  "revisions": {
+    "base": "c033ae86651d10c45b58a8d3d6d858c7e8a7fd10",
+    "head": "f9fb2119e2054f6936960cde1c06aa5e359bd6ac",
+    "merge_base": "c033ae86651d10c45b58a8d3d6d858c7e8a7fd10"
+  },
+  "rules": {
+    "explicit": false,
+    "oids": [
+      "c033ae86651d10c45b58a8d3d6d858c7e8a7fd10"
+    ]
+  },
+  "config": {
+    "source": "rules",
+    "path": ".review-tool/config.toml",
+    "oid": "b377fae704746e72b135ddecc5807a61b20df32f"
+  },
+  "files": [
+    {
+      "status": "added",
+      "old_path": null,
+      "new_path": ".gitattributes",
+      "old_path_bytes_hex": null,
+      "new_path_bytes_hex": "2e67697461747472696275746573",
+      "old_mode": null,
+      "new_mode": "100644",
+      "old_oid": null,
+      "new_oid": "309feab31faef52f5afc12e9239dee64f5bf4dda",
+      "similarity_percent": null
+    },
+    {
+      "status": "modified",
+      "old_path": "Cargo.lock",
+      "new_path": "Cargo.lock",
+      "old_path_bytes_hex": "436172676f2e6c6f636b",
+      "new_path_bytes_hex": "436172676f2e6c6f636b",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "e783e4b9adf19cddb7611921e8b5180853a4d3cb",
+      "new_oid": "225145159d7cc7f93d68d496a067d0388cf27d40",
+      "similarity_percent": null
+    },
+    {
+      "status": "modified",
+      "old_path": "gen/schema.rs",
+      "new_path": "gen/schema.rs",
+      "old_path_bytes_hex": "67656e2f736368656d612e7273",
+      "new_path_bytes_hex": "67656e2f736368656d612e7273",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "e60b2526ebf314e40711e66caf73b0a16a521320",
+      "new_oid": "24159835eec48f70cf49e37baeb352fd6fb23c5a",
+      "similarity_percent": null
+    },
+    {
+      "status": "modified",
+      "old_path": "package-lock.json",
+      "new_path": "package-lock.json",
+      "old_path_bytes_hex": "7061636b6167652d6c6f636b2e6a736f6e",
+      "new_path_bytes_hex": "7061636b6167652d6c6f636b2e6a736f6e",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "dfc7e4b6a4cb0eac82942354a25091d194338c4b",
+      "new_oid": "259fe588d13bf24a4ee36df643df88a479c7dc85",
+      "similarity_percent": null
+    },
+    {
+      "status": "modified",
+      "old_path": "src/lib.rs",
+      "new_path": "src/lib.rs",
+      "old_path_bytes_hex": "7372632f6c69622e7273",
+      "new_path_bytes_hex": "7372632f6c69622e7273",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "46e89a20198dc3175599f285c8d874fc19439a64",
+      "new_oid": "74b744054bc0580719c0765bd5efdf0ba1638668",
+      "similarity_percent": null
+    },
+    {
+      "status": "modified",
+      "old_path": "src/proto.pb.rs",
+      "new_path": "src/proto.pb.rs",
+      "old_path_bytes_hex": "7372632f70726f746f2e70622e7273",
+      "new_path_bytes_hex": "7372632f70726f746f2e70622e7273",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "a53e1352cdbc84d100aab9ab3caa1a19e1338c37",
+      "new_oid": "c49c204115040b45ea78669a8289bb9dc4673cc4",
+      "similarity_percent": null
+    }
+  ],
+  "hunks": [
+    {
+      "id": "486cd8e5dc2058bfd72ba79faa724afd6f72a2337cb9faed130f297e174dfd68",
+      "fingerprint": "aed75c96f1d92ae8166ba93bc81e5da797d1b3da41821c1f8a5e087a5511d3a9",
+      "file": 0,
+      "old_start": 0,
+      "old_len": 0,
+      "new_start": 0,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code",
+      "tier": "t0",
+      "flags": []
+    },
+    {
+      "id": "ad93262f9e519df7c56458efc59c265d822b10e9c7cab6082e64235c15c9c759",
+      "fingerprint": "c210c737ae67ccfdad9c1692e6bba387cf4a5f8f4a7ea0a97fed58e10664256b",
+      "file": 1,
+      "old_start": 6,
+      "old_len": 0,
+      "new_start": 6,
+      "new_len": 5,
+      "change_kind": "edit",
+      "content_kind": "lockfile",
+      "tier": "t3",
+      "flags": [
+        "lockfile_new_source"
+      ]
+    },
+    {
+      "id": "dc118f7bbf56a4062af314bc566e475d1ad270357e232c6b4eae24589ef78860",
+      "fingerprint": "044de99ae2e0450d81af0c80ef08d120906f26dec4bf2ff69b1676c2fee23102",
+      "file": 2,
+      "old_start": 1,
+      "old_len": 1,
+      "new_start": 1,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "generated",
+      "tier": "t2",
+      "flags": []
+    },
+    {
+      "id": "772355784904fbeb4fdcfcd09f17e8235fa5be520c78b28342afcaee84ef7ac7",
+      "fingerprint": "eef3f7591407fe7f5166de61b031081dba36226da8d1967ab4fa13693cd42f91",
+      "file": 3,
+      "old_start": 3,
+      "old_len": 1,
+      "new_start": 3,
+      "new_len": 3,
+      "change_kind": "edit",
+      "content_kind": "lockfile",
+      "tier": "t3",
+      "flags": []
+    },
+    {
+      "id": "c5bded58793dba12b290671bc2dd20927972fd734b30efa4e27f45df70bc9a9f",
+      "fingerprint": "606c2c4c08367cb344f820ce4fe32611e1b4290fd7ba4fb841965cc321819a59",
+      "file": 4,
+      "old_start": 1,
+      "old_len": 0,
+      "new_start": 1,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
+    },
+    {
+      "id": "5003af81c144eeaad0703fd9298245ce881ea01aab04d04bb4445c4f15f05995",
+      "fingerprint": "9c040378494beea91a52877f32227b96c56857ed409a406789714e94cd7b9199",
+      "file": 5,
+      "old_start": 2,
+      "old_len": 0,
+      "new_start": 2,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": [
+        "claims_generated"
+      ]
+    }
+  ],
+  "not_analyzed": []
+}

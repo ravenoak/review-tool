@@ -1088,3 +1088,83 @@ fn a_deeply_nested_cargo_lock_flags_nothing() {
     assert_eq!(flags_of(&m, "Cargo.lock"), []);
     assert_eq!(kind_of(&m, "Cargo.lock"), ContentKind::Lockfile);
 }
+
+// ---- fixtures for M1.4 (Task 10) ----
+
+/// Each new fixture is in both registries, so the loops that open every
+/// scenario, run `check` and compare with the I1 oracle cover it.
+#[test]
+fn the_m1_4_fixtures_are_in_the_registries() {
+    for name in [
+        "whitespace_changes",
+        "lockfile_and_generated",
+        "mechanical_group_with_deviant",
+    ] {
+        assert!(
+            openable_scenarios().iter().any(|(n, _)| *n == name),
+            "{name} is not openable"
+        );
+        assert!(
+            review_testkit::git_safe_scenarios()
+                .iter()
+                .any(|(n, _)| *n == name),
+            "{name} is not git safe"
+        );
+    }
+}
+
+/// `check` passes on each, with the files the fixture says it changes.
+#[test]
+fn the_m1_4_fixtures_model_and_pass_check() {
+    for (name, s, files) in [
+        (
+            "whitespace_changes",
+            review_testkit::whitespace_changes(),
+            6,
+        ),
+        (
+            "lockfile_and_generated",
+            review_testkit::lockfile_and_generated(),
+            6,
+        ),
+        (
+            "mechanical_group_with_deviant",
+            review_testkit::mechanical_group_with_deviant(),
+            14,
+        ),
+    ] {
+        let m = build(&s);
+        assert_eq!(m.files.len(), files, "{name}");
+        assert_eq!(m.config.error, None, "{name}");
+        review_core::check_conservation(s.repo.path(), &m, &review_core::Options::default())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+}
+
+/// The kinds, tiers and flags that M1.4 will start from.
+#[test]
+fn lockfile_and_generated_has_the_kinds_and_flags_the_fixture_names() {
+    let m = build(&review_testkit::lockfile_and_generated());
+    let t = |path: &str| (class_of(&m, path).0, kind_of(&m, path), flags_of(&m, path));
+    assert_eq!(
+        t("Cargo.lock"),
+        (
+            Tier::T3,
+            ContentKind::Lockfile,
+            vec![Flag::LockfileNewSource]
+        )
+    );
+    assert_eq!(
+        t("package-lock.json"),
+        (Tier::T3, ContentKind::Lockfile, vec![])
+    );
+    assert_eq!(
+        t("gen/schema.rs"),
+        (Tier::T2, ContentKind::Generated, vec![])
+    );
+    assert_eq!(
+        t("src/proto.pb.rs"),
+        (Tier::T2, ContentKind::Code, vec![Flag::ClaimsGenerated])
+    );
+    assert_eq!(t("src/lib.rs"), (Tier::T2, ContentKind::Code, vec![]));
+}
