@@ -6,13 +6,15 @@ use crate::{RepoBuilder, Scenario};
 // ---- hostile tree (Task 6 fix round) ----
 
 /// Name of the entry in `hostile_tree` that has a directory mode and names a
-/// blob. It is `.review-tool`, so the config path runs through it.
-pub const HOSTILE_DIR_ENTRY: &str = ".review-tool";
+/// blob. It was `.review-tool` until a lying directory on the config path became
+/// an error (R34): the registry needs a tree that builds a model, so the config
+/// path no longer runs through it (`hostile_config_parent` has that tree).
+pub const HOSTILE_DIR_ENTRY: &str = "fake_dir";
 /// Name of the entry in `hostile_tree` that has a file mode and names a tree.
 pub const HOSTILE_FILE_ENTRY: &str = "fake_blob";
 
 /// A tree no git client writes, made with `hash-object --literally`:
-/// `.review-tool` has mode 040000 and names a blob, and `fake_blob` has mode
+/// `fake_dir` has mode 040000 and names a blob, and `fake_blob` has mode
 /// 100644 and names a tree. `base` and `head` are two commits with this tree.
 /// Reading the tree with an unchecked conversion (a gix `into_tree`) panics.
 ///
@@ -31,9 +33,9 @@ pub fn hostile_tree() -> Scenario {
     // Entries in git's order: mode, space, name, NUL, raw id.
     let mut raw = Vec::new();
     for (mode, name, id) in [
-        ("40000", HOSTILE_DIR_ENTRY, &blob),
         ("100644", "code.txt", &code),
         ("100644", HOSTILE_FILE_ENTRY, &a_tree),
+        ("40000", HOSTILE_DIR_ENTRY, &blob),
     ] {
         raw.extend_from_slice(format!("{mode} {name}\0").as_bytes());
         raw.extend(unhex(id).expect("an object id is hex"));

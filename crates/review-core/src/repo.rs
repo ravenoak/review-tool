@@ -272,7 +272,9 @@ impl Repo {
     /// What `path` names in `commit`'s tree, without reading the blob.
     ///
     /// A path that runs through a symlink, a submodule or a file is `Missing`.
-    /// Nothing is followed (a symlink target is never read, a gitlink id is
+    /// A directory entry on the way that names an object that is not a tree is
+    /// an `Error::Git` (R34): the tree and the object disagree, which is not "no
+    /// file". Nothing is followed (a symlink target is never read, a gitlink id is
     /// never looked up), so a caller that wants a fixed file treats such a path
     /// as "no file". `path` is split on `/`, and each part must match a name
     /// exactly (see `read_at`).
@@ -300,12 +302,23 @@ impl Repo {
                 // directory entry may name a blob. Check the kind from the
                 // header (no read), then convert with a fallible call. gix's
                 // `into_tree` panics on a wrong kind, so it is never used.
+                // A lie is an error and not "no file": a caller that reads
+                // rules through this path (the config, I4) must not fall back
+                // to built-in rules because the tree says one thing and the
+                // object another (R34).
                 let header = self
                     .repo
                     .find_header(entry.object_id())
                     .map_err(git_error)?;
                 if header.kind() != gix::object::Kind::Tree {
-                    return Ok(Found::Missing);
+                    return Err(Error::Git(shown(
+                        &format!(
+                            "a directory entry on the path {} names a {}, not a tree",
+                            shown(part, SPEC_CHARS),
+                            header.kind()
+                        ),
+                        CAUSE_CHARS,
+                    )));
                 }
                 let next = entry
                     .object()

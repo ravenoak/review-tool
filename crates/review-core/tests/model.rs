@@ -1114,8 +1114,9 @@ fn config_through_symlinked_parent_is_builtin() {
     }
 }
 
-/// The config's parent has a directory mode but names a blob (a tree no git
-/// client writes). That must be "no config", not a panic.
+/// A tree with a directory mode that names a blob and a file mode that names a
+/// tree, away from the config path, gives the built-in config and no panic. (On
+/// the config path it is an error: `a_lying_config_directory_is_an_error_not_builtin_rules`.)
 #[test]
 fn a_hostile_tree_gives_a_builtin_config() {
     let m = build(&hostile_tree());

@@ -685,18 +685,28 @@ fn read_blob_capped_rejects_anything_but_a_full_lowercase_id() {
 }
 
 /// A tree entry with a directory mode that names a blob is not a directory.
-/// gix's `into_tree` panics on it, so the walk must check the kind and treat
-/// the path as missing: no panic and no error (a path through a non-directory
-/// means no file).
+/// gix's `into_tree` panics on it, so the walk must check the kind: no panic,
+/// and an `Error::Git` that says what the entry names. (Until R34's review it
+/// was `Found::Missing`, "no file", which let the config read fall back to the
+/// built-in rules without a word, so a lie on the way to the file is an error
+/// now.)
 #[test]
 fn a_directory_entry_that_names_a_blob_is_not_entered() {
     let s = hostile_tree();
     let repo = open(s.repo.path());
     let base = oid(&s.base);
     let through = format!("{HOSTILE_DIR_ENTRY}/config.toml");
-    assert_eq!(repo.find_file(base, &through).unwrap(), Found::Missing);
-    assert!(matches!(repo.read_at(base, &through, READ_CAP), Ok(None)));
-    // The entry itself is a directory by its mode, and is not read.
+    for err in [
+        repo.find_file(base, &through).unwrap_err(),
+        repo.read_at(base, &through, READ_CAP).unwrap_err(),
+    ] {
+        let msg = message(err);
+        assert_clean("lying directory", &msg);
+        assert!(msg.contains("names a blob, not a tree"), "{msg}");
+    }
+    // The entry itself is a directory by its mode, and is not read. (Only a
+    // component that the path goes through is checked: the last one is what the
+    // caller asked about.)
     assert_eq!(
         repo.find_file(base, HOSTILE_DIR_ENTRY).unwrap(),
         Found::NotAFile("a directory")
