@@ -143,6 +143,25 @@ case "$skip_out" in
     ;;
 esac
 
+# On a Linux host where strace cannot trace (ptrace forbidden), run.sh fails
+# with a message that says so, and before it builds anything. A fake `uname`
+# says Linux and a fake `strace` that always fails stands in for the sandbox.
+mkdir "$tmp/bin2"
+printf '#!/bin/sh\necho Linux\n' > "$tmp/bin2/uname"
+printf '#!/bin/sh\necho "strace: ptrace(PTRACE_TRACEME, ...): Operation not permitted" >&2\nexit 1\n' > "$tmp/bin2/strace"
+chmod +x "$tmp/bin2/uname" "$tmp/bin2/strace"
+if trace_out=$(PATH="$tmp/bin2:$PATH" sh "$here/run.sh" 2>&1); then
+  echo "selftest FAIL: run.sh passed although strace cannot trace: $trace_out" >&2
+  fail=1
+fi
+case "$trace_out" in
+  *"strace cannot trace here"*) ;;
+  *)
+    echo "selftest FAIL: the message does not say strace cannot trace: $trace_out" >&2
+    fail=1
+    ;;
+esac
+
 if [ "$fail" -ne 0 ]; then
   exit 1
 fi
