@@ -14,10 +14,10 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use proptest::prelude::*;
-use proptest::test_runner::{Config, TestRunner};
+use proptest::test_runner::{Config, FileFailurePersistence, TestRunner};
 use review_core::model::{Model, ModelHunk};
 use review_core::{
     Error, Options, Repo, assign_ids, build_model, changed_paths, check_conservation,
@@ -25,8 +25,16 @@ use review_core::{
 };
 use review_testkit::{
     RepoBuilder, Scenario, git_changed_paths, git_safe_scenarios, many_renames, openable_scenarios,
-    submodule_added, symlink_added,
+    submodule_added, symlink_added, with_timeout,
 };
+
+/// Seeds of failing proptest cases are saved here and replayed first on every
+/// run (#27). Commit the file when a failure adds a line to it. The path is
+/// fixed at build time, so it does not depend on the directory of the run.
+const REGRESSIONS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/proptest-regressions/conservation.txt"
+);
 
 // ---- helpers ----
 
@@ -276,7 +284,7 @@ fn recorded_revisions_are_used_not_refs() {
 
     // Move both refs. A build by name now gives a different model, and the
     // check still passes against the revisions the model recorded.
-    let mut s = s;
+    let s = s;
     s.repo.git(&["update-ref", "refs/heads/feature", &base]);
     let moved = build(&s);
     assert!(moved.files.is_empty());
@@ -574,9 +582,12 @@ fn inflated_hunk_is_rejected_without_growth() {
             m.hunks[at[0]].old_len = old_len;
             m.hunks[at[0]].new_len = new_len;
         });
-        let started = Instant::now();
-        assert_caught(&m, "hunk_range");
-        assert!(started.elapsed() < Duration::from_secs(20));
+        // Measured: this test and the next one take 0.15 s together, with
+        // the fixture build. An allocation sized by the inflated length would
+        // take far longer or abort, so a 20 s limit is generous.
+        with_timeout(Duration::from_secs(20), "inflated hunk", move || {
+            assert_caught(&m, "hunk_range");
+        });
     }
 }
 
@@ -597,13 +608,11 @@ fn repeated_hunk_is_rejected_without_growth() {
             .collect();
         m.hunks.splice(at[0]..=at[0], copies);
     });
-    let started = Instant::now();
-    assert_caught(&m, "hunk_overlap");
-    assert!(
-        started.elapsed() < Duration::from_secs(20),
-        "{:?}",
-        started.elapsed()
-    );
+    // Measured: see the test above. The limit fails a run that applies the
+    // copies instead of stalling it.
+    with_timeout(Duration::from_secs(20), "repeated hunk", move || {
+        assert_caught(&m, "hunk_overlap");
+    });
     // The same with a pure insertion, which does not overlap on the old side.
     let m = tampered(|m| {
         let at = hunk_positions(m, file_idx(m, "added.txt"));
@@ -616,7 +625,9 @@ fn repeated_hunk_is_rejected_without_growth() {
             .collect();
         m.hunks.splice(at[0]..=at[0], copies);
     });
-    assert_caught(&m, "hunk_overlap");
+    with_timeout(Duration::from_secs(20), "repeated insertion", move || {
+        assert_caught(&m, "hunk_overlap");
+    });
 }
 
 #[test]
@@ -1085,7 +1096,7 @@ fn edited_oid_of_a_text_file_is_caught() {
 #[test]
 fn an_oid_that_is_not_a_blob_is_caught() {
     // Needs ids of objects of the repository: a tree and a commit.
-    let mut s = fixture();
+    let s = fixture();
     let tree = s.repo.git(&["rev-parse", "HEAD^{tree}"]).trim().to_owned();
     let m0 = build(&s);
     let i = file_idx(&m0, "a.txt");
@@ -1272,7 +1283,7 @@ fn random_blob_pairs_conserve() {
     let blob = prop::collection::vec(byte, 0..90);
     let mut runner = TestRunner::new(Config {
         cases: CASES,
-        failure_persistence: None,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(REGRESSIONS))),
         ..Config::default()
     });
     runner
@@ -1301,6 +1312,6 @@ fn random_blob_pairs_conserve() {
         run.get(),
         with_hunks.get()
     );
-    assert_eq!(run.get(), CASES);
+    assert!(run.get() >= CASES, "{} cases ran", run.get());
     assert!(with_hunks.get() > CASES / 4, "{}", with_hunks.get());
 }

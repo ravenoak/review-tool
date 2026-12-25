@@ -393,6 +393,11 @@ fn check_file(
         return Err(fail("reconstruct", format!("file {file}")));
     }
     // The way back. The check is symmetric, so the swapped hunks are valid too.
+    // This is belt and braces (#27). With hunks that passed `validate_hunks`
+    // (the same number of unchanged lines between hunks on both sides), the
+    // forward pass above already makes the unchanged lines of `new` equal
+    // those of `old`, so the inverse cannot fail alone. It stays because it is
+    // cheap, and because it does not depend on that argument holding.
     let back: Vec<LineHunk> = hunks
         .iter()
         .map(|h| LineHunk {

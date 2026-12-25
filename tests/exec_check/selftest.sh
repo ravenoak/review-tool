@@ -9,7 +9,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 . "$here/lib.sh"
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT INT TERM
+exec_check_traps
 
 fail=0
 # expect_count NAME EXPECTED  (the log is on stdin)
@@ -161,6 +161,33 @@ case "$trace_out" in
     fail=1
     ;;
 esac
+
+# Signals. The traps that run.sh and this script share (`exec_check_traps`)
+# must clean up and then exit with 128 plus the signal number. A trap that only
+# cleans up lets the script carry on after Ctrl-C. A child shell sets the traps,
+# signals itself, and would write `survived` if it ran on.
+for sig in INT:130 TERM:143; do
+  name=${sig%%:*}
+  want=${sig##*:}
+  mark="$tmp/signal-$name"
+  mkdir "$mark"
+  got=0
+  sh -c '. "$1"; tmp=$(mktemp -d); echo "$tmp" > "$2/tmp"; exec_check_traps
+         kill -s "$3" $$; sleep 1; echo survived > "$2/survived"' \
+    sh "$here/lib.sh" "$mark" "$name" >/dev/null 2>&1 || got=$?
+  if [ "$got" != "$want" ]; then
+    echo "selftest FAIL: $name: exit status $got, expected $want" >&2
+    fail=1
+  fi
+  if [ -e "$mark/survived" ]; then
+    echo "selftest FAIL: $name: the script ran on after the signal" >&2
+    fail=1
+  fi
+  if [ ! -s "$mark/tmp" ] || [ -e "$(cat "$mark/tmp")" ]; then
+    echo "selftest FAIL: $name: the temp dir was not removed" >&2
+    fail=1
+  fi
+done
 
 if [ "$fail" -ne 0 ]; then
   exit 1

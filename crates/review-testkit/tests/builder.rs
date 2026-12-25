@@ -14,7 +14,7 @@ use std::process::Command;
 use review_testkit::{
     RepoBuilder, TRAP_SENTINEL, config_trap, git_changed_paths, git_name_status,
     git_safe_scenarios, lying_commit_graph, openable_scenarios, reftable, sha256, shallow,
-    with_alternates, with_grafts,
+    trap_scenario_names, with_alternates, with_grafts,
 };
 
 const MARKER: &str = "LEAK_PROBE_";
@@ -206,34 +206,78 @@ fn registry_is_well_formed() {
     }
 }
 
+/// Every openable scenario is a trap or git-safe, and no scenario is both.
+/// The error says what to do about a name that is neither.
+fn check_classified(openable: &[&str], safe: &[&str], traps: &[&str]) -> Result<(), String> {
+    for name in safe {
+        if !openable.contains(name) {
+            return Err(format!(
+                "{name} is in git_safe_scenarios but not in openable_scenarios"
+            ));
+        }
+        if traps.contains(name) {
+            return Err(format!(
+                "{name} is a trap (trap_scenario_names) and must not be in git_safe_scenarios"
+            ));
+        }
+    }
+    for name in traps {
+        if !openable.contains(name) {
+            return Err(format!(
+                "{name} is in trap_scenario_names but not in openable_scenarios"
+            ));
+        }
+    }
+    for name in openable {
+        if !safe.contains(name) && !traps.contains(name) {
+            return Err(format!(
+                "{name} is in neither list: add it to git_safe_scenarios, or to \
+                 trap_scenario_names if it runs a program or git cannot be trusted on it"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn git_safe_list_is_a_checked_allowlist() {
     // No git calls here (R17): names only. Every entry is openable and none is
-    // a trap. Every openable scenario that is not a trap is listed, so a new
-    // benign scenario is not silently skipped by the oracle tests.
-    let is_trap = |name: &str| {
-        name.starts_with("config_trap")
-            || name.starts_with("poisoned")
-            // A tree no git client writes: git may refuse it, so no git on it.
-            || name.starts_with("hostile")
-    };
-    let openable: HashSet<&str> = openable_scenarios().iter().map(|(n, _)| *n).collect();
+    // a trap. Every openable scenario is a trap or listed as git-safe, so a new
+    // benign scenario is not silently skipped by the oracle tests, and a new
+    // trap is not silently covered by git.
+    let openable: Vec<&str> = openable_scenarios().iter().map(|(n, _)| *n).collect();
     let safe: Vec<&str> = git_safe_scenarios().iter().map(|(n, _)| *n).collect();
-    let safe_set: HashSet<&str> = safe.iter().copied().collect();
-    assert_eq!(safe.len(), safe_set.len(), "duplicate names: {safe:?}");
-    for name in &safe {
-        assert!(
-            openable.contains(name),
-            "{name} is not in openable_scenarios"
-        );
-        assert!(!is_trap(name), "{name} is a trap and must not be git-safe");
+    let unique: HashSet<&str> = safe.iter().copied().collect();
+    assert_eq!(safe.len(), unique.len(), "duplicate names: {safe:?}");
+    if let Err(message) = check_classified(&openable, &safe, trap_scenario_names()) {
+        panic!("{message}");
     }
-    for name in &openable {
-        assert!(
-            is_trap(name) || safe_set.contains(name),
-            "{name} is not a trap but is not listed as git-safe"
-        );
-    }
+}
+
+#[test]
+fn an_unclassified_scenario_is_refused_with_advice() {
+    let err = check_classified(&["old", "new_one"], &["old"], &[]).unwrap_err();
+    assert!(err.contains("new_one"), "{err}");
+    assert!(err.contains("add it to git_safe_scenarios"), "{err}");
+    assert!(
+        err.contains("trap_scenario_names if it runs a program"),
+        "{err}"
+    );
+    // A trap listed as safe, and a name that is not openable, are refused too.
+    let err = check_classified(&["t"], &["t"], &["t"]).unwrap_err();
+    assert!(err.contains("must not be in git_safe_scenarios"), "{err}");
+    let err = check_classified(&["a"], &["a"], &["ghost"]).unwrap_err();
+    assert!(err.contains("ghost"), "{err}");
+    assert!(check_classified(&["a", "t"], &["a"], &["t"]).is_ok());
+}
+
+#[test]
+fn trap_names_are_the_known_traps() {
+    // The traps by name: a config that runs a program, the never-execute
+    // fixture, and a tree no git client writes.
+    let mut traps = trap_scenario_names().to_vec();
+    traps.sort_unstable();
+    assert_eq!(traps, ["config_trap", "hostile_tree", "poisoned"]);
 }
 
 #[test]
@@ -313,6 +357,17 @@ fn unicode_names_are_not_normalized() {
 }
 
 #[test]
+#[should_panic(expected = "not UTF-8")]
+fn git_output_that_is_not_utf8_is_refused() {
+    // The builder returns git's output as text. A byte that is not UTF-8 must
+    // stop the test with a message, not turn into U+FFFD without a word.
+    let mut repo = RepoBuilder::new();
+    repo.write("latin.txt", b"caf\xe9\n");
+    repo.commit("latin");
+    repo.git(&["cat-file", "-p", "HEAD:latin.txt"]);
+}
+
+#[test]
 fn trap_fixture_is_armed_and_unrun() {
     // No git call on a trap fixture after its build (R11, R17): plain reads only.
     let scenario = config_trap();
@@ -354,11 +409,11 @@ fn refused_and_format_scenarios_are_built() {
     assert!(shallow.repo.path().join(".git/shallow").is_file());
     assert_eq!(shallow.base, shallow.head);
 
-    let mut sha = sha256();
+    let sha = sha256();
     assert_eq!(sha.head.len(), 64);
     assert_eq!(sha.repo.git(&["rev-parse", "HEAD"]).trim(), sha.head);
 
-    let mut reft = reftable();
+    let reft = reftable();
     assert!(reft.repo.path().join(".git/reftable").is_dir());
     assert_eq!(reft.repo.git(&["rev-parse", "HEAD"]).trim(), reft.head);
 }
@@ -371,4 +426,26 @@ fn grafts_and_commit_graph_scenarios_are_built() {
     let lying = lying_commit_graph();
     let graph = std::fs::read(lying.repo.path().join(".git/objects/info/commit-graph")).unwrap();
     assert_eq!(&graph[..4], b"CGPH");
+}
+
+#[test]
+fn name_status_ignores_replace_refs_like_changed_paths() {
+    // Both oracles run on registry scenarios, `replace_ref` among them, and
+    // must answer from the real objects. Here a replace ref swaps head's
+    // commit for base's, so a diff that honours it lists nothing. (A replaced
+    // blob would not show in a name-only diff, so the commit is replaced.)
+    let mut repo = RepoBuilder::new();
+    repo.write("a.txt", b"one\n");
+    let base = repo.commit("base");
+    repo.write("a.txt", b"two\n");
+    let head = repo.commit("head");
+    repo.git(&["replace", &head, &base]);
+    // The control: git itself follows the ref and sees no change.
+    assert_eq!(repo.git(&["diff", "--name-only", &base, &head]), "");
+    assert_eq!(
+        git_name_status(repo.path(), &base, &head),
+        ["M\ta.txt".to_owned()]
+    );
+    let expected: BTreeSet<Vec<u8>> = [b"a.txt".to_vec()].into();
+    assert_eq!(git_changed_paths(repo.path(), &base, &head), expected);
 }

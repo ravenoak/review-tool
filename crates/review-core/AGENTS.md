@@ -39,5 +39,5 @@ Read the root `AGENTS.md` and `CONSTITUTION.md` first. This file adds the rules 
 
 - Write the failing test first and commit it alone.
 - Never weaken, skip or delete a test to make code pass. If a test looks wrong, stop and ask.
-- Run system `git` on a scenario only if `review-testkit::git_safe_scenarios()` lists it. Trap scenarios (`config_trap`, `poisoned`) never get a git call after their config write.
+- Run system `git` on a scenario only if `review-testkit::git_safe_scenarios()` lists it. Trap scenarios (`review-testkit::trap_scenario_names()`: `config_trap`, `poisoned`, `hostile_tree`) never get a git call after their config write. A new scenario goes in `git_safe_scenarios` or in that list.
 - Fixtures are synthetic, with invented names.

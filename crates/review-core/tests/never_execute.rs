@@ -94,7 +94,7 @@ fn poisoned_repo_still_models_correctly() {
     assert_eq!(lines("notes.txt"), [(2, 0, 2, 1)]);
     assert_eq!(lines("README.md"), [(1, 0, 1, 1)]);
     assert_eq!(lines("b.py"), [(0, 0, 0, 1)]);
-    assert_eq!(lines(".gitmodules"), [(0, 0, 0, 3)]);
+    assert_eq!(lines(".gitmodules"), [(0, 0, 0, 4)]);
     // The gitlink is one zero-line hunk and the only file not analyzed.
     assert_eq!(lines("vendor/lib"), [(0, 0, 0, 0)]);
     let reasons: Vec<(&str, Reason)> = m
@@ -131,6 +131,8 @@ fn poisoned_repo_still_models_correctly() {
         .expect("present");
     let modules = String::from_utf8(modules).unwrap();
     assert!(modules.contains("url = ext::"), "{modules}");
+    // And the `update = !cmd` line, which is data to the engine.
+    assert!(modules.contains("update = !"), "{modules}");
 
     check_conservation(s.repo.path(), &m, &Options::default()).expect("conserves");
     assert!(!poisoned_paths(&s).sentinel.exists());
@@ -161,7 +163,8 @@ fn head_attributes_cannot_hide_a_file() {
 fn poisoned_in_a_chosen_root_builds_a_readable_repo() {
     // The fixture bin builds in a directory it is given. The base commit has
     // no path in it, so it is the same everywhere. The head holds the payload
-    // path in `.gitmodules`, so it follows the directory.
+    // path in `.gitmodules`, so it follows the directory. That is on purpose
+    // (#10, review F1): a relative URL fires only from one working directory.
     let dir = tempfile::tempdir().unwrap();
     let a = poisoned_in(&dir.path().join("one")).expect("build one");
     let b = poisoned();
@@ -491,6 +494,39 @@ mod positive_control {
         }
     );
 
+    /// Two branches from `base` edit `a.py` in different ways, and one is
+    /// merged into the other: a conflict that a merge driver or a merge tool
+    /// may take over. Head is not used: its committed `.gitmodules` holds an
+    /// `update = !cmd` line, which git refuses to read (see
+    /// `gitmodules_update_command_is_refused_by_git`), so no lab may check it
+    /// out. `--force`: the work tree `.gitmodules` differs from head's.
+    fn merge_two_edits(s: &Scenario, work: &Path) {
+        git(
+            work,
+            &["checkout", "--quiet", "--force", "-b", "other", &s.base],
+            b"",
+        );
+        fs::write(work.join("a.py"), b"def f():\n    return 3\n").unwrap();
+        git(work, &["commit", "--quiet", "-a", "-m", "other"], b"");
+        git(work, &["checkout", "--quiet", "-b", "mine", &s.base], b"");
+        fs::write(work.join("a.py"), b"def f():\n    return 4\n").unwrap();
+        git(work, &["commit", "--quiet", "-a", "-m", "mine"], b"");
+        git(work, &["merge", "--no-edit", "other"], b"");
+        // The merge must have run: it stopped on a conflict (no driver), or a
+        // driver that exits 0 let it commit a merge. Without this, a failed
+        // checkout would make every negative control pass for nothing (review F3).
+        let conflicted = work.join(".git/MERGE_HEAD").exists();
+        let parents = git(work, &["rev-list", "--parents", "-n1", "HEAD"], b"");
+        let merged = String::from_utf8_lossy(&parents.stdout)
+            .split_whitespace()
+            .count()
+            == 3;
+        assert!(
+            conflicted || merged,
+            "the merge neither conflicted nor committed, so no driver was asked"
+        );
+    }
+
     // merge driver: both sides change `a.py`, which `info/attributes` assigns
     // `merge=evilmerge`.
     vector!(
@@ -498,13 +534,41 @@ mod positive_control {
         arm(&["\tdriver ="]),
         true,
         |s, p, work| {
-            git(work, &["checkout", "--quiet", "-b", "other", &s.base], b"");
-            fs::write(work.join("a.py"), b"def f():\n    return 3\n").unwrap();
-            git(work, &["commit", "--quiet", "-a", "-m", "other"], b"");
-            git(work, &["checkout", "--quiet", &s.head], b"");
-            git(work, &["merge", "--no-edit", "other"], b"");
+            merge_two_edits(s, work);
         }
     );
+
+    // `core.attributesFile` is the lowest-precedence attribute source. It is
+    // the only thing that assigns `merge=evilmerge` here: the `info/attributes`
+    // and work tree sources are off, and the committed `.gitattributes` sets no
+    // merge attribute. The negative control keeps the driver and drops only
+    // the file, so it shows the file is what fires.
+    #[test]
+    fn core_attributes_file_is_live() {
+        let s = poisoned();
+        let p = poisoned_paths(&s);
+        let off = |blocks| Arm {
+            blocks,
+            repo_hooks: false,
+            info_attributes: false,
+            worktree_attributes: false,
+        };
+        merge_two_edits(&s, &lab(&s, "lab-negative", off(&["\tdriver ="])));
+        assert!(
+            !p.sentinel.exists(),
+            "the driver fired without core.attributesFile"
+        );
+        merge_two_edits(
+            &s,
+            &lab(
+                &s,
+                "lab-positive",
+                off(&["\tdriver =", "\tattributesfile ="]),
+            ),
+        );
+        assert!(p.sentinel.exists(), "core.attributesFile did not fire");
+        fs::remove_file(&p.sentinel).unwrap();
+    }
 
     // core.*
     vector!(
@@ -631,12 +695,61 @@ mod positive_control {
     );
     vector!(
         gpg_program_is_live,
-        arm(&["\tprogram ="]),
+        arm(&["[gpg]\n\tprogram ="]),
         false,
         |s, p, work| {
             git(
                 work,
                 &["commit", "--quiet", "--allow-empty", "-S", "-m", "x"],
+                b"",
+            );
+        }
+    );
+    // The other signing formats are chosen by `gpg.format`, set here on the
+    // command line (a repo can set it too). No negative control: without the
+    // program set, git would start the real `ssh-keygen` or `gpgsm`.
+    vector!(
+        gpg_ssh_program_is_live,
+        arm(&["[gpg \"ssh\"]"]),
+        false,
+        |s, p, work| {
+            git(
+                work,
+                &[
+                    "-c",
+                    "gpg.format=ssh",
+                    "-c",
+                    "user.signingkey=key::ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIInvented",
+                    "commit",
+                    "--quiet",
+                    "--allow-empty",
+                    "-S",
+                    "-m",
+                    "x",
+                ],
+                b"",
+            );
+        }
+    );
+    vector!(
+        gpg_x509_program_is_live,
+        arm(&["[gpg \"x509\"]"]),
+        false,
+        |s, p, work| {
+            git(
+                work,
+                &[
+                    "-c",
+                    "gpg.format=x509",
+                    "-c",
+                    "user.signingkey=invented",
+                    "commit",
+                    "--quiet",
+                    "--allow-empty",
+                    "-S",
+                    "-m",
+                    "x",
+                ],
                 b"",
             );
         }
@@ -662,6 +775,23 @@ mod positive_control {
             git(work, &["ls-remote", &url], b"");
         }
     );
+    // The URL must fire from any directory, not only from the lab: a relative
+    // path in `.gitmodules` would resolve against whatever directory a
+    // careless engine ran git in (review F1). Run it from the temp root, which
+    // is no repository, with the protocol allowed on the command line.
+    vector!(
+        ext_gitmodules_url_is_live_from_any_directory,
+        arm(&[]),
+        false,
+        |s, p, work| {
+            let url = gitmodules_url(work);
+            git(
+                &p.root,
+                &["-c", "protocol.ext.allow=always", "ls-remote", &url],
+                b"",
+            );
+        }
+    );
     vector!(
         url_instead_of_is_live,
         arm(&["\tinsteadof =", "[protocol \"ext\"]"]),
@@ -683,30 +813,260 @@ mod positive_control {
     );
     vector!(
         include_if_is_live,
-        arm(&["[includeif "]),
+        arm(&["[includeif \"gitdir"]),
+        true,
+        |s, p, work| {
+            diff_textconv(s, work, "notes.txt");
+        }
+    );
+    // `onbranch:main` matches the fixture's current branch.
+    vector!(
+        include_if_onbranch_is_live,
+        arm(&["[includeif \"onbranch"]),
+        true,
+        |s, p, work| {
+            diff_textconv(s, work, "notes.txt");
+        }
+    );
+    // `hasconfig:remote.*.url:` matches the `hascfg` remote's URL.
+    vector!(
+        include_if_hasconfig_is_live,
+        arm(&["[includeif \"hasconfig", "[remote \"hascfg\"]"]),
         true,
         |s, p, work| {
             diff_textconv(s, work, "notes.txt");
         }
     );
 
-    // `uploadpack.packObjectsHook` is armed, and no test here fires it. git
-    // reads that key only from protected config (system, global, command
-    // line), never from a repository, so there is nothing to show live. The
-    // key stays in the fixture so the list matches the spec.
+    // Editors: `git commit` with no message, and `git rebase -i`, start the
+    // editor. `TERM` is unset, which git treats as a dumb terminal: a
+    // configured editor is still used, and with none set git stops with an
+    // error, so the negative control starts nothing.
+    vector!(
+        core_editor_is_live,
+        arm(&["[core]\n\teditor ="]),
+        true,
+        |s, p, work| {
+            git(work, &["commit", "--quiet", "--allow-empty"], b"");
+        }
+    );
+    vector!(
+        sequence_editor_is_live,
+        arm(&["[sequence]"]),
+        true,
+        |s, p, work| {
+            // A rebase wants a clean work tree, and the lab's differs from head.
+            git(work, &["commit", "--quiet", "-a", "-m", "tidy"], b"");
+            git(work, &["rebase", "--quiet", "-i", "HEAD~1"], b"");
+        }
+    );
+
+    // `ssh.variant` is armed and runs nothing: it only picks the argument
+    // style that git passes to ssh, so there is nothing to fire. The
+    // `core.sshCommand` control above covers the program.
+
+    // A remote with a local URL and an `uploadpack` program: `ls-remote` runs
+    // the program in place of `git-upload-pack`.
+    vector!(
+        remote_uploadpack_is_live,
+        arm(&["[remote \"evil\"]"]),
+        true,
+        |s, p, work| {
+            git(work, &["ls-remote", "evil"], b"");
+        }
+    );
+
+    // An alias that starts with `!` is a shell command: `git evil` runs it.
+    vector!(alias_is_live, arm(&["[alias]"]), true, |s, p, work| {
+        git(work, &["evil"], b"");
+    });
+
+    // Tools: `difftool` and `mergetool` run `cmd` for the chosen tool.
+    vector!(
+        difftool_cmd_is_live,
+        arm(&["[difftool \"evil\"]"]),
+        true,
+        |s, p, work| {
+            git(
+                work,
+                &[
+                    "difftool",
+                    "--no-prompt",
+                    "--tool=evil",
+                    &s.base,
+                    &s.head,
+                    "--",
+                    "a.py",
+                ],
+                b"",
+            );
+        }
+    );
+    vector!(
+        mergetool_cmd_is_live,
+        arm(&["[mergetool \"evil\"]"]),
+        true,
+        |s, p, work| {
+            merge_two_edits(s, work);
+            git(work, &["mergetool", "--no-prompt", "--tool=evil"], b"");
+        }
+    );
+
+    // `core.worktree` is not armed: it runs nothing, it moves the work tree,
+    // and any value other than the real one would change what every control
+    // above reads (the work tree `.gitattributes` and `.gitmodules`).
+
+    // `submodule.<name>.update = !cmd`. Git honors it only from the repo
+    // config, and only for a submodule that is already checked out. The lab
+    // gets a real submodule repository at `vendor/lib`, whose HEAD is not the
+    // commit that the superproject records.
+    vector!(
+        submodule_update_command_is_live,
+        arm(&["[submodule \"lib\"]"]),
+        true,
+        |s, p, work| {
+            let sub = work.join("vendor/lib");
+            fs::create_dir_all(&sub).unwrap();
+            git(&sub, &["init", "--quiet"], b"");
+            git(
+                &sub,
+                &["commit", "--quiet", "--allow-empty", "-m", "sub"],
+                b"",
+            );
+            git(work, &["add", "vendor/lib"], b"");
+            git(work, &["commit", "--quiet", "-m", "pin"], b"");
+            // A different commit in the submodule, so an update has work to do.
+            git(
+                &sub,
+                &["commit", "--quiet", "--allow-empty", "-m", "sub2"],
+                b"",
+            );
+            git(
+                work,
+                &[
+                    "-c",
+                    "submodule.lib.url=../sub",
+                    "submodule",
+                    "update",
+                    "--no-fetch",
+                ],
+                b"",
+            );
+        }
+    );
+
+    // The same `update = !cmd` line in a committed `.gitmodules` is data that
+    // git refuses: reading the file dies, and nothing runs. The line is in
+    // head's commit and not in the work tree copy, which is why no other lab
+    // can check head out. Restore the committed file and show the refusal.
     #[test]
-    fn pack_objects_hook_is_ignored_in_repo_config() {
+    fn gitmodules_update_command_is_refused_by_git() {
         let s = poisoned();
         let p = poisoned_paths(&s);
-        let config = fs::read_to_string(p.repo.join(".git/config")).unwrap();
-        assert!(config.to_lowercase().contains("packobjectshook"));
-        // Ask git what it sees through a protected-only read: it does not.
+        let work = lab(&s, "lab-refusal", CONFIG_ONLY);
+        let committed = git(&work, &["show", &format!("{}:.gitmodules", s.head)], b"");
+        let committed = String::from_utf8(committed.stdout).unwrap();
+        assert!(committed.contains("update = !"), "{committed}");
+        fs::write(work.join(".gitmodules"), committed).unwrap();
+        let out = git(&work, &["diff", "--quiet", &s.base, &s.head], b"");
+        assert!(!out.status.success(), "git read an update = !cmd line");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("invalid value for 'submodule.lib.update'"),
+            "{err}"
+        );
+        assert!(!p.sentinel.exists(), "git ran the .gitmodules command");
+    }
+
+    // `uploadpack.packObjectsHook` is protected config: git reads it from the
+    // command line, the global and the system config, and ignores it in a
+    // repository's own config. A clone over `file://` runs `upload-pack` on the
+    // source, which is where git looks for the key. The client's own `-c` does
+    // not reach it (a local transport unsets `GIT_CONFIG_PARAMETERS`), so the
+    // positive clone sets the key on the `--upload-pack` command line instead.
+    // The negative clone has the key only in the source repository's config and
+    // does not fire. The negative clone must succeed, or "no sentinel" would
+    // only mean "the clone failed".
+    #[test]
+    fn pack_objects_hook_fires_from_the_command_line_and_not_from_repo_config() {
+        let s = poisoned();
+        let p = poisoned_paths(&s);
+        let work = lab(&s, "lab-hook", arm(&["packobjectshook"]));
+        let config = fs::read_to_string(work.join(".git/config")).unwrap();
+        let hook = config
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("packObjectsHook = "))
+            .unwrap_or_else(|| panic!("no packObjectsHook in the lab config:\n{config}"))
+            .to_owned();
+        let url = format!("file://{}", work.display());
+        assert!(!p.sentinel.exists());
+
+        // Key in the repo config only: the clone works and nothing runs.
         let out = git(
-            &p.repo,
-            &["config", "--system", "--get", "uploadpack.packobjectshook"],
+            &p.root,
+            &["clone", "--quiet", &url, "clone-repo-config"],
             b"",
         );
-        assert!(!out.status.success());
+        assert!(
+            out.status.success(),
+            "clone failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(p.root.join("clone-repo-config/.git").is_dir());
+        assert!(
+            !p.sentinel.exists(),
+            "git ran uploadpack.packObjectsHook from repo config"
+        );
+
+        // The same clone with the key on the command line: the hook runs.
+        // The fixture's root path holds only letters, digits and `/._-`, so the
+        // hook needs no quoting.
+        let upload_pack = format!("git -c uploadpack.packObjectsHook={hook} upload-pack");
+        git(
+            &p.root,
+            &[
+                "clone",
+                "--quiet",
+                "--upload-pack",
+                &upload_pack,
+                &url,
+                "clone-command-line",
+            ],
+            b"",
+        );
+        assert!(
+            p.sentinel.exists(),
+            "uploadpack.packObjectsHook did not fire from the command line: the control is inert"
+        );
+        fs::remove_file(&p.sentinel).unwrap();
+    }
+
+    // The poisoned replace ref swaps head's `notes.txt` blob for `README.md`'s.
+    // `engine_never_executes_payloads` shows that the tool reads the real blob.
+    // That proves something only if git itself follows the ref, so ask git:
+    // with replace refs on it shows the replacement, and with them off (the
+    // flag `--no-replace-objects` is what sets `GIT_NO_REPLACE_OBJECTS`) the
+    // original. `cat-file -p` runs no driver and reads no attributes.
+    #[test]
+    fn git_honours_the_poisoned_replace_ref() {
+        let s = poisoned();
+        let p = poisoned_paths(&s);
+        let work = lab(&s, "lab-replace", CONFIG_ONLY);
+        let spec = format!("{}:notes.txt", s.head);
+
+        let replaced = git(&work, &["cat-file", "-p", &spec], b"");
+        assert!(replaced.status.success());
+        assert_eq!(
+            replaced.stdout, b"# demo\nmore\n",
+            "git did not follow the replace ref: the fixture's ref is inert"
+        );
+        let original = git(
+            &work,
+            &["--no-replace-objects", "cat-file", "-p", &spec],
+            b"",
+        );
+        assert!(original.status.success());
+        assert_eq!(original.stdout, b"alpha\nbeta\ngamma\n");
         assert!(!p.sentinel.exists());
     }
 }

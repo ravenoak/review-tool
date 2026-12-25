@@ -6,15 +6,15 @@
 
 use gix::ObjectId;
 use review_core::repo::{hardened_options, reject_repo_local};
-use review_core::{Error, Found, Repo};
+use review_core::{Error, Found, Options, Repo, build_model, check_conservation};
 
 /// A cap for reads of small fixture files.
 const READ_CAP: u64 = 1 << 20;
 use review_testkit::{
     BASIC_HEAD_BYTES, BASIC_PATH, HOSTILE_DIR_ENTRY, HOSTILE_FILE_ENTRY, REPLACE_ORIGINAL,
-    REPLACE_PATH, RepoBuilder, TRAP_SENTINEL, annotated_tag, config_trap, diverged, hostile_tree,
-    lying_commit_graph, reftable, replace_ref, sha256, shallow, unrelated, with_alternates,
-    with_grafts,
+    REPLACE_PATH, RepoBuilder, TRAP_SENTINEL, annotated_tag, bare, config_trap, diverged,
+    hostile_tree, lying_commit_graph, reftable, replace_ref, sha256, shallow, unrelated,
+    with_alternates, with_grafts,
 };
 
 fn oid(hex: &str) -> ObjectId {
@@ -102,7 +102,7 @@ fn nothing_is_executed() {
 
 #[test]
 fn replace_refs_are_off() {
-    let mut scenario = replace_ref();
+    let scenario = replace_ref();
     let path = scenario.repo.path().to_path_buf();
     let original = scenario
         .repo
@@ -122,6 +122,89 @@ fn replace_refs_are_off() {
     assert_ne!(
         replaced.data, REPLACE_ORIGINAL,
         "the fixture has no effective replace ref, so the test proves nothing"
+    );
+}
+
+/// A bare repository has no work tree and no `.git` entry: `HEAD`, `objects`
+/// and `refs` sit at the top. `Repo::open` reads it like any other (#30), and
+/// so do the model and the conservation check.
+#[test]
+fn a_bare_repository_opens_and_reads() {
+    let s = bare();
+    let path = s.repo.path();
+    assert!(
+        path.join("HEAD").is_file() && path.join("objects").is_dir() && !path.join(".git").exists(),
+        "the fixture is not a bare repository: {path:?}"
+    );
+
+    let repo = open(path);
+    let base = repo.resolve_commit(&s.base).expect("resolve base");
+    let head = repo.resolve_commit(&s.head).expect("resolve head");
+    assert_eq!(head, oid(&s.head));
+    assert_eq!(repo.resolve_commit("HEAD").expect("HEAD"), head);
+    assert_eq!(repo.merge_base(base, head).expect("merge base"), base);
+    let (_, bytes) = repo
+        .read_at(head, BASIC_PATH, READ_CAP)
+        .expect("read")
+        .expect("present");
+    assert_eq!(bytes, BASIC_HEAD_BYTES);
+
+    let opts = Options::default();
+    let model = build_model(path, &s.base, &s.head, None, &opts).expect("model");
+    assert!(!model.hunks.is_empty());
+    check_conservation(path, &model, &opts).expect("conserves");
+}
+
+/// A repository owned by another user opens with reduced trust. A second user
+/// cannot be made in a test, so the trust is forced on the same options that
+/// `Repo::open` uses (`hardened_options`): gix 0.91's `with_enforced_trust`.
+/// Every repo-local value stays hidden at reduced trust (#30).
+///
+/// Limit of this test: at reduced trust gix's own default filter also hides
+/// repo-local sections, so removing ours would not fail it here. The full-trust
+/// test above (`repo_local_config_is_filtered`) is the one that bites on our
+/// filter. This one guards against reduced trust opening a hole of its own.
+#[test]
+fn reduced_trust_keeps_the_config_filter() {
+    let scenario = config_trap();
+    let path = scenario.repo.path();
+    let reduced = gix::sec::Trust::Reduced;
+
+    let hardened =
+        gix::open_opts(path, hardened_options().with_enforced_trust(reduced)).expect("open");
+    assert_eq!(
+        hardened.git_dir_trust(),
+        reduced,
+        "the trust was not forced"
+    );
+    let snap = hardened.config_snapshot();
+    for key in TRAP_KEYS {
+        let mut reject = reject_repo_local;
+        let value = snap.plumbing().string_filter(*key, &mut reject);
+        assert!(value.is_none(), "{key} leaked at reduced trust: {value:?}");
+    }
+    assert!(
+        matches!(snap.trusted_program("core.editor"), Ok(None)),
+        "gix would trust the editor at reduced trust"
+    );
+
+    // The control: the same trust and options with a filter that accepts every
+    // section sees the keys, so the fixture holds the traps and our filter is
+    // what hides them.
+    let open_all = hardened_options()
+        .filter_config_section(|_| true)
+        .with_enforced_trust(reduced);
+    let all = gix::open_opts(path, open_all).expect("open without the filter");
+    let snap = all.config_snapshot();
+    for key in TRAP_KEYS {
+        assert!(
+            snap.string(*key).is_some(),
+            "{key} is not in the trap config, so the test above proves nothing"
+        );
+    }
+    assert!(
+        !path.join(TRAP_SENTINEL).exists(),
+        "the trap script ran: something executed repo-controlled code"
     );
 }
 
@@ -285,7 +368,7 @@ fn unresolvable_and_non_commit_specs_are_usage_errors() {
 
 #[test]
 fn annotated_tag_peels_to_commit() {
-    let mut scenario = annotated_tag();
+    let scenario = annotated_tag();
     // The tag is a tag object, not the commit.
     let tag_object = scenario.repo.git(&["rev-parse", "v1"]);
     assert_ne!(tag_object.trim(), scenario.head, "v1 is not annotated");
@@ -329,7 +412,7 @@ fn unrelated_histories_error() {
 
 #[test]
 fn read_at_returns_oid_and_bytes() {
-    let mut scenario = annotated_tag();
+    let scenario = annotated_tag();
     let blob = scenario.repo.git(&["rev-parse", "HEAD:dir/b.txt"]);
     let repo = open(scenario.repo.path());
     let head = oid(&scenario.head);
@@ -469,7 +552,7 @@ fn find_file_tells_the_kinds_apart() {
 
 #[test]
 fn blob_size_and_read_blob_agree_with_the_bytes() {
-    let mut scenario = annotated_tag();
+    let scenario = annotated_tag();
     let blob = oid(scenario.repo.git(&["rev-parse", "HEAD:dir/b.txt"]).trim());
     let repo = open(scenario.repo.path());
     assert_eq!(repo.blob_size(blob).unwrap(), 4);
@@ -482,7 +565,7 @@ fn blob_size_and_read_blob_agree_with_the_bytes() {
 
 #[test]
 fn read_blob_capped_reads_by_hex_within_the_cap() {
-    let mut scenario = annotated_tag();
+    let scenario = annotated_tag();
     let hex = scenario.repo.git(&["rev-parse", "HEAD:dir/b.txt"]);
     let hex = hex.trim();
     let repo = open(scenario.repo.path());
@@ -495,7 +578,7 @@ fn read_blob_capped_reads_by_hex_within_the_cap() {
 
 #[test]
 fn read_blob_capped_rejects_anything_but_a_full_lowercase_id() {
-    let mut scenario = annotated_tag();
+    let scenario = annotated_tag();
     let hex = scenario.repo.git(&["rev-parse", "HEAD:dir/b.txt"]);
     let hex = hex.trim();
     let repo = open(scenario.repo.path());

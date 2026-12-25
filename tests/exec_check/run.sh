@@ -49,7 +49,7 @@ alias_tool="$target/rvt"
 fixture="$target/fixture"
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT INT TERM
+exec_check_traps
 
 out=$("$fixture" poisoned "$tmp/fx")
 read -r base head _ <<EOT

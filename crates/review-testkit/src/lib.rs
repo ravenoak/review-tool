@@ -2,7 +2,9 @@
 //!
 //! Every git call here runs with a scrubbed environment, so the host's git
 //! configuration, identity and hooks cannot change a fixture. The same inputs
-//! give the same commit ids on every machine.
+//! give the same commit ids on every machine. One exception: the head commit of
+//! `poisoned` holds the absolute path of its build directory in `.gitmodules`
+//! (#10), because the trap must fire from any working directory.
 
 // This crate builds fixtures by running git. No other crate may do that.
 #![allow(clippy::disallowed_methods)]
@@ -14,14 +16,17 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod deadline;
 mod scenarios;
+
+pub use deadline::with_timeout;
 
 pub use scenarios::{
     BASIC_HEAD_BYTES, BASIC_PATH, BIDI_PATH, CONFIG_AT_BASE, CONFIG_AT_FORK, CONFIG_AT_HEAD,
     CONFIG_MOVED_ON_BASE, CONFIG_PATH, EMPTY_BLOB_OID, GITLINK_OID, HOSTILE_DIR_ENTRY,
     HOSTILE_FILE_ENTRY, PARENT_CONFIG, POISONED_COMMITTED_ATTRIBUTES, POISONED_PAYLOAD,
     POISONED_REPO_DIR, POISONED_SENTINEL, PoisonedPaths, REPLACE_ORIGINAL, REPLACE_PATH,
-    TRAP_SENTINEL, TRUNK_CONFIG, annotated_tag, attributes_in_base, attributes_in_head,
+    TRAP_SENTINEL, TRUNK_CONFIG, annotated_tag, attributes_in_base, attributes_in_head, bare,
     basename_and_limit, bidi, bidi_variant, binary_modified, config_gitlink_parent, config_in_base,
     config_moved_after_fork, config_only_in_head, config_symlinked_parent, config_trap, deleted,
     dir_file_swap, directory_rename, diverged, empty_file_added, empty_file_renamed, eq_classes,
@@ -71,7 +76,9 @@ fn scrubbed_git(dir: &Path, tick: u64) -> Command {
 }
 
 /// Runs `cmd` and returns stdout. Panics with stderr on failure: a fixture
-/// that cannot be built is a test bug.
+/// that cannot be built is a test bug. Panics too if stdout is not UTF-8: the
+/// result is text (oids, refs), and a path that is not UTF-8 must be read as
+/// bytes (see `git_changed_paths`), not guessed at.
 fn run<S: AsRef<OsStr>>(mut cmd: Command, args: &[S]) -> String {
     let out = cmd.args(args).output().expect("cannot run git");
     assert!(
@@ -80,7 +87,12 @@ fn run<S: AsRef<OsStr>>(mut cmd: Command, args: &[S]) -> String {
         args.iter().map(AsRef::as_ref).collect::<Vec<&OsStr>>(),
         String::from_utf8_lossy(&out.stderr)
     );
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    String::from_utf8(out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "git {:?} printed output that is not UTF-8: {e}",
+            args.iter().map(AsRef::as_ref).collect::<Vec<&OsStr>>()
+        )
+    })
 }
 
 /// A repository in a temporary directory, removed when the builder drops.
@@ -114,7 +126,7 @@ impl RepoBuilder {
     }
 
     fn init(path: PathBuf, guard: Option<tempfile::TempDir>, init_args: &[&str]) -> Self {
-        let mut repo = Self {
+        let repo = Self {
             path,
             guard,
             commits: 0,
@@ -161,7 +173,7 @@ impl RepoBuilder {
 
     /// Runs git in the repository and returns stdout. It does not advance
     /// the commit clock: use `commit` for that.
-    pub fn git<S: AsRef<OsStr>>(&mut self, args: &[S]) -> String {
+    pub fn git<S: AsRef<OsStr>>(&self, args: &[S]) -> String {
         run(scrubbed_git(self.path(), self.commits), args)
     }
 
@@ -205,11 +217,21 @@ pub struct Scenario {
 
 /// Every scenario that `Repo::open` accepts, by name. Each task that adds an
 /// openable scenario appends it here. Oracle tests skip the name "poisoned".
+///
+/// The list holds scenarios whose repository data lies to git on purpose:
+/// `lying_commit_graph` has a commit-graph that disagrees with the commits,
+/// and `replace_ref` and `poisoned` carry replace refs. Any system git call on
+/// a registry scenario must pass `-c core.commitGraph=false` and
+/// `--no-replace-objects`, as `git_changed_paths` and `git_name_status` do. A
+/// `merge-base`, a three-dot diff or a `rev-list` reads the commit-graph, and
+/// without the flag it answers from the lie. Only run git on the
+/// `git_safe_scenarios` subset, never on a trap.
 pub fn openable_scenarios() -> Vec<(&'static str, Scenario)> {
     vec![
         ("config_trap", config_trap()),
         ("replace_ref", replace_ref()),
         ("annotated_tag", annotated_tag()),
+        ("bare", bare()),
         ("diverged", diverged()),
         ("lying_commit_graph", lying_commit_graph()),
         ("unrelated", unrelated()),
@@ -250,6 +272,20 @@ pub fn openable_scenarios() -> Vec<(&'static str, Scenario)> {
     ]
 }
 
+/// Scenarios whose repository config or objects can run a program, or that git
+/// may misread, by name. A scenario in `openable_scenarios` is either here or
+/// in `git_safe_scenarios`, and never in both. Add a scenario here if it runs
+/// a program or git cannot be trusted on it; otherwise add it to
+/// `git_safe_scenarios`.
+pub fn trap_scenario_names() -> &'static [&'static str] {
+    &[
+        "config_trap",
+        // A tree no git client writes: git may refuse or misread it.
+        "hostile_tree",
+        "poisoned",
+    ]
+}
+
 /// Scenarios that a test may run system git on (R17b). An explicit allowlist,
 /// never "everything but the traps": a new trap fixture must not be covered by
 /// git by default. Each new benign scenario is added here by hand, and the
@@ -258,13 +294,14 @@ pub fn openable_scenarios() -> Vec<(&'static str, Scenario)> {
 /// Excluded on purpose: `config_trap` and `poisoned` (their repo config runs a
 /// program if git reads it). `lying_commit_graph` and `replace_ref` are listed:
 /// the oracles (`git_changed_paths`, `git_name_status`) are two-dot diffs and
-/// `git_changed_paths` runs with `--no-replace-objects` and
-/// `core.commitGraph=false`. A caller that runs git differently on these two
-/// must do the same.
+/// both run with `--no-replace-objects` and `-c core.commitGraph=false`. A
+/// caller that runs git differently on these two must do the same (see
+/// `openable_scenarios`).
 pub fn git_safe_scenarios() -> Vec<(&'static str, Scenario)> {
     vec![
         ("replace_ref", replace_ref()),
         ("annotated_tag", annotated_tag()),
+        ("bare", bare()),
         ("diverged", diverged()),
         ("lying_commit_graph", lying_commit_graph()),
         ("unrelated", unrelated()),
@@ -304,11 +341,23 @@ pub fn git_safe_scenarios() -> Vec<(&'static str, Scenario)> {
 }
 
 /// Oracle: `git diff --name-status --no-renames base head`, one entry per
-/// line, sorted. Runs in the same scrubbed environment as the builder.
+/// line, sorted. Runs in the same scrubbed environment as the builder, and
+/// with `--no-replace-objects` and `-c core.commitGraph=false` like
+/// `git_changed_paths`: it may run on any `openable_scenarios` entry that is
+/// not a trap, `lying_commit_graph` and `replace_ref` among them.
 pub fn git_name_status(repo: &Path, base: &str, head: &str) -> Vec<String> {
     let out = run(
         scrubbed_git(repo, 0),
-        &["diff", "--name-status", "--no-renames", base, head],
+        &[
+            "--no-replace-objects",
+            "-c",
+            "core.commitGraph=false",
+            "diff",
+            "--name-status",
+            "--no-renames",
+            base,
+            head,
+        ],
     );
     let mut lines: Vec<String> = out.lines().map(str::to_owned).collect();
     lines.sort();

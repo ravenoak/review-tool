@@ -34,3 +34,13 @@ require_one_exec() {
   fi
   return 0
 }
+
+# exec_check_traps: call right after `tmp=$(mktemp -d)`. Removes "$tmp" however
+# the script ends, and turns INT and TERM into an exit with the usual status
+# (128 plus the signal number), which runs the EXIT trap. A trap that only
+# cleaned up would let the script carry on after Ctrl-C.
+exec_check_traps() {
+  trap 'rm -rf "$tmp"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+}

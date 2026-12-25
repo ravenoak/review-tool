@@ -43,7 +43,32 @@ const LISTED_KEYS: &[&str] = &[
     "url.*.insteadof",
     "include.path",
     "includeif.*.path",
+    // Added for #8.
+    "gpg.ssh.program",
+    "gpg.x509.program",
+    "core.attributesfile",
+    "core.editor",
+    "sequence.editor",
+    "ssh.variant",
+    "alias.evil",
+    "difftool.*.cmd",
+    "mergetool.*.cmd",
+    "submodule.*.update",
+    "remote.*.url",
+    "remote.*.uploadpack",
+    "includeif.onbranch:main.path",
+    "includeif.hasconfig:remote.*.url:https://example.invalid/**.path",
 ];
+
+/// The fewest keys `LISTED_KEYS` may hold. Raise it when a key is added. A
+/// shorter list means a key was dropped from the check.
+const LISTED_KEYS_FLOOR: usize = 35;
+
+/// Keys that only the repo config holds: a `remote.*.url` in the include file
+/// would make git refuse a `hasconfig:remote.*.url:` include.
+fn config_only(key: &str) -> bool {
+    key.starts_with("include") || key.starts_with("remote.")
+}
 
 /// Every `section.key` and `section.*.key` of a config text, lower case.
 /// A tiny reader: it knows `[name]`, `[name "sub"]`, `key = value` and `#`.
@@ -85,6 +110,11 @@ fn poisoned_config_has_every_listed_key() {
     let s = poisoned();
     let config = fs::read_to_string(s.repo.path().join(".git/config")).expect("repo config");
     let have = keys_of(&config);
+    assert!(
+        LISTED_KEYS.len() >= LISTED_KEYS_FLOOR,
+        "LISTED_KEYS shrank to {}",
+        LISTED_KEYS.len()
+    );
     for key in LISTED_KEYS {
         assert!(have.contains(*key), "{key} missing in:\n{config}");
     }
@@ -96,7 +126,7 @@ fn poisoned_config_has_every_listed_key() {
     let inc = fs::read_to_string(paths.root.join("poison.inc")).expect("include file");
     let inc_keys = keys_of(&inc);
     for key in LISTED_KEYS {
-        if key.starts_with("include") {
+        if config_only(key) {
             continue;
         }
         assert!(
@@ -132,6 +162,14 @@ fn poisoned_has_the_other_traps() {
     let worktree = fs::read_to_string(p.repo.join(".gitattributes")).unwrap();
     assert!(worktree.starts_with(review_testkit::POISONED_COMMITTED_ATTRIBUTES));
     assert!(worktree.len() > review_testkit::POISONED_COMMITTED_ATTRIBUTES.len());
+    // `core.attributesFile` names a file in the temp root that assigns a driver.
+    let attributes = fs::read_to_string(p.root.join("attributes")).expect("attributes file");
+    assert!(attributes.contains("merge=evilmerge"), "{attributes}");
+    // The work tree `.gitmodules` lacks the `update = !cmd` line that head's
+    // commit holds (git dies when it reads that line from a file).
+    let modules = fs::read_to_string(p.repo.join(".gitmodules")).expect(".gitmodules");
+    assert!(modules.contains("url = ext::"), "{modules}");
+    assert!(!modules.contains("update"), "{modules}");
     // A replace ref exists.
     let replace = fs::read_dir(git.join("refs/replace")).expect("refs/replace");
     assert_eq!(replace.count(), 1);
@@ -218,7 +256,7 @@ fn fixture_bin_prints_base_and_head() {
     assert!(config.contains("textconv"), "{config}");
     // The same history built in another directory: the base commit has no
     // path in it, so it is the same. The head holds the `.gitmodules` URL,
-    // which names the payload in that directory, so it differs.
+    // which names the payload in that directory, so it differs (#10).
     let other = dir.path().join("again");
     let (_, again, _) = fixture(&["poisoned", other.to_str().unwrap()]);
     let (again_base, again_head) = again.trim_end().split_once(' ').unwrap();
@@ -254,6 +292,50 @@ fn fixture_bin_refuses_bad_input() {
 }
 
 #[test]
+fn fixture_bin_reports_a_missing_git_and_cleans_up() {
+    // With no git on PATH the builder cannot run. The bin must say so and exit
+    // 2 (not panic with 101), and must not leave a half-built root behind.
+    let dir = tempfile::tempdir().unwrap();
+    let no_bin = dir.path().join("no-bin");
+    fs::create_dir(&no_bin).unwrap();
+    let run = |root: &Path| {
+        let out = Command::new(env!("CARGO_BIN_EXE_fixture"))
+            .env_clear()
+            .env("PATH", &no_bin)
+            .args(["poisoned", root.to_str().unwrap()])
+            .output()
+            .expect("cannot run fixture");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // A root that does not exist yet: gone again afterward.
+    let missing = dir.path().join("missing");
+    let (code, stdout, stderr) = run(&missing);
+    assert_eq!(code, Some(2), "stdout {stdout:?} stderr {stderr:?}");
+    assert!(stdout.is_empty(), "{stdout:?}");
+    assert!(
+        stderr.contains("fixture:") && stderr.contains("git"),
+        "{stderr:?}"
+    );
+    assert!(!missing.exists(), "the half-built root is still there");
+
+    // An empty root that the caller made: kept, and empty again.
+    let empty = dir.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    let (code, _, stderr) = run(&empty);
+    assert_eq!(code, Some(2), "{stderr:?}");
+    assert_eq!(
+        fs::read_dir(&empty).unwrap().count(),
+        0,
+        "left files behind"
+    );
+}
+
+#[test]
 fn poisoned_in_refuses_an_unsafe_or_occupied_root() {
     let dir = tempfile::tempdir().unwrap();
     let spaced = dir.path().join("has space");
@@ -265,4 +347,19 @@ fn poisoned_in_refuses_an_unsafe_or_occupied_root() {
     let err = poisoned_in(&occupied).err().expect("an occupied root");
     assert!(err.contains("not empty"), "{err}");
     assert_eq!(fs::read_dir(&occupied).unwrap().count(), 1);
+}
+
+/// A dangling symlink named as the directory is not ours to remove, whatever
+/// the build does (review F5). The link must survive and the run must fail.
+#[test]
+fn fixture_bin_leaves_a_dangling_symlink_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(dir.path().join("nowhere"), &link).unwrap();
+    let (code, _, _) = fixture(&["poisoned", link.to_str().unwrap()]);
+    assert_eq!(code, Some(2));
+    assert!(
+        fs::symlink_metadata(&link).is_ok(),
+        "the fixture bin removed a symlink it did not make"
+    );
 }

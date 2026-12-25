@@ -948,21 +948,19 @@ mod tests {
     #[test]
     fn the_notes_of_a_file_are_looked_up_not_scanned_for() {
         // I3: with a scan for every file, 40,000 files and 40,000 notes are
-        // 1.6 billion comparisons. The test has a generous bound (10 s on a
-        // thread) so that it fails instead of hanging.
+        // 1.6 billion comparisons. The test has a generous bound (10 s, through
+        // `with_timeout`) so that it fails instead of hanging.
         let s = four_files();
         let model = synthetic(40_000);
-        let (tx, rx) = std::sync::mpsc::channel();
         let path = s.repo.path().to_path_buf();
-        std::thread::spawn(move || {
-            let mut out = Vec::new();
-            let started = std::time::Instant::now();
-            let missing = render(&path, &model, &Options::default(), &mut out).ok();
-            let _ = tx.send((started.elapsed(), missing, out));
-        });
-        let (took, missing, out) = rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("raw took more than 10 s for 40,000 files");
+        // Measured: 0.46 s in a debug build, so 10 s is about 20 times that.
+        let (took, missing, out) =
+            review_testkit::with_timeout(std::time::Duration::from_secs(10), "raw", move || {
+                let mut out = Vec::new();
+                let started = std::time::Instant::now();
+                let missing = render(&path, &model, &Options::default(), &mut out).ok();
+                (started.elapsed(), missing, out)
+            });
         eprintln!("40,000 files rendered in {took:?}");
         assert_eq!(missing, Some(0));
         let text = String::from_utf8(out).unwrap();

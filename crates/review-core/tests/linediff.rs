@@ -5,11 +5,21 @@
 //! reviewed mark is allowed to survive (ADR 0013).
 
 use proptest::prelude::*;
-use proptest::test_runner::{Config, TestRunner};
+use proptest::test_runner::{Config, FileFailurePersistence, TestRunner};
 use review_core::{
     LineHunk, apply_hunks, assign_ids, diff_lines, empty_hunk_file_identity, file_fingerprints,
     hunk_fingerprint, hunk_id, line_file_identity, split_lines, validate_hunks,
 };
+use review_testkit::with_timeout;
+use std::time::Duration;
+
+/// Seeds of failing proptest cases are saved here and replayed first on every
+/// run (#27). Commit the file when a failure adds a line to it. The path is
+/// fixed at build time, so it does not depend on the directory of the run.
+const REGRESSIONS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/proptest-regressions/linediff.txt"
+);
 
 // --- Reconstruction -------------------------------------------------------
 
@@ -33,10 +43,29 @@ fn check_valid(old: &[u8], new: &[u8], hunks: &[LineHunk]) {
     }
 }
 
+/// The same hunks read from the new text to the old one.
+fn swapped(hunks: &[LineHunk]) -> Vec<LineHunk> {
+    hunks
+        .iter()
+        .map(|h| LineHunk {
+            old_start: h.new_start,
+            old_len: h.new_len,
+            new_start: h.old_start,
+            new_len: h.old_len,
+        })
+        .collect()
+}
+
 fn assert_reconstructs(old: &[u8], new: &[u8]) -> Vec<LineHunk> {
     let hunks = diff_lines(old, new);
     check_valid(old, new, &hunks);
     assert_eq!(apply_hunks(old, new, &hunks), new, "hunks: {hunks:?}");
+    // And back: the swapped hunks applied to the new text give the old one.
+    assert_eq!(
+        apply_hunks(new, old, &swapped(&hunks)),
+        old,
+        "inverse of hunks: {hunks:?}"
+    );
     hunks
 }
 
@@ -148,17 +177,21 @@ fn non_utf8_bytes() {
 
 #[test]
 fn ten_thousand_lines() {
-    let old: String = (0..10_000).map(|i| format!("line {i}\n")).collect();
-    let new: String = (0..10_000)
-        .map(|i| {
-            if i % 997 == 0 {
-                format!("edited {i}\n")
-            } else {
-                format!("line {i}\n")
-            }
-        })
-        .collect();
-    let hunks = assert_reconstructs(old.as_bytes(), new.as_bytes());
+    // Measured: the whole test takes under 0.3 s in a debug build. The 10 s
+    // limit makes a quadratic diff fail the test instead of stalling the run.
+    let hunks = with_timeout(Duration::from_secs(10), "ten_thousand_lines", || {
+        let old: String = (0..10_000).map(|i| format!("line {i}\n")).collect();
+        let new: String = (0..10_000)
+            .map(|i| {
+                if i % 997 == 0 {
+                    format!("edited {i}\n")
+                } else {
+                    format!("line {i}\n")
+                }
+            })
+            .collect();
+        assert_reconstructs(old.as_bytes(), new.as_bytes())
+    });
     // Edits at lines 0, 997, ..., 9970: eleven of them.
     assert_eq!(hunks.len(), 11);
 }
@@ -220,7 +253,7 @@ fn reconstruction() {
     const CASES: u32 = 512;
     let mut runner = TestRunner::new(Config {
         cases: CASES,
-        failure_persistence: None,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(REGRESSIONS))),
         ..Config::default()
     });
     let run = std::cell::Cell::new(0u32);
@@ -233,7 +266,9 @@ fn reconstruction() {
             if !hunks.is_empty() {
                 with_hunks.set(with_hunks.get() + 1);
             }
-            prop_assert_eq!(apply_hunks(&old, &new, &hunks), new);
+            prop_assert_eq!(apply_hunks(&old, &new, &hunks), new.clone());
+            // The way back, as `check_conservation` checks it.
+            prop_assert_eq!(apply_hunks(&new, &old, &swapped(&hunks)), old.clone());
             Ok(())
         })
         .unwrap();
@@ -242,7 +277,7 @@ fn reconstruction() {
         run.get(),
         with_hunks.get()
     );
-    assert_eq!(run.get(), CASES);
+    assert!(run.get() >= CASES, "{} cases ran", run.get());
     // The generator must produce real diffs, not only identical inputs.
     assert!(
         with_hunks.get() > CASES / 2,
@@ -704,6 +739,104 @@ fn line_hunk_identity_excludes_oids() {
     );
 }
 
+// --- Carry-over inside one file (#15) -------------------------------------
+//
+// A reviewed mark is the fingerprint of a hunk. When the file changes again,
+// every hunk that was not touched must keep its fingerprint, or the mark is
+// lost for no reason. These tests change a file the way a later push does and
+// look for the old fingerprints in the new list.
+
+/// `n` numbered lines, with `edits` of them changed and `inserts` lines put in
+/// after the given 0-based positions.
+fn numbered(n: usize, edits: &[usize], inserts: &[(usize, &str)]) -> Vec<u8> {
+    let mut out = String::new();
+    for i in 0..n {
+        if edits.contains(&i) {
+            out.push_str(&format!("edited {i}\n"));
+        } else {
+            out.push_str(&format!("line {i}\n"));
+        }
+        for (after, text) in inserts {
+            if *after == i {
+                out.push_str(&format!("{text}\n"));
+            }
+        }
+    }
+    out.into_bytes()
+}
+
+fn fingerprints_of(old: &[u8], new: &[u8]) -> Vec<String> {
+    let hunks = diff_lines(old, new);
+    let id = line_file_identity(Some(0o100644), Some(0o100644));
+    file_fingerprints(old, new, &hunks, P, P, &id)
+}
+
+#[test]
+fn an_earlier_hunk_added_in_the_new_version_keeps_the_fingerprints_of_the_others() {
+    // Same base. The head first edits lines 20 and 40, then also inserts two
+    // lines near the top, so both hunks move down by two lines in the new blob.
+    let old = numbered(60, &[], &[]);
+    let first = numbered(60, &[20, 40], &[]);
+    let second = numbered(60, &[20, 40], &[(5, "added a"), (5, "added b")]);
+    let (before, after) = (
+        fingerprints_of(&old, &first),
+        fingerprints_of(&old, &second),
+    );
+    assert_eq!(before.len(), 2);
+    assert_eq!(after.len(), 3, "the insertion is a third hunk");
+    for fp in &before {
+        assert!(after.contains(fp), "{fp} was lost from {after:?}");
+    }
+    // The new hunk is a new fingerprint, so a mark on it cannot exist yet.
+    let fresh: Vec<&String> = after.iter().filter(|f| !before.contains(f)).collect();
+    assert_eq!(fresh.len(), 1);
+    // The ids of the untouched hunks carry over too.
+    let (ids_before, ids_after) = (assign_ids(&before), assign_ids(&after));
+    for id in &ids_before {
+        assert!(ids_after.contains(id), "{id} was lost");
+    }
+}
+
+#[test]
+fn an_earlier_line_added_to_the_base_keeps_the_fingerprints_of_the_others() {
+    // The base moves: a line is added near the top of both blobs, as after a
+    // rebase onto a newer base. The edits stay as they were, so both hunks
+    // move down by one line in the old blob and in the new one.
+    let (old, new) = (numbered(60, &[], &[]), numbered(60, &[20, 40], &[]));
+    let ins = [(5, "added upstream")];
+    let (old_up, new_up) = (numbered(60, &[], &ins), numbered(60, &[20, 40], &ins));
+    let before = fingerprints_of(&old, &new);
+    let after = fingerprints_of(&old_up, &new_up);
+    assert_eq!(before.len(), 2);
+    assert_eq!(
+        after, before,
+        "a line above the hunks changed a fingerprint"
+    );
+}
+
+#[test]
+fn a_changed_hunk_loses_its_fingerprint_and_the_untouched_one_keeps_it() {
+    // The control for the two tests above: carry-over is not "everything is
+    // equal". Editing line 20 differently gives a new fingerprint for that hunk
+    // only.
+    let old = numbered(60, &[], &[]);
+    let first = numbered(60, &[20, 40], &[]);
+    let second: Vec<u8> = String::from_utf8(numbered(60, &[40], &[]))
+        .unwrap()
+        .replace("line 20\n", "rewritten 20\n")
+        .into_bytes();
+    let (before, after) = (
+        fingerprints_of(&old, &first),
+        fingerprints_of(&old, &second),
+    );
+    assert_eq!((before.len(), after.len()), (2, 2));
+    assert_ne!(before[0], after[0], "the edited hunk kept its fingerprint");
+    assert_eq!(
+        before[1], after[1],
+        "the untouched hunk lost its fingerprint"
+    );
+}
+
 // --- One pass per file (R23) ---------------------------------------------------
 
 #[test]
@@ -744,34 +877,36 @@ fn file_fingerprints_equals_mapping_hunk_fingerprint() {
 #[test]
 fn file_fingerprints_scale() {
     // 200,000 lines, 20,000 single-line hunks. A per-hunk re-split of the file
-    // is quadratic and takes minutes here.
+    // is quadratic and takes minutes here. Measured: 0.22 s in a debug build,
+    // so the 10 s limit is about 45 times that.
     const LINES: usize = 200_000;
-    let old: String = (0..LINES).map(|i| format!("line {i}\n")).collect();
-    let new: String = (0..LINES)
-        .map(|i| {
-            if i % 10 == 5 {
-                format!("edited {i}\n")
-            } else {
-                format!("line {i}\n")
-            }
-        })
-        .collect();
-    let hunks: Vec<LineHunk> = (0..LINES / 10)
-        .map(|k| LineHunk {
-            old_start: k * 10 + 5,
-            old_len: 1,
-            new_start: k * 10 + 5,
-            new_len: 1,
-        })
-        .collect();
-    assert_eq!(hunks.len(), 20_000);
-    let started = std::time::Instant::now();
-    let fps = file_fingerprints(old.as_bytes(), new.as_bytes(), &hunks, P, P, &[]);
-    let elapsed = started.elapsed();
+    let (fps, elapsed) = with_timeout(Duration::from_secs(10), "file_fingerprints_scale", || {
+        let old: String = (0..LINES).map(|i| format!("line {i}\n")).collect();
+        let new: String = (0..LINES)
+            .map(|i| {
+                if i % 10 == 5 {
+                    format!("edited {i}\n")
+                } else {
+                    format!("line {i}\n")
+                }
+            })
+            .collect();
+        let hunks: Vec<LineHunk> = (0..LINES / 10)
+            .map(|k| LineHunk {
+                old_start: k * 10 + 5,
+                old_len: 1,
+                new_start: k * 10 + 5,
+                new_len: 1,
+            })
+            .collect();
+        assert_eq!(hunks.len(), 20_000);
+        let started = std::time::Instant::now();
+        let fps = file_fingerprints(old.as_bytes(), new.as_bytes(), &hunks, P, P, &[]);
+        (fps, started.elapsed())
+    });
     println!("file_fingerprints_scale: 20000 hunks in {elapsed:?}");
     assert_eq!(fps.len(), 20_000);
     assert!(fps.iter().all(|f| f.len() == 64));
-    assert!(elapsed.as_secs() < 10, "too slow: {elapsed:?}");
 }
 
 // --- Known answers --------------------------------------------------------
@@ -903,7 +1038,7 @@ fn validate_accepts_what_diff_lines_makes() {
     const CASES: u32 = 512;
     let mut runner = TestRunner::new(Config {
         cases: CASES,
-        failure_persistence: None,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(REGRESSIONS))),
         ..Config::default()
     });
     let run = std::cell::Cell::new(0u32);
@@ -923,7 +1058,7 @@ fn validate_accepts_what_diff_lines_makes() {
         })
         .unwrap();
     println!("validate_hunks accepts diff_lines: {} cases run", run.get());
-    assert_eq!(run.get(), CASES);
+    assert!(run.get() >= CASES, "{} cases ran", run.get());
 }
 
 #[test]
@@ -1085,7 +1220,7 @@ fn validate_never_panics_and_what_it_accepts_is_well_formed() {
     const CASES: u32 = 4096;
     let mut runner = TestRunner::new(Config {
         cases: CASES,
-        failure_persistence: None,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(REGRESSIONS))),
         ..Config::default()
     });
     let run = std::cell::Cell::new(0u32);
@@ -1123,7 +1258,7 @@ fn validate_never_panics_and_what_it_accepts_is_well_formed() {
         run.get(),
         accepted.get()
     );
-    assert_eq!(run.get(), CASES);
+    assert!(run.get() >= CASES, "{} cases ran", run.get());
     // The generator must reach the accepting branch, or the property is empty.
     assert!(accepted.get() > 50, "only {} accepted", accepted.get());
 }
