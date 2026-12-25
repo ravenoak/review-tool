@@ -14,7 +14,7 @@ use std::process::Command;
 use review_testkit::{
     RepoBuilder, TRAP_SENTINEL, config_trap, git_changed_paths, git_name_status,
     git_safe_scenarios, lying_commit_graph, openable_scenarios, reftable, sha256, shallow,
-    with_alternates, with_grafts,
+    trap_scenario_names, with_alternates, with_grafts,
 };
 
 const MARKER: &str = "LEAK_PROBE_";
@@ -206,34 +206,78 @@ fn registry_is_well_formed() {
     }
 }
 
+/// Every openable scenario is a trap or git-safe, and no scenario is both.
+/// The error says what to do about a name that is neither.
+fn check_classified(openable: &[&str], safe: &[&str], traps: &[&str]) -> Result<(), String> {
+    for name in safe {
+        if !openable.contains(name) {
+            return Err(format!(
+                "{name} is in git_safe_scenarios but not in openable_scenarios"
+            ));
+        }
+        if traps.contains(name) {
+            return Err(format!(
+                "{name} is a trap (trap_scenario_names) and must not be in git_safe_scenarios"
+            ));
+        }
+    }
+    for name in traps {
+        if !openable.contains(name) {
+            return Err(format!(
+                "{name} is in trap_scenario_names but not in openable_scenarios"
+            ));
+        }
+    }
+    for name in openable {
+        if !safe.contains(name) && !traps.contains(name) {
+            return Err(format!(
+                "{name} is in neither list: add it to git_safe_scenarios, or to \
+                 trap_scenario_names if it runs a program or git cannot be trusted on it"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn git_safe_list_is_a_checked_allowlist() {
     // No git calls here (R17): names only. Every entry is openable and none is
-    // a trap. Every openable scenario that is not a trap is listed, so a new
-    // benign scenario is not silently skipped by the oracle tests.
-    let is_trap = |name: &str| {
-        name.starts_with("config_trap")
-            || name.starts_with("poisoned")
-            // A tree no git client writes: git may refuse it, so no git on it.
-            || name.starts_with("hostile")
-    };
-    let openable: HashSet<&str> = openable_scenarios().iter().map(|(n, _)| *n).collect();
+    // a trap. Every openable scenario is a trap or listed as git-safe, so a new
+    // benign scenario is not silently skipped by the oracle tests, and a new
+    // trap is not silently covered by git.
+    let openable: Vec<&str> = openable_scenarios().iter().map(|(n, _)| *n).collect();
     let safe: Vec<&str> = git_safe_scenarios().iter().map(|(n, _)| *n).collect();
-    let safe_set: HashSet<&str> = safe.iter().copied().collect();
-    assert_eq!(safe.len(), safe_set.len(), "duplicate names: {safe:?}");
-    for name in &safe {
-        assert!(
-            openable.contains(name),
-            "{name} is not in openable_scenarios"
-        );
-        assert!(!is_trap(name), "{name} is a trap and must not be git-safe");
+    let unique: HashSet<&str> = safe.iter().copied().collect();
+    assert_eq!(safe.len(), unique.len(), "duplicate names: {safe:?}");
+    if let Err(message) = check_classified(&openable, &safe, trap_scenario_names()) {
+        panic!("{message}");
     }
-    for name in &openable {
-        assert!(
-            is_trap(name) || safe_set.contains(name),
-            "{name} is not a trap but is not listed as git-safe"
-        );
-    }
+}
+
+#[test]
+fn an_unclassified_scenario_is_refused_with_advice() {
+    let err = check_classified(&["old", "new_one"], &["old"], &[]).unwrap_err();
+    assert!(err.contains("new_one"), "{err}");
+    assert!(err.contains("add it to git_safe_scenarios"), "{err}");
+    assert!(
+        err.contains("trap_scenario_names if it runs a program"),
+        "{err}"
+    );
+    // A trap listed as safe, and a name that is not openable, are refused too.
+    let err = check_classified(&["t"], &["t"], &["t"]).unwrap_err();
+    assert!(err.contains("must not be in git_safe_scenarios"), "{err}");
+    let err = check_classified(&["a"], &["a"], &["ghost"]).unwrap_err();
+    assert!(err.contains("ghost"), "{err}");
+    assert!(check_classified(&["a", "t"], &["a"], &["t"]).is_ok());
+}
+
+#[test]
+fn trap_names_are_the_known_traps() {
+    // The traps by name: a config that runs a program, the never-execute
+    // fixture, and a tree no git client writes.
+    let mut traps = trap_scenario_names().to_vec();
+    traps.sort_unstable();
+    assert_eq!(traps, ["config_trap", "hostile_tree", "poisoned"]);
 }
 
 #[test]

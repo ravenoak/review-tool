@@ -250,6 +250,15 @@ pub fn openable_scenarios() -> Vec<(&'static str, Scenario)> {
     ]
 }
 
+/// Scenarios whose repository config or objects can run a program, or that git
+/// may misread, by name. A scenario in `openable_scenarios` is either here or
+/// in `git_safe_scenarios`, and never in both. Add a scenario here if it runs
+/// a program or git cannot be trusted on it; otherwise add it to
+/// `git_safe_scenarios`.
+pub fn trap_scenario_names() -> &'static [&'static str] {
+    &[]
+}
+
 /// Scenarios that a test may run system git on (R17b). An explicit allowlist,
 /// never "everything but the traps": a new trap fixture must not be covered by
 /// git by default. Each new benign scenario is added here by hand, and the
