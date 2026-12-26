@@ -209,8 +209,8 @@ struct Parsed {
     /// A side that parsed clean has no symbols because its walk passed the cap:
     /// `graph.incomplete` gets `symbols_walk` (R81).
     symbols_walk: bool,
-    /// An index was cut at the record cap: `uses_records` (read in Task 32).
-    #[allow(dead_code)]
+    /// An index was cut at the record cap: `uses_records` when the model has a
+    /// changed name (R78).
     idents_cut: bool,
 }
 
@@ -996,11 +996,20 @@ pub(crate) fn build_model_inner(
         }
         // The changed symbols of the file (R76): its own hunk numbers, and the
         // model's number of its first hunk.
-        if let Some(changes) = parsed
-            .changed
+        // A file whose head side has identifiers is kept too: its uses of a
+        // changed name are edges (R78).
+        let has_idents = parsed
+            .new_symbols
             .as_ref()
-            .filter(|c| !zero_line && (!c.changed.is_empty() || c.cut || c.names_skipped))
-        {
+            .is_some_and(|s| !s.idents.is_empty());
+        if let Some(changes) = parsed.changed.as_ref().filter(|c| {
+            !zero_line
+                && (!c.changed.is_empty()
+                    || c.cut
+                    || c.names_skipped
+                    || has_idents
+                    || parsed.idents_cut)
+        }) {
             changed_files.extend(language_for_path(display_path(c)).map(|lang| FileChanged {
                 file: u32::try_from(index).unwrap_or(u32::MAX),
                 hunk_base: u32::try_from(hunks.len()).unwrap_or(u32::MAX),
@@ -1010,6 +1019,7 @@ pub(crate) fn build_model_inner(
                 new_symbols: parsed.new_symbols.clone(),
                 old_src: Rc::clone(&old),
                 new_src: Rc::clone(&new),
+                idents_cut: parsed.idents_cut,
             }));
         }
         for (j, ((h, fingerprint), id)) in line_hunks.iter().zip(fingerprints).zip(ids).enumerate()
@@ -1107,7 +1117,9 @@ pub(crate) fn build_model_inner(
     )?;
     edges.extend(found.edges);
     // The changed symbols and the hunks that define them (R77).
-    let symbols = defines_edges(&relations.changed, &hunks, &files, &paths);
+    let mut symbols = defines_edges(&relations.changed, &hunks, &files, &paths);
+    // The uses of those symbols, inside the changed files (R78).
+    super::uses::add_uses(&mut symbols, &relations.changed, &files, &hunks, &paths);
     edges.extend(symbols.edges);
     let mut nodes = found.nodes;
     nodes.extend(symbols.nodes);

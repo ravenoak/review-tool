@@ -113,6 +113,9 @@ pub(crate) struct FileChanged {
     /// The bytes of each side, which the names of `Def::name` index.
     pub old_src: Rc<Vec<u8>>,
     pub new_src: Rc<Vec<u8>>,
+    /// An index of the pair was cut at the record cap: `uses_records` when the
+    /// model has a changed name (R78).
+    pub idents_cut: bool,
 }
 
 /// The most (hunk, definition) links one file may have (R76), and the most one

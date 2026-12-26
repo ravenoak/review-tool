@@ -17,6 +17,7 @@ use super::governs::FilePaths;
 use super::kinds::EditGroup;
 use super::moves::Side;
 use super::symbols::Symbols;
+use super::uses::Target;
 use super::{ModelFile, ModelHunk};
 use crate::escape_text;
 
@@ -57,7 +58,8 @@ fn symbol_node_cap() -> usize {
     MAX_SYMBOL_NODES
 }
 
-fn symbol_edge_cap() -> usize {
+/// The most `defines` and `uses` edges together, or what a test set.
+pub(crate) fn symbol_edge_cap() -> usize {
     #[cfg(test)]
     return SYMBOL_EDGES.with(|c| c.get());
     #[cfg(not(test))]
@@ -330,11 +332,14 @@ pub(crate) struct SymbolGraph {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
     pub incomplete: Vec<&'static str>,
+    /// The changed symbols that have a node, in the order of `nodes`: what a
+    /// `uses` edge can point at (R78).
+    pub targets: Vec<Target>,
 }
 
 /// The ordinal of every definition of `symbols` among the definitions of equal
 /// (kind, name) before it, in the order of the walk (R77). `src` holds the names.
-fn ordinals(symbols: &Symbols, src: &[u8]) -> Vec<u32> {
+pub(crate) fn ordinals(symbols: &Symbols, src: &[u8]) -> Vec<u32> {
     let mut seen: BTreeMap<(SymKind, &[u8]), u32> = BTreeMap::new();
     symbols
         .defs
@@ -458,6 +463,11 @@ pub(crate) fn defines_edges(
                 continue;
             }
             out.edges.append(&mut made);
+            out.targets.push(Target {
+                name: name.to_vec(),
+                kind: def.kind,
+                id: id.clone(),
+            });
             out.nodes.push(Node {
                 kind: NodeKind::ChangedSymbol,
                 id,
@@ -487,7 +497,7 @@ pub(crate) fn defines_edges(
     out
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -1271,6 +1281,7 @@ mod symbol_tests {
                     new_symbols: new.and(ns.clone()),
                     old_src: Rc::new(o.to_vec()),
                     new_src: Rc::new(n.to_vec()),
+                    idents_cut: false,
                 });
                 let h = hex(p.as_bytes());
                 files.push(ModelFile {

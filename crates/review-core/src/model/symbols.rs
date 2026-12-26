@@ -109,6 +109,46 @@ pub(crate) enum Class {
     Other,
 }
 
+/// Where an identifier stands, for the kinds of definition that can fit it
+/// (R78). The class says how sure an edge is. The position says which kinds of
+/// symbol the use can name: a call names a function or a class, a type position
+/// a type, and a use that is neither (a path segment, an import, a value) any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Pos {
+    /// The callee of a call, or a decorator.
+    Call,
+    /// A type position: a type annotation, an impl target, a base class.
+    Type,
+    /// The name of a macro call.
+    Macro,
+    /// Anything else. It fits every kind.
+    Mention,
+}
+
+impl Pos {
+    /// How many positions there are, for tables indexed by `Pos as usize`.
+    pub(crate) const COUNT: usize = 4;
+
+    /// Whether a use at this position can name a definition of `kind`: a call to
+    /// a `struct` or a type position naming a `fn` is no edge (R78).
+    pub(crate) fn fits(self, kind: SymKind) -> bool {
+        match self {
+            Pos::Mention => true,
+            Pos::Call => matches!(kind, SymKind::Function | SymKind::Class),
+            Pos::Type => matches!(
+                kind,
+                SymKind::Struct
+                    | SymKind::Enum
+                    | SymKind::Union
+                    | SymKind::Trait
+                    | SymKind::Type
+                    | SymKind::Class
+            ),
+            Pos::Macro => kind == SymKind::Macro,
+        }
+    }
+}
+
 /// One identifier leaf (R75). 16 bytes. The hash is FNV-1a over the name and
 /// only a filter: a hit is compared byte for byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +161,7 @@ pub(crate) struct Ident {
     /// At most `MAX_NAME_BYTES`: a longer identifier gets no record.
     pub len: u16,
     pub class: Class,
+    pub pos: Pos,
 }
 
 /// The symbols of one side of a file.
@@ -408,6 +449,12 @@ pub(crate) fn class_of(lang: Language, site: &Site) -> Class {
         .map_or(Other, |r| r.class)
 }
 
+/// The position of an identifier leaf (R78), by the same site as `class_of`.
+pub(crate) fn pos_of(lang: Language, site: &Site) -> Pos {
+    let _ = (lang, site);
+    Pos::Mention
+}
+
 /// The definition kinds of a language, by the grammar's kind name.
 fn def_kinds(lang: Language) -> &'static [(&'static str, SymKind)] {
     match lang {
@@ -679,22 +726,22 @@ fn walk(
                             .checked_sub(2)
                             .and_then(|i| path.get(i))
                             .map_or(0, |p| p.0);
-                        let class = class_of(
-                            lang,
-                            &Site {
-                                leaf: table.kind(kind),
-                                field: table.field(field),
-                                parent: table.kind(parent),
-                                parent_field: table.field(parent_field),
-                                grand: table.kind(grand),
-                            },
-                        );
+                        let site = Site {
+                            leaf: table.kind(kind),
+                            field: table.field(field),
+                            parent: table.kind(parent),
+                            parent_field: table.field(parent_field),
+                            grand: table.kind(grand),
+                        };
+                        let class = class_of(lang, &site);
+                        let pos = pos_of(lang, &site);
                         out.idents.push(Ident {
                             hash: fnv1a(name),
                             start: u32::try_from(at).ok()?,
                             enclosing: open.last().map_or(NO_ENCLOSING, |&(_, o)| o),
                             len: u16::try_from(name.len()).ok()?,
                             class,
+                            pos,
                         });
                     }
                 }
@@ -1231,6 +1278,78 @@ async def coro(): pass
                 );
             }
         }
+    }
+
+    /// The position of each use, by real source (R78): which kinds of definition
+    /// the use can name. The name is `tgt`, and every identifier of that name in
+    /// the case has the position.
+    #[test]
+    fn pos_table_rust_and_python() {
+        use Pos::{Call, Macro, Mention, Type};
+        let rust: &[(&str, &str, Pos)] = &[
+            ("free call", "fn f() { tgt(); }", Call),
+            ("generic call", "fn f() { tgt::<u8>(); }", Call),
+            ("macro call", "fn f() { tgt!(); }", Macro),
+            ("path call, last", "fn f() { S::tgt(); }", Mention),
+            ("path call, first", "fn f() { tgt::new(); }", Mention),
+            ("method call", "fn f(x: S) { x.tgt(); }", Mention),
+            ("type position", "fn f(x: tgt) {}", Type),
+            ("type argument", "fn f(x: Vec<tgt>) {}", Type),
+            ("impl target", "impl tgt {}", Type),
+            ("struct literal", "fn f() { let _ = tgt { a: 1 }; }", Type),
+            ("use", "use a::tgt;", Mention),
+            ("attribute", "#[tgt] fn f() {}", Mention),
+            ("value use", "fn f() { let _ = tgt; }", Mention),
+            ("argument", "fn f() { g(tgt); }", Mention),
+            ("macro token tree", "fn f() { m!(tgt); }", Mention),
+        ];
+        let python: &[(&str, &str, Pos)] = &[
+            ("free call", "tgt()", Call),
+            ("decorator", "@tgt\ndef f(): pass", Call),
+            ("decorator call", "@tgt(1)\ndef f(): pass", Call),
+            ("method call", "a.tgt()", Mention),
+            ("annotation", "def f(x: tgt): pass", Type),
+            ("return annotation", "def f() -> tgt: pass", Type),
+            ("variable annotation", "x: tgt = 1", Type),
+            ("generic annotation", "def f(x: tgt[int]): pass", Type),
+            ("base class", "class C(tgt): pass", Type),
+            ("import", "import tgt", Mention),
+            ("import from", "from a import tgt", Mention),
+            ("value use", "x = tgt", Mention),
+            ("argument", "f(tgt)", Mention),
+        ];
+        for (lang, table) in [(Language::Rust, rust), (Language::Python, python)] {
+            for &(what, src, want) in table {
+                let src = format!("{src}\n");
+                let s = symbols(lang, &src);
+                let got: Vec<Pos> = s
+                    .idents
+                    .iter()
+                    .filter(|i| ident_text(&src, i) == "tgt")
+                    .map(|i| i.pos)
+                    .collect();
+                assert!(!got.is_empty(), "{lang:?} {what}: no identifier in {src}");
+                assert!(
+                    got.iter().all(|&p| p == want),
+                    "{lang:?} {what}: {got:?}, want {want:?}, in {src}"
+                );
+            }
+        }
+    }
+
+    /// Which kinds of definition each position fits (R78): a call names a
+    /// function or a class, a type position a type, and a mention any kind.
+    #[test]
+    fn a_position_fits_the_kinds_it_can_name() {
+        use SymKind::*;
+        let all = [
+            Function, Struct, Enum, Union, Trait, Type, Const, Static, Macro, Module, Class,
+        ];
+        let fits = |p: Pos| -> Vec<SymKind> { all.into_iter().filter(|&k| p.fits(k)).collect() };
+        assert_eq!(fits(Pos::Call), [Function, Class]);
+        assert_eq!(fits(Pos::Type), [Struct, Enum, Union, Trait, Type, Class]);
+        assert_eq!(fits(Pos::Macro), [Macro]);
+        assert_eq!(fits(Pos::Mention), all);
     }
 
     /// Every kind name and field name the class table uses is in the grammar the

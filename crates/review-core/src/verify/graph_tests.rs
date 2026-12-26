@@ -667,11 +667,15 @@ fn more_edges_than_the_hunks_allow_are_refused_before_any_edge_is_read() {
 /// the code under test: one group edge and at most eight `governs` edges for
 /// each hunk, and one `moved_from` edge for each item pair, where an item has
 /// two lines or more and lies in the old range of one hunk, and one `defines`
-/// edge at most for each hunk and symbol node, and at most 100,000 (R77).
+/// edge at most for each hunk and symbol node, and at most 100,000 (R77), and
+/// at most 64 `uses` edges from each symbol node, and at most 100,000 (R78).
 fn honest_edge_bound(m: &Model) -> usize {
     let moves: usize = m.hunks.iter().map(|h| h.old_len / 2).sum();
     let symbols = m.nodes.iter().filter(|n| n.kind != NodeKind::Doc).count();
-    m.hunks.len() * 9 + moves.min(50_000) + (symbols * m.hunks.len()).min(100_000)
+    m.hunks.len() * 9
+        + moves.min(50_000)
+        + (symbols * m.hunks.len()).min(100_000)
+        + (symbols * 64).min(100_000)
 }
 
 #[test]
@@ -1103,43 +1107,319 @@ fn a_defines_edge_must_run_from_a_hunk_to_a_changed_symbol() {
     f.fails(&sorted(m), "graph_endpoint");
 }
 
-#[test]
-fn a_uses_edge_is_refused_until_a_stage_emits_it() {
-    let f = symbols();
-    let (a, b) = (
-        f.m.nodes[symbol_node(&f.m, "alpha")].id.clone(),
-        f.m.nodes[symbol_node(&f.m, "beta")].id.clone(),
-    );
-    let h = f.m.hunks[0].clone();
-    for provenance in [Provenance::Approximate, Provenance::Inferred] {
-        let mut m = f.m.clone();
-        let e = Edge::new(
-            EdgeKind::Uses,
-            a.clone(),
-            b.clone(),
-            provenance,
-            vec![new_span(&h)],
-            1,
-            None,
-        )
-        .expect("a uses edge builds");
-        m.edges.push(e);
-        f.fails(&sorted(m), "graph_endpoint");
-    }
-    // Between two hunks, which the other kinds allow.
-    let mut m = f.m.clone();
-    let e = Edge::new(
+// ---- `uses` edges (M1.5b Task 32, R78, R80) ----
+//
+// Task 32 replaces `a_uses_edge_is_refused_until_a_stage_emits_it`, which pinned
+// the placeholder that refused every `uses` edge until a stage emitted one. A
+// stage emits them now, so the tests below pin the checks that took its place.
+
+const USES_OLD: &str = "fn alpha() -> u8 {\n    1\n}\n\nfn caller() {\n    alpha();\n}\n";
+const USES_NEW: &str = "fn alpha() -> u8 {\n    2\n}\n\nfn caller() {\n    alpha();\n}\n";
+
+/// `alpha` changes and `caller` calls it, so `caller` is an affected symbol; `beta`
+/// changes in another file. Nodes in order: changed `alpha`, changed `beta`, then
+/// the affected `caller`. Edges: two `defines` and one `uses`, `caller` to `alpha`.
+fn uses_fx() -> Fx {
+    let mut repo = RepoBuilder::new();
+    repo.write("a.rs", USES_OLD.as_bytes());
+    repo.write("b.rs", RS_OLD.replace("alpha", "beta").as_bytes());
+    let base = repo.commit("base");
+    repo.write("a.rs", USES_NEW.as_bytes());
+    repo.write("b.rs", RS_NEW.replace("alpha", "beta").as_bytes());
+    let head = repo.commit("head");
+    fx(Scenario { repo, base, head })
+}
+
+fn id_of(m: &Model, name: &str) -> String {
+    m.nodes[symbol_node(m, name)].id.clone()
+}
+
+/// A `uses` edge with one span on the new side of file `file`.
+fn uses_between(from: &str, to: &str, p: Provenance, file: usize) -> Edge {
+    Edge::new(
         EdgeKind::Uses,
-        f.m.hunks[0].id.clone(),
-        f.m.hunks[1].id.clone(),
-        Provenance::Inferred,
-        vec![new_span(&h)],
+        from.to_owned(),
+        to.to_owned(),
+        p,
+        vec![Span {
+            file,
+            side: SpanSide::New,
+            start: 5,
+            len: 1,
+        }],
         1,
         None,
     )
-    .expect("a uses edge builds");
-    m.edges.push(e);
-    f.fails(&sorted(m), "graph_endpoint");
+    .expect("a uses edge builds")
+}
+
+#[test]
+fn an_honest_uses_model_passes_and_has_the_expected_shape() {
+    let f = uses_fx();
+    let kinds: Vec<NodeKind> = f.m.nodes.iter().map(|n| n.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            NodeKind::ChangedSymbol,
+            NodeKind::ChangedSymbol,
+            NodeKind::AffectedSymbol
+        ]
+    );
+    let edges: Vec<EdgeKind> = f.m.edges.iter().map(|e| e.kind).collect();
+    assert_eq!(
+        edges,
+        [EdgeKind::Defines, EdgeKind::Defines, EdgeKind::Uses]
+    );
+    let u = &f.m.edges[kind_at(&f.m, EdgeKind::Uses)];
+    assert_eq!(u.from, id_of(&f.m, "caller"));
+    assert_eq!(u.to, id_of(&f.m, "alpha"));
+    assert_eq!(u.provenance, Provenance::Approximate);
+    assert_eq!((u.evidence.len(), u.evidence_total), (1, 1));
+    f.passes(&f.m);
+}
+
+#[test]
+fn a_uses_edge_runs_from_a_symbol_node_to_a_changed_symbol() {
+    let f = uses_fx();
+    let (alpha, beta, caller) = (
+        id_of(&f.m, "alpha"),
+        id_of(&f.m, "beta"),
+        id_of(&f.m, "caller"),
+    );
+    let hunk = f.m.hunks[0].id.clone();
+    let file = f.m.hunks[0].file;
+    let own = kind_at(&f.m, EdgeKind::Uses);
+    // Changed to changed, and affected to changed, are shaped right: only the
+    // recompute knows whether the edge should exist.
+    for from in [&alpha, &caller] {
+        let mut m = f.m.clone();
+        m.edges
+            .push(uses_between(from, &beta, Provenance::Inferred, file));
+        f.independent(&sorted(m), &Options::default())
+            .unwrap_or_else(|e| panic!("{from}: {e}"));
+    }
+    for (what, from, to) in [
+        ("from a hunk", hunk.clone(), alpha.clone()),
+        ("to a hunk", caller.clone(), hunk.clone()),
+        ("to an affected symbol", alpha.clone(), caller.clone()),
+        ("from nothing", "00".to_owned(), alpha.clone()),
+        ("to nothing", caller.clone(), "00".to_owned()),
+        ("between two hunks", hunk.clone(), f.m.hunks[1].id.clone()),
+    ] {
+        let mut m = f.m.clone();
+        m.edges[own].from = from;
+        m.edges[own].to = to;
+        let got = f.fails(&sorted(m), "graph_endpoint");
+        assert!(got.starts_with("graph_endpoint ("), "{what}: {got}");
+    }
+}
+
+#[test]
+fn a_uses_edge_is_approximate_or_inferred_and_never_deterministic() {
+    let f = uses_fx();
+    let at = kind_at(&f.m, EdgeKind::Uses);
+    for (p, ok) in [
+        (Provenance::Approximate, true),
+        (Provenance::Inferred, true),
+        (Provenance::Deterministic, false),
+    ] {
+        let mut m = f.m.clone();
+        m.edges[at].provenance = p;
+        if ok {
+            f.independent(&m, &Options::default())
+                .unwrap_or_else(|e| panic!("{p:?}: {e}"));
+        } else {
+            f.fails(&m, "graph_provenance");
+        }
+    }
+}
+
+#[test]
+fn a_uses_edge_to_itself_is_graph_self_edge() {
+    let f = uses_fx();
+    let at = kind_at(&f.m, EdgeKind::Uses);
+    let mut m = f.m.clone();
+    m.edges[at].to = m.edges[at].from.clone();
+    f.fails(&m, "graph_self_edge");
+}
+
+#[test]
+fn a_node_has_at_most_64_uses_edges_in_each_direction_counted_before_any_edge_is_read() {
+    let f = uses_fx();
+    let caller = id_of(&f.m, "caller");
+    let alpha = id_of(&f.m, "alpha");
+    let file = f.m.hunks[0].file;
+    let many = |n: usize, out: bool| -> Model {
+        let mut m = f.m.clone();
+        // Out of order and into nothing: a check that reads the edges first says
+        // another code. The count is read first.
+        for i in 0..n {
+            let other = format!("{i:064x}");
+            let e = if out {
+                uses_between(&caller, &other, Provenance::Inferred, file)
+            } else {
+                uses_between(&other, &alpha, Provenance::Inferred, file)
+            };
+            m.edges.push(e);
+        }
+        m
+    };
+    for out in [true, false] {
+        // The honest edge and 63 more make 64: the count is not the failure,
+        // the order is.
+        let got = f.fails(&many(63, out), "graph_order");
+        assert!(got.starts_with("graph_order ("), "{out}: {got}");
+        // 65 is one too many.
+        let got = f.fails(&many(64, out), "graph_edge_count");
+        assert!(
+            got.contains(if out { "from a node" } else { "to a node" }),
+            "{out}: {got}"
+        );
+    }
+    // The `defines` edges are not counted: a node has as many as the hunks give.
+    let at = kind_at(&f.m, EdgeKind::Defines);
+    let mut m = f.m.clone();
+    m.edges = vec![m.edges[at].clone(); 70];
+    let got = f.fails(&m, "graph_order");
+    assert!(got.starts_with("graph_order ("), "{got}");
+}
+
+#[test]
+fn the_edge_cap_adds_64_uses_edges_for_each_symbol_node() {
+    let f = uses_fx();
+    // 3 symbol nodes, 2 hunks: 2 * 9 + 3 * 2 + 3 * 64 in all.
+    let cap = f.m.hunks.len() * 9 + 3 * f.m.hunks.len() + 3 * 64;
+    assert_eq!(cap, honest_edge_bound(&f.m));
+    let at = kind_at(&f.m, EdgeKind::Uses);
+    let mut m = f.m.clone();
+    m.edges = vec![m.edges[at].clone(); cap + 1];
+    let got = f.fails(&m, "graph_span");
+    assert_eq!(
+        got,
+        format!("graph_span ({} edges, at most {cap})", cap + 1)
+    );
+    // At the cap the count is fine: the failure is the order.
+    m.edges.pop();
+    let got = f.fails(&m, "graph_order");
+    assert!(got.starts_with("graph_order ("), "{got}");
+}
+
+#[test]
+fn a_uses_edge_keeps_its_evidence_to_the_total_and_to_32() {
+    let f = uses_fx();
+    let at = kind_at(&f.m, EdgeKind::Uses);
+    let file = f.m.hunks[0].file;
+    let span = Span {
+        file,
+        side: SpanSide::New,
+        start: 5,
+        len: 1,
+    };
+    let with = |spans: Vec<Span>, total: usize| -> Model {
+        let mut m = f.m.clone();
+        m.edges[at].evidence = spans;
+        m.edges[at].evidence_total = total;
+        m
+    };
+    // 32 of 100 is the engine's own shape, and so is none of an unchanged file.
+    f.independent(&with(vec![span; 32], 100), &Options::default())
+        .expect("32 of 100");
+    f.independent(&with(vec![span; 3], 3), &Options::default())
+        .expect("3 of 3");
+    f.independent(&with(Vec::new(), 4), &Options::default())
+        .expect("no span for sites in unchanged files");
+    // More spans than the total, more than 32, or a total of 0.
+    for (what, spans, total) in [
+        ("more than the total", vec![span; 2], 1),
+        ("more than 32", vec![span; 33], 100),
+        ("a total of 0", Vec::new(), 0),
+    ] {
+        let got = f.fails(&with(spans, total), "graph_span");
+        assert!(got.starts_with("graph_span ("), "{what}: {got}");
+    }
+    // The span itself: a file past the files, the old side, more than one line.
+    for (what, bad) in [
+        ("on no file", Span { file: 99, ..span }),
+        (
+            "on the old side",
+            Span {
+                side: SpanSide::Old,
+                ..span
+            },
+        ),
+        ("two lines", Span { len: 2, ..span }),
+        ("no line", Span { len: 0, ..span }),
+    ] {
+        let got = f.fails(&with(vec![bad], 1), "graph_span");
+        assert!(got.starts_with("graph_span ("), "{what}: {got}");
+    }
+}
+
+#[test]
+fn ten_million_spans_on_a_uses_edge_are_refused_by_their_length() {
+    // The model has no JSON reader, so a list of 10,000,000 spans is not built:
+    // 300,000 are, which tells a check that reads the length first from one that
+    // walks the spans. Span 0 is bad in its own way.
+    let f = uses_fx();
+    let at = kind_at(&f.m, EdgeKind::Uses);
+    let bad = Span {
+        file: usize::MAX,
+        side: SpanSide::Old,
+        start: usize::MAX,
+        len: usize::MAX,
+    };
+    let mut m = f.m.clone();
+    m.edges[at].evidence = vec![bad; 300_000];
+    m.edges[at].evidence_total = 10_000_000;
+    let got = f.fails(&m, "graph_span");
+    assert_eq!(
+        got,
+        format!("graph_span (edge {at}: 300000 spans, at most 32)")
+    );
+}
+
+#[test]
+fn a_removed_uses_edge_with_its_node_fails_the_recompute() {
+    let f = uses_fx();
+    let at = kind_at(&f.m, EdgeKind::Uses);
+    let mut m = f.m.clone();
+    let from = m.edges[at].from.clone();
+    m.edges.remove(at);
+    m.nodes.retain(|n| n.id != from);
+    f.recompute_fails(&m, "nodes");
+}
+
+#[test]
+fn an_added_uses_edge_or_a_changed_provenance_fails_the_recompute() {
+    let f = uses_fx();
+    let (alpha, beta) = (id_of(&f.m, "alpha"), id_of(&f.m, "beta"));
+    let file = f.m.hunks[0].file;
+    let mut m = f.m.clone();
+    m.edges
+        .push(uses_between(&alpha, &beta, Provenance::Inferred, file));
+    f.recompute_fails(&sorted(m), "edges");
+    let at = kind_at(&f.m, EdgeKind::Uses);
+    let mut m = f.m.clone();
+    m.edges[at].provenance = Provenance::Inferred;
+    f.recompute_fails(&m, "edges");
+    // The evidence counts too.
+    let mut m = f.m.clone();
+    m.edges[at].evidence_total = 2;
+    f.recompute_fails(&m, "edges");
+}
+
+#[test]
+fn the_uses_incomplete_codes_are_known_and_shaped_by_the_checks() {
+    let f = uses_fx();
+    let known = [
+        "uses_candidates",
+        "uses_edges",
+        "uses_edges_per_node",
+        "uses_records",
+    ];
+    let mut m = f.m.clone();
+    m.graph.incomplete = known.map(str::to_owned).to_vec();
+    f.recompute_fails(&m, "graph");
 }
 
 #[test]
@@ -1256,11 +1536,12 @@ fn a_symbol_edge_must_keep_its_evidence_inside_its_hunk() {
 #[test]
 fn the_edge_cap_counts_defines_edges_by_the_symbol_nodes_and_hunks() {
     let f = symbols();
-    // Two hunks, two symbol nodes: at most hunks * 9 + 2 * 2 edges in all. A
-    // model with more is refused by count, before any edge is read.
+    // Two hunks, two symbol nodes: at most hunks * 9 + 2 * 2 edges of the other
+    // kinds, and 2 * 64 of `uses` (R78, R80). A model with more is refused by
+    // count, before any edge is read.
     let mut m = f.m.clone();
     let at = kind_at(&m, EdgeKind::Defines);
-    let cap = m.hunks.len() * 9 + m.nodes.len() * m.hunks.len();
+    let cap = m.hunks.len() * 9 + m.nodes.len() * m.hunks.len() + m.nodes.len() * 64;
     m.edges = vec![m.edges[at].clone(); cap + 10];
     let got = f.fails(&m, "graph_span");
     assert!(got.contains("edges, at most"), "{got}");
