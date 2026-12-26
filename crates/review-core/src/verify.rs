@@ -165,7 +165,7 @@ fn independent_checks_with_lock_cap(
     check_structure(model, opts, repo.hex_len())?;
     let modes = check_paths(repo, model, opts)?;
     check_not_analyzed(model)?;
-    graph_checks::check_graph(model, opts)?;
+    graph_checks::check_graph(model)?;
     let content = check_files(repo, model, opts, &modes, lock_cap)?;
     graph_checks::check_move_bytes(repo, model, opts)?;
     // After `check_files`: a file that lost its hunks to a claim is refused there

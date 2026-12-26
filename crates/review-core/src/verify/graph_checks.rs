@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::escape_text;
+use crate::model::governs::MAX_DOCS_PER_HUNK;
 use crate::model::graph::{
     DocState, Edge, EdgeKind, Span, SpanSide, doc_id, provenance_allowed, span_side,
 };
@@ -29,10 +30,30 @@ const KNOWN_INCOMPLETE: [&str; 4] = ["bad_object", "dir_entries", "docs_per_hunk
 /// Most spans of one edge: two for each of at most 32 item pairs (R69).
 const MAX_SPANS: usize = 2 * MAX_EVIDENCE_ITEMS;
 
-/// Most edges for each hunk the options allow, in all (R74): three per hunk
-/// from the groups and the moves, and the docs of a hunk are at most eight, so
-/// 64 is a bound that no honest model nears.
-const EDGES_PER_HUNK: usize = 64;
+/// Most edges for a model (R74), worked out from the hunks the model holds, which
+/// step 1 has bounded, and not from `max_hunks`: that counts line hunks only,
+/// and a hunk of no lines (a file past the limit, a binary, a symlink) is a
+/// hunk too.
+///
+/// - Each hunk has at most one group edge from it: a hunk is a member of one
+///   group, or a deviant of the largest one (R70).
+/// - Each hunk has at most `MAX_DOCS_PER_HUNK` `governs` edges to it (R72).
+/// - A `moved_from` edge has at least one item pair, and each pair is a removed
+///   item, of two lines or more, inside the old range of the hunk it is `from`,
+///   and no two items share a line. So the edges from a hunk are at most half
+///   its old lines, and the edges in all are at most `MAX_PAIRS`.
+fn edge_cap(model: &Model) -> usize {
+    let moves = model
+        .hunks
+        .iter()
+        .fold(0usize, |sum, h| sum.saturating_add(h.old_len / 2))
+        .min(MAX_PAIRS);
+    model
+        .hunks
+        .len()
+        .saturating_mul(1 + MAX_DOCS_PER_HUNK)
+        .saturating_add(moves)
+}
 
 /// Most item pairs of all `moved_from` edges together: each pair spends two of
 /// the `MAX_MOVE_ITEMS` items the engine keeps (R71).
@@ -73,11 +94,11 @@ fn inside(s: &Span, h: &ModelHunk) -> bool {
 /// before it is walked. The work holds no allocation sized by a model value but
 /// one flag for each node and two lookups over the hunks and files already in
 /// memory.
-pub(super) fn check_graph(model: &Model, opts: &Options) -> Result<(), Error> {
+pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
     let (nodes, edges) = (&model.nodes, &model.edges);
 
     // Counts first.
-    let cap = opts.max_hunks.saturating_mul(EDGES_PER_HUNK);
+    let cap = edge_cap(model);
     if edges.len() > cap {
         return Err(fail(
             "graph_span",

@@ -55,7 +55,7 @@ What `nodes` holds:
 | `MAX_DOCS_PER_HUNK` | 8 | A real chain is a few docs: this repo has two levels. Eight is four levels with both names. It bounds edges per hunk from `governs`. |
 | `MAX_DIR_ENTRIES` | 65,536 entries scanned per directory | A scan of 249,003 entries took 7 ms (S6), so the cap is no time limit. It bounds a directory that a hostile base tree makes huge, and no real directory with docs is near it. |
 | Tree reads | one per distinct existing ancestor directory, at most `max_changed_files` | A 1,024-deep path reads 1,025 trees. Tested with a read counter. |
-| Verifier: edges | `max_hunks` times 64 in all (320,000 at the default) | Counts are read before any walk. The engine makes at most one `moved_from` edge for each hunk pair and 8 `governs` edges for each hunk, and 64 is a bound that no honest model nears. |
+| Verifier: edges | hunks times 9, plus the item pairs the old lines allow (at most 50,000) | Counts are read before any walk, from the hunks of the model (step 1 bounded them), not from `max_hunks`: that counts line hunks only, and a hunk of no lines can have 8 `governs` edges (review F3). A hunk has at most one group edge from it and at most 8 `governs` edges to it. A `moved_from` edge has an item pair, an item has 2 lines or more and lies in the old range of its `from` hunk, so the moves are at most half the old lines. |
 | Verifier: spans | 64 for each edge (twice the 32 pairs) | Same reason as the evidence cap. |
 | Verifier: item pairs | 50,000 in all (`MAX_MOVE_ITEMS` over 2) | Each pair spends two kept items, so a model with more pairs lies. `graph_move_bytes` reads at most this many spans. |
 | Verifier: nodes | no more than edges | A doc is a node only if an edge uses it. |

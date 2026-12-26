@@ -634,27 +634,23 @@ fn an_edge_with_no_evidence_is_graph_span() {
 }
 
 #[test]
-fn more_edges_than_max_hunks_times_64_is_refused_before_any_edge_is_read() {
+fn more_edges_than_the_hunks_allow_are_refused_before_any_edge_is_read() {
+    // The cap is worked out from the hunks of the model (F3), not from
+    // `max_hunks times 64` as it was.
     let f = group();
-    let line_hunks = f.m.hunks.iter().filter(|h| !is_zero(h)).count();
-    let opts = Options {
-        max_hunks: line_hunks,
-        ..Options::default()
-    };
-    let cap = line_hunks * 64;
+    let cap = honest_edge_bound(&f.m);
     let mut m = f.m.clone();
-    // The first edge is also out of order, and 64 per hunk is the bound of the
-    // whole list: the count is read first.
+    // The first edge is also out of order: the count is read first.
     let dup = m.edges[0].clone();
     m.edges = vec![dup; cap + 1];
-    let got = f.fails_with(&m, &opts, "graph_span");
+    let got = f.fails(&m, "graph_span");
     assert_eq!(
         got,
         format!("graph_span ({} edges, at most {cap})", cap + 1)
     );
     // At the cap the count is fine: the failure is the order.
     m.edges.pop();
-    let got = f.fails_with(&m, &opts, "graph_order");
+    let got = f.fails(&m, "graph_order");
     assert!(got.starts_with("graph_order ("), "{got}");
 }
 
@@ -681,8 +677,9 @@ fn the_edge_cap_comes_from_the_hunks_of_the_model_and_not_from_max_hunks() {
             ..Options::default()
         };
         let cap = honest_edge_bound(&m);
-        let n = m.hunks.len() * 11 + 1;
-        assert!(n > cap, "the forged list is over the bound");
+        // Over 11 for each hunk, and over the bound: `rich` has hunks that
+        // remove many lines, so its bound is the larger.
+        let n = (m.hunks.len() * 11 + 1).max(cap + 1);
         let mut dup = m.edges[0].clone();
         dup.evidence[0].file = usize::MAX;
         m.edges = vec![dup; n];

@@ -261,7 +261,7 @@ pub(crate) mod classify;
 pub(crate) mod content;
 mod facts;
 pub(crate) mod flags;
-mod governs;
+pub(crate) mod governs;
 pub mod graph;
 mod groups;
 pub(crate) mod items;
