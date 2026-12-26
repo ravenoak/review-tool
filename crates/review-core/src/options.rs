@@ -69,6 +69,13 @@ pub struct Options {
     /// lexer work and, with the callback cap, the parse actions of the whole
     /// model, with counters only: no clock (I5). Must be above 0.
     pub max_total_parse_bytes: u64,
+    /// Most identifier records the symbol index keeps in one model (R75): one
+    /// 16-byte record for each identifier of each side that parsed clean, in
+    /// file order. Past it the index of that side stops recording, and the next
+    /// sides get none; definitions are still found, and the graph says so
+    /// (`uses_records`). A count, so the model does not depend on the machine
+    /// (I5). 0 keeps no records.
+    pub max_index_records: usize,
 }
 
 impl Default for Options {
@@ -84,6 +91,7 @@ impl Default for Options {
             max_tree_depth: 1024,
             max_glob_work: 1 << 33,
             max_total_parse_bytes: 8 * 1024 * 1024,
+            max_index_records: 2_000_000,
         }
     }
 }

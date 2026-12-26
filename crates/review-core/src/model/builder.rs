@@ -18,6 +18,7 @@ use super::kinds::{self, Input, Relations};
 use super::language::{Language, language_for_path, unsupported_language};
 use super::moves::{Candidate, Side, candidate};
 use super::rules::read_rule_sources;
+use super::symbols::{self, Symbols};
 use super::whitespace::{byte_range, line_starts, whitespace_only};
 use super::{
     ContentKind, Model, ModelFile, ModelHunk, NotAnalyzed, Reason, Revisions, Rules,
@@ -58,6 +59,10 @@ thread_local! {
     /// A walk cap that replaces `facts::walk_cap` while it is `Some`, so a test
     /// can force `extract` to give up on a side.
     pub(crate) static WALK_CAP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// One entry for each side `symbols::collect` ran on, on this thread: the
+    /// room it was given, and `(definitions, records, cut)` when it found symbols.
+    pub(crate) static COLLECTED: std::cell::RefCell<Vec<(usize, Option<(usize, usize, bool)>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The most nodes a walk of a side of `len` bytes may visit (R62). Tests can
@@ -146,6 +151,9 @@ struct Work {
     /// (R71), and whether any was dropped.
     items_used: usize,
     items_dropped: bool,
+    /// The identifier records the symbol indexes of this model hold so far,
+    /// against `Options::max_index_records` (R75).
+    idents_used: usize,
 }
 
 /// What the parse of a pair in a language gave: its reason (`None`: both sides
@@ -165,6 +173,16 @@ struct Parsed {
     items: Option<Rc<Vec<Item>>>,
     /// Items of the pair were dropped to fit that room.
     items_cut: bool,
+    /// The symbols of each side that parsed clean and whose walk finished (R75),
+    /// from the same parse as the facts (R62). Read by the changed-symbol stage
+    /// (Task 30).
+    old_symbols: Option<Rc<Symbols>>,
+    new_symbols: Option<Rc<Symbols>>,
+    /// A side that parsed clean has no symbols because its walk passed the cap:
+    /// `graph.incomplete` gets `symbols_walk` (Task 31).
+    symbols_walk: bool,
+    /// An index was cut at the record cap: `uses_records` (Task 32).
+    idents_cut: bool,
 }
 
 /// What the facts proved about one line hunk of a pair.
@@ -565,6 +583,8 @@ fn parse_reason(
     // which is for work.
     let mut answer = None;
     let (mut old_facts, mut new_facts): (Option<SideFacts>, Option<SideFacts>) = (None, None);
+    let (mut old_symbols, mut new_symbols) = (None, None);
+    let (mut symbols_walk, mut idents_cut) = (false, false);
     let mut all_facts = true;
     for (is_old, side) in sides {
         let len = side.len() as u64;
@@ -584,12 +604,23 @@ fn parse_reason(
         // that passes the budget the side keeps its verdict, and the next side
         // and every later file are refused.
         work.parse_used += len;
+        // What is left of the model's identifier records (R75).
+        let room = opts.max_index_records.saturating_sub(work.idents_used);
         let (verdict, counters, got) =
             work.parsers
                 .parse_with(lang, side, Limits::DEFAULT, |tree| {
                     #[cfg(test)]
                     EXTRACTS.with(|c| c.set(c.get() + 1));
-                    facts::extract(lang, tree, side, side_walk_cap(side.len()))
+                    let cap = side_walk_cap(side.len());
+                    let syms = symbols::collect(lang, tree, side, cap, room);
+                    #[cfg(test)]
+                    COLLECTED.with(|c| {
+                        let seen = syms
+                            .as_ref()
+                            .map(|(s, cut)| (s.defs.len(), s.idents.len(), *cut));
+                        c.borrow_mut().push((room, seen));
+                    });
+                    (facts::extract(lang, tree, side, cap), syms)
                 });
         work.parse_used = work
             .parse_used
@@ -601,12 +632,21 @@ fn parse_reason(
             answer = Some(reason);
             break;
         }
-        let got = got.flatten();
+        // The verdict is clean here, so the closure ran.
+        let (got, syms) = got.unwrap_or_default();
         all_facts &= got.is_some();
+        symbols_walk |= syms.is_none();
+        let syms = syms.map(|(s, cut)| {
+            idents_cut |= cut;
+            work.idents_used = work.idents_used.saturating_add(s.idents.len());
+            Rc::new(s)
+        });
         if is_old {
             old_facts = got;
+            old_symbols = syms;
         } else {
             new_facts = got;
+            new_symbols = syms;
         }
     }
     // The proofs need every side that exists to have parsed clean (R62). The
@@ -630,6 +670,10 @@ fn parse_reason(
         proofs,
         items,
         items_cut,
+        old_symbols,
+        new_symbols,
+        symbols_walk,
+        idents_cut,
     };
     work.parsed.insert(key, parsed.clone());
     parsed
@@ -1959,6 +2003,76 @@ mod tests {
         assert_eq!(sides_parsed(), 2, "one parse for each side");
         assert_eq!(EXTRACTS.with(|c| c.get()), 2, "one extract for each side");
         assert_eq!(kinds_in(&m), [ChangeKind::WhitespaceOnly; 3]);
+    }
+
+    // ---- M1.5b: symbols come from the same parse (R62, R75) ----
+
+    use super::COLLECTED;
+
+    /// `(room, Some((definitions, records, cut)))` for each side collected.
+    type Seen = Vec<(usize, Option<(usize, usize, bool)>)>;
+
+    fn collected_after<T>(f: impl FnOnce() -> T) -> (T, Seen) {
+        COLLECTED.with(|c| c.borrow_mut().clear());
+        let out = f();
+        (out, COLLECTED.with(|c| c.borrow().clone()))
+    }
+
+    /// A pair seen under three paths is collected once for each side, inside the
+    /// parse of that side: no side is parsed a second time.
+    #[test]
+    fn symbols_are_collected_once_for_each_side_with_no_second_parse() {
+        let (repo, base, head) = reindent_at(&["a.rs", "b.rs", "c.rs"]);
+        reset_parses();
+        let (_, seen) = collected_after(|| {
+            build_model(repo.path(), &base, &head, None, &Options::default()).unwrap()
+        });
+        assert_eq!(sides_parsed(), 2, "one parse for each side");
+        assert_eq!(seen.len(), 2, "one collect for each side: {seen:?}");
+        for (room, found) in &seen {
+            let (defs, idents, cut) = found.expect("symbols");
+            assert_eq!((defs, cut), (1, false));
+            assert!(idents > 0 && idents <= *room);
+        }
+    }
+
+    /// The identifier records are one budget for the model: the second side gets
+    /// what the first left, and the cap is `Options::max_index_records`.
+    #[test]
+    fn the_index_record_cap_is_shared_by_the_sides_of_a_model() {
+        let (repo, base, head) = reindent_at(&["a.rs"]);
+        let run = |cap: usize| {
+            let opts = Options {
+                max_index_records: cap,
+                ..Options::default()
+            };
+            collected_after(|| build_model(repo.path(), &base, &head, None, &opts).unwrap()).1
+        };
+        let seen = run(Options::default().max_index_records);
+        let (first, second) = (seen[0].1.expect("old"), seen[1].1.expect("new"));
+        assert_eq!(seen[0].0, 2_000_000);
+        assert_eq!(seen[1].0, 2_000_000 - first.1, "the room left");
+        assert_eq!((first.2, second.2), (false, false));
+        // A cap of 3 fills with the old side: the new side gets none.
+        assert_eq!(run(3), [(3, Some((1, 3, true))), (0, Some((1, 0, true)))]);
+        assert_eq!(run(0), [(0, Some((1, 0, true))), (0, Some((1, 0, true)))]);
+    }
+
+    /// A side whose walk passes the cap has no symbols, and the model is the same
+    /// one that a model with symbols builds (they add nothing yet).
+    #[test]
+    fn a_side_over_the_walk_cap_collects_no_symbols() {
+        let (repo, base, head) = reindent_at(&["a.rs"]);
+        let opts = Options::default();
+        let (with, _) =
+            collected_after(|| build_model(repo.path(), &base, &head, None, &opts).unwrap());
+        let (without, seen) = collected_after(|| {
+            with_walk_cap(Some(0), || {
+                build_model(repo.path(), &base, &head, None, &opts).unwrap()
+            })
+        });
+        assert_eq!(seen, [(2_000_000, None), (2_000_000, None)]);
+        assert_eq!(with.not_analyzed, without.not_analyzed);
     }
 
     /// Facts are read inside the parse that R56 charges, so the charge is the same

@@ -337,6 +337,22 @@ fn default_parse_budget_is_eight_mebibytes() {
     assert_eq!(json["max_total_parse_bytes"], 8 * 1024 * 1024);
 }
 
+#[test]
+fn default_index_record_cap_is_two_million() {
+    assert_eq!(Options::default().max_index_records, 2_000_000);
+    // It is serialized, so the analyzer version hashes it (ADR 0012).
+    let json = serde_json::to_value(Options::default()).expect("serializes");
+    assert_eq!(json["max_index_records"], 2_000_000);
+    let more = Options {
+        max_index_records: 1,
+        ..Options::default()
+    };
+    assert_ne!(
+        review_core::analyzer_version(&more),
+        review_core::analyzer_version(&Options::default())
+    );
+}
+
 /// The `parse_reasons` fixture shows each reason on the files that earn it, and
 /// every file keeps its line hunks (R59). `check` passes on it.
 #[test]
