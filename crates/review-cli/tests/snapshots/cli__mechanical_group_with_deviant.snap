@@ -413,7 +413,260 @@ expression: redact(out.stdout_text())
     }
   ],
   "nodes": [],
-  "edges": [],
+  "edges": [
+    {
+      "kind": "same_edit_as",
+      "from": "2a6a6de0be6ee2e83f37969b511ec126722dde0bc533b9daa52eed20d06e1672",
+      "to": "0f38ab4822afac2678d52a02c52af67d71ae8afe81708e3b28b4d81171bbab7d",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 6,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        },
+        {
+          "file": 3,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 2
+    },
+    {
+      "kind": "same_edit_as",
+      "from": "3067f2d63c46bdc30524acbe581a6bda4cba916cb75bafbc400a247599b27eba",
+      "to": "0f38ab4822afac2678d52a02c52af67d71ae8afe81708e3b28b4d81171bbab7d",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 4,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        },
+        {
+          "file": 3,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 2
+    },
+    {
+      "kind": "same_edit_as",
+      "from": "31568d1f7b1bf2cd52fe8e9470da13b4a7291906637b105b745c8e74952e4816",
+      "to": "0f38ab4822afac2678d52a02c52af67d71ae8afe81708e3b28b4d81171bbab7d",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 11,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        },
+        {
+          "file": 3,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 2
+    },
+    {
+      "kind": "same_edit_as",
+      "from": "4c74b7e976a8143ed33252d18ebe5163e85a703905098a7d91891c1406b16d80",
+      "to": "0f38ab4822afac2678d52a02c52af67d71ae8afe81708e3b28b4d81171bbab7d",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 7,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        },
+        {
+          "file": 3,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 2
+    },
+    {
+      "kind": "same_edit_as",
+      "from": "58a35497abbc79fd74a0dbc3a6937b3440efd93cf0df3458479d8a2cc5f5821f",
+      "to": "0f38ab4822afac2678d52a02c52af67d71ae8afe81708e3b28b4d81171bbab7d",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 10,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        },
+        {
+          "file": 3,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 2
+    },
+    {
+      "kind": "same_edit_as",
+      "from": "7045fdcc13e23ddf298518552df06a3938e01085f3c1c3d1ecef6bab9226608d",
+      "to": "0f38ab4822afac2678d52a02c52af67d71ae8afe81708e3b28b4d81171bbab7d",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 9,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        },
+        {
+          "file": 3,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 2
+    },
+    {
+      "kind": "same_edit_as",
+      "from": "9f9378bfed90cb8dbece94af34d64b504eb6efa6fb1a41c568de8a807baaf68c",
+      "to": "0f38ab4822afac2678d52a02c52af67d71ae8afe81708e3b28b4d81171bbab7d",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 5,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        },
+        {
+          "file": 3,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 2
+    },
+    {
+      "kind": "same_edit_as",
+      "from": "a79a4a17666be1312c467f3b6fecfbdae35aabbd2272f817afdab2c34a0afb2c",
+      "to": "0f38ab4822afac2678d52a02c52af67d71ae8afe81708e3b28b4d81171bbab7d",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 1,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        },
+        {
+          "file": 3,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 2
+    },
+    {
+      "kind": "same_edit_as",
+      "from": "aca9ac872cab75b2a64a161cc539aa2f7ae715e21076860168f584538d77943f",
+      "to": "0f38ab4822afac2678d52a02c52af67d71ae8afe81708e3b28b4d81171bbab7d",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 8,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        },
+        {
+          "file": 3,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 2
+    },
+    {
+      "kind": "same_edit_as",
+      "from": "c6c9f706578c54b306917ff7f4a98979d5e1186fb168d3db5cc272a8b9f56a18",
+      "to": "0f38ab4822afac2678d52a02c52af67d71ae8afe81708e3b28b4d81171bbab7d",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 2,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        },
+        {
+          "file": 3,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 2
+    },
+    {
+      "kind": "same_edit_as",
+      "from": "e5e5e1c2dc1f2771ffedc0731e06144c56232eb0467d7f73371cad4d7589ebf6",
+      "to": "0f38ab4822afac2678d52a02c52af67d71ae8afe81708e3b28b4d81171bbab7d",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 0,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        },
+        {
+          "file": 3,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 2
+    },
+    {
+      "kind": "deviates_from",
+      "from": "fc7a47e6598efad1e3aabab03e01c8bbf289cca9c7518ab916c5f3f9c9b80913",
+      "to": "0f38ab4822afac2678d52a02c52af67d71ae8afe81708e3b28b4d81171bbab7d",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 13,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        },
+        {
+          "file": 3,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 2
+    }
+  ],
   "graph": {
     "incomplete": []
   },

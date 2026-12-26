@@ -6,6 +6,8 @@
 //! fingerprint, tier, flag or kind (P4). An edge cannot be built without a
 //! provenance that its kind allows: `Edge::new` is the only way in.
 
+use std::collections::BTreeSet;
+
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -201,9 +203,81 @@ pub fn finish(mut nodes: Vec<Node>, mut edges: Vec<Edge>) -> (Vec<Node>, Vec<Edg
     (nodes, edges)
 }
 
-/// The edges of the mechanical groups (R70). RED stub: returns none.
-pub(crate) fn group_edges(_groups: &[EditGroup], _hunks: &[ModelHunk]) -> Vec<Edge> {
-    Vec::new()
+/// The span a hunk covers: the new side, or the old side for a hunk with no
+/// new lines.
+fn hunk_span(h: &ModelHunk) -> Span {
+    if h.new_len > 0 {
+        Span {
+            file: h.file,
+            side: SpanSide::New,
+            start: h.new_start,
+            len: h.new_len,
+        }
+    } else {
+        Span {
+            file: h.file,
+            side: SpanSide::Old,
+            start: h.old_start,
+            len: h.old_len,
+        }
+    }
+}
+
+/// The edges of the mechanical groups (R70): a star per group, not a clique.
+///
+/// The representative is the member with the smallest hunk `id` (by bytes).
+/// Every other member gets `same_edit_as` to it, every deviant `deviates_from`
+/// (`deterministic`), and every weak deviant `deviates_from` as `approximate`.
+/// A hunk is in at most one role, the first of member, deviant, weak deviant,
+/// and never has an edge to itself. A `HunkRef.hunk` that names no hunk is
+/// skipped. The work is linear in the group sizes.
+pub(crate) fn group_edges(groups: &[EditGroup], hunks: &[ModelHunk]) -> Vec<Edge> {
+    let mut edges = Vec::new();
+    for g in groups {
+        let rep = g
+            .members
+            .iter()
+            .filter_map(|r| usize::try_from(r.hunk).ok())
+            .filter(|&i| i < hunks.len())
+            .min_by(|&a, &b| hunks[a].id.as_bytes().cmp(hunks[b].id.as_bytes()));
+        let Some(rep) = rep else { continue };
+        let rep_span = hunk_span(&hunks[rep]);
+        let mut seen = BTreeSet::from([rep]);
+        let roles = [
+            (&g.members, EdgeKind::SameEditAs, Provenance::Deterministic),
+            (
+                &g.deviants,
+                EdgeKind::DeviatesFrom,
+                Provenance::Deterministic,
+            ),
+            (
+                &g.weak_deviants,
+                EdgeKind::DeviatesFrom,
+                Provenance::Approximate,
+            ),
+        ];
+        for (refs, kind, provenance) in roles {
+            for r in refs {
+                let Ok(i) = usize::try_from(r.hunk) else {
+                    continue;
+                };
+                if i >= hunks.len() || !seen.insert(i) {
+                    continue;
+                }
+                let edge = Edge::new(
+                    kind,
+                    hunks[i].id.clone(),
+                    hunks[rep].id.clone(),
+                    provenance,
+                    vec![hunk_span(&hunks[i]), rep_span],
+                    2,
+                    None,
+                );
+                edges.extend(edge);
+            }
+        }
+    }
+    edges
 }
 
 #[cfg(test)]
