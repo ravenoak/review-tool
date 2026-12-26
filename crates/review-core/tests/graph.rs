@@ -1259,3 +1259,77 @@ fn rules_come_from_the_rules_commit_not_head() {
     check_conservation(s.repo.path(), &m, &Options::default())
         .unwrap_or_else(|e| panic!("check_conservation: {e}"));
 }
+
+// ---- a rules tree that lies (R34): degrade, keep the rest ----
+
+use review_testkit::{Lie, lying_rules};
+
+fn model_with_rules(s: &Scenario, rules: &str) -> Model {
+    build_model(
+        s.repo.path(),
+        &s.base,
+        &s.head,
+        Some(rules),
+        &Options::default(),
+    )
+    .unwrap_or_else(|e| panic!("build_model: {e}"))
+}
+
+fn check_with(s: &Scenario, m: &Model) {
+    check_conservation(s.repo.path(), m, &Options::default())
+        .unwrap_or_else(|e| panic!("check_conservation: {e}"));
+}
+
+#[test]
+fn a_lying_directory_entry_degrades_governs_and_the_rest_of_the_model_is_built() {
+    let (s, rules) = lying_rules(Lie::Directory);
+    let m = model_with_rules(&s, &rules);
+    // `src` names a blob: no entries and no docs there, and no error. The
+    // other hunks keep their edges.
+    assert_eq!(
+        governing(&m, "src/a.txt"),
+        vec![
+            ("AGENTS.md".to_owned(), Scope::Directory),
+            ("docs/STYLE.md".to_owned(), Scope::Glob),
+        ]
+    );
+    assert_eq!(
+        governing(&m, "ok/b.txt"),
+        vec![
+            ("AGENTS.md".to_owned(), Scope::Directory),
+            ("docs/STYLE.md".to_owned(), Scope::Glob),
+            ("ok/CLAUDE.md".to_owned(), Scope::Directory),
+        ]
+    );
+    // The `[[governs]]` doc behind the lying entry is not a node.
+    assert!(m.nodes.iter().all(|n| n.path != "src/STYLE.md"));
+    assert_eq!(m.graph.incomplete, vec!["bad_object".to_owned()]);
+    check_with(&s, &m);
+}
+
+#[test]
+fn a_lying_doc_entry_is_no_doc_and_degrades_governs() {
+    let (s, rules) = lying_rules(Lie::Doc);
+    let m = model_with_rules(&s, &rules);
+    // `AGENTS.md` has a file mode and names a tree. `CLAUDE.md` is fine.
+    assert_eq!(
+        governing(&m, "src/a.txt"),
+        vec![
+            ("CLAUDE.md".to_owned(), Scope::Directory),
+            ("docs/STYLE.md".to_owned(), Scope::Glob),
+        ]
+    );
+    assert!(m.nodes.iter().all(|n| n.path != "AGENTS.md"));
+    assert_eq!(m.graph.incomplete, vec!["bad_object".to_owned()]);
+    check_with(&s, &m);
+}
+
+#[test]
+fn a_rules_tree_that_does_not_lie_has_no_bad_object() {
+    let s = governed(
+        &[("AGENTS.md", RULES), ("a/CLAUDE.md", RULES)],
+        &[],
+        "a/x.txt",
+    );
+    assert!(model_of(&s).graph.incomplete.is_empty());
+}

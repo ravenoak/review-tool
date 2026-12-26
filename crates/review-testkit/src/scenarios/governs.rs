@@ -191,3 +191,67 @@ pub fn unsorted_tree() -> Scenario {
     let head = commit_tree(&mut repo, &after, Some(&base), "head");
     Scenario { repo, base, head }
 }
+
+/// Which entry of the rules tree of `lying_rules` lies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lie {
+    /// `src` has a directory mode and names a blob.
+    Directory,
+    /// `AGENTS.md` has a file mode and names a tree.
+    Doc,
+}
+
+/// The config in the rules tree of `lying_rules`: one `[[governs]]` doc behind
+/// the lying directory, and one that is fine.
+pub const LYING_RULES_CONFIG: &[u8] = b"version = 1\n\
+[[governs]]\ndoc = \"src/STYLE.md\"\npaths = [\"**/*.txt\"]\n\
+[[governs]]\ndoc = \"docs/STYLE.md\"\npaths = [\"**/*.txt\"]\n";
+
+/// An ordinary `base` and `head` that change `src/a.txt` and `ok/b.txt`, and a
+/// third commit, the rules commit (returned), whose tree has one entry that
+/// lies (R34). Its tree holds `AGENTS.md`, `ok/CLAUDE.md`, `docs/STYLE.md` and
+/// the config `LYING_RULES_CONFIG`; for `Lie::Directory` the entry `src` names a
+/// blob, and for `Lie::Doc` `AGENTS.md` names a tree and `CLAUDE.md` is a
+/// doc at the root.
+///
+/// Not git-safe (R17b): exported by name only. It runs no program, and git is
+/// not called after the last write.
+pub fn lying_rules(lie: Lie) -> (Scenario, String) {
+    let mut repo = RepoBuilder::new();
+    repo.write("src/a.txt", b"one\n");
+    repo.write("ok/b.txt", b"one\n");
+    let base = repo.commit("base");
+    repo.write("src/a.txt", b"one\ntwo\n");
+    repo.write("ok/b.txt", b"one\ntwo\n");
+    let head = repo.commit("head");
+    let doc = hash_blob(&mut repo, b"rules\n");
+    let config = hash_blob(&mut repo, LYING_RULES_CONFIG);
+    let empty = literal_tree(&mut repo, &[]);
+    let rules_dir = literal_tree(&mut repo, &[("100644", "config.toml", &config)]);
+    let ok = literal_tree(&mut repo, &[("100644", "CLAUDE.md", &doc)]);
+    let docs = literal_tree(&mut repo, &[("100644", "STYLE.md", &doc)]);
+    let root = match lie {
+        Lie::Directory => literal_tree(
+            &mut repo,
+            &[
+                ("40000", ".review-tool", &rules_dir),
+                ("100644", "AGENTS.md", &doc),
+                ("40000", "docs", &docs),
+                ("40000", "ok", &ok),
+                ("40000", "src", &doc),
+            ],
+        ),
+        Lie::Doc => literal_tree(
+            &mut repo,
+            &[
+                ("40000", ".review-tool", &rules_dir),
+                ("100644", "AGENTS.md", &empty),
+                ("100644", "CLAUDE.md", &doc),
+                ("40000", "docs", &docs),
+                ("40000", "ok", &ok),
+            ],
+        ),
+    };
+    let rules = commit_tree(&mut repo, &root, None, "rules");
+    (Scenario { repo, base, head }, rules)
+}
