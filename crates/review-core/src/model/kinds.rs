@@ -54,10 +54,6 @@ pub(crate) fn kind_allowed(
 
 /// A hunk by position: the file index and the index into `Model.hunks`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the engine in Task 21b")
-)]
 pub(crate) struct HunkRef {
     pub file: u32,
     pub hunk: u32,
@@ -65,10 +61,6 @@ pub(crate) struct HunkRef {
 
 /// A removal and the insertion it moved to (R64).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the engine in Task 21b")
-)]
 pub(crate) struct MovePair {
     pub from: HunkRef,
     pub to: HunkRef,
@@ -77,10 +69,6 @@ pub(crate) struct MovePair {
 
 /// A mechanical group and the hunks that deviate from it (R65, R66).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the engine in Task 21b")
-)]
 pub(crate) struct EditGroup {
     pub key: ([u8; 32], [u8; 32]),
     pub members: Vec<HunkRef>,
@@ -93,10 +81,6 @@ pub(crate) struct EditGroup {
 /// What the engine keeps for the M1.5 edges. Not serialized. `moves` is sorted
 /// by `from.hunk`, `groups` by key.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the engine in Task 21b")
-)]
 pub(crate) struct Relations {
     pub moves: Vec<MovePair>,
     pub groups: Vec<EditGroup>,

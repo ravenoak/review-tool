@@ -10,6 +10,7 @@ use super::flags::{
     exact_into_lock, hunk_content_flags, is_cargo_lock, lock_baseline, lock_new_source,
     lock_not_compared, read_head_attrs,
 };
+use super::kinds::Relations;
 use super::language::{Language, language_for_path, unsupported_language};
 use super::rules::read_rule_sources;
 use super::{
@@ -41,6 +42,16 @@ fn status_name(status: Status) -> &'static str {
         Status::Copied => "copied",
         Status::TypeChange => "type_change",
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many sides `facts::extract` ran on, on this thread: a blob pair seen
+    /// again must not extract again.
+    pub(crate) static EXTRACTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// A walk cap that replaces `facts::walk_cap` while it is `Some`, so a test
+    /// can force `extract` to give up on a side.
+    pub(crate) static WALK_CAP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// The path that names a change: the new path, else the old one.
@@ -523,6 +534,19 @@ pub(crate) fn build_model_with_lock_cap(
     opts: &Options,
     lock_cap: u64,
 ) -> Result<Model, Error> {
+    build_model_inner(repo_path, base, head, rules, opts, lock_cap).map(|(model, _)| model)
+}
+
+/// `build_model` and the relations the labels were made from, for the M1.5
+/// edges (not serialized).
+pub(crate) fn build_model_inner(
+    repo_path: &Path,
+    base: &str,
+    head: &str,
+    rules: Option<&str>,
+    opts: &Options,
+    lock_cap: u64,
+) -> Result<(Model, Relations), Error> {
     validate(opts)?;
     let repo = Repo::open(repo_path)?;
     let base_id = repo.resolve_commit(base)?;
@@ -654,7 +678,7 @@ pub(crate) fn build_model_with_lock_cap(
         })
         .collect();
 
-    Ok(Model {
+    let model = Model {
         schema_version: SCHEMA_VERSION,
         analyzer_version: analyzer_version(opts),
         revisions: Revisions {
@@ -670,7 +694,9 @@ pub(crate) fn build_model_with_lock_cap(
         files,
         hunks,
         not_analyzed,
-    })
+    };
+    // The RED stub: nothing is labeled yet.
+    Ok((model, Relations::default()))
 }
 
 #[cfg(test)]
@@ -1554,5 +1580,208 @@ mod tests {
         let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
         assert_eq!(reasons_of(&m, "a.py"), [Reason::ParseError]);
         assert_eq!(sides_parsed(), 1, "the new side was not parsed");
+    }
+
+    // ---- M1.4: labels come from the same parse (R62) ----
+
+    use super::{EXTRACTS, WALK_CAP, build_model_inner};
+    use crate::model::ChangeKind;
+    use crate::model::flags::MAX_LOCK_BASELINE_BYTES;
+    use crate::model::language::Language;
+
+    const COMPACT: &str = "fn total(items: &[u32]) -> u32 {\nlet mut sum = 0;\nfor item in items {\nsum += item;\n}\nsum\n}\n";
+    const SPREAD: &str = "fn total(items: &[u32]) -> u32 {\n    let mut sum = 0;\n\n    for item in items {\n        sum += item;\n    }\n\n    sum\n}\n";
+
+    /// Each path holds the same re-indented Rust function.
+    fn reindent_at(paths: &[&str]) -> (RepoBuilder, String, String) {
+        let mut repo = RepoBuilder::new();
+        for p in paths {
+            repo.write(p, COMPACT.as_bytes());
+        }
+        let base = repo.commit("base");
+        for p in paths {
+            repo.write(p, SPREAD.as_bytes());
+        }
+        let head = repo.commit("head");
+        (repo, base, head)
+    }
+
+    fn reset_extracts() {
+        EXTRACTS.with(|c| c.set(0));
+    }
+
+    /// Runs `f` with the walk cap forced to `cap`, and puts it back.
+    fn with_walk_cap<T>(cap: Option<u64>, f: impl FnOnce() -> T) -> T {
+        WALK_CAP.with(|c| c.set(cap));
+        let out = f();
+        WALK_CAP.with(|c| c.set(None));
+        out
+    }
+
+    fn kinds_in(m: &Model) -> Vec<ChangeKind> {
+        m.hunks.iter().map(|h| h.change_kind).collect()
+    }
+
+    /// A side whose walk passes the cap has no facts: no label, and it is not a
+    /// parse reason, because the parse itself was clean (R62).
+    #[test]
+    fn a_file_over_the_walk_cap_has_no_labels_and_no_parse_reason() {
+        let (repo, base, head) = reindent_at(&["a.rs"]);
+        let opts = Options::default();
+        let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        assert_eq!(kinds_in(&m), [ChangeKind::WhitespaceOnly], "the control");
+        let m = with_walk_cap(Some(0), || {
+            build_model(repo.path(), &base, &head, None, &opts).unwrap()
+        });
+        assert_eq!(kinds_in(&m), [ChangeKind::Edit]);
+        assert_eq!(reasons_of(&m, "a.rs"), []);
+        assert!(m.not_analyzed.is_empty(), "{:?}", m.not_analyzed);
+    }
+
+    /// A pair seen under three paths is extracted once for each side.
+    #[test]
+    fn a_blob_pair_seen_again_is_extracted_once() {
+        let (repo, base, head) = reindent_at(&["a.rs", "b.rs", "c.rs"]);
+        reset_parses();
+        reset_extracts();
+        let m = build_model(repo.path(), &base, &head, None, &Options::default()).unwrap();
+        assert_eq!(sides_parsed(), 2, "one parse for each side");
+        assert_eq!(EXTRACTS.with(|c| c.get()), 2, "one extract for each side");
+        assert_eq!(kinds_in(&m), [ChangeKind::WhitespaceOnly; 3]);
+    }
+
+    /// Facts are read inside the parse that R56 charges, so the charge is the same
+    /// with them and without them (a walk cap of 0 gives no facts): the same
+    /// refusals, the same sides parsed, the same bytes served and callbacks.
+    #[test]
+    fn labels_do_not_change_the_parse_charge() {
+        let other = |s: &str| s.replace("total", "other").replace("sum", "acc");
+        let mut repo = RepoBuilder::new();
+        repo.write("a.rs", COMPACT.as_bytes());
+        repo.write("b.rs", other(COMPACT).as_bytes());
+        let base = repo.commit("base");
+        repo.write("a.rs", SPREAD.as_bytes());
+        repo.write("b.rs", other(SPREAD).as_bytes());
+        let head = repo.commit("head");
+        let lens: u64 = [COMPACT, SPREAD]
+            .iter()
+            .map(|s| (s.len() + other(s).len()) as u64)
+            .sum();
+        assert!(
+            served_for(Language::Rust, [COMPACT.as_bytes(), SPREAD.as_bytes()])
+                > (COMPACT.len() + SPREAD.len()) as u64,
+            "the lexer serves more than the length, so the first file tips the budget"
+        );
+        let run = |cap: Option<u64>, budget: u64| {
+            let opts = Options {
+                max_total_parse_bytes: budget,
+                ..Options::default()
+            };
+            reset_parses();
+            let m = with_walk_cap(cap, || {
+                build_model(repo.path(), &base, &head, None, &opts).unwrap()
+            });
+            (
+                m,
+                sides_parsed(),
+                SERVED_TOTAL.with(|c| c.get()),
+                CALLBACKS_TOTAL.with(|c| c.get()),
+            )
+        };
+        for budget in [lens, 1 << 20] {
+            let (with, parses, served, callbacks) = run(None, budget);
+            let (without, parses0, served0, callbacks0) = run(Some(0), budget);
+            assert_eq!(with.not_analyzed, without.not_analyzed, "budget {budget}");
+            assert_eq!(
+                (parses, served, callbacks),
+                (parses0, served0, callbacks0),
+                "budget {budget}"
+            );
+            assert!(kinds_in(&with).contains(&ChangeKind::WhitespaceOnly));
+            assert!(!kinds_in(&without).contains(&ChangeKind::WhitespaceOnly));
+        }
+        // The tight budget is a real bound: the second file is refused.
+        let (m, parses, _, _) = run(None, lens);
+        assert_eq!(parses, 2, "the second file is not parsed");
+        assert_eq!(reasons_of(&m, "b.rs"), [Reason::ParseBudgetExceeded]);
+    }
+
+    const FN_B: &str = "fn beta(x: u32) -> u32 {\n    x * 2\n}\n";
+    const FN_D: &str = "fn delta(x: u32) -> u32 {\n    x / 4\n}\n";
+
+    /// Moves, groups and deviants are listed, by hunk, in order (R66).
+    #[test]
+    fn the_relations_list_moves_groups_and_deviants() {
+        let inner = |s: &review_testkit::Scenario| {
+            build_model_inner(
+                s.repo.path(),
+                &s.base,
+                &s.head,
+                None,
+                &Options::default(),
+                MAX_LOCK_BASELINE_BYTES,
+            )
+            .unwrap()
+        };
+        let path_of = |m: &Model, hunk: u32| -> String {
+            let file = &m.files[m.hunks[hunk as usize].file];
+            file.new_path.clone().or(file.old_path.clone()).unwrap()
+        };
+
+        // A group of twelve, and the deviant that has the removed side of it.
+        let s = review_testkit::mechanical_group_with_deviant();
+        let (m, rel) = inner(&s);
+        assert!(rel.moves.is_empty());
+        assert_eq!(rel.groups.len(), 1);
+        let g = &rel.groups[0];
+        assert_eq!((g.members.len(), g.files), (12, 12));
+        assert!(g.members.windows(2).all(|w| w[0].hunk < w[1].hunk));
+        for r in &g.members {
+            let h = &m.hunks[r.hunk as usize];
+            assert_eq!(h.change_kind, ChangeKind::Mechanical);
+            assert_eq!(h.file as u32, r.file);
+        }
+        assert_eq!(g.deviants.len(), 1);
+        assert_eq!(path_of(&m, g.deviants[0].hunk), "calls/c13.rs");
+        assert_eq!(g.confidence_milli, 625);
+        assert_eq!(
+            m.hunks[g.deviants[0].hunk as usize].change_kind,
+            ChangeKind::Edit
+        );
+
+        // Two moves across files, listed by the hunk they leave.
+        let mut repo = RepoBuilder::new();
+        let join = |a: &str, b: &str| format!("{a}\n{b}");
+        let one = "fn one() {\n    ();\n}\n";
+        repo.write("a.rs", join(one, FN_B).as_bytes());
+        repo.write("b.rs", join(one, FN_D).as_bytes());
+        repo.write("c.rs", one.as_bytes());
+        repo.write("d.rs", one.as_bytes());
+        let base = repo.commit("base");
+        repo.write("a.rs", one.as_bytes());
+        repo.write("b.rs", one.as_bytes());
+        repo.write("c.rs", join(one, FN_D).as_bytes());
+        repo.write("d.rs", join(one, FN_B).as_bytes());
+        let head = repo.commit("head");
+        let (m, rel) = inner(&review_testkit::Scenario { repo, base, head });
+        assert!(rel.groups.is_empty());
+        assert_eq!(rel.moves.len(), 2, "{:?}", rel.moves);
+        assert!(rel.moves[0].from.hunk < rel.moves[1].from.hunk);
+        for mv in &rel.moves {
+            let (from, to) = (
+                &m.hunks[mv.from.hunk as usize],
+                &m.hunks[mv.to.hunk as usize],
+            );
+            assert_eq!((from.new_len, to.old_len), (0, 0));
+            assert!(from.old_len > 0 && to.new_len > 0);
+            assert_eq!(from.change_kind, ChangeKind::Moved);
+            assert_eq!(to.change_kind, ChangeKind::Moved);
+            assert!(mv.bytes > 0);
+        }
+        let route = |mv: &super::super::kinds::MovePair| {
+            (path_of(&m, mv.from.hunk), path_of(&m, mv.to.hunk))
+        };
+        assert_eq!(route(&rel.moves[0]), ("a.rs".to_owned(), "d.rs".to_owned()));
+        assert_eq!(route(&rel.moves[1]), ("b.rs".to_owned(), "c.rs".to_owned()));
     }
 }
