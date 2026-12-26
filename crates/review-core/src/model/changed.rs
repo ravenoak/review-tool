@@ -1130,10 +1130,10 @@ mod tests {
     /// Runs the closure on a worker with a time limit.
     fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
         // Measured on a debug build, Apple M-series: 0.2 to 0.6 s for each case.
-        // The M1.4 hostile test takes 2.7 s there. The limit is 10 s: 5,000
+        // The M1.4 hostile test takes 2.7 s there. The limit is 5 s: 5,000
         // hunks against 100,000 definitions in a nested loop is 500 million
-        // steps, and a busy machine is not 16 times slower.
-        review_testkit::with_timeout(Duration::from_secs(10), what, f)
+        // steps and takes 9 s, and a busy machine is not 8 times slower.
+        review_testkit::with_timeout(Duration::from_secs(5), what, f)
     }
 
     /// `n` one-line functions `fn f{i}() {}`, as symbols and source, built
