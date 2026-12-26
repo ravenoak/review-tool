@@ -292,9 +292,11 @@ impl Parsers {
 
     /// `check_with`, and on `Verdict::Clean` the answer of `f` on the tree (R62).
     /// `f` runs once, after the `has_error` check, and the tree is dropped when it
-    /// returns: the tree is visible only inside the closure, and `R` cannot borrow
-    /// it (a closure that returns the tree, or a node of it, does not compile,
-    /// because the tree's lifetime is local to this call). The closure adds no
+    /// returns: the tree is visible only inside the closure. `R` cannot borrow
+    /// it, so a closure that returns a node (`|t| t.root_node()`) does not
+    /// compile, but `Tree` is `Clone`, so `|t| t.clone()` does. The engine's
+    /// closures return plain data only; review and the type of `R` at the one
+    /// engine caller keep it so, and the compiler does not. The closure adds no
     /// parse, no bytes served and no callbacks, so R56 charges the side once. Any
     /// walk inside `f` must be iterative (R60).
     pub(crate) fn parse_with<R>(
@@ -1004,9 +1006,11 @@ mod tests {
     /// byte more. The closure runs once, and only on `Clean`, and it sees the tree
     /// of this input.
     ///
-    /// The tree cannot be kept: `R` cannot borrow it, so a closure like
+    /// A node cannot be kept: `R` cannot borrow the tree, so a closure like
     /// `|t| t.root_node()` does not compile (the node borrows a tree that the
-    /// call drops). There is no test for that, as it is a compile error.
+    /// call drops). There is no test for that, as it is a compile error. The tree
+    /// itself can be cloned out (`|t| t.clone()` compiles), so "no tree escapes"
+    /// rests on review and on the type of `R` at the engine's one caller.
     #[test]
     fn parse_with_gives_the_same_verdict_and_counters_as_check_with() {
         let inputs: Vec<(&str, Language, Vec<u8>)> = vec![

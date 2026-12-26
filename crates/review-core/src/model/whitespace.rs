@@ -72,6 +72,12 @@ fn bytes<'a>(src: &'a [u8], t: &Tok) -> Option<&'a [u8]> {
 /// touch its new range? Equal means the same number, and for each pair the same
 /// kind, bits and exact bytes. `false` when either side has no tokens.
 ///
+/// The label means "same tokens" (ADR 0011), not "same behavior". Layout can
+/// change a value without changing a token: `column!()` after a re-indent,
+/// `line!()` in a call that is broken over two lines, and every `line!()`, panic
+/// location and span after an inserted line. ADR 0023 ("What the label does not
+/// mean") records the decision.
+///
 /// The work is linear in the tokens in the two ranges, and nothing is allocated.
 /// A `GAP` token is a token like any other here.
 pub(crate) fn whitespace_only(
@@ -613,6 +619,36 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// Pins a decision of the owner's delegate (ADR 0023, "What the label does not
+    /// mean"; R63): `whitespace_only` means the tokens are the same, not that the
+    /// program does the same. Each change below moves a line or column value that
+    /// the program can read (`column!()`, `line!()`) and is still labeled. If a
+    /// later change makes any of them `false`, that is a change of the label's
+    /// meaning and needs a new ruling, not a quiet edit of this test.
+    #[test]
+    fn layout_changes_that_move_line_and_column_values_are_still_whitespace_only() {
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "re-indent a line that reads column!()",
+                "fn f() -> u32 {\n    let c = column!();\n    c\n}\n",
+                "fn f() -> u32 {\n        let c = column!();\n    c\n}\n",
+            ),
+            (
+                "break (1, line!()) over two lines",
+                "fn f() -> (u32, u32) {\n    (1, line!())\n}\n",
+                "fn f() -> (u32, u32) {\n    (1,\n     line!())\n}\n",
+            ),
+            (
+                "insert a blank line before a line!() that comes later",
+                "fn f() -> u32 {\n    line!()\n}\n",
+                "fn f() -> u32 {\n\n    line!()\n}\n",
+            ),
+        ];
+        for (name, old, new) in cases {
+            assert_eq!(per_hunk(old, new), [true], "{name}");
+        }
     }
 
     /// A pair whose old range holds only a blank line is equal to an empty new
