@@ -591,6 +591,7 @@ fn a_hundred_and_fifty_thousand_items_stop_at_the_cap() {
     assert_eq!(m.hunks.len(), 3);
     assert_eq!(m.graph.incomplete, ["move_items"]);
     assert!(m.edges.is_empty());
+    assert_eq!(move_edges(&m), [], "no moved_from edge past the cap");
     let _ = s;
 }
 
@@ -1583,4 +1584,45 @@ fn past_the_item_cap_no_moved_from_edge_is_emitted() {
     let (m, _s) = m;
     assert_eq!(m.graph.incomplete, ["move_items"]);
     assert_eq!(move_edges(&m), [], "{:?}", m.edges);
+}
+
+#[test]
+fn a_twin_in_a_file_over_the_parse_cap_is_invisible_and_the_edge_stays() {
+    // Issue #85, pinned: a side over the parse cap (1 MiB) is not parsed, so it
+    // has no items, and a removed twin in it is not counted. `dup` leaves `x.rs`
+    // and `y.rs` and enters `z.rs`; the pair `y.rs` to `z.rs` has an edge although
+    // the twin in `x.rs` makes it ambiguous. `x.rs` says why it was not read
+    // (`not_analyzed`). The edge is a statement about equal bytes. When #85 is
+    // fixed this test changes: the edge goes.
+    let pad = "// padding\n".repeat(120_000);
+    let keep = |tag: &str| format!("fn keep{tag}() {{\n    let q = 1;\n}}\n");
+    let x_old = format!("{pad}{}\n{DUP}", keep("x"));
+    let x_new = format!("{pad}{}", keep("x"));
+    assert!(x_old.len() > 1024 * 1024);
+    let s = two_commits(
+        &[
+            ("x.rs", &x_old),
+            ("y.rs", &format!("{}\n{DUP}", keep("y"))),
+            ("z.rs", &keep("z")),
+        ],
+        &[
+            ("x.rs", Some(&x_new)),
+            ("y.rs", Some(&keep("y"))),
+            ("z.rs", Some(&format!("{}\n{DUP}", keep("z")))),
+        ],
+    );
+    let opts = Options {
+        max_blob_bytes: 4 * 1024 * 1024,
+        ..Options::default()
+    };
+    let m = build_model(s.repo.path(), &s.base, &s.head, None, &opts)
+        .unwrap_or_else(|e| panic!("build_model: {e}"));
+    assert!(
+        m.not_analyzed.iter().any(|n| n.path == "x.rs"),
+        "{:?}",
+        m.not_analyzed
+    );
+    assert_eq!(move_edges(&m), [("y.rs".to_owned(), "z.rs".to_owned(), 1)]);
+    check_conservation(s.repo.path(), &m, &opts)
+        .unwrap_or_else(|e| panic!("check_conservation: {e}"));
 }

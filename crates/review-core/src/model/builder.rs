@@ -150,13 +150,15 @@ struct Work {
 
 /// What the parse of a pair in a language gave: its reason (`None`: both sides
 /// parsed) and, when every side parsed clean and had facts, what the facts prove
-/// about each line hunk of the pair (R62). The proofs are a function of the pair
+/// about each line hunk of the pair (R62), and the items of each side that parsed
+/// clean. The proofs are a function of the pair
 /// and the language, so every path that holds the pair shares them.
 #[derive(Clone, Default)]
 struct Parsed {
     reason: Option<Reason>,
     proofs: Option<Rc<Vec<Proof>>>,
-    /// The move items of the pair (R71), found in the same facts as the proofs.
+    /// The move items of the pair (R71), found in the facts of each side that
+    /// parsed clean, whatever the other side did.
     /// Their `file` is 0 and their `hunk` is the index in the pair's own hunks:
     /// a path sets both. At most the room the model had left when the pair was
     /// first parsed.
@@ -520,7 +522,8 @@ fn analyze_unit(
 /// The facts of each side are read inside the same parse (R62), so the charge is
 /// the same with them. The old side's facts are kept while the new side is
 /// parsed. If every side that exists parsed clean and has facts, the proofs of
-/// each line hunk are worked out (R63, R64) and the facts and line starts are
+/// each line hunk are worked out (R63, R64), and each side that parsed clean
+/// gives its move items on its own (R71). The facts and line starts are
 /// dropped when this returns. A side whose walk passed the cap has no facts: the
 /// file has no proofs, and no reason.
 fn parse_reason(
@@ -606,15 +609,21 @@ fn parse_reason(
             new_facts = got;
         }
     }
-    let (proofs, items, items_cut) = if answer.is_none() && all_facts {
-        let (proofs, mut items) = prove(lang, unit, old_facts.as_ref(), new_facts.as_ref());
+    // The proofs need every side that exists to have parsed clean (R62). The
+    // items do not: an item is read from a side that parsed clean on its own
+    // (R71), so a clean old side keeps its items when the new side has a syntax
+    // error, and a twin that was removed in it is counted.
+    let proofs = (answer.is_none() && all_facts)
+        .then(|| Rc::new(prove(lang, unit, old_facts.as_ref(), new_facts.as_ref())));
+    let (items, items_cut) = if old_facts.is_some() || new_facts.is_some() {
+        let mut items = side_items(lang, unit, old_facts.as_ref(), new_facts.as_ref());
         // Keep no more than the model has room for: the rest is never read.
         let room = MAX_MOVE_ITEMS.saturating_sub(work.items_used);
         let cut = items.len() > room;
         items.truncate(room);
-        (Some(Rc::new(proofs)), Some(Rc::new(items)), cut)
+        (Some(Rc::new(items)), cut)
     } else {
-        (None, None, false)
+        (None, false)
     };
     let parsed = Parsed {
         reason: answer,
@@ -650,30 +659,51 @@ fn side_ranges(unit: &Unit, old: bool) -> Vec<(u32, u32, u32)> {
         .collect()
 }
 
-/// What the facts of the sides prove about each line hunk of `unit` (R63, R64),
-/// and the move items of both sides (R71), read from the same facts. `old` and
-/// `new` are the facts of the sides that exist. `whitespace_only` needs both sides
-/// and Rust; a candidate needs the side the hunk is on. The line starts live only
-/// for this call.
+/// The move items of the sides that have facts (R71), removed ones from the old
+/// side and added ones from the new. Each side stands on its own: the other
+/// side may be missing, unparsed or over a limit. The line starts live only for
+/// this call.
+fn side_items(
+    lang: Language,
+    unit: &Unit,
+    old: Option<&SideFacts>,
+    new: Option<&SideFacts>,
+) -> Vec<Item> {
+    let mut found = Vec::new();
+    if let Some(f) = old {
+        let starts = line_starts(&unit.old);
+        let ranges = side_ranges(unit, true);
+        found.extend(items(
+            lang,
+            Side::Removed,
+            f,
+            &unit.old,
+            &starts,
+            0,
+            &ranges,
+        ));
+    }
+    if let Some(f) = new {
+        let starts = line_starts(&unit.new);
+        let ranges = side_ranges(unit, false);
+        found.extend(items(lang, Side::Added, f, &unit.new, &starts, 0, &ranges));
+    }
+    found
+}
+
+/// What the facts of the sides prove about each line hunk of `unit` (R63, R64).
+/// `old` and `new` are the facts of the sides that exist. `whitespace_only`
+/// needs both sides and Rust; a candidate needs the side the hunk is on. The
+/// line starts live only for this call.
 fn prove(
     lang: Language,
     unit: &Unit,
     old: Option<&SideFacts>,
     new: Option<&SideFacts>,
-) -> (Vec<Proof>, Vec<Item>) {
+) -> Vec<Proof> {
     let old_starts = old.map(|_| line_starts(&unit.old));
     let new_starts = new.map(|_| line_starts(&unit.new));
-    let mut found = Vec::new();
-    if let Some((f, starts)) = old.zip(old_starts.as_deref()) {
-        let ranges = side_ranges(unit, true);
-        found.extend(items(lang, Side::Removed, f, &unit.old, starts, 0, &ranges));
-    }
-    if let Some((f, starts)) = new.zip(new_starts.as_deref()) {
-        let ranges = side_ranges(unit, false);
-        found.extend(items(lang, Side::Added, f, &unit.new, starts, 0, &ranges));
-    }
-    let proofs = unit
-        .hunks
+    unit.hunks
         .iter()
         .map(|h| {
             let ws = lang == Language::Rust
@@ -693,8 +723,7 @@ fn prove(
             };
             Proof { ws, cand }
         })
-        .collect();
-    (proofs, found)
+        .collect()
 }
 
 /// Builds the model of `base..head`: the diff from the merge base of the two
@@ -924,7 +953,15 @@ pub(crate) fn build_model_inner(
     // The labels come last: a move needs every hunk of the model (R64).
     let relations = kinds::label(&mut hunks, &inputs);
     let mut edges = super::graph::group_edges(&relations.groups, &hunks, &files);
-    edges.extend(move_edges(&pair_items(&move_items), &hunks));
+    // Past `MAX_MOVE_ITEMS` the items kept are a prefix in file order, and the
+    // exactly-once rule over a prefix can pair two items that have a twin among
+    // the dropped ones: the edge would be false, and the dropped items were
+    // never counted, so nothing can tell which pairs are. So no `moved_from`
+    // edge is emitted at all, and `graph.incomplete` says `move_items` (R71,
+    // R73). A reader sees why the list is empty.
+    if !work.items_dropped {
+        edges.extend(move_edges(&pair_items(&move_items), &hunks));
+    }
     drop(move_items);
     // Docs of the rules commit's tree govern hunks (R72, I4).
     let paths: Vec<FilePaths> = changes
