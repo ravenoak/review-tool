@@ -99,8 +99,9 @@ pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
 ///    last from the known set), `graph_self_edge`, `graph_provenance` (the one
 ///    table, `provenance_allowed`), `graph_endpoint` (kinds of endpoint and
 ///    `scope` fit the edge kind; each endpoint exists), `graph_span` (at most
-///    `max_hunks` times 64 edges, 64 spans an edge, the side exists, each span
-///    inside its hunk) and `graph_doc` (a node is used, its id and path are its
+///    nine edges for each hunk of the model plus the `moved_from` edges the old
+///    lines allow, 50,000 at most; 64 spans an edge; the side is the one
+///    `span_side` gives; each span inside its hunk) and `graph_doc` (a node is used, its id and path are its
 ///    bytes', its state follows the files).
 /// 4. Per file, from the blobs named by the model. A file with one zero-line
 ///    hunk must have no line changes (`zero_line_changed`): equal bytes, or a
