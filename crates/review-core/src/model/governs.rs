@@ -618,4 +618,52 @@ mod tests {
         assert_eq!(m.edges.len(), 10);
         assert_eq!(m.graph.incomplete, vec!["dir_entries".to_owned()]);
     }
+
+    /// The model of `many_directories(n)` and the tree reads it took.
+    fn many(n: usize) -> (Scenario, Options, usize, crate::Model) {
+        let s = review_testkit::with_timeout(
+            std::time::Duration::from_secs(120),
+            "build the directories",
+            move || review_testkit::many_directories(n),
+        );
+        let opts = Options {
+            max_hunks: n,
+            ..Options::default()
+        };
+        TREE_READS.with(|c| c.set(0));
+        let m = build_model(s.repo.path(), &s.base, &s.head, None, &opts)
+            .unwrap_or_else(|e| panic!("build_model: {e}"));
+        let reads = TREE_READS.with(|c| c.get());
+        (s, opts, reads, m)
+    }
+
+    #[test]
+    fn ten_thousand_directories_read_each_once_and_the_model_passes_the_verifier() {
+        // One file in each of 10,000 directories, all under one root doc. The
+        // rules tree names one shared subtree, so each directory is a read of
+        // the same object and each read is counted: the root and one for each
+        // directory, no more. About 17 s in a debug build on an Apple M-series
+        // laptop, with the verifier's two rebuilds.
+        let n = 10_000;
+        let (s, opts, reads, m) = many(n);
+        assert!(reads <= n + 1, "{reads} tree reads");
+        assert_eq!(m.hunks.len(), n);
+        assert_eq!(m.edges.len(), n, "the root doc governs each hunk");
+        assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
+        check_conservation(s.repo.path(), &m, &opts)
+            .unwrap_or_else(|e| panic!("check_conservation: {e}"));
+    }
+
+    #[test]
+    fn thirty_thousand_directories_read_each_once_without_the_verifier() {
+        // The same, three times as many and no verifier run, to see the cost of
+        // the pass alone grow in line. 100,000 directories took about 60 s in a
+        // debug build, over the 30 s this test may take, so the size is 30,000.
+        let n = 30_000;
+        let (_s, _opts, reads, m) = many(n);
+        assert!(reads <= n + 1, "{reads} tree reads");
+        assert_eq!(m.hunks.len(), n);
+        assert_eq!(m.edges.len(), n);
+        assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
+    }
 }

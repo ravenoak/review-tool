@@ -42,12 +42,12 @@ pub use scenarios::{
     hostile_tree, hostile_tree_diff, hostile_tree_swap, identical, large_blob, lfs_pointer,
     lock_binary_blob, lock_comment_blob, lock_pointer_blob, lockfile_and_generated,
     lockfile_baseline, lockfile_new_source, lockfile_unprovable, long_path, lying_commit_graph,
-    lying_dir_modifications, lying_rules, many_renames, mechanical_group_with_deviant,
-    mode_and_edit, mode_only, mode_spellings, moved_items, non_utf8, odd_modes, odd_paths,
-    parse_reasons, poisoned, poisoned_in, poisoned_paths, raw_byte_path, reftable, rename_edit,
-    rename_pure, replace_ref, rules_union, sha256, shallow, shared_blob_pair, stack,
-    submodule_added, symlink_added, tree_scenario, unrelated, unsorted_tree, whitespace_changes,
-    wide_directory, with_alternates, with_grafts,
+    lying_dir_modifications, lying_rules, many_directories, many_renames,
+    mechanical_group_with_deviant, mode_and_edit, mode_only, mode_spellings, moved_items, non_utf8,
+    odd_modes, odd_paths, parse_reasons, poisoned, poisoned_in, poisoned_paths, raw_byte_path,
+    reftable, rename_edit, rename_pure, replace_ref, rules_union, sha256, shallow,
+    shared_blob_pair, stack, submodule_added, symlink_added, tree_scenario, unrelated,
+    unsorted_tree, whitespace_changes, wide_directory, with_alternates, with_grafts,
 };
 
 const AUTHOR_NAME: &str = "Fixture Author";

@@ -332,3 +332,33 @@ pub fn corrupt_base() -> Scenario {
     let base = commit_tree(&mut repo, &root, Some(&fork), "base");
     Scenario { repo, base, head }
 }
+
+/// A root `AGENTS.md` and `n` directories `d000000`, `d000001`, ..., each with
+/// one `f.txt` that changes between `base` and `head`. The directories of one
+/// commit share one tree object, so the repository stays small however big `n`
+/// is. Written with `hash-object --literally`, in the order a sorted tree has.
+///
+/// Not git-safe, like the other hand-written trees (R17b): exported by name
+/// only. It runs no program, and git is not called after the last write.
+pub fn many_directories(n: usize) -> Scenario {
+    let mut repo = RepoBuilder::new();
+    let doc = hash_blob(&mut repo, b"rules\n");
+    let one = hash_blob(&mut repo, b"one\n");
+    let two = hash_blob(&mut repo, b"two\n");
+    let names: Vec<String> = (0..n).map(|i| format!("d{i:06}")).collect();
+    let root = |repo: &mut RepoBuilder, content: &str| {
+        let dir = literal_tree(repo, &[("100644", "f.txt", content)]);
+        let mut entries: Vec<(&str, &str, &str)> = vec![("100644", "AGENTS.md", &doc)];
+        entries.extend(
+            names
+                .iter()
+                .map(|name| ("40000", name.as_str(), dir.as_str())),
+        );
+        literal_tree(repo, &entries)
+    };
+    let before = root(&mut repo, &one);
+    let after = root(&mut repo, &two);
+    let base = commit_tree(&mut repo, &before, None, "base");
+    let head = commit_tree(&mut repo, &after, Some(&base), "head");
+    Scenario { repo, base, head }
+}

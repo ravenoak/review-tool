@@ -1626,3 +1626,196 @@ fn a_twin_in_a_file_over_the_parse_cap_is_invisible_and_the_edge_stays() {
     check_conservation(s.repo.path(), &m, &opts)
         .unwrap_or_else(|e| panic!("check_conservation: {e}"));
 }
+
+// ---- more hostile and scale cases (M1.5a review) ----
+
+/// `n` files with one identical edit each (a license header added) and `n / 2`
+/// pairs of files with a function that moves from the first to the second.
+fn flood(n: usize) -> Scenario {
+    let mut repo = RepoBuilder::new();
+    let body = |i: usize| format!("fn body{i}() {{\n    let v = {i};\n}}\n");
+    let keep = |i: usize| format!("fn keep{i}() {{\n    let k = {i};\n}}\n");
+    let stay = |i: usize| format!("fn stay{i}() {{\n    let s = {i};\n}}\n");
+    let moved = |i: usize| format!("fn moved{i}() {{\n    let w = {i};\n    let z = {i};\n}}\n");
+    for i in 0..n {
+        repo.write(format!("f{i:05}.rs"), body(i).as_bytes());
+    }
+    for i in 0..n / 2 {
+        repo.write(
+            format!("m{i:05}.rs"),
+            join(&[&keep(i), &moved(i)]).as_bytes(),
+        );
+        repo.write(format!("n{i:05}.rs"), stay(i).as_bytes());
+    }
+    let base = repo.commit("base");
+    for i in 0..n {
+        let text = format!("// Licensed under the Example Public Licence\n{}", body(i));
+        repo.write(format!("f{i:05}.rs"), text.as_bytes());
+    }
+    for i in 0..n / 2 {
+        repo.write(format!("m{i:05}.rs"), keep(i).as_bytes());
+        repo.write(
+            format!("n{i:05}.rs"),
+            join(&[&stay(i), &moved(i)]).as_bytes(),
+        );
+    }
+    let head = repo.commit("head");
+    Scenario { repo, base, head }
+}
+
+#[test]
+fn a_flood_of_identical_edits_and_moves_stays_bounded_and_deterministic() {
+    // 5,000 files with the same header edit and 2,500 move pairs (10,000 line
+    // hunks): edges are a star for the group and one for each pair. About 22 s
+    // in a debug build on an Apple M-series laptop, with two builds and the
+    // verifier; the limit is 120 s.
+    let n = 5_000;
+    let (m, m2, s) = review_testkit::with_timeout(
+        std::time::Duration::from_secs(120),
+        "a flood of hunks",
+        move || {
+            let s = flood(n);
+            let opts = Options {
+                max_hunks: 20_000,
+                ..Options::default()
+            };
+            let build = |s: &Scenario| {
+                build_model(s.repo.path(), &s.base, &s.head, None, &opts)
+                    .unwrap_or_else(|e| panic!("build_model: {e}"))
+            };
+            let (m, m2) = (build(&s), build(&s));
+            check_conservation(s.repo.path(), &m, &opts)
+                .unwrap_or_else(|e| panic!("check_conservation: {e}"));
+            (m, m2, s)
+        },
+    );
+    let _ = s;
+    assert_eq!(m.hunks.len(), n + n / 2 * 2);
+    assert!(
+        m.edges.len() <= 3 * m.hunks.len(),
+        "{} edges",
+        m.edges.len()
+    );
+    let count = |k: EdgeKind| m.edges.iter().filter(|e| e.kind == k).count();
+    assert_eq!(count(EdgeKind::SameEditAs), n - 1, "a star, not a clique");
+    assert_eq!(count(EdgeKind::MovedFrom), n / 2);
+    for e in &m.edges {
+        // At most 32 evidence items (pairs of spans) for each edge.
+        let items = if e.kind == EdgeKind::MovedFrom {
+            e.evidence.len() / 2
+        } else {
+            e.evidence.len()
+        };
+        assert!(items <= 32, "{:?}: {items} evidence items", e.kind);
+    }
+    assert_eq!(m.to_json(), m2.to_json(), "two builds are byte-identical");
+}
+
+#[test]
+fn a_doc_in_a_directory_with_invalid_utf8_and_a_control_character_is_escaped() {
+    let dir: &[u8] = b"d\xff\x07\x1b/";
+    let doc = [dir, b"AGENTS.md"].concat();
+    let file = [dir, b"x.txt"].concat();
+    let s = tree_scenario(
+        &[(&doc, RULES), (&file, TreeEnt::File(b"one\n"))],
+        &[(&file, Some(TreeEnt::File(b"one\ntwo\n")))],
+    );
+    let m = model_of(&s);
+    assert_eq!(m.nodes.len(), 1);
+    let node = &m.nodes[0];
+    assert_eq!(node.path, escape_text(&doc));
+    assert!(
+        node.path
+            .bytes()
+            .all(|b| b.is_ascii() && !b.is_ascii_control()),
+        "no raw control byte or non-ASCII byte in {:?}",
+        node.path
+    );
+    assert_eq!(node.path_bytes_hex, "64ff071b2f4147454e54532e6d64");
+    assert_eq!(m.edges.len(), 1);
+    let json = m.to_json();
+    assert!(!json.bytes().any(|b| b.is_ascii_control() && b != b'\n'));
+    check(&s, &m);
+}
+
+#[test]
+fn a_python_decorated_function_cut_by_a_hunk_edge_is_not_a_moved_item() {
+    let deco = "@cache\n";
+    let target =
+        |tag: &str| format!("def {tag}(value):\n    result = value + 1\n    return result\n");
+    let keep = "def keep(value):\n    return value\n";
+    // The control: the decorator and the function leave `a.py` together and
+    // enter `b.py`: one item, one edge.
+    let whole = format!("{deco}{}", target("target"));
+    let s = two_commits(
+        &[
+            ("a.py", &format!("{keep}\n{whole}")),
+            ("b.py", "def other(value):\n    return -value\n"),
+        ],
+        &[
+            ("a.py", Some(keep)),
+            (
+                "b.py",
+                Some(&format!("def other(value):\n    return -value\n\n{whole}")),
+            ),
+        ],
+    );
+    let m = model_of(&s);
+    assert_eq!(move_edges(&m), [("a.py".to_owned(), "b.py".to_owned(), 1)]);
+    check(&s, &m);
+    // The decorator stays in `a.py` and a hunk edge falls between it and the
+    // function: the item that began before the hunk is a changed item, not a
+    // removed one, so nothing pairs with the item that enters `b.py`, with the
+    // decorator or without it (the function alone has the bytes of the part
+    // inside the hunk).
+    for entering in [format!("{deco}{}", target("target")), target("target")] {
+        let s = two_commits(
+            &[
+                ("a.py", &format!("{keep}\n{deco}{}", target("target"))),
+                ("b.py", "def other(value):\n    return -value\n"),
+            ],
+            &[
+                (
+                    "a.py",
+                    Some(&format!("{keep}\n{deco}def replaced():\n    return 0\n")),
+                ),
+                (
+                    "b.py",
+                    Some(&format!(
+                        "def other(value):\n    return -value\n\n{entering}"
+                    )),
+                ),
+            ],
+        );
+        let m = model_of(&s);
+        assert_eq!(move_edges(&m), [], "{entering:?}: {:?}", m.edges);
+        check(&s, &m);
+    }
+}
+
+#[test]
+fn no_two_edges_of_any_fixture_share_a_kind_a_from_and_a_to() {
+    // The verifier's order is strict on (kind, from, to), so a second edge for
+    // one triple with another provenance or evidence would be refused as
+    // `graph_order`. The engine cannot make one: a group edge is made once for
+    // each hunk (`seen`), a hunk is in one group, `moved_from` has one edge for
+    // each (from, to) hunk pair, and a `governs` edge is made once for each
+    // (doc slot, hunk). This runs every fixture the testkit lists as git-safe.
+    let mut built = 0;
+    for (name, s) in review_testkit::git_safe_scenarios() {
+        let Ok(m) = build_model(s.repo.path(), &s.base, &s.head, None, &Options::default()) else {
+            continue;
+        };
+        built += 1;
+        let mut keys: Vec<(u8, &str, &str)> = m
+            .edges
+            .iter()
+            .map(|e| (e.kind.rank(), e.from.as_str(), e.to.as_str()))
+            .collect();
+        let all = keys.len();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), all, "{name}: two edges share (kind, from, to)");
+    }
+    assert!(built >= 30, "only {built} fixtures built");
+}
