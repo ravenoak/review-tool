@@ -1581,9 +1581,16 @@ fn past_the_item_cap_no_moved_from_edge_is_emitted() {
         "item cap with pairs",
         move || (model_of(&s), s),
     );
-    let (m, _s) = m;
+    let (m, s) = m;
     assert_eq!(m.graph.incomplete, ["move_items"]);
     assert_eq!(move_edges(&m), [], "{:?}", m.edges);
+    // A model with `move_items` and no `moved_from` edge is honest (G3): the
+    // verifier rebuilds it and agrees.
+    review_testkit::with_timeout(
+        std::time::Duration::from_secs(120),
+        "check the item cap model",
+        move || check(&s, &m),
+    );
 }
 
 #[test]
