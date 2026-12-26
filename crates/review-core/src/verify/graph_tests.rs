@@ -1126,6 +1126,20 @@ fn a_uses_edge_is_refused_until_a_stage_emits_it() {
         m.edges.push(e);
         f.fails(&sorted(m), "graph_endpoint");
     }
+    // Between two hunks, which the other kinds allow.
+    let mut m = f.m.clone();
+    let e = Edge::new(
+        EdgeKind::Uses,
+        f.m.hunks[0].id.clone(),
+        f.m.hunks[1].id.clone(),
+        Provenance::Inferred,
+        vec![new_span(&h)],
+        1,
+        None,
+    )
+    .expect("a uses edge builds");
+    m.edges.push(e);
+    f.fails(&sorted(m), "graph_endpoint");
 }
 
 #[test]

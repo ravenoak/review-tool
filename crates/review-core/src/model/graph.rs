@@ -1806,6 +1806,69 @@ mod symbol_tests {
     }
 
     #[test]
+    fn the_edge_cap_cuts_the_hunks_of_one_symbol() {
+        // One function, three hunks, a cap of two edges: two edges and the node.
+        let old = "fn big() {\n    a();\n    b();\n    c();\n    d();\n    e();\n}\n";
+        let new = old
+            .replace("a()", "aa()")
+            .replace("c()", "cc()")
+            .replace("e()", "ee()");
+        let case = Case::new(RS, &["x.rs"], Some(old), Some(&new));
+        assert_eq!(case.run().edges.len(), 3, "the control");
+        let _caps = Caps::set(MAX_SYMBOL_NODES, 2);
+        let got = case.run();
+        assert_eq!((got.nodes.len(), got.edges.len()), (1, 2), "{got:?}");
+        assert_eq!(got.incomplete, ["symbols_links"]);
+    }
+
+    #[test]
+    fn a_renamed_file_names_the_old_path_for_a_removed_symbol_and_the_new_for_an_added_one() {
+        let old = "fn alpha() {\n    1;\n}\n";
+        let new = "fn omega() {\n    1;\n}\n";
+        let case = Case::new(RS, &["x.rs"], Some(old), Some(new));
+        let paths: Vec<FilePaths> = vec![(Some(&b"old/a.rs"[..]), Some(&b"new/a.rs"[..]))];
+        let got = defines_edges(&case.changed, &case.hunks, &case.files, &paths);
+        assert_eq!(got.nodes.len(), 2, "{got:?}");
+        let find = |name: &str| {
+            got.nodes
+                .iter()
+                .find(|n| n.symbol.as_ref().is_some_and(|s| s.name == name))
+                .expect("node")
+        };
+        let (gone, added) = (find("alpha"), find("omega"));
+        assert_eq!(
+            (gone.state, gone.path.as_str()),
+            (DocState::Removed, "old/a.rs")
+        );
+        assert_eq!(
+            (added.state, added.path.as_str()),
+            (DocState::Added, "new/a.rs")
+        );
+        assert_eq!(
+            gone.id,
+            symbol_id(
+                RS,
+                SpanSide::Old,
+                b"old/a.rs",
+                SymKind::Function,
+                b"alpha",
+                0
+            )
+        );
+        assert_eq!(
+            added.id,
+            symbol_id(
+                RS,
+                SpanSide::New,
+                b"new/a.rs",
+                SymKind::Function,
+                b"omega",
+                0
+            )
+        );
+    }
+
+    #[test]
     fn a_cut_in_the_links_and_a_skipped_name_set_their_codes() {
         let one = |cut: bool, names_skipped: bool| {
             let mut case = Case::new(RS, &["x.rs"], Some(FN_OLD), Some(FN_OLD));
