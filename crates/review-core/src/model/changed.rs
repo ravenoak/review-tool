@@ -713,6 +713,19 @@ mod tests {
         );
     }
 
+    /// A hunk that starts in the body of an enclosing definition and covers a
+    /// nested one whole changes the nested one only: the enclosing definition's
+    /// header and first line are not touched and it is not covered.
+    #[test]
+    fn an_enclosing_definition_the_hunk_enters_is_not_changed() {
+        let old = "fn outer() {\n    let a = 1;\n    let b = 2;\n    fn inner() {\n        x();\n    }\n    let c = 3;\n}\n";
+        let new = old.replace("let b = 2", "let b = 3").replace("x()", "y()");
+        assert_eq!(
+            table(RS, old, &new, &[(2, 4, 2, 4)]),
+            ["new Function inner Modified 0:Overlap"]
+        );
+    }
+
     /// A hunk that covers a whole nested module changes the module and the
     /// function in it.
     #[test]
@@ -1089,9 +1102,11 @@ mod tests {
 
     /// Runs the closure on a worker with a time limit.
     fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
-        // The same limit as the other 100,000-item tests (15 times a measured
-        // debug-build run), to catch a quadratic merge and not a busy machine.
-        review_testkit::with_timeout(Duration::from_secs(60), what, f)
+        // Measured on a debug build, Apple M-series: 0.2 to 0.6 s for each case.
+        // The M1.4 hostile test takes 2.7 s there. The limit is 10 s: 5,000
+        // hunks against 100,000 definitions in a nested loop is 500 million
+        // steps, and a busy machine is not 16 times slower.
+        review_testkit::with_timeout(Duration::from_secs(10), what, f)
     }
 
     /// `n` one-line functions `fn f{i}() {}`, as symbols and source, built
@@ -1287,7 +1302,7 @@ mod tests {
             let got = changed_symbols(RS, Some(&syms), Some(&syms), b"x", b"x", &hunks);
             assert!(got.cut, "1.4e8 links were asked for");
             let links: usize = got.changed.iter().map(|c| c.hunks.len()).sum();
-            assert!(links <= super::MAX_LINKS, "{links} links");
+            assert!(links <= 1_000_000, "{links} links");
             assert!(links > 0);
         });
     }
