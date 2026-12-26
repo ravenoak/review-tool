@@ -395,42 +395,67 @@ impl Repo {
             .detach())
     }
 
-    /// The bytes of tree `id`. The kind is read from the header first: an
-    /// entry with a directory mode can name a blob (R34), and that is an
-    /// `Error::Git`, never an empty directory.
-    fn load_tree(&self, id: gix::ObjectId) -> Result<Vec<u8>, Error> {
-        let header = self.repo.find_header(id).map_err(git_error)?;
-        if header.kind() != gix::object::Kind::Tree {
-            return Err(Error::Git(shown(
-                &format!("object {id} is a {}, not a tree", header.kind()),
-                CAUSE_CHARS,
-            )));
+    /// The bytes of tree `id`, or `None` if the object is not a tree or its
+    /// header cannot be read. The kind is read from the header first: an entry
+    /// with a directory mode can name a blob (R34), and the object is never
+    /// read as a tree then. An object that cannot be read after a good header is
+    /// an `Error::Git`.
+    fn try_load_tree(&self, id: gix::ObjectId) -> Result<Option<Vec<u8>>, Error> {
+        match self.repo.find_header(id) {
+            Ok(header) if header.kind() == gix::object::Kind::Tree => {}
+            _ => return Ok(None),
         }
         #[cfg(test)]
         TREE_READS.with(|c| c.set(c.get() + 1));
-        Ok(self.repo.find_object(id).map_err(git_error)?.detach().data)
+        Ok(Some(
+            self.repo.find_object(id).map_err(git_error)?.detach().data,
+        ))
+    }
+
+    /// `try_load_tree`, where an object that is not a tree is an `Error::Git`
+    /// that names it (R34).
+    fn load_tree(&self, id: gix::ObjectId) -> Result<Vec<u8>, Error> {
+        self.try_load_tree(id)?.ok_or_else(|| {
+            Error::Git(shown(
+                &format!("object {id} is not a tree, or cannot be read"),
+                CAUSE_CHARS,
+            ))
+        })
+    }
+
+    /// Whether `id` is a blob, from its header: false for any other kind and
+    /// for an object that is not there. Never pass a gitlink's id.
+    pub(crate) fn is_blob(&self, id: gix::ObjectId) -> bool {
+        self.repo
+            .find_header(id)
+            .is_ok_and(|h| h.kind() == gix::object::Kind::Blob)
     }
 
     /// Calls `visit` with the name, kind and object id of each of the first
-    /// `max` entries of tree `id`, in tree order, and returns whether there were
-    /// more. The tree is never trusted to be sorted. The entries are decoded one
-    /// at a time and none is kept, so the work and the memory are bounded by
-    /// `max` and not by the size of the tree. A tree that does not decode is an
-    /// `Error::Git`.
+    /// `max` entries of tree `id`, in tree order, and returns `Some(more)`:
+    /// whether there were more. `None` if `id` is not a tree (a lying entry,
+    /// R34): nothing is visited. The tree is never trusted to be sorted. The
+    /// entries are decoded one at a time and none is kept, so the work and the
+    /// memory are bounded by `max` and not by the size of the tree. A tree that
+    /// does not decode is an `Error::Git`.
     pub(crate) fn scan_tree(
         &self,
         id: gix::ObjectId,
         max: usize,
         mut visit: impl FnMut(&[u8], EntryKind, gix::ObjectId),
-    ) -> Result<bool, Error> {
-        let data = self.load_tree(id)?;
+    ) -> Result<Option<bool>, Error> {
+        let Some(data) = self.try_load_tree(id)? else {
+            return Ok(None);
+        };
         let mut entries = gix::objs::TreeRefIter::from_bytes(&data, self.repo.object_hash());
         let mut seen = 0usize;
         loop {
             let next = entries.next().transpose().map_err(git_error)?;
-            let Some(entry) = next else { return Ok(false) };
+            let Some(entry) = next else {
+                return Ok(Some(false));
+            };
             if seen == max {
-                return Ok(true);
+                return Ok(Some(true));
             }
             seen += 1;
             visit(entry.filename, entry_kind(entry.mode), entry.oid.to_owned());
@@ -471,9 +496,16 @@ impl Repo {
             }
         }
         let mut entries = Vec::with_capacity(max_entries.min(1024));
-        let truncated = self.scan_tree(tree, max_entries, |name, kind, id| {
-            entries.push((name.to_vec(), kind, id));
-        })?;
+        let truncated = self
+            .scan_tree(tree, max_entries, |name, kind, id| {
+                entries.push((name.to_vec(), kind, id));
+            })?
+            .ok_or_else(|| {
+                Error::Git(shown(
+                    &format!("object {tree} is not a tree, or cannot be read"),
+                    CAUSE_CHARS,
+                ))
+            })?;
         Ok(DirRead { entries, truncated })
     }
 

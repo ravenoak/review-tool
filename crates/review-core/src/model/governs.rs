@@ -33,7 +33,7 @@ pub(crate) type FilePaths<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
 pub(crate) struct Governs {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
-    /// `graph.incomplete` codes: `dir_entries`, `docs_per_hunk`.
+    /// `graph.incomplete` codes: `bad_object`, `dir_entries`, `docs_per_hunk`.
     pub incomplete: Vec<&'static str>,
 }
 
@@ -181,6 +181,8 @@ pub(crate) fn governs(
     // The doc of each `[[governs]]` entry, if it is a regular file in the tree.
     let mut entry_doc: Vec<Option<usize>> = vec![None; entries.len()];
     let mut cut = false;
+    // An entry of the rules tree lied about its object (R34).
+    let mut bad = false;
     for dir in 0..count {
         nearest[dir] = if dir == 0 {
             None
@@ -189,9 +191,9 @@ pub(crate) fn governs(
         };
         let Some(id) = tree[dir] else { continue };
         let want = wanted.remove(&dir).unwrap_or_default();
-        let mut found: Vec<(usize, Vec<u8>)> = Vec::new();
-        let mut hits: Vec<(&[u8], usize)> = Vec::new();
-        cut |= repo.scan_tree(id, MAX_DIR_ENTRIES, |name, kind, oid| match kind {
+        let mut found: Vec<(usize, Vec<u8>, gix::ObjectId)> = Vec::new();
+        let mut hits: Vec<(&[u8], usize, gix::ObjectId)> = Vec::new();
+        let scanned = repo.scan_tree(id, MAX_DIR_ENTRIES, |name, kind, oid| match kind {
             EntryKind::Tree => {
                 if let Some(&child) = trie.index.get(&(dir, name))
                     && tree[child].is_none()
@@ -201,21 +203,42 @@ pub(crate) fn governs(
             }
             EntryKind::Blob => {
                 if let Some(rank) = doc_rank(name) {
-                    found.push((rank, name.to_vec()));
+                    found.push((rank, name.to_vec(), oid));
                 }
                 if let Some((key, js)) = want.get_key_value(name) {
-                    hits.extend(js.iter().map(|&j| (*key, j)));
+                    hits.extend(js.iter().map(|&j| (*key, j, oid)));
                 }
             }
             EntryKind::Link | EntryKind::Commit => {}
         })?;
+        match scanned {
+            // The entry that led here has a directory mode and names something
+            // that is not a tree: no entries and no docs, and the model says so.
+            None => {
+                bad = true;
+                continue;
+            }
+            Some(more) => cut |= more,
+        }
         // By name, then by bytes, so the order does not depend on the tree's.
         // One more than a hunk may take, so a hunk that lost a doc knows it.
         found.sort();
-        found.dedup();
-        found.truncate(MAX_DOCS_PER_HUNK + 1);
+        found.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        // An entry with a file mode must name a blob: one that names anything
+        // else is no doc (R34).
+        let mut kept: Vec<Vec<u8>> = Vec::new();
+        for (_, name, oid) in found {
+            if kept.len() > MAX_DOCS_PER_HUNK {
+                break;
+            }
+            if repo.is_blob(oid) {
+                kept.push(name);
+            } else {
+                bad = true;
+            }
+        }
         let start = docs.len();
-        docs.extend(found.into_iter().map(|(_, name)| Doc { dir, name }));
+        docs.extend(kept.into_iter().map(|name| Doc { dir, name }));
         doc_range[dir] = (start, docs.len());
         if docs.len() > start {
             nearest[dir] = Some(dir);
@@ -223,8 +246,12 @@ pub(crate) fn governs(
         // The docs of this directory are contiguous, the extra ones of the
         // entries (a name that is not `AGENTS.md` or `CLAUDE.md`) at the end.
         let from = start;
-        for (name, j) in hits {
+        for (name, j, oid) in hits {
             if entry_doc[j].is_some() {
+                continue;
+            }
+            if !repo.is_blob(oid) {
+                bad = true;
                 continue;
             }
             let slot = (from..docs.len())
@@ -238,6 +265,9 @@ pub(crate) fn governs(
                 });
             entry_doc[j] = Some(slot);
         }
+    }
+    if bad {
+        out.incomplete.push("bad_object");
     }
     if cut {
         out.incomplete.push("dir_entries");
