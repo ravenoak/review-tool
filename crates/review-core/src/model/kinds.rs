@@ -7,10 +7,12 @@
 //! `mechanical`. It never changes a hunk that is not `edit`, and it never reads
 //! a tier or a flag itself: eligibility arrives as a fact.
 
-use super::groups::Meta;
-use super::moves::Candidate;
+use super::groups::{Meta, groups};
+use super::language::{Language, language_for_path};
+use super::moves::{Candidate, pair_moves};
 use crate::Tier;
 use crate::model::{ChangeKind, Flag, ModelFile, ModelHunk};
+use crate::verify::unhex;
 
 /// R61: may a hunk with line changes carry one of the three kinds? Its tier is
 /// not `t0`, it has no flag, and its file has no mode change (both modes
@@ -19,8 +21,19 @@ use crate::model::{ChangeKind, Flag, ModelFile, ModelHunk};
     not(test),
     expect(dead_code, reason = "used by the engine in Task 21b")
 )]
-pub(crate) fn eligible(_tier: Tier, _flags: &[Flag], _file: &ModelFile) -> bool {
-    false
+pub(crate) fn eligible(tier: Tier, flags: &[Flag], file: &ModelFile) -> bool {
+    let mode_change = matches!((&file.old_mode, &file.new_mode), (Some(a), Some(b)) if a != b);
+    tier != Tier::T0 && flags.is_empty() && !mode_change
+}
+
+/// The language of a file by the path R57 uses: the new path, else the old one.
+/// A path that is not valid hex has none (the verifier refuses it elsewhere).
+fn language_of(file: &ModelFile) -> Option<Language> {
+    let hex = file
+        .new_path_bytes_hex
+        .as_deref()
+        .or(file.old_path_bytes_hex.as_deref())?;
+    language_for_path(&unhex(hex)?)
 }
 
 /// Is `kind` allowed on hunk `h` of `file` (R67)? For `moved`,
@@ -33,12 +46,18 @@ pub(crate) fn eligible(_tier: Tier, _flags: &[Flag], _file: &ModelFile) -> bool 
     expect(dead_code, reason = "used by the engine in Task 21b")
 )]
 pub(crate) fn kind_allowed(
-    _kind: ChangeKind,
-    _h: &ModelHunk,
-    _file: &ModelFile,
-    _zero_line: bool,
+    kind: ChangeKind,
+    h: &ModelHunk,
+    file: &ModelFile,
+    zero_line: bool,
 ) -> bool {
-    false
+    let language_ok = match kind {
+        ChangeKind::Edit | ChangeKind::Renamed => return true,
+        ChangeKind::WhitespaceOnly => language_of(file) == Some(Language::Rust),
+        ChangeKind::Moved => language_of(file).is_some(),
+        ChangeKind::Mechanical => true,
+    };
+    language_ok && !zero_line && eligible(h.tier, &h.flags, file)
 }
 
 /// A hunk by position: the file index and the index into `Model.hunks`.
@@ -117,8 +136,77 @@ pub(crate) struct Input {
     not(test),
     expect(dead_code, reason = "used by the engine in Task 21b")
 )]
-pub(crate) fn label(_hunks: &mut [ModelHunk], _inputs: &[Input]) -> Relations {
-    Relations::default()
+pub(crate) fn label(hunks: &mut [ModelHunk], inputs: &[Input]) -> Relations {
+    if hunks.len() != inputs.len() {
+        return Relations::default();
+    }
+    // Only a hunk that is still `edit` may take a label: `renamed` and every
+    // label already set stay as they are. `open[i]` says hunk `i` may be labeled.
+    let open = |hunks: &[ModelHunk], i: usize| {
+        inputs[i].has_lines && inputs[i].eligible && hunks[i].change_kind == ChangeKind::Edit
+    };
+    // The file index of each hunk, taken first so that the loops may assign.
+    let files: Vec<u32> = hunks
+        .iter()
+        .map(|h| u32::try_from(h.file).unwrap_or(u32::MAX))
+        .collect();
+    let at = |i: usize| HunkRef {
+        file: files[i],
+        hunk: u32::try_from(i).unwrap_or(u32::MAX),
+    };
+
+    // (a) whitespace_only.
+    for i in 0..hunks.len() {
+        if inputs[i].ws && open(hunks, i) {
+            hunks[i].change_kind = ChangeKind::WhitespaceOnly;
+        }
+    }
+
+    // (b) moved. Every candidate counts for ambiguity, eligible or not.
+    let cands: Vec<Option<Candidate>> = inputs.iter().map(|x| x.cand.clone()).collect();
+    let mut moves = Vec::new();
+    for (from, to) in pair_moves(&cands) {
+        if open(hunks, from) && open(hunks, to) {
+            hunks[from].change_kind = ChangeKind::Moved;
+            hunks[to].change_kind = ChangeKind::Moved;
+            let bytes = cands[from].as_ref().map_or(0, |c| c.bytes);
+            moves.push(MovePair {
+                from: at(from),
+                to: at(to),
+                bytes,
+            });
+        }
+    }
+    moves.sort_unstable_by_key(|m| m.from.hunk);
+
+    // (c) mechanical, over the hunks that are still `edit`.
+    let metas: Vec<Option<Meta>> = (0..hunks.len())
+        .map(|i| {
+            let m = inputs[i].meta.as_ref();
+            m.filter(|_| open(hunks, i)).cloned()
+        })
+        .collect();
+    let mut out = Vec::new();
+    for g in groups(&metas) {
+        for &i in &g.members {
+            hunks[i].change_kind = ChangeKind::Mechanical;
+            hunks[i].confidence_milli = Some(g.confidence_milli);
+        }
+        let content_bytes = g
+            .members
+            .first()
+            .and_then(|&i| metas[i].as_ref())
+            .map_or(0, |m| m.content);
+        out.push(EditGroup {
+            key: (g.removed, g.added),
+            members: g.members.iter().map(|&i| at(i)).collect(),
+            deviants: g.deviants.iter().map(|&i| at(i)).collect(),
+            files: g.files,
+            content_bytes,
+            confidence_milli: g.confidence_milli,
+        });
+    }
+    Relations { moves, groups: out }
 }
 
 #[cfg(test)]
