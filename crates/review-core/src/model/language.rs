@@ -6,6 +6,8 @@
     expect(dead_code, reason = "wired into the engine in M1.3 Task 14")
 )]
 
+use super::content::any_spelling_ext_with;
+
 /// A language the parse step has a grammar for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Language {
@@ -17,8 +19,17 @@ pub(crate) enum Language {
 /// no content (the result must not depend on the bytes). The name is compared
 /// with ASCII case folded, on the path as written and then with the characters a
 /// filesystem folds to ASCII mapped, as the content kind does (R46).
-pub(crate) fn language_for_path(_path: &[u8]) -> Option<Language> {
-    None
+pub(crate) fn language_for_path(path: &[u8]) -> Option<Language> {
+    any_spelling_ext_with(path, |ext| {
+        let is = |name: &str| ext.eq_ignore_ascii_case(name.as_bytes());
+        if is("py") || is("pyi") {
+            Some(Language::Python)
+        } else if is("rs") {
+            Some(Language::Rust)
+        } else {
+            None
+        }
+    })
 }
 
 #[cfg(test)]

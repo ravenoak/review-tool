@@ -157,10 +157,7 @@ enum Ext {
 
 /// The kind a file name's extension gives, on either spelling of the path.
 fn any_spelling_ext(path: &[u8]) -> Option<Ext> {
-    fn of(path: &[u8]) -> Option<Ext> {
-        let name = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
-        let dot = name.iter().rposition(|&b| b == b'.')?;
-        let ext = &name[dot + 1..];
+    any_spelling_ext_with(path, |ext| {
         let listed = |list: &[&str]| list.iter().any(|e| ext.eq_ignore_ascii_case(e.as_bytes()));
         if listed(&CONFIG_EXTENSIONS) {
             Some(Ext::Config)
@@ -169,7 +166,20 @@ fn any_spelling_ext(path: &[u8]) -> Option<Ext> {
         } else {
             None
         }
-    }
+    })
+}
+
+/// What `f` makes of the extension of the file name (the bytes after the last
+/// dot of the last component; a name that is only `.ext` has that extension), on
+/// the path as written and then on the path with the characters a filesystem
+/// folds to ASCII mapped. The one place that tries both spellings of an
+/// extension, for the content kind and the language (R46, R57).
+pub(super) fn any_spelling_ext_with<T>(path: &[u8], f: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
+    let of = |path: &[u8]| {
+        let name = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
+        let dot = name.iter().rposition(|&b| b == b'.')?;
+        f(&name[dot + 1..])
+    };
     of(path).or_else(|| ascii_fold_map(path).and_then(|m| of(&m)))
 }
 
