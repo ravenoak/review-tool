@@ -32,3 +32,6 @@ A repo can mark generated and vendored paths as `t3` and raise its own paths, an
 
 ## Undo
 Change the schema with a new `version`. Reading `version = 1` stays supported or becomes `unknown_version`, never a silent reinterpretation.
+
+## Update
+Updated: 2026-12-26, M1.5a (ADR 0024, R72). The `paths` globs of the `[[governs]]` entries are matched against the path of each changed file, so they are charged to the R44 meter in classification (`classify_file`), once for the path that names the file, with the `generated` globs: the sum over all `[[governs]]` globs of (wildcards plus one), times `path_len + 1`. At most 2,048 globs and 8 wildcards each bound the factor at 18,432. Before M1.5a only the doc names were charged, at config load, because nothing matched the `paths`. A file that the meter could not cover, and every later file, gets no `glob` edge, and `config.error` already says `glob_work_exceeded`, so the hunks are flagged and the verifier agrees. This adds to the cost of R44 for a config that has `[[governs]]` entries and nothing for one that has none. The worked examples above have none. Undo: charge only the doc names.

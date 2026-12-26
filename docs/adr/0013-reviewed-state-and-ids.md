@@ -51,3 +51,5 @@ Updated: 2026-12-19, M0b. M0b implemented the fingerprint and the id (`crates/re
 **For M2.** The store records the group size when it records a mark, and treats a changed group size as stale.
 
 Updated: 2026-12-25, M1.4 (ADR 0023). The change kind label (`moved`, `whitespace_only`, `mechanical`, `edit`, `renamed`) and `confidence_milli` are not inputs to the fingerprint or the id (R61). A hunk keeps its id when its label changes, so a reviewed mark does not go stale because the engine learned a new label.
+
+Updated: 2026-12-26, M1.5a (ADR 0024, R68). Edges are not an input to the fingerprint or the id. A `moved_from`, `same_edit_as`, `deviates_from` or `governs` edge does not change a hunk's id, so a reviewed mark stays valid when an edge appears or goes. A doc node has its own id: the lowercase hex SHA-256 over the domain `gov1` and the path bytes, each part framed by its length as a little-endian `u64`, the same framing as above. Hunks are nodes by their `id` and are not repeated in `nodes`. The two id spaces cannot collide, because a hunk id is a hash over other fields.
