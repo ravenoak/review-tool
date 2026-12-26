@@ -21,6 +21,7 @@ use super::graph::{
 };
 use super::{ModelFile, ModelHunk};
 use crate::config::ascii_fold_map;
+use crate::repo::MAX_TREE_BYTES;
 use crate::{EntryKind, Error, Repo, RuleSet, escape_text};
 
 /// Most docs that govern one hunk (R72).
@@ -153,8 +154,10 @@ fn is_deleting(status: &str) -> bool {
 /// What one scan of a tree object kept (F5). Nothing here depends on the
 /// directory that named the tree, so every directory that names it reuses it.
 struct TreeScan {
-    /// The entries the scan visited.
-    visited: usize,
+    /// What the scan costs the budget: the entries it visited, at least 1, and
+    /// the size of the tree over 64 bytes (a tree that decodes nothing is not
+    /// free, and the bytes decoded in one model are bounded by the total).
+    charge: usize,
     /// The tree was not a tree, did not decode or could not be read (R34).
     failed: bool,
     /// An entry with a file mode named no blob, or the tree failed:
@@ -182,7 +185,7 @@ fn scan_once(
     wanted_names: &BTreeSet<&[u8]>,
 ) -> TreeScan {
     let mut scan = TreeScan {
-        visited: 0,
+        charge: 1,
         failed: false,
         bad: false,
         cut: false,
@@ -190,9 +193,23 @@ fn scan_once(
         blobs: BTreeMap::new(),
         kept: Vec::new(),
     };
+    // The size is read from the header, before the tree is loaded.
+    let Some(size) = repo.tree_size(id) else {
+        scan.failed = true;
+        scan.bad = true;
+        return scan;
+    };
+    if size > MAX_TREE_BYTES {
+        // Too big to load: a cut directory, with no entries.
+        scan.failed = true;
+        scan.cut = true;
+        return scan;
+    }
+    let by_size = usize::try_from(size.div_ceil(64)).unwrap_or(usize::MAX);
+    let mut visited = 0usize;
     let mut found: Vec<(usize, Vec<u8>, gix::ObjectId)> = Vec::new();
     let scanned = repo.scan_tree(id, max, |name, kind, oid| {
-        scan.visited += 1;
+        visited += 1;
         match kind {
             EntryKind::Tree => {
                 if child_names.contains(name) {
@@ -210,6 +227,7 @@ fn scan_once(
             EntryKind::Link | EntryKind::Commit => {}
         }
     });
+    scan.charge = visited.max(by_size).max(1);
     match scanned {
         Ok(Some(more)) => scan.cut = more,
         // The entry that led here has a directory mode and names something that
@@ -370,7 +388,7 @@ pub(crate) fn governs(
                     &wanted_names,
                 );
                 // What the scan visited is spent, whether or not it succeeded.
-                budget = budget.saturating_sub(scan.visited);
+                budget = budget.saturating_sub(scan.charge);
                 bad |= scan.bad;
                 cut |= scan.cut;
                 slot.insert(scan);

@@ -191,6 +191,11 @@ pub struct DirRead {
     pub truncated: bool,
 }
 
+/// The largest tree object the engine loads: 65,536 entries (the cap of one
+/// directory) at a generous 255 bytes of name each. A tree over it is not read
+/// (R72, review G1).
+pub(crate) const MAX_TREE_BYTES: u64 = 16 * 1024 * 1024;
+
 #[cfg(test)]
 thread_local! {
     /// How many tree objects `Repo` read for a directory listing, on this
@@ -395,14 +400,24 @@ impl Repo {
             .detach())
     }
 
-    /// The bytes of tree `id`, or `None` if the object is not a tree or its
-    /// header cannot be read. The kind is read from the header first: an entry
+    /// The size in bytes of tree `id` from its header, or `None` if the object
+    /// is not a tree or its header cannot be read. The tree is not loaded.
+    pub(crate) fn tree_size(&self, id: gix::ObjectId) -> Option<u64> {
+        let header = self.repo.find_header(id).ok()?;
+        (header.kind() == gix::object::Kind::Tree).then(|| header.size())
+    }
+
+    /// The bytes of tree `id`, or `None` if the object is not a tree, is over
+    /// `MAX_TREE_BYTES` or its header cannot be read. The kind is read from the header first: an entry
     /// with a directory mode can name a blob (R34), and the object is never
     /// read as a tree then. An object that cannot be read after a good header is
     /// an `Error::Git`.
     fn try_load_tree(&self, id: gix::ObjectId) -> Result<Option<Vec<u8>>, Error> {
+        // The size comes from the header, before the object is loaded, as for a
+        // blob: a tree over `MAX_TREE_BYTES` is not loaded at all.
         match self.repo.find_header(id) {
-            Ok(header) if header.kind() == gix::object::Kind::Tree => {}
+            Ok(header)
+                if header.kind() == gix::object::Kind::Tree && header.size() <= MAX_TREE_BYTES => {}
             _ => return Ok(None),
         }
         #[cfg(test)]
