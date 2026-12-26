@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
+use super::changed::{Changes, FileChanged, HunkRange, changed_symbols};
 use super::classify::{Flag, classify_files, finish_config, hunk_flags, with_content_flags};
 use super::facts::{self, SideFacts};
 use super::flags::{
@@ -179,11 +180,13 @@ struct Parsed {
     items_cut: bool,
     /// The symbols of each side that parsed clean and whose walk finished (R75),
     /// from the same parse as the facts (R62). Read by the changed-symbol stage
-    /// (Task 30).
-    #[allow(dead_code)]
+    /// (R76).
     old_symbols: Option<Rc<Symbols>>,
-    #[allow(dead_code)]
     new_symbols: Option<Rc<Symbols>>,
+    /// The definitions the hunks of the pair change (R76), for the file numbers
+    /// of the pair's own hunks. A function of the pair and the language, so
+    /// every path that holds the pair shares it.
+    changed: Option<Rc<Changes>>,
     /// A side that parsed clean has no symbols because its walk passed the cap:
     /// `graph.incomplete` gets `symbols_walk` (read in Task 31).
     #[allow(dead_code)]
@@ -673,6 +676,16 @@ fn parse_reason(
     } else {
         (None, false)
     };
+    let changed = (old_symbols.is_some() || new_symbols.is_some()).then(|| {
+        Rc::new(changed_symbols(
+            lang,
+            old_symbols.as_deref(),
+            new_symbols.as_deref(),
+            &unit.old,
+            &unit.new,
+            &hunk_ranges(unit),
+        ))
+    });
     let parsed = Parsed {
         reason: answer,
         proofs,
@@ -680,11 +693,28 @@ fn parse_reason(
         items_cut,
         old_symbols,
         new_symbols,
+        changed,
         symbols_walk,
         idents_cut,
     };
     work.parsed.insert(key, parsed.clone());
     parsed
+}
+
+/// The line ranges of each hunk of `unit`, for the changed symbols (R76).
+fn hunk_ranges(unit: &Unit) -> Vec<HunkRange> {
+    let to = |x: usize| u32::try_from(x).unwrap_or(u32::MAX);
+    unit.hunks
+        .iter()
+        .enumerate()
+        .map(|(i, h)| HunkRange {
+            index: to(i),
+            old_start: to(h.old_start),
+            old_len: to(h.old_len),
+            new_start: to(h.new_start),
+            new_len: to(h.new_len),
+        })
+        .collect()
 }
 
 /// The `(hunk, first line, line count)` of each hunk of `unit` that has lines on
@@ -855,6 +885,8 @@ pub(crate) fn build_model_inner(
     let mut inputs: Vec<Input> = Vec::new();
     // The removed and added items of every parsed file, for `moved_from` (R71).
     let mut move_items: Vec<Item> = Vec::new();
+    // The changed symbols of each file that has any (R76), for the nodes.
+    let mut changed_files: Vec<FileChanged> = Vec::new();
     let mut work = Work {
         lock_budget: LockBaselineBudget::new(lock_cap),
         parsers: Parsers::new(),
@@ -938,6 +970,21 @@ pub(crate) fn build_model_inner(
                 ..*it
             }));
         }
+        // The changed symbols of the file (R76): its own hunk numbers, and the
+        // model's number of its first hunk.
+        if let Some(changes) = parsed
+            .changed
+            .as_ref()
+            .filter(|c| !zero_line && (!c.changed.is_empty() || c.cut))
+        {
+            changed_files.push(FileChanged {
+                file: u32::try_from(index).unwrap_or(u32::MAX),
+                hunk_base: u32::try_from(hunks.len()).unwrap_or(u32::MAX),
+                changes: Rc::clone(changes),
+                old_symbols: parsed.old_symbols.clone(),
+                new_symbols: parsed.new_symbols.clone(),
+            });
+        }
         for (j, ((h, fingerprint), id)) in line_hunks.iter().zip(fingerprints).zip(ids).enumerate()
         {
             let mut extra = content_flags.get(j).cloned().unwrap_or_default();
@@ -1003,7 +1050,8 @@ pub(crate) fn build_model_inner(
         .collect();
 
     // The labels come last: a move needs every hunk of the model (R64).
-    let relations = kinds::label(&mut hunks, &inputs);
+    let mut relations = kinds::label(&mut hunks, &inputs);
+    relations.changed = changed_files;
     let mut edges = super::graph::group_edges(&relations.groups, &hunks, &files);
     // Past `MAX_MOVE_ITEMS` the items kept are a prefix in file order, and the
     // exactly-once rule over a prefix can pair two items that have a twin among

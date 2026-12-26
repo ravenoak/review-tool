@@ -4,10 +4,35 @@
 //! ranges of the file's hunks on both sides. The output says, for each changed
 //! definition, which hunks changed it and how sure that link is (`Via`).
 //!
-//! RED: the function returns no symbols.
+//! The rule, on whole lines:
+//!
+//! * A definition of the new side is changed when a hunk's new lines overlap it,
+//!   or, for a hunk with no new lines (a pure deletion), when the insertion point
+//!   lies strictly inside it (`first_row < start <= last_row`).
+//! * A definition of the old side is changed, as `Removed`, when a hunk's old
+//!   lines overlap it and its (kind, name) is absent from the new side.
+//! * Of the definitions a hunk overlaps, the innermost wins. An enclosing one
+//!   counts only when the hunk covers all its lines or touches its first line
+//!   or the lines of its header (`Via::Overlap` when it covers it, else
+//!   `Via::Header`).
+//! * A hunk that overlaps no definition but lies directly before one, with only
+//!   decoration (a comment, an attribute, a decorator) and blank lines between,
+//!   and is itself only such lines, is tied to that definition (`Via::Decoration`).
+//!
+//! The walk over hunks and definitions is one merge over rows sorted ascending,
+//! never a loop of hunks over definitions. The definitions that contain a row
+//! are a chain, kept as a stack; a hunk takes only the top of it (the innermost)
+//! and the members whose header the hunk touches, and those are listed
+//! in a separate vector that drops a member for good once the hunks have
+//! passed its header. Each definition and each hunk is therefore visited a
+//! bounded number of times, and the work is linear in their sum and the output.
+//! The output is capped at `MAX_LINKS` (hunk, definition) links.
+use std::rc::Rc;
+
 use super::language::Language;
 use super::moves::Side;
-use super::symbols::Symbols;
+use super::symbols::{Def, SymKind, Symbols};
+use super::whitespace::line_starts;
 
 /// How a hunk is tied to a definition (R76, R77). `Overlap` is a fact of the
 /// parse: the hunk lies on the definition's own lines. `Header` and
@@ -70,7 +95,10 @@ pub(crate) struct FileChanged {
     /// file's own numbers.
     pub hunk_base: u32,
     /// Shared by every path that holds the same pair of blobs.
-    pub changes: std::rc::Rc<Changes>,
+    pub changes: Rc<Changes>,
+    /// The symbols each `Changed::def` indexes, of the side that parsed clean.
+    pub old_symbols: Option<Rc<Symbols>>,
+    pub new_symbols: Option<Rc<Symbols>>,
 }
 
 /// The most (hunk, definition) links one file may have (R76). Past it no more
@@ -78,6 +106,19 @@ pub(crate) struct FileChanged {
 /// no body, nested 30,000 deep, ties every one of them.
 pub(crate) const MAX_LINKS: usize = 1_000_000;
 
+/// The definitions of the new side that the hunks change, then the removed ones
+/// of the old side (R76). A side that is `None` has no symbols: it did not parse
+/// clean, its walk passed the cap, or the file has no such side. Then:
+///
+/// * a new side that is `None` while `new_src` is not empty (it did not parse)
+///   gives no removed symbol: whether a name is gone is unknown;
+/// * an old side that is `None` while `old_src` is not empty gives `Modified`
+///   for every changed definition: whether it is new is unknown.
+///
+/// With `new_src` empty the file has no new side and every overlapped old
+/// definition is removed. The hunks need not be sorted or disjoint: a range is
+/// clipped to start after the one before it, and a range that is clipped away
+/// is dropped.
 pub(crate) fn changed_symbols(
     lang: Language,
     old: Option<&Symbols>,
@@ -86,8 +127,441 @@ pub(crate) fn changed_symbols(
     new_src: &[u8],
     hunks: &[HunkRange],
 ) -> Changes {
-    let _ = (lang, old, new, old_src, new_src, hunks);
-    Changes::default()
+    changed_symbols_capped(lang, old, new, old_src, new_src, hunks, MAX_LINKS)
+}
+
+/// `changed_symbols` with the cap on links given, so a test can show the bound
+/// with small input. The one place the cap is set.
+fn changed_symbols_capped(
+    lang: Language,
+    old: Option<&Symbols>,
+    new: Option<&Symbols>,
+    old_src: &[u8],
+    new_src: &[u8],
+    hunks: &[HunkRange],
+    cap: usize,
+) -> Changes {
+    let mut out = Changes::default();
+    let mut budget = cap;
+    if let Some(ns) = new {
+        // A pure deletion has no new lines and still has an insertion point.
+        let rows = normalize(
+            hunks
+                .iter()
+                .filter(|h| h.new_len > 0 || h.old_len > 0)
+                .map(|h| Row::new(h.index, h.new_start, h.new_len, h.old_start, h.old_len)),
+        );
+        let mut picks = Picks::new(budget);
+        let missed = select(&ns.defs, &rows, &mut picks);
+        attach(
+            lang,
+            &ns.defs,
+            &rows,
+            &missed,
+            (old_src, new_src),
+            &mut picks,
+        );
+        budget = budget.saturating_sub(picks.links.len());
+        out.cut |= picks.cut;
+        // Only built when there is something to look up.
+        let old_keys = old
+            .filter(|_| !picks.links.is_empty())
+            .map(|o| Keys::new(&o.defs, old_src));
+        let state = |d: &Def| match &old_keys {
+            Some(k) if k.has(d.kind, name_of(new_src, d)) => SymState::Modified,
+            Some(_) => SymState::Added,
+            // No old symbols: a new file, or an old side that is unknown.
+            None if old_src.is_empty() => SymState::Added,
+            None => SymState::Modified,
+        };
+        out.changed
+            .extend(group(picks.links, Side::Added, &ns.defs, state));
+    }
+    if let Some(os) = old {
+        // `Some(keys)`: removed when the pair is not in them. `None`: the file
+        // has no new side, so every one is. Unknown: the new side did not parse.
+        let gone = match new {
+            Some(ns) => Some(Some(Keys::new(&ns.defs, new_src))),
+            None if new_src.is_empty() => Some(None),
+            None => None,
+        };
+        if let Some(gone) = gone {
+            let rows = normalize(
+                hunks
+                    .iter()
+                    .filter(|h| h.old_len > 0)
+                    .map(|h| Row::new(h.index, h.old_start, h.old_len, 0, 0)),
+            );
+            let mut picks = Picks::new(budget);
+            select(&os.defs, &rows, &mut picks);
+            out.cut |= picks.cut;
+            picks.links.retain(|&(def, ..)| {
+                os.defs.get(def as usize).is_some_and(|d| match &gone {
+                    Some(k) => !k.has(d.kind, name_of(old_src, d)),
+                    None => true,
+                })
+            });
+            out.changed
+                .extend(group(picks.links, Side::Removed, &os.defs, |_| {
+                    SymState::Removed
+                }));
+        }
+    }
+    out
+}
+
+/// The rows of one hunk on one side: half-open, 0-based. `start == end` is a
+/// pure deletion at `start`.
+#[derive(Debug, Clone, Copy)]
+struct Row {
+    index: u32,
+    start: u64,
+    end: u64,
+    /// The old lines of the hunk, for the decoration check of a new-side row.
+    old_start: u64,
+    old_len: u64,
+}
+
+impl Row {
+    fn new(index: u32, start: u32, len: u32, old_start: u32, old_len: u32) -> Row {
+        let start = u64::from(start);
+        Row {
+            index,
+            start,
+            end: start + u64::from(len),
+            old_start: u64::from(old_start),
+            old_len: u64::from(old_len),
+        }
+    }
+}
+
+/// The rows sorted by start, each clipped to begin where the one before ends. A
+/// row that had lines and has none left is dropped.
+fn normalize(rows: impl Iterator<Item = Row>) -> Vec<Row> {
+    let mut rows: Vec<Row> = rows.collect();
+    rows.sort_by_key(|r| (r.start, r.index));
+    let mut edge = 0u64;
+    let mut out = Vec::with_capacity(rows.len());
+    for mut r in rows {
+        let had_lines = r.end > r.start;
+        r.start = r.start.max(edge);
+        r.end = r.end.max(r.start);
+        if had_lines && r.end == r.start {
+            continue;
+        }
+        edge = r.end;
+        out.push(r);
+    }
+    out
+}
+
+/// The (definition, hunk, via) links, up to a cap.
+struct Picks {
+    links: Vec<(u32, u32, Via)>,
+    cap: usize,
+    cut: bool,
+}
+
+impl Picks {
+    fn new(cap: usize) -> Picks {
+        Picks {
+            links: Vec::new(),
+            cap,
+            cut: false,
+        }
+    }
+
+    fn push(&mut self, def: usize, hunk: u32, via: Via) {
+        if self.links.len() >= self.cap {
+            self.cut = true;
+        } else {
+            self.links
+                .push((u32::try_from(def).unwrap_or(u32::MAX), hunk, via));
+        }
+    }
+}
+
+fn first(d: &Def) -> u64 {
+    u64::from(d.first_row)
+}
+
+fn last(d: &Def) -> u64 {
+    u64::from(d.last_row)
+}
+
+/// The last row of the header: from the first row to the line that holds the
+/// opening of the body, and never past the definition.
+fn header_end(d: &Def) -> u64 {
+    (first(d) + u64::from(d.header_rows.saturating_sub(1))).min(last(d))
+}
+
+/// Pushes the definitions each row changes, and returns the positions of the
+/// rows that changed none.
+///
+/// `defs` is in the order of the walk: by start byte, so by first row, with an
+/// enclosing definition before the ones inside it. The rows are sorted and
+/// disjoint. With a hunk of rows `[s, e)`:
+///
+/// * the definitions that start inside it are the run `defs[p..q]`: all of them
+///   are changed, since the hunk touches their first line; one that holds the
+///   next one of the run and is not covered by the hunk is tied by `Header`;
+/// * the definitions that start before it and reach it are the chain on `stack`
+///   (they are nested, so the innermost is the top). The top is the innermost
+///   overlapped definition when no definition of the run lies inside it: that is
+///   an `Overlap`. Every other member is tied by `Header` when its header
+///   reaches the hunk, which `live` lists. A header ends before the definitions
+///   in the body begin, so `live` is the top in nearly every file; a definition
+///   with no body has its whole extent as header, and then it can be long.
+fn select(defs: &[Def], rows: &[Row], picks: &mut Picks) -> Vec<usize> {
+    let mut missed = Vec::new();
+    // `defs[..p]` start before the row; `defs[p..q]` start inside it.
+    let (mut p, mut q) = (0usize, 0usize);
+    let mut stack: Vec<usize> = Vec::new();
+    let mut live: Vec<usize> = Vec::new();
+    for (pos, r) in rows.iter().enumerate() {
+        // Past the cap nothing more is linked, and nothing is left to the
+        // decoration rule either.
+        if picks.cut {
+            break;
+        }
+        let before = picks.links.len();
+        while let Some(def) = defs.get(p).filter(|d| first(d) < r.start) {
+            while stack
+                .last()
+                .and_then(|&t| defs.get(t))
+                .is_some_and(|t| t.end_byte <= def.start_byte)
+            {
+                stack.pop();
+            }
+            stack.push(p);
+            if header_end(def) >= r.start {
+                live.push(p);
+            }
+            p += 1;
+        }
+        // A definition that ended before this row ends before every later one.
+        while stack
+            .last()
+            .and_then(|&t| defs.get(t))
+            .is_some_and(|t| last(t) < r.start)
+        {
+            stack.pop();
+        }
+        live.retain(|&x| defs.get(x).is_some_and(|d| header_end(d) >= r.start));
+        q = q.max(p);
+        while defs.get(q).is_some_and(|d| first(d) < r.end) {
+            q += 1;
+        }
+        for (k, def) in defs.get(p..q).unwrap_or_default().iter().enumerate() {
+            let x = p + k;
+            let holds_next =
+                x + 1 < q && defs.get(x + 1).is_some_and(|c| c.start_byte < def.end_byte);
+            let via = if !holds_next || last(def) < r.end {
+                Via::Overlap
+            } else {
+                Via::Header
+            };
+            picks.push(x, r.index, via);
+        }
+        let mut innermost = None;
+        if let Some((t, def)) = stack.last().and_then(|&t| defs.get(t).map(|d| (t, d))) {
+            let holds_run = p < q && defs.get(p).is_some_and(|c| c.start_byte < def.end_byte);
+            if !holds_run {
+                picks.push(t, r.index, Via::Overlap);
+                innermost = Some(t);
+            }
+        }
+        for &x in &live {
+            if Some(x) != innermost {
+                picks.push(x, r.index, Via::Header);
+            }
+        }
+        if picks.links.len() == before && !picks.cut {
+            missed.push(pos);
+        }
+    }
+    missed
+}
+
+/// Whether a line is decoration or blank, by its text (R76). Only whole
+/// lines that begin with a comment, an attribute or a decorator count: the
+/// lines inside a multi-line attribute or comment that do not begin so do not.
+/// That ties fewer hunks, never more.
+fn is_decoration(lang: Language, line: &[u8]) -> bool {
+    let t = line.trim_ascii();
+    let any = |starts: &[&[u8]]| starts.iter().any(|s| t.starts_with(s));
+    t.is_empty()
+        || match lang {
+            Language::Rust => any(&[b"//", b"/*", b"*", b"#[", b"#!["]),
+            Language::Python => any(&[b"#", b"@"]),
+        }
+}
+
+/// The lines of a source, by row.
+struct Lines<'a> {
+    src: &'a [u8],
+    starts: Vec<u32>,
+}
+
+impl<'a> Lines<'a> {
+    fn new(src: &'a [u8]) -> Lines<'a> {
+        Lines {
+            src,
+            starts: line_starts(src),
+        }
+    }
+
+    /// The bytes of a row, `None` past the last one.
+    fn row(&self, row: u64) -> Option<&'a [u8]> {
+        let row = usize::try_from(row).ok()?;
+        let from = *self.starts.get(row)? as usize;
+        let to = self
+            .starts
+            .get(row + 1)
+            .map_or(self.src.len(), |&n| n as usize);
+        self.src.get(from..to)
+    }
+}
+
+/// Ties each row in `missed` to the next definition when only decoration and
+/// blank lines lie between (R76): the lines of the hunk on both sides must be
+/// such lines as well, so a changed import right before a function is not the
+/// function's. The run of such lines before a definition is read once, going
+/// back from the definition and stopping at the last row of any definition
+/// before it: the runs of two definitions do not overlap, so the work is linear.
+fn attach(
+    lang: Language,
+    defs: &[Def],
+    rows: &[Row],
+    missed: &[usize],
+    (old_src, new_src): (&[u8], &[u8]),
+    picks: &mut Picks,
+) {
+    if missed.is_empty() {
+        return;
+    }
+    let new_lines = Lines::new(new_src);
+    let mut old_lines: Option<Lines> = None;
+    // The greatest last row of the definitions before each one, computed once.
+    let mut reach_of: Option<Vec<u64>> = None;
+    // `(definition, first row of its run)` for the last one looked at: the
+    // missed rows come in order, so the definition never goes back.
+    let mut memo: Option<(usize, u64)> = None;
+    for &pos in missed {
+        let Some(r) = rows.get(pos) else { continue };
+        let n = defs.partition_point(|d| first(d) < r.end);
+        let Some(next) = defs.get(n) else { break };
+        let run = match memo {
+            Some((k, run)) if k == n => run,
+            _ => {
+                let ceiling = reach_of.get_or_insert_with(|| {
+                    let mut top = 0u64;
+                    defs.iter()
+                        .map(|d| {
+                            let before = top;
+                            top = top.max(last(d) + 1);
+                            before
+                        })
+                        .collect()
+                });
+                let floor = ceiling.get(n).copied().unwrap_or(0);
+                let mut run = first(next);
+                while run > floor
+                    && new_lines
+                        .row(run - 1)
+                        .is_some_and(|l| is_decoration(lang, l))
+                {
+                    run -= 1;
+                }
+                memo = Some((n, run));
+                run
+            }
+        };
+        if run > r.start {
+            continue;
+        }
+        if r.old_len > 0 {
+            let old = old_lines.get_or_insert_with(|| Lines::new(old_src));
+            let all = (r.old_start..r.old_start.saturating_add(r.old_len))
+                .all(|row| old.row(row).is_some_and(|l| is_decoration(lang, l)));
+            if !all {
+                continue;
+            }
+        }
+        picks.push(n, r.index, Via::Decoration);
+    }
+}
+
+/// The definitions of a side by (kind, name bytes), sorted, for lookup.
+struct Keys<'a> {
+    defs: &'a [Def],
+    src: &'a [u8],
+    order: Vec<u32>,
+}
+
+/// The bytes of a definition's name, empty if the range is not in the source.
+fn name_of<'a>(src: &'a [u8], d: &Def) -> &'a [u8] {
+    src.get(d.name.start as usize..d.name.end as usize)
+        .unwrap_or_default()
+}
+
+impl<'a> Keys<'a> {
+    fn new(defs: &'a [Def], src: &'a [u8]) -> Keys<'a> {
+        let mut keys = Keys {
+            defs,
+            src,
+            order: (0..defs.len())
+                .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
+                .collect(),
+        };
+        let mut order = std::mem::take(&mut keys.order);
+        order.sort_by(|&a, &b| keys.key(a).cmp(&keys.key(b)));
+        keys.order = order;
+        keys
+    }
+
+    fn key(&self, i: u32) -> (SymKind, &'a [u8]) {
+        self.defs
+            .get(i as usize)
+            .map_or((SymKind::Function, &[][..]), |d| {
+                (d.kind, name_of(self.src, d))
+            })
+    }
+
+    fn has(&self, kind: SymKind, name: &[u8]) -> bool {
+        self.order
+            .binary_search_by(|&i| self.key(i).cmp(&(kind, name)))
+            .is_ok()
+    }
+}
+
+/// The links as one `Changed` for each definition, in definition order and with
+/// the hunks in order.
+fn group(
+    mut links: Vec<(u32, u32, Via)>,
+    side: Side,
+    defs: &[Def],
+    state: impl Fn(&Def) -> SymState,
+) -> Vec<Changed> {
+    links.sort_by_key(|&(def, hunk, _)| (def, hunk));
+    let mut out: Vec<Changed> = Vec::new();
+    for (def, hunk, via) in links {
+        match out.last_mut() {
+            Some(c) if c.def == def => c.hunks.push((hunk, via)),
+            _ => {
+                let Some(d) = defs.get(def as usize) else {
+                    continue;
+                };
+                out.push(Changed {
+                    def,
+                    side,
+                    state: state(d),
+                    hunks: vec![(hunk, via)],
+                });
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
