@@ -197,12 +197,13 @@ pub(crate) fn governs(
         let want = wanted.remove(&dir).unwrap_or_default();
         let mut found: Vec<(usize, Vec<u8>, gix::ObjectId)> = Vec::new();
         let mut hits: Vec<(&[u8], usize, gix::ObjectId)> = Vec::new();
+        // The child directories are applied after a good scan: a tree that
+        // fails half way has no entries at all.
+        let mut children: Vec<(usize, gix::ObjectId)> = Vec::new();
         let scanned = repo.scan_tree(id, MAX_DIR_ENTRIES, |name, kind, oid| match kind {
             EntryKind::Tree => {
-                if let Some(&child) = trie.index.get(&(dir, name))
-                    && tree[child].is_none()
-                {
-                    tree[child] = Some(oid);
+                if let Some(&child) = trie.index.get(&(dir, name)) {
+                    children.push((child, oid));
                 }
             }
             EntryKind::Blob => {
@@ -214,15 +215,24 @@ pub(crate) fn governs(
                 }
             }
             EntryKind::Link | EntryKind::Commit => {}
-        })?;
+        });
         match scanned {
+            Ok(Some(more)) => cut |= more,
             // The entry that led here has a directory mode and names something
-            // that is not a tree: no entries and no docs, and the model says so.
-            None => {
+            // that is not a tree, or the tree does not decode, or the object
+            // cannot be read: no entries and no docs, and the model says so
+            // (R34). The rules tree may be hostile, and the diff never read this
+            // directory, so the model is built without it. Only the path to the
+            // rules config fails closed.
+            Ok(None) | Err(_) => {
                 bad = true;
                 continue;
             }
-            Some(more) => cut |= more,
+        }
+        for (child, oid) in children {
+            if tree[child].is_none() {
+                tree[child] = Some(oid);
+            }
         }
         // By name, then by bytes, so the order does not depend on the tree's.
         // One more than a hunk may take, so a hunk that lost a doc knows it.
