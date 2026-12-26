@@ -15,6 +15,14 @@
 //!   100 parser actions later) returns `Break`.
 //! * The progress callback counts itself, as a safety net.
 //!
+//! Measured on macOS arm64 in a debug build (the C is compiled at the profile's
+//! optimization level, and no `opt-level` override was needed): repeated `~in `
+//! and `\t=~` at 1 MiB stop in under 10 ms; Rust `r#"` at 1 MiB stops at the
+//! served-bytes cap (12.6 MB served, 0 callbacks) in 1.5 s; valid `1+1+...+1`
+//! 1 MiB (tree depth 524,289) takes 2.8 s in Python and 3.7 s in Rust, and
+//! `x = [[[...]]]` 1 MiB 5.5 s. The whole module's tests take about 15 s. Release
+//! times are in the spike record.
+//!
 //! The logger and the progress callback run in `extern "C"` frames: a panic in
 //! either aborts the process. Both use `Cell` and atomics, saturating arithmetic
 //! and `starts_with`, and nothing that can panic.
@@ -24,10 +32,12 @@
     expect(dead_code, reason = "wired into the engine in M1.3 Task 14")
 )]
 
+use std::cell::Cell;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tree_sitter::Parser;
+use tree_sitter::{ParseOptions, Parser};
 
 use crate::model::language::Language;
 
@@ -209,21 +219,77 @@ impl Parsers {
         self.check_with(lang, src, Limits::DEFAULT)
     }
 
-    /// RED stub: fails closed, every file is an internal error.
     pub(crate) fn check_with(
         &mut self,
         lang: Language,
-        _src: &[u8],
-        _limits: Limits,
+        src: &[u8],
+        limits: Limits,
     ) -> (Verdict, Counters) {
-        let _ = self.entry(lang);
         let none = Counters {
             served: 0,
             callbacks: 0,
             root_end_byte: 0,
             recovery_seen: false,
         };
-        (Verdict::Error(ErrorKind::Internal), none)
+        let Some(entry) = self.entry(lang) else {
+            return (Verdict::Error(ErrorKind::Internal), none);
+        };
+        entry.recovery.store(false, Ordering::Relaxed);
+        let len = u64::try_from(src.len()).unwrap_or(u64::MAX);
+        let (read_cap, callback_cap) = (limits.read_cap(len), limits.callback_cap(len));
+        let served = Cell::new(0u64);
+        let callbacks = Cell::new(0u64);
+        let read_over = Cell::new(false);
+        let callbacks_over = Cell::new(false);
+        // The reader. Past the cap it returns nothing, which ends the lexing:
+        // the progress callback may never come inside one slow token.
+        let mut input = |offset: usize, _: tree_sitter::Point| -> &[u8] {
+            if served.get() >= read_cap {
+                read_over.set(true);
+                return &[];
+            }
+            let rest = src.get(offset..).unwrap_or_default();
+            let chunk = rest.get(..CHUNK_BYTES).unwrap_or(rest);
+            served.set(served.get().saturating_add(chunk.len() as u64));
+            chunk
+        };
+        let recovery = &entry.recovery;
+        let mut progress = |_: &tree_sitter::ParseState| -> ControlFlow<()> {
+            callbacks.set(callbacks.get().saturating_add(1));
+            if callbacks.get() > callback_cap {
+                callbacks_over.set(true);
+                return ControlFlow::Break(());
+            }
+            if read_over.get() || recovery.load(Ordering::Relaxed) {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        };
+        let tree = entry.parser.parse_with_options(
+            &mut input,
+            None,
+            Some(ParseOptions::new().progress_callback(&mut progress)),
+        );
+        let root_end_byte = tree.as_ref().map_or(0, |t| t.root_node().end_byte());
+        let has_error = tree.as_ref().is_some_and(|t| t.root_node().has_error());
+        // After a cancelled parse the next `parse` would resume it.
+        if tree.is_none() {
+            entry.parser.reset();
+        }
+        let recovery_seen = entry.recovery.load(Ordering::Relaxed);
+        let verdict = decide(
+            read_over.get(),
+            callbacks_over.get(),
+            recovery_seen,
+            tree.is_some().then_some(has_error),
+        );
+        let counters = Counters {
+            served: served.get(),
+            callbacks: callbacks.get(),
+            root_end_byte,
+            recovery_seen,
+        };
+        (verdict, counters)
     }
 }
 
