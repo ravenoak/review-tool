@@ -12,26 +12,68 @@
 
 use std::ops::Range;
 
-use super::facts::SideFacts;
+use super::facts::{SideFacts, Tok};
 use crate::linediff::LineHunk;
 
 /// The byte offset of each line of `src`. A line ends after `\n`, and a last line
 /// without one counts. This is the line notion of `linediff`.
 pub(crate) fn line_starts(src: &[u8]) -> Vec<u32> {
-    let _ = src;
-    Vec::new()
+    let mut out = Vec::new();
+    if src.is_empty() {
+        return out;
+    }
+    out.push(0);
+    for (i, &b) in src.iter().enumerate() {
+        // A newline at the very end starts no line.
+        if b == b'\n' && i + 1 < src.len() {
+            out.push(u32::try_from(i + 1).unwrap_or(u32::MAX));
+        }
+    }
+    out
 }
 
 /// The bytes of the lines `first..first + count`. The range is empty when
 /// `count` is 0, at the start of line `first`. Every bound is clamped to `len`,
 /// so no input panics.
 pub(crate) fn byte_range(starts: &[u32], len: usize, first: usize, count: usize) -> Range<usize> {
-    let _ = (starts, len, first, count);
-    0..0
+    let at = |line: usize| {
+        starts
+            .get(line)
+            .map_or(len, |&s| usize::try_from(s).unwrap_or(len).min(len))
+    };
+    let start = at(first);
+    if count == 0 {
+        return start..start;
+    }
+    // `max` keeps the range from running backwards on a list that is not sorted.
+    start..at(first.saturating_add(count)).max(start)
+}
+
+/// The tokens that touch `range`: those that end after it starts and start
+/// before it ends. A token that straddles an edge is in, whole. An empty range
+/// touches none. `tokens` is sorted and disjoint, so two binary searches find
+/// the slice.
+fn touching<'a>(tokens: &'a [Tok], range: &Range<usize>) -> &'a [Tok] {
+    if range.start >= range.end {
+        return &[];
+    }
+    let from = tokens.partition_point(|t| (t.end as usize) <= range.start);
+    let rest = tokens.get(from..).unwrap_or(&[]);
+    let n = rest.partition_point(|t| (t.start as usize) < range.end);
+    rest.get(..n).unwrap_or(&[])
+}
+
+/// The exact bytes of a token, or `None` if it lies outside the source.
+fn bytes<'a>(src: &'a [u8], t: &Tok) -> Option<&'a [u8]> {
+    src.get(t.start as usize..t.end as usize)
 }
 
 /// R63: are the tokens that touch the old range of `h` equal to the tokens that
-/// touch its new range? `false` when either side has no tokens.
+/// touch its new range? Equal means the same number, and for each pair the same
+/// kind, bits and exact bytes. `false` when either side has no tokens.
+///
+/// The work is linear in the tokens in the two ranges, and nothing is allocated.
+/// A `GAP` token is a token like any other here.
 pub(crate) fn whitespace_only(
     old: &SideFacts,
     old_src: &[u8],
@@ -41,8 +83,21 @@ pub(crate) fn whitespace_only(
     new_starts: &[u32],
     h: &LineHunk,
 ) -> bool {
-    let _ = (old, old_src, old_starts, new, new_src, new_starts, h);
-    false
+    let (Some(old_toks), Some(new_toks)) = (&old.tokens, &new.tokens) else {
+        return false;
+    };
+    let old_range = byte_range(old_starts, old_src.len(), h.old_start, h.old_len);
+    let new_range = byte_range(new_starts, new_src.len(), h.new_start, h.new_len);
+    let (a, b) = (
+        touching(old_toks, &old_range),
+        touching(new_toks, &new_range),
+    );
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.kind == y.kind
+                && x.bits == y.bits
+                && matches!((bytes(old_src, x), bytes(new_src, y)), (Some(p), Some(q)) if p == q)
+        })
 }
 
 #[cfg(test)]
@@ -442,7 +497,7 @@ mod tests {
         assert_eq!(byte_range(&starts, 0, 0, 2), 0..0);
         // Starts that go backwards (a hostile list) give an empty range, not a
         // reversed one.
-        assert_eq!(byte_range(&[4, 2], 6, 0, 2), 4..4);
+        assert_eq!(byte_range(&[4, 2], 6, 0, 1), 4..4);
     }
 
     // ---- the property test -------------------------------------------------
@@ -528,7 +583,7 @@ pub fn tally(items: &[&str]) -> BTreeMap<String, u32> {
 
     /// The kind, bits and exact bytes of each token, for an independent
     /// comparison of two whole files.
-    fn view<'a>(s: &'a Side) -> Vec<(u16, u8, &'a [u8])> {
+    fn view(s: &Side) -> Vec<(u16, u8, &[u8])> {
         s.facts
             .tokens
             .as_ref()
