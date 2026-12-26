@@ -791,7 +791,10 @@ mod tests {
         }
         let old = "impl S {\n/// a\nfn f() {}\n/// b\nfn g() {}\n}\n";
         let new = "impl S {\n    /// a\n    fn f() {}\n    /// b\n    fn g() {}\n}\n";
-        assert!(per_hunk(old, new).iter().all(|&b| b), "two doc-commented fns");
+        assert!(
+            per_hunk(old, new).iter().all(|&b| b),
+            "two doc-commented fns"
+        );
         // The controls that were already true.
         for c in ["// d", "/** d */"] {
             let old = format!("mod m {{\n{c}\nfn f() {{}}\n}}\n");
