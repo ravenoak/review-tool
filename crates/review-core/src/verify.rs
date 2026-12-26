@@ -2315,6 +2315,146 @@ mod tests {
         );
     }
 
+    /// A repo for the labels that the engine can never produce (F6 of the M1.4
+    /// review): a generated Rust file (`gen/g.rs`, by the config of the base
+    /// commit), a lockfile, a Rust file whose new side does not parse
+    /// (`src/broken.rs`, so `parse_error` is in `not_analyzed`), and a clean one
+    /// (`src/ok.rs`). The model is the honest one.
+    fn unproven_scenario() -> (review_testkit::Scenario, crate::Model) {
+        let mut repo = RepoBuilder::new();
+        let rust = |n: u32| format!("fn v() -> u32 {{\n    {n}\n}}\n").into_bytes();
+        repo.write(
+            ".review-tool/config.toml",
+            b"version = 1\ngenerated = ['gen/**']\n",
+        );
+        repo.write("gen/g.rs", &rust(1));
+        repo.write("src/ok.rs", &rust(1));
+        repo.write("src/broken.rs", &rust(1));
+        repo.write("Cargo.lock", b"# one\n");
+        let base = repo.commit("base");
+        repo.write("gen/g.rs", &rust(2));
+        repo.write("src/ok.rs", &rust(2));
+        repo.write("src/broken.rs", b"fn v() -> u32 {\n    (\n}\n");
+        repo.write("Cargo.lock", b"# two\n");
+        let head = repo.commit("head");
+        let s = review_testkit::Scenario { repo, base, head };
+        let m = build_model(s.repo.path(), &s.base, &s.head, None, &Options::default()).unwrap();
+        (s, m)
+    }
+
+    #[test]
+    fn the_unproven_scenario_is_what_the_tests_below_assume() {
+        use crate::ContentKind;
+        let (s, m) = unproven_scenario();
+        independent(&s.repo, &m, &Options::default()).expect("independent checks");
+        check_conservation(s.repo.path(), &m, &Options::default()).expect("check");
+        let hunk_of = |path: &str| {
+            let file = index_of(&m, path);
+            m.hunks.iter().find(|h| h.file == file).unwrap()
+        };
+        assert_eq!(hunk_of("gen/g.rs").content_kind, ContentKind::Generated);
+        assert_eq!(hunk_of("Cargo.lock").content_kind, ContentKind::Lockfile);
+        assert_eq!(hunk_of("src/ok.rs").content_kind, ContentKind::Code);
+        let broken = index_of(&m, "src/broken.rs");
+        let reasons: Vec<Reason> = m
+            .not_analyzed
+            .iter()
+            .filter(|n| n.file == broken)
+            .map(|n| n.reason)
+            .collect();
+        assert_eq!(reasons, [Reason::ParseError]);
+        assert!(m.not_analyzed.iter().all(|n| n.file == broken));
+    }
+
+    /// The engine sets no proof on a generated file (R57), so a model that says
+    /// `whitespace_only` or `moved` there is forged. `mechanical` is a text
+    /// match, and the engine groups any text file.
+    #[test]
+    fn a_forged_whitespace_only_on_a_generated_hunk_fails() {
+        use crate::ChangeKind::{Mechanical, Moved, WhitespaceOnly};
+        let (s, m) = unproven_scenario();
+        forged(&s, &m, "src/ok.rs", WhitespaceOnly).expect("control: a clean Rust file");
+        forged(&s, &m, "src/ok.rs", Moved).expect("control: a clean Rust file");
+        forged(&s, &m, "gen/g.rs", Mechanical).expect("control: mechanical is allowed");
+        for kind in [WhitespaceOnly, Moved] {
+            assert_eq!(
+                code_of(forged(&s, &m, "gen/g.rs", kind)),
+                "change_kind_mismatch",
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_forged_moved_on_a_lockfile_hunk_fails() {
+        use crate::ChangeKind::{Mechanical, Moved, WhitespaceOnly};
+        use crate::ContentKind::Lockfile;
+        let (s, m) = unproven_scenario();
+        forged(&s, &m, "Cargo.lock", Mechanical).expect("control: mechanical is allowed");
+        for kind in [WhitespaceOnly, Moved] {
+            assert_eq!(
+                code_of(forged(&s, &m, "Cargo.lock", kind)),
+                "change_kind_mismatch",
+                "lockfile {kind:?}"
+            );
+        }
+        // No lockfile name has a grammar, so the line above is refused by the
+        // path already. A model that gives a Rust path the lockfile content kind
+        // is refused by the label, ahead of `content_kind_mismatch`.
+        for kind in [WhitespaceOnly, Moved] {
+            let mut forged = m.clone();
+            let file = index_of(&forged, "src/ok.rs");
+            for h in forged.hunks.iter_mut().filter(|h| h.file == file) {
+                h.change_kind = kind;
+                h.content_kind = Lockfile;
+            }
+            assert_eq!(
+                code_of(independent(&s.repo, &forged, &Options::default())),
+                "change_kind_mismatch",
+                "rust path with the lockfile kind {kind:?}"
+            );
+        }
+    }
+
+    /// A file with a note in `not_analyzed` that stops the proofs (here
+    /// `parse_error`) takes no `whitespace_only` and no `moved`.
+    #[test]
+    fn a_forged_label_in_a_not_analyzed_file_fails() {
+        use crate::ChangeKind::{Mechanical, Moved, WhitespaceOnly};
+        let (s, m) = unproven_scenario();
+        forged(&s, &m, "src/ok.rs", WhitespaceOnly).expect("control: a clean Rust file");
+        forged(&s, &m, "src/broken.rs", Mechanical).expect("control: mechanical is allowed");
+        for kind in [WhitespaceOnly, Moved] {
+            assert_eq!(
+                code_of(forged(&s, &m, "src/broken.rs", kind)),
+                "change_kind_mismatch",
+                "{kind:?}"
+            );
+        }
+    }
+
+    /// `rename_limit_exceeded` is a note that the engine proves a label under
+    /// (the file is parsed and keeps its proofs), so it must not reject one.
+    #[test]
+    fn a_rename_limit_note_does_not_reject_a_label() {
+        use crate::ChangeKind::{Moved, WhitespaceOnly};
+        let (s, m) = unproven_scenario();
+        for kind in [WhitespaceOnly, Moved] {
+            let mut forged = m.clone();
+            claim(&mut forged, "src/ok.rs", Reason::RenameLimitExceeded);
+            let file = index_of(&forged, "src/ok.rs");
+            for h in forged.hunks.iter_mut().filter(|h| h.file == file) {
+                h.change_kind = kind;
+            }
+            // Only the independent checks run, so the claim itself is not
+            // judged here: the check that matters is that no label code fires.
+            match independent(&s.repo, &forged, &Options::default()) {
+                Ok(()) => {}
+                Err(e) => assert_ne!(code_of(Err(e)), "change_kind_mismatch", "{kind:?}"),
+            }
+        }
+    }
+
     #[test]
     fn confidence_is_present_exactly_on_mechanical_hunks() {
         use crate::ChangeKind::{Edit, Mechanical, Renamed};
