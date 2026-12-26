@@ -247,6 +247,12 @@ pub(crate) mod content;
 )]
 mod facts;
 pub(crate) mod flags;
+// Nothing outside the tests reads this until the engine uses it (M1.4, Task 21).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by the engine from Task 21")
+)]
+mod groups;
 pub(crate) mod language;
 // Nothing outside the tests reads this until the engine uses it (M1.4, Task 21).
 #[cfg_attr(
