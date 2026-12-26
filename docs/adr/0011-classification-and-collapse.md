@@ -22,6 +22,8 @@ Option 2. Each hunk has exactly one value on each axis.
 ## Update
 Updated: 2026-12-25, M1.2 (ADR 0021). Content kind gains a seventh value, `prose` (`.md`, `.rst`, `.txt`, `.adoc` outside governance), and the kinds are now computed by path (R45, R46). Change kind `renamed` is emitted for a hunk with no lines whose file is a 100 percent rename with equal modes and equal blob ids; it is a label only, and M1 collapses nothing (the hunk stays listed in every tier). The flags `bidi`, `zero_width`, `control`, `claims_generated` and `lockfile_new_source` are emitted (R48 to R50). `confusable` is not yet (issue #67). `lockfile_new_source` reads `Cargo.lock` only (issue #66). An exact rename of a symlink is `edit`, not `renamed`, because a relative target means something else after the move (R52); a rename is `governance` by content kind if either path is (R51).
 
+Updated: 2026-12-25, M1.3 (ADR 0022). Three more reasons join `not_analyzed`: `unsupported_language` (a file of content kind `code` or `test` with line hunks and no grammar, R58), `parse_error` and `parse_budget_exceeded` (R55, R56). Like `non_utf8` (R27), each leaves the file its line hunks, and none excuses a file that has no line hunks (R59, P4). A file that does not parse is a plain diff that stays listed.
+
 ## Consequences
 Big mechanical changes show more expanded items than a tool that trusts heuristics. The reviewer can always see why.
 
