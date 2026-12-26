@@ -131,11 +131,9 @@ pub(crate) fn items(
             };
             let end = tail.start as usize + last + 1;
             let (first_line, last_line) = (line_of(starts, start), line_of(starts, end - 1));
-            // At least 2 lines, all inside the hunk.
-            if last_line <= first_line
-                || first_line < first_us
-                || last_line >= first_us.saturating_add(count_us)
-            {
+            // At least 2 lines, ending inside the hunk. The item starts inside
+            // it: the search above only visits children that start in the range.
+            if last_line <= first_line || last_line >= first_us.saturating_add(count_us) {
                 continue;
             }
             // Whole lines: only white space before it on its first line and
@@ -520,6 +518,14 @@ mod tests {
                 rust,
                 "use std::fmt;\n\nfn a() {\n    let x = 1;\n}\n".to_owned(),
                 "use std::fmt;\n\nfn a() {\n    let x = 1;\n} // done\n".to_owned(),
+                &[],
+                &[],
+            ),
+            case(
+                "a function whose doc comment is not in the hunk",
+                rust,
+                "use std::fmt;\n\n/// Docs.\nfn a() {\n    let x = 1;\n}\n".to_owned(),
+                "use std::fmt;\n\n/// Docs.\n".to_owned(),
                 &[],
                 &[],
             ),
