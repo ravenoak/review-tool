@@ -371,6 +371,9 @@ pub enum Shared {
     Wide(usize),
     /// One tree object that does not decode.
     Garbage,
+    /// One tree object of this many zero bytes (a loose object, which zlib packs
+    /// small): it does not decode, and it is big.
+    Zeros(usize),
 }
 
 /// An ordinary `base` and `head` that change `d000/x.txt` to `d{n-1}/x.txt`, and
@@ -394,6 +397,22 @@ pub fn shared_rules(n: usize, shared: Shared) -> (Scenario, String) {
     let doc = hash_blob(&mut repo, b"rules\n");
     let tree = match shared {
         Shared::Garbage => garbage_tree(&mut repo),
+        Shared::Zeros(bytes) => {
+            repo.write("scratch.tree", &vec![0u8; bytes]);
+            let tree = repo
+                .git(&[
+                    "hash-object",
+                    "-t",
+                    "tree",
+                    "--literally",
+                    "-w",
+                    "scratch.tree",
+                ])
+                .trim()
+                .to_owned();
+            repo.remove("scratch.tree");
+            tree
+        }
         Shared::Wide(entries) => {
             let fillers: Vec<String> = (0..entries.saturating_sub(1))
                 .map(|i| format!("f{i:06}"))
@@ -406,6 +425,52 @@ pub fn shared_rules(n: usize, shared: Shared) -> (Scenario, String) {
     let dirs: Vec<(&str, &str, &str)> = names
         .iter()
         .map(|name| ("40000", name.as_str(), tree.as_str()))
+        .collect();
+    let root = literal_tree(&mut repo, &dirs);
+    let rules = commit_tree(&mut repo, &root, None, "rules");
+    (Scenario { repo, base, head }, rules)
+}
+
+/// Like `shared_rules`, with `n` directories that each name their OWN tree
+/// object, every one a tree that does not decode at its first entry (review G1:
+/// they visit no entry, so a charge by entries alone is free). The trees differ
+/// by one byte in the name.
+///
+/// Not git-safe (R17b): exported by name only. It runs no program, and git is
+/// not called after the last write.
+pub fn distinct_garbage_rules(n: usize) -> (Scenario, String) {
+    let mut repo = RepoBuilder::new();
+    let names: Vec<String> = (0..n).map(|i| format!("d{i:03}")).collect();
+    for name in &names {
+        repo.write(format!("{name}/x.txt"), b"one\n");
+    }
+    let base = repo.commit("base");
+    for name in &names {
+        repo.write(format!("{name}/x.txt"), b"one\ntwo\n");
+    }
+    let head = repo.commit("head");
+    let trees: Vec<String> = (0..n)
+        .map(|i| {
+            repo.write("scratch.tree", format!("100644 broken-{i}").as_bytes());
+            let tree = repo
+                .git(&[
+                    "hash-object",
+                    "-t",
+                    "tree",
+                    "--literally",
+                    "-w",
+                    "scratch.tree",
+                ])
+                .trim()
+                .to_owned();
+            repo.remove("scratch.tree");
+            tree
+        })
+        .collect();
+    let dirs: Vec<(&str, &str, &str)> = names
+        .iter()
+        .zip(&trees)
+        .map(|(name, tree)| ("40000", name.as_str(), tree.as_str()))
         .collect();
     let root = literal_tree(&mut repo, &dirs);
     let rules = commit_tree(&mut repo, &root, None, "rules");

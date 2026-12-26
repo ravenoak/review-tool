@@ -568,7 +568,9 @@ mod tests {
     use crate::repo::TREE_READS;
     use crate::{Options, build_model, check_conservation};
     use crate::{RuleSet, repo::Repo};
-    use review_testkit::{Scenario, Shared, TreeEnt, shared_rules, tree_scenario};
+    use review_testkit::{
+        Scenario, Shared, TreeEnt, distinct_garbage_rules, shared_rules, tree_scenario,
+    };
 
     const RULES: TreeEnt = TreeEnt::File(b"rules\n");
 
@@ -901,7 +903,12 @@ mod tests {
     // read and charged once.
 
     fn shared_model(n: usize, shared: Shared) -> (usize, crate::Model, Scenario) {
-        let (s, rules) = shared_rules(n, shared);
+        rules_model(shared_rules(n, shared))
+    }
+
+    /// The model of `s` with the explicit rules commit, the tree reads it took,
+    /// and the verifier's verdict (it rebuilds with the same code).
+    fn rules_model((s, rules): (Scenario, String)) -> (usize, crate::Model, Scenario) {
         TREE_READS.with(|c| c.set(0));
         let m = build_model(
             s.repo.path(),
@@ -968,5 +975,35 @@ mod tests {
         assert_eq!(docs_of(&m, "a/x.txt"), ["a/AGENTS.md"]);
         assert_eq!(docs_of(&m, "b/c/d/x.txt"), ["b/c/d/AGENTS.md"]);
         assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
+    }
+
+    // G1: a tree object is bounded by its size, from the header, before it is
+    // loaded, and every load spends budget even if it decodes nothing.
+
+    #[test]
+    fn a_tree_object_over_the_size_cap_is_not_loaded_and_says_dir_entries() {
+        // 17 MiB of zero bytes, past `MAX_TREE_BYTES` (16 MiB). Three
+        // directories name it. It is never loaded, so only the root is read,
+        // and the directory is cut: no entries, `dir_entries`, no `bad_object`.
+        let (reads, m, _s) = shared_model(3, Shared::Zeros(17 * 1024 * 1024));
+        assert_eq!(reads, 1, "the root only");
+        assert_eq!(m.hunks.len(), 3);
+        assert!(m.edges.is_empty());
+        assert_eq!(m.graph.incomplete, vec!["dir_entries".to_owned()]);
+    }
+
+    #[test]
+    fn a_hundred_distinct_trees_that_fail_at_once_spend_the_budget() {
+        // Each tree fails at its first entry and visits nothing, but a load costs
+        // at least 1. The root costs 100, so 150 pays for 50 loads: the other 50
+        // directories are not read.
+        let _total = Total::set(150);
+        let (reads, m, _s) = rules_model(distinct_garbage_rules(100));
+        assert_eq!(reads, 1 + 50, "the root and 50 garbage trees");
+        assert_eq!(m.hunks.len(), 100);
+        assert_eq!(
+            m.graph.incomplete,
+            vec!["bad_object".to_owned(), "dir_entries".to_owned()]
+        );
     }
 }
