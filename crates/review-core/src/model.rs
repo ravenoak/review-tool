@@ -251,6 +251,12 @@ pub(crate) mod language;
 mod not_analyzed;
 pub(crate) mod rules;
 mod version;
+// Nothing outside the tests reads this until the engine uses it (M1.4, Task 21).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by the engine from Task 21")
+)]
+mod whitespace;
 
 pub use builder::build_model;
 #[cfg(test)]

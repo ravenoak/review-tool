@@ -1,0 +1,748 @@
+//! `whitespace_only` for a Rust hunk (ADR 0023, R63).
+//!
+//! A hunk is whitespace-only if the tokens that touch its old byte range equal
+//! the tokens that touch its new byte range: the same number, and each pair has
+//! the same kind, the same bits and the same bytes. The tokens come from
+//! `facts::extract`. Nothing here parses, and nothing allocates for a token.
+//!
+//! Equality is on exact bytes. A whole-file conversion from LF to CRLF changes
+//! the bytes of every line comment (a `//` token ends with `\r`), so rule C of
+//! the spike, which reads `\r\n` as `\n` inside a token, is not taken (ADR 0011,
+//! ADR 0023).
+
+use std::ops::Range;
+
+use super::facts::SideFacts;
+use crate::linediff::LineHunk;
+
+/// The byte offset of each line of `src`. A line ends after `\n`, and a last line
+/// without one counts. This is the line notion of `linediff`.
+pub(crate) fn line_starts(src: &[u8]) -> Vec<u32> {
+    let _ = src;
+    Vec::new()
+}
+
+/// The bytes of the lines `first..first + count`. The range is empty when
+/// `count` is 0, at the start of line `first`. Every bound is clamped to `len`,
+/// so no input panics.
+pub(crate) fn byte_range(starts: &[u32], len: usize, first: usize, count: usize) -> Range<usize> {
+    let _ = (starts, len, first, count);
+    0..0
+}
+
+/// R63: are the tokens that touch the old range of `h` equal to the tokens that
+/// touch its new range? `false` when either side has no tokens.
+pub(crate) fn whitespace_only(
+    old: &SideFacts,
+    old_src: &[u8],
+    old_starts: &[u32],
+    new: &SideFacts,
+    new_src: &[u8],
+    new_starts: &[u32],
+    h: &LineHunk,
+) -> bool {
+    let _ = (old, old_src, old_starts, new, new_src, new_starts, h);
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::linediff::{diff_lines, line_count, lines};
+    use crate::model::facts::{self, GAP, Tok};
+    use crate::model::language::Language;
+    use crate::parse::{Limits, Parsers, Verdict};
+
+    /// One side of a pair: its bytes, facts and line starts.
+    struct Side {
+        src: Vec<u8>,
+        facts: SideFacts,
+        starts: Vec<u32>,
+    }
+
+    /// The facts of `src`, or `None` if it does not parse clean.
+    fn side(parsers: &mut Parsers, lang: Language, src: &[u8]) -> Option<Side> {
+        let (v, _, r) = parsers.parse_with(lang, src, Limits::DEFAULT, |t| {
+            facts::extract(lang, t, src, facts::walk_cap(src.len()))
+        });
+        if v != Verdict::Clean {
+            return None;
+        }
+        Some(Side {
+            src: src.to_vec(),
+            facts: r.flatten()?,
+            starts: line_starts(src),
+        })
+    }
+
+    fn judge(old: &Side, new: &Side, h: &LineHunk) -> bool {
+        whitespace_only(
+            &old.facts,
+            &old.src,
+            &old.starts,
+            &new.facts,
+            &new.src,
+            &new.starts,
+            h,
+        )
+    }
+
+    /// The answer for each hunk of the real line diff of two Rust texts that
+    /// parse clean.
+    fn per_hunk(old: &str, new: &str) -> Vec<bool> {
+        let mut p = Parsers::new();
+        let o = side(&mut p, Language::Rust, old.as_bytes())
+            .unwrap_or_else(|| panic!("old does not parse clean: {old:?}"));
+        let n = side(&mut p, Language::Rust, new.as_bytes())
+            .unwrap_or_else(|| panic!("new does not parse clean: {new:?}"));
+        diff_lines(old.as_bytes(), new.as_bytes())
+            .iter()
+            .map(|h| judge(&o, &n, h))
+            .collect()
+    }
+
+    /// Real text pairs, the real line diff and the real facts. The answer is
+    /// asserted for each hunk, in order.
+    #[test]
+    fn whitespace_only_table() {
+        // A comment, so a CRLF conversion changes the bytes of a token.
+        let crlf_old = "fn f() {\n    // note\n    let x = 1;\n}\n";
+        let crlf_new = "fn f() {\r\n    // note\r\n    let x = 1;\r\n}\r\n";
+        let cases: &[(&str, &str, &str, &[bool])] = &[
+            (
+                "re-indent",
+                "fn f() {\nlet x = 1;\nlet y = 2;\n}\n",
+                "fn f() {\n    let x = 1;\n    let y = 2;\n}\n",
+                &[true],
+            ),
+            (
+                "blank lines added",
+                "fn a() {}\nfn b() {}\n",
+                "fn a() {}\n\n\nfn b() {}\n",
+                &[true],
+            ),
+            (
+                "blank lines removed",
+                "fn a() {}\n\n\nfn b() {}\n",
+                "fn a() {}\nfn b() {}\n",
+                &[true],
+            ),
+            (
+                "trailing blanks",
+                "fn a() {}\nfn b() {}\n",
+                "fn a() {}   \nfn b() {}\t\n",
+                &[true],
+            ),
+            (
+                "blank lines at the end",
+                "fn a() {}\n",
+                "fn a() {}\n\n\n",
+                &[true],
+            ),
+            (
+                "tabs for spaces",
+                "fn f() {\n    let x = 1;\n}\n",
+                "fn f() {\n\tlet x = 1;\n}\n",
+                &[true],
+            ),
+            (
+                "a line broken between two tokens",
+                "fn f() { let x = 1; }\n",
+                "fn f() {\n    let x = 1;\n}\n",
+                &[true],
+            ),
+            (
+                "a line joined between two tokens",
+                "fn f() {\n    let x =\n        1;\n}\n",
+                "fn f() {\n    let x = 1;\n}\n",
+                &[true],
+            ),
+            (
+                "a b to ab",
+                "fn f(x: impl Tr) {}\n",
+                "fn f(x: implTr) {}\n",
+                &[false],
+            ),
+            (
+                "a+b to a + b outside a macro",
+                "fn f() {\n    let x = a+b;\n}\n",
+                "fn f() {\n    let x = a + b;\n}\n",
+                &[true],
+            ),
+            (
+                "a+b to a + b inside a macro",
+                "fn f() {\n    m!(a+b);\n}\n",
+                "fn f() {\n    m!(a + b);\n}\n",
+                &[false],
+            ),
+            (
+                "a + b to a+b inside a macro",
+                "fn f() {\n    m!(a + b);\n}\n",
+                "fn f() {\n    m!(a+b);\n}\n",
+                &[false],
+            ),
+            (
+                "a space added between two macro tokens",
+                "fn f() {\n    m!(a +b);\n}\n",
+                "fn f() {\n    m!(a + b);\n}\n",
+                &[false],
+            ),
+            (
+                "a space added after a comma in an attribute",
+                "#[derive(Debug,Clone)]\nstruct S;\n",
+                "#[derive(Debug, Clone)]\nstruct S;\n",
+                &[false],
+            ),
+            (
+                "the same space change between macro tokens that were already apart",
+                "fn f() {\n    m!(a + b);\n}\n",
+                "fn f() {\n    m!(a  +  b);\n}\n",
+                &[true],
+            ),
+            (
+                "a blank line inserted in a string",
+                "fn f() {\n    let s = \"a\nb\";\n}\n",
+                "fn f() {\n    let s = \"a\n\nb\";\n}\n",
+                &[false],
+            ),
+            (
+                "a blank line inserted in a raw string",
+                "fn f() {\n    let s = r#\"a\nb\"#;\n}\n",
+                "fn f() {\n    let s = r#\"a\n\nb\"#;\n}\n",
+                &[false],
+            ),
+            (
+                "a blank line after the start of a block comment",
+                "fn f() {\n    /*\n    x */\n}\n",
+                "fn f() {\n    /*\n\n    x */\n}\n",
+                &[false],
+            ),
+            (
+                "a newline after /* on one line",
+                "fn f() {\n    /* x */\n}\n",
+                "fn f() {\n    /*\n x */\n}\n",
+                &[false],
+            ),
+            (
+                "a backslash and a newline inside a string",
+                "fn f() {\n    let s = \"ab\";\n}\n",
+                "fn f() {\n    let s = \"a\\\nb\";\n}\n",
+                &[false],
+            ),
+            (
+                "a line joined into a line comment",
+                "fn f() {\n    // note\n    g();\n}\n",
+                "fn f() {\n    // note g();\n}\n",
+                &[false],
+            ),
+            (
+                "a comment's text changed",
+                "fn f() {\n    // one\n}\n",
+                "fn f() {\n    // two\n}\n",
+                &[false],
+            ),
+            // Rule C of the spike (read `\r\n` as `\n` inside a token) is not
+            // taken: the bytes are compared exactly (ADR 0011, ADR 0023). The
+            // `\r` that ends the `// note` token under CRLF makes it a different
+            // token, so the one hunk of a whole-file conversion is not
+            // whitespace-only. The same file without a comment would be.
+            ("LF to CRLF for a whole file", crlf_old, crlf_new, &[false]),
+            // The diff keeps the blank line as the common line between the two
+            // hunks. The `}` that ends the first line moves into the second.
+            (
+                "a token moved to the neighbouring hunk",
+                "fn f() { a(); }\n\nfn g() {}\n",
+                "fn f() { a();\n\n} fn g() {}\n",
+                &[false, false],
+            ),
+            (
+                "a statement inserted (an empty old range)",
+                "fn f() {\n}\n",
+                "fn f() {\n    g();\n}\n",
+                &[false],
+            ),
+            (
+                "a statement deleted (an empty new range)",
+                "fn f() {\n    g();\n}\n",
+                "fn f() {\n}\n",
+                &[false],
+            ),
+        ];
+        for (name, old, new, want) in cases {
+            assert_eq!(&per_hunk(old, new), want, "{name}");
+        }
+    }
+
+    /// A pair whose old range holds only a blank line is equal to an empty new
+    /// range, and a pair of two empty ranges is not asked here.
+    #[test]
+    fn an_empty_range_on_one_side_with_only_blank_lines_on_the_other_is_whitespace_only() {
+        let mut p = Parsers::new();
+        let old = side(&mut p, Language::Rust, b"fn a() {}\n\n\nfn b() {}\n").expect("clean");
+        let new = side(&mut p, Language::Rust, b"fn a() {}\nfn b() {}\n").expect("clean");
+        let h = LineHunk {
+            old_start: 1,
+            old_len: 2,
+            new_start: 1,
+            new_len: 0,
+        };
+        assert!(judge(&old, &new, &h));
+        let swapped = LineHunk {
+            old_start: 1,
+            old_len: 0,
+            new_start: 1,
+            new_len: 2,
+        };
+        assert!(judge(&new, &old, &swapped));
+    }
+
+    /// A token that straddles the edge of a hunk counts whole. The hunk below is
+    /// built by hand: the line it names is the same text on both sides, and the
+    /// string that contains it differs elsewhere. The part of the string inside
+    /// the range is equal, the whole token is not.
+    #[test]
+    fn a_straddling_token_counts_whole() {
+        let mut p = Parsers::new();
+        let old = side(
+            &mut p,
+            Language::Rust,
+            b"fn f() {\n    let s = \"a\nb\nc\";\n}\n",
+        )
+        .expect("clean");
+        let new = side(
+            &mut p,
+            Language::Rust,
+            b"fn f() {\n    let s = \"x\nb\nc\";\n}\n",
+        )
+        .expect("clean");
+        let h = LineHunk {
+            old_start: 2,
+            old_len: 1,
+            new_start: 2,
+            new_len: 1,
+        };
+        assert!(!judge(&old, &new, &h));
+    }
+
+    /// A run of bytes that the grammar does not place in a token is a `GAP`
+    /// token, and its bytes are compared like any other token's.
+    #[test]
+    fn a_changed_gap_run_is_not_whitespace_only() {
+        let a = "macro_rules! m { ($($b:tt)=>*) => { } }\n";
+        let b = "macro_rules! m { ($($b:tt)::*) => { } }\n";
+        let mut p = Parsers::new();
+        let (old, new) = (
+            side(&mut p, Language::Rust, a.as_bytes()).expect("clean"),
+            side(&mut p, Language::Rust, b.as_bytes()).expect("clean"),
+        );
+        let gaps = |s: &Side| -> usize {
+            s.facts
+                .tokens
+                .as_ref()
+                .expect("tokens")
+                .iter()
+                .filter(|t| t.kind == GAP)
+                .count()
+        };
+        assert_eq!((gaps(&old), gaps(&new)), (1, 1), "the case needs a gap");
+        assert_eq!(per_hunk(a, b), [false]);
+        // And the same gap with other whitespace around it is equal.
+        let c = "macro_rules! m {\n    ($($b:tt)=>*) => { }\n}\n";
+        assert_eq!(per_hunk(a, c), [true]);
+    }
+
+    /// Without tokens (a Python file, or a side with no facts) the answer is
+    /// `false`, whatever the bytes.
+    #[test]
+    fn no_tokens_gives_false() {
+        let mut p = Parsers::new();
+        let py = |s: &mut Parsers, src: &str| side(s, Language::Python, src.as_bytes()).expect("");
+        let (old, new) = (py(&mut p, "x = 1\n"), py(&mut p, "x = 1\n\n"));
+        assert!(old.facts.tokens.is_none());
+        let h = LineHunk {
+            old_start: 1,
+            old_len: 0,
+            new_start: 1,
+            new_len: 1,
+        };
+        assert!(!judge(&old, &new, &h));
+        // One side with tokens and one without.
+        let rs = side(&mut p, Language::Rust, b"fn f() {}\n").expect("clean");
+        let rs2 = side(&mut p, Language::Rust, b"fn f() {}\n\n").expect("clean");
+        assert!(judge(&rs, &rs2, &h));
+        assert!(!judge(&rs, &new, &h));
+        assert!(!judge(&old, &rs2, &h));
+    }
+
+    #[test]
+    fn line_starts_match_the_line_diff() {
+        let inputs: &[&[u8]] = &[
+            b"",
+            b"a",
+            b"a\n",
+            b"a\nb",
+            b"a\nb\n",
+            b"\n",
+            b"\n\n",
+            b"a\r\nb\r\n",
+            b"a\r\nb",
+            b"\r",
+            b"\r\n",
+            b"x\n\ny",
+            b"\r\r\n\n",
+        ];
+        for src in inputs {
+            let starts = line_starts(src);
+            let n = usize::try_from(line_count(src)).expect("small");
+            assert_eq!(starts.len(), n, "{src:?}");
+            // The starts are the running sum of the lengths of `lines`.
+            let mut at = 0u32;
+            let mut want = Vec::new();
+            for line in lines(src) {
+                want.push(at);
+                at += u32::try_from(line.len()).expect("small");
+            }
+            assert_eq!(starts, want, "{src:?}");
+            // The diff against an empty file is one hunk of that many lines.
+            let hunks = diff_lines(src, b"");
+            let total: usize = hunks.iter().map(|h| h.old_len).sum();
+            assert_eq!(total, n, "{src:?}");
+            let hunks = diff_lines(b"", src);
+            let total: usize = hunks.iter().map(|h| h.new_len).sum();
+            assert_eq!(total, n, "{src:?}");
+        }
+    }
+
+    #[test]
+    fn byte_range_clamps_and_never_panics() {
+        let src = b"ab\ncd\n";
+        let starts = line_starts(src);
+        assert_eq!(starts, [0, 3]);
+        let r = |first, count| byte_range(&starts, src.len(), first, count);
+        assert_eq!(r(0, 1), 0..3);
+        assert_eq!(r(1, 1), 3..6);
+        assert_eq!(r(0, 2), 0..6);
+        // An empty range is at the start of its line.
+        assert_eq!(r(0, 0), 0..0);
+        assert_eq!(r(1, 0), 3..3);
+        // Past the lines: clamped to the end.
+        assert_eq!(r(2, 0), 6..6);
+        assert_eq!(r(2, 1), 6..6);
+        assert_eq!(r(5, 3), 6..6);
+        assert_eq!(r(1, 9), 3..6);
+        assert_eq!(r(usize::MAX, usize::MAX), 6..6);
+        assert_eq!(r(1, usize::MAX), 3..6);
+        assert_eq!(r(0, usize::MAX), 0..6);
+        // No starts at all, or starts past the end: clamped.
+        assert_eq!(byte_range(&[], 5, 0, 1), 5..5);
+        assert_eq!(byte_range(&[], 0, 0, 0), 0..0);
+        assert_eq!(byte_range(&[0, 99], 6, 1, 1), 6..6);
+        assert_eq!(byte_range(&[0, 99], 6, 0, 2), 0..6);
+        // No length, no bytes.
+        assert_eq!(byte_range(&starts, 0, 0, 2), 0..0);
+        // Starts that go backwards (a hostile list) give an empty range, not a
+        // reversed one.
+        assert_eq!(byte_range(&[4, 2], 6, 0, 2), 4..4);
+    }
+
+    // ---- the property test -------------------------------------------------
+
+    /// A counter-based generator (splitmix64): the same index gives the same
+    /// numbers. No clock and no system randomness.
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(i: u64) -> Self {
+            Rng(i.wrapping_mul(0xD1B5_4A32_D192_ED03) ^ 0x5EED_0000_0000_0001)
+        }
+
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            usize::try_from(self.next() % u64::try_from(n).expect("small")).expect("small")
+        }
+    }
+
+    /// A real-looking file of more than 40 lines with a macro, a string, a
+    /// comment, a raw string, an attribute and a block comment.
+    const BASE: &str = "\
+//! A small module for tests.
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// A named counter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Counter {
+    pub name: String,
+    count: u32,
+    limit: u32,
+}
+
+/* The table of messages,
+   one for each state. */
+const TEMPLATE: &str = r#\"count: {}
+limit: {}\"#;
+
+impl Counter {
+    pub fn new(name: &str, limit: u32) -> Self {
+        Counter { name: name.to_string(), count: 0, limit }
+    }
+
+    // Add one, and stop at the limit.
+    pub fn bump(&mut self) -> bool {
+        if self.count >= self.limit {
+            return false;
+        }
+        self.count += 1;
+        true
+    }
+
+    pub fn report(&self) -> String {
+        let label = \"counter\";
+        format!(\"{}: {} of {}\", label, self.count, self.limit)
+    }
+}
+
+impl fmt::Display for Counter {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, \"{}={}\", self.name, self.count)
+    }
+}
+
+pub fn tally(items: &[&str]) -> BTreeMap<String, u32> {
+    let mut seen = BTreeMap::new();
+    for item in items {
+        // Count each name once more.
+        *seen.entry(item.to_string()).or_insert(0) += 1;
+    }
+    println!(\"{} names, {}\", seen.len(), items.len() + 2);
+    seen
+}
+";
+
+    /// The kind, bits and exact bytes of each token, for an independent
+    /// comparison of two whole files.
+    fn view<'a>(s: &'a Side) -> Vec<(u16, u8, &'a [u8])> {
+        s.facts
+            .tokens
+            .as_ref()
+            .expect("tokens")
+            .iter()
+            .map(|t| {
+                (
+                    t.kind,
+                    t.bits,
+                    s.src.get(t.start as usize..t.end as usize).expect("range"),
+                )
+            })
+            .collect()
+    }
+
+    /// A change of a byte range of the base: replace `del` bytes at `pos` with
+    /// `ins`.
+    struct Edit {
+        pos: usize,
+        del: usize,
+        ins: &'static str,
+    }
+
+    fn apply(base: &[u8], edits: &[Edit]) -> Vec<u8> {
+        let mut order: Vec<&Edit> = edits.iter().collect();
+        order.sort_by_key(|e| std::cmp::Reverse(e.pos));
+        let mut out = base.to_vec();
+        for e in order {
+            out.splice(e.pos..e.pos + e.del, e.ins.bytes());
+        }
+        out
+    }
+
+    fn is_ident(b: &[u8]) -> bool {
+        b.first()
+            .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+            && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+    }
+
+    /// A random semantic edit of the base, found by looking at its tokens.
+    fn semantic_edit(rng: &mut Rng, src: &[u8], toks: &[Tok]) -> Option<Edit> {
+        let family = rng.below(6);
+        for _ in 0..200 {
+            let t = *toks.get(rng.below(toks.len()))?;
+            let (s, e) = (t.start as usize, t.end as usize);
+            let bytes = src.get(s..e)?;
+            let edit = match family {
+                // Rename an identifier.
+                0 if is_ident(bytes) => Edit {
+                    pos: e,
+                    del: 0,
+                    ins: "x",
+                },
+                // Change a number.
+                1 if bytes.iter().all(u8::is_ascii_digit) => Edit {
+                    pos: e,
+                    del: 0,
+                    ins: "7",
+                },
+                // Edit the text of a line comment.
+                2 if bytes.starts_with(b"//") => Edit {
+                    pos: s + 2,
+                    del: 0,
+                    ins: "q",
+                },
+                // Edit the text of a block comment.
+                3 if bytes.starts_with(b"/*") => Edit {
+                    pos: s + 2,
+                    del: 0,
+                    ins: "q",
+                },
+                // Insert a character in a string or a raw string.
+                4 if bytes.starts_with(b"\"") || bytes.starts_with(b"r#\"") => {
+                    let quote = bytes.iter().position(|&c| c == b'"')?;
+                    Edit {
+                        pos: s + quote + 1,
+                        del: 0,
+                        ins: "q",
+                    }
+                }
+                // Delete a token.
+                5 if t.kind != GAP => Edit {
+                    pos: s,
+                    del: e - s,
+                    ins: "",
+                },
+                _ => continue,
+            };
+            return Some(edit);
+        }
+        None
+    }
+
+    /// A random change of the whitespace between two tokens of the base.
+    fn reflow_edit(rng: &mut Rng, toks: &[Tok]) -> Option<Edit> {
+        const INS: [&str; 9] = [" ", "\t", "\n", "\n\n", "\n    ", "", "  ", " \n", "\n\t"];
+        let j = rng.below(toks.len().checked_sub(1)?);
+        let (a, b) = (toks.get(j)?, toks.get(j + 1)?);
+        let (pos, del) = (a.end as usize, (b.start - a.end) as usize);
+        let ins = INS[rng.below(INS.len())];
+        if del == 0 && ins.is_empty() {
+            return None;
+        }
+        Some(Edit { pos, del, ins })
+    }
+
+    fn line_of(starts: &[u32], pos: usize) -> usize {
+        starts
+            .partition_point(|&s| s as usize <= pos)
+            .saturating_sub(1)
+    }
+
+    /// Closed intersection of two byte ranges.
+    fn touches(a: &Range<usize>, lo: usize, hi: usize) -> bool {
+        a.start <= hi && lo <= a.end
+    }
+
+    #[test]
+    fn reflow_never_labels_a_semantic_edit() {
+        let base = BASE.as_bytes();
+        assert!(BASE.lines().count() >= 40);
+        let mut p = Parsers::new();
+        let b = side(&mut p, Language::Rust, base).expect("the base parses clean");
+        let toks: Vec<Tok> = b.facts.tokens.clone().expect("tokens");
+        let (mut semantic, mut reflow, mut skipped) = (0usize, 0usize, 0usize);
+        let (mut hunks_total, mut hunks_true) = (0usize, 0usize);
+        for i in 0..200u64 {
+            let mut rng = Rng::new(i);
+            let is_semantic = i % 2 == 0;
+            let mut edits = Vec::new();
+            let mut site = None;
+            if is_semantic {
+                let Some(e) = semantic_edit(&mut rng, base, &toks) else {
+                    skipped += 1;
+                    continue;
+                };
+                site = Some((e.pos, e.del, e.ins.len()));
+                edits.push(e);
+            }
+            // Reflow edits, at least 3 lines from the semantic edit.
+            let want = if is_semantic {
+                rng.below(4)
+            } else {
+                1 + rng.below(4)
+            };
+            let mut used = std::collections::BTreeSet::new();
+            for _ in 0..want {
+                let Some(e) = reflow_edit(&mut rng, &toks) else {
+                    continue;
+                };
+                if !used.insert(e.pos) {
+                    continue;
+                }
+                if let Some((p0, d0, _)) = site {
+                    let near = line_of(&b.starts, e.pos).abs_diff(line_of(&b.starts, p0)) < 3
+                        || line_of(&b.starts, e.pos).abs_diff(line_of(&b.starts, p0 + d0)) < 3;
+                    if near {
+                        continue;
+                    }
+                }
+                edits.push(e);
+            }
+            let mutant = apply(base, &edits);
+            let Some(m) = side(&mut p, Language::Rust, &mutant) else {
+                skipped += 1;
+                continue;
+            };
+            let hunks = diff_lines(base, &mutant);
+            let answers: Vec<bool> = hunks.iter().map(|h| judge(&b, &m, h)).collect();
+            if let Some((pos, del, ins)) = site {
+                semantic += 1;
+                // The site in the new text: earlier edits shift it.
+                let shift: isize = edits
+                    .iter()
+                    .filter(|e| e.pos < pos)
+                    .map(|e| e.ins.len() as isize - e.del as isize)
+                    .sum();
+                let new_pos = pos.saturating_add_signed(shift);
+                let mut touched = 0;
+                for (h, ok) in hunks.iter().zip(&answers) {
+                    let old_r = byte_range(&b.starts, base.len(), h.old_start, h.old_len);
+                    let new_r = byte_range(&m.starts, mutant.len(), h.new_start, h.new_len);
+                    if touches(&old_r, pos, pos + del) || touches(&new_r, new_pos, new_pos + ins) {
+                        touched += 1;
+                        assert!(
+                            !ok,
+                            "mutant {i}: a hunk that touches a semantic edit is whitespace-only: \
+                             {h:?}\n{}",
+                            String::from_utf8_lossy(&mutant)
+                        );
+                    }
+                }
+                assert!(touched > 0, "mutant {i}: no hunk touches the edit");
+            } else {
+                if view(&b) != view(&m) {
+                    // Not a reflow edit after all (a token joined, a space in a
+                    // macro, a comment that swallowed a line).
+                    skipped += 1;
+                    continue;
+                }
+                reflow += 1;
+                hunks_total += answers.len();
+                hunks_true += answers.iter().filter(|&&a| a).count();
+            }
+        }
+        eprintln!(
+            "mutants: {semantic} semantic, {reflow} reflow, {skipped} skipped; \
+             reflow hunks: {hunks_true} of {hunks_total} whitespace-only"
+        );
+        assert!(semantic >= 60, "{semantic}");
+        assert!(reflow >= 30, "{reflow}");
+        assert!(
+            hunks_total > 0 && hunks_true * 10 >= hunks_total * 9,
+            "{hunks_true} of {hunks_total}"
+        );
+    }
+}
