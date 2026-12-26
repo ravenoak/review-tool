@@ -868,40 +868,38 @@ mod tests {
         assert_eq!(m.graph.incomplete, vec!["dir_entries".to_owned()]);
     }
 
-    #[test]
-    fn the_pass_does_not_depend_on_the_order_of_the_changed_files() {
-        // The pass is run on the files and hunks of the model as they are and
-        // reversed, with the budget that cuts the deep chain: the same edges
-        // and nodes come out.
-        let s = shallow_and_deep();
-        let _total = Total::set(6);
-        let (_, m) = with_total(&s);
+    /// The edges (from, to), the node ids and `incomplete` of the pass run on
+    /// these files and hunks of the model of `s`.
+    type Run = (Vec<(String, String)>, Vec<String>, Vec<&'static str>);
+
+    fn run_governs(s: &Scenario, files: &[ModelFile], hunks: &[ModelHunk]) -> Run {
         let repo = Repo::open(s.repo.path()).expect("open");
         let rules = gix::ObjectId::from_hex(s.base.as_bytes()).expect("a commit id");
-        let run = |files: &[ModelFile], hunks: &[ModelHunk]| {
-            let paths: Vec<super::FilePaths> = files
-                .iter()
-                .map(|f| {
-                    (
-                        f.old_path.as_deref().map(str::as_bytes),
-                        f.new_path.as_deref().map(str::as_bytes),
-                    )
-                })
-                .collect();
-            let ok = vec![true; files.len()];
-            let g = super::governs(&repo, rules, RuleSet::builtin(), &paths, files, hunks, &ok)
-                .unwrap_or_else(|e| panic!("governs: {e}"));
-            let mut edges: Vec<(String, String)> = g
-                .edges
-                .iter()
-                .map(|e| (e.from.clone(), e.to.clone()))
-                .collect();
-            edges.sort();
-            let mut nodes: Vec<String> = g.nodes.iter().map(|n| n.id.clone()).collect();
-            nodes.sort();
-            (edges, nodes, g.incomplete)
-        };
-        let forward = run(&m.files, &m.hunks);
+        let paths: Vec<super::FilePaths> = files
+            .iter()
+            .map(|f| {
+                (
+                    f.old_path.as_deref().map(str::as_bytes),
+                    f.new_path.as_deref().map(str::as_bytes),
+                )
+            })
+            .collect();
+        let ok = vec![true; files.len()];
+        let g = super::governs(&repo, rules, RuleSet::builtin(), &paths, files, hunks, &ok)
+            .unwrap_or_else(|e| panic!("governs: {e}"));
+        let mut edges: Vec<(String, String)> = g
+            .edges
+            .iter()
+            .map(|e| (e.from.clone(), e.to.clone()))
+            .collect();
+        edges.sort();
+        let mut nodes: Vec<String> = g.nodes.iter().map(|n| n.id.clone()).collect();
+        nodes.sort();
+        (edges, nodes, g.incomplete)
+    }
+
+    /// The pass on the files and hunks of `m` as they are, and reversed.
+    fn forward_and_reversed(s: &Scenario, m: &crate::Model) -> (Run, Run) {
         let last = m.files.len() - 1;
         let files: Vec<ModelFile> = m.files.iter().rev().cloned().collect();
         let hunks: Vec<ModelHunk> = m
@@ -913,8 +911,51 @@ mod tests {
                 ..h.clone()
             })
             .collect();
-        assert_eq!(run(&files, &hunks), forward);
+        (
+            run_governs(s, &m.files, &m.hunks),
+            run_governs(s, &files, &hunks),
+        )
+    }
+
+    #[test]
+    fn the_pass_does_not_depend_on_the_order_of_the_changed_files() {
+        // The pass is run on the files and hunks of the model as they are and
+        // reversed, with the budget that cuts the deep chain: the same edges
+        // and nodes come out.
+        let s = shallow_and_deep();
+        let _total = Total::set(6);
+        let (_, m) = with_total(&s);
+        let (forward, reversed) = forward_and_reversed(&s, &m);
+        assert_eq!(reversed, forward);
         assert_eq!(forward.0.len(), 3, "the root doc twice and the doc of m");
+    }
+
+    #[test]
+    fn a_budget_that_ends_between_siblings_reads_the_one_that_sorts_first() {
+        // G2: `a` and `b` are both at depth 1 with a doc each, and their trees
+        // differ. The root costs 2 and `a` 2, so 4 pays for the root and one
+        // sibling. The one read is `a` (the first by name), whichever of the two
+        // files is listed first.
+        let s = tree_scenario(
+            &[
+                (b"a/AGENTS.md", RULES),
+                (b"a/x.txt", TreeEnt::File(b"one a\n")),
+                (b"b/AGENTS.md", RULES),
+                (b"b/x.txt", TreeEnt::File(b"one b\n")),
+            ],
+            &[
+                (b"a/x.txt", Some(TreeEnt::File(b"one a\ntwo\n"))),
+                (b"b/x.txt", Some(TreeEnt::File(b"one b\ntwo\n"))),
+            ],
+        );
+        let _total = Total::set(4);
+        let (_, m) = with_total(&s);
+        assert_eq!(docs_of(&m, "a/x.txt"), ["a/AGENTS.md"]);
+        assert!(docs_of(&m, "b/x.txt").is_empty());
+        assert_eq!(m.graph.incomplete, vec!["dir_entries".to_owned()]);
+        let (forward, reversed) = forward_and_reversed(&s, &m);
+        assert_eq!(reversed, forward);
+        assert_eq!(forward.0.len(), 1);
     }
 
     // F5, follow-up: a tree object that several directories name is scanned,
