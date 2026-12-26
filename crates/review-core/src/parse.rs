@@ -289,6 +289,11 @@ impl Parsers {
             root_end_byte: 0,
             recovery_seen: false,
         };
+        // Over the side cap nothing is parsed, so no memory goes to a tree of
+        // a side of any size a caller lets in (F4).
+        if src.len() > MAX_PARSE_SIDE_BYTES {
+            return (Verdict::Budget(BudgetKind::SideTooLarge), none);
+        }
         // The reader serves whole characters, and says so only for UTF-8: a
         // source that is not never reaches it. The engine checks first
         // (`non_utf8`); this is the guarantee that does not rest on the caller.
@@ -389,7 +394,13 @@ mod tests {
     }
 
     /// The tree depth of `1+1+...+1` with this many operators.
-    const DEEP: usize = 524_288;
+    /// Operators in a chain of exactly `MAX_PARSE_SIDE_BYTES` bytes (F4: the cap
+    /// is 1 MiB, so the chain that had 524,288 operators, one byte over it, has
+    /// one fewer): `1+1+...+1\n` is `2 * DEEP + 2` bytes.
+    const DEEP: usize = 524_287;
+    /// The same for Rust inside `fn f() { let x = ...; }\n` (17 + 1 + 4 bytes
+    /// around the chain).
+    const DEEP_RS: usize = 524_277;
 
     /// The verdict, with the counters held to the bound of R54: served bytes
     /// within `8 * len + 4 MiB` and one chunk, callbacks within `len / 8 + 1024`
@@ -574,7 +585,8 @@ mod tests {
             &brackets(MIB / 2 - 4),
             Verdict::Clean,
         );
-        let src = chain("fn f() { let x = ", "1+", DEEP, "1", "; }\n");
+        let src = chain("fn f() { let x = ", "1+", DEEP_RS, "1", "; }\n");
+        assert_eq!(src.len(), MAX_PARSE_SIDE_BYTES);
         bounded("rs 1+1", Language::Rust, &src, Verdict::Clean);
     }
 

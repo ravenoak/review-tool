@@ -18,7 +18,7 @@ use super::{
 };
 use crate::changes::{entry_lies, mode_kind, validate};
 use crate::linediff::LineHunk;
-use crate::parse::Parsers;
+use crate::parse::{MAX_PARSE_SIDE_BYTES, Parsers};
 use crate::{
     Error, FileChange, Options, Repo, Status, assign_ids, diff_lines, empty_hunk_file_identity,
     escape_text, file_changes, file_fingerprints, line_count, line_file_identity,
@@ -448,6 +448,12 @@ fn parse_reason(
         .into_iter()
         .filter_map(|(oid, bytes)| oid.map(|_| bytes.as_slice()))
         .collect();
+    // A side over the parse cap is never parsed and costs no charge (F4): the
+    // file is `parse_budget_exceeded` without that side counting against the
+    // budget, which is for work. The sides before it are parsed as usual (the
+    // old side comes first, so an oversize old side hides the new one).
+    let over = sides.iter().position(|s| s.len() > MAX_PARSE_SIDE_BYTES);
+    let sides = &sides[..over.unwrap_or(sides.len())];
     // The lengths are checked before anything is parsed.
     let bytes = sides.iter().map(|s| s.len() as u64).sum::<u64>();
     let answer =
@@ -474,7 +480,7 @@ fn parse_reason(
                     break;
                 }
             }
-            answer
+            answer.or(over.map(|_| Reason::ParseBudgetExceeded))
         };
     work.parsed.insert(key, answer);
     answer
