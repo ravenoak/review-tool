@@ -178,6 +178,27 @@ fn decide(
     }
 }
 
+/// The next piece of input from `rest`: at most `CHUNK_BYTES`, ending on a
+/// character boundary of UTF-8 text, so the C lexer never gets half a
+/// character and never has to ask again at the same offset for the rest of it
+/// (F1: a lexer that asks again after the served-bytes cap ended the reader got
+/// an empty chunk where it expected bytes, and read through a null pointer).
+/// A piece is never empty while `rest` is not: if the first character is longer
+/// than the piece, the piece is that one character.
+///
+/// `rest` is UTF-8 (the caller checked), so a continuation byte (`10xxxxxx`)
+/// marks the inside of a character. Never panics: `get` only.
+fn next_chunk(rest: &[u8]) -> &[u8] {
+    chunk_of(rest, CHUNK_BYTES)
+}
+
+/// `next_chunk` with the size given, so a test can use a size below the length
+/// of a character.
+fn chunk_of(rest: &[u8], max: usize) -> &[u8] {
+    // RED: the old chunking, which ignores character boundaries.
+    rest.get(..max).unwrap_or(rest)
+}
+
 /// One tree-sitter parser with the flag its logger sets.
 struct Entry {
     parser: Parser,
@@ -267,8 +288,7 @@ impl Parsers {
                 read_over.set(true);
                 return &[];
             }
-            let rest = src.get(offset..).unwrap_or_default();
-            let chunk = rest.get(..CHUNK_BYTES).unwrap_or(rest);
+            let chunk = next_chunk(src.get(offset..).unwrap_or_default());
             served.set(served.get().saturating_add(chunk.len() as u64));
             chunk
         };
@@ -728,6 +748,128 @@ mod tests {
         ] {
             let (_, c) = parsers.check_counted(lang, &src);
             assert!(!c.recovery_seen, "{lang:?}");
+        }
+    }
+
+    // ---- F1: chunks end on character boundaries ----
+
+    /// A chunk is never empty while input is left, is at most the size (or one
+    /// whole character when the size is smaller than the character), and holds
+    /// whole characters.
+    #[test]
+    fn chunks_end_on_character_boundaries() {
+        let text = "a\u{e9}\u{20ac}\u{1F600}b";
+        let bytes = text.as_bytes();
+        for max in 1..=12 {
+            let mut offset = 0;
+            while offset < bytes.len() {
+                let chunk = chunk_of(&bytes[offset..], max);
+                assert!(!chunk.is_empty(), "max {max} offset {offset}");
+                assert!(std::str::from_utf8(chunk).is_ok(), "max {max} {chunk:?}");
+                let first = std::str::from_utf8(chunk).unwrap().chars().next().unwrap();
+                assert!(chunk.len() <= max.max(first.len_utf8()), "max {max}");
+                offset += chunk.len();
+            }
+            assert_eq!(offset, bytes.len());
+        }
+        assert_eq!(chunk_of(b"", 4096), b"");
+        assert_eq!(chunk_of(&vec![b'a'; 5000], 4096).len(), 4096);
+        // A character that starts before the end of the piece and ends after
+        // it moves to the next piece.
+        let mut s = vec![b'a'; 4095];
+        s.extend("\u{e9}b".bytes());
+        assert_eq!(next_chunk(&s).len(), 4095);
+        assert_eq!(next_chunk(&s[4095..]), "\u{e9}b".as_bytes());
+    }
+
+    /// F1, repro 2: the first piece would end inside `\u{e9}`. The lexer then
+    /// asked again at the same offset, the served-bytes cap had been reached, the
+    /// reader gave nothing, and the C code read through a null pointer. Now the
+    /// piece ends before the character, and the cap is a verdict.
+    #[test]
+    fn a_chunk_that_would_end_inside_a_character_does_not_crash_at_the_cap() {
+        let mut src = b"x = '".to_vec();
+        src.extend(std::iter::repeat_n(b'a', 4090));
+        src.extend("\u{e9}'\n".bytes());
+        assert_eq!(
+            &src[4095..4097],
+            "\u{e9}".as_bytes(),
+            "it straddles byte 4096"
+        );
+        let limits = Limits {
+            read_factor: 0,
+            read_slack: 1,
+            ..Limits::DEFAULT
+        };
+        let (v, c) = Parsers::new().check_with(Language::Python, &src, limits);
+        assert_eq!(v, Verdict::Budget(BudgetKind::ReadBytes), "{c:?}");
+        assert_eq!(c.served, 4095, "the piece stops before the character");
+    }
+
+    /// F1, repro 1: a flood of `r#"` and an emoji. With default limits the
+    /// served-bytes cap ends it (it was a segmentation fault at 300,000 bytes
+    /// and more). The verdict is `Budget(ReadBytes)` with counters in the bound
+    /// of R54.
+    #[test]
+    fn an_emoji_flood_stops_at_the_served_bytes_cap() {
+        for len in [300_000, 600_000, MIB] {
+            let src = "r#\"\u{1F600}".repeat(len / 7).into_bytes();
+            let c = bounded(
+                "rs emoji flood",
+                Language::Rust,
+                &src,
+                Verdict::Budget(BudgetKind::ReadBytes),
+            );
+            let cap = Limits::DEFAULT.read_cap(src.len() as u64);
+            assert!(c.served >= cap, "stopped at the cap: {c:?}");
+        }
+    }
+
+    /// A source that is not UTF-8 is never parsed: the reader's guarantee does
+    /// not rest on the caller having checked.
+    #[test]
+    fn invalid_utf8_is_an_internal_error_and_serves_nothing() {
+        let mut parsers = Parsers::new();
+        for (lang, src) in [
+            (Language::Python, &b"x = '\xff'\n"[..]),
+            (Language::Python, b"x = '\xc3'"),
+            (Language::Rust, b"fn a() {}\n\xe2\x82"),
+        ] {
+            let (v, c) = parsers.check_counted(lang, src);
+            assert_eq!(v, Verdict::Error(ErrorKind::Internal), "{src:?}");
+            assert_eq!((c.served, c.callbacks, c.root_end_byte), (0, 0, 0));
+        }
+        // And the parser is fine afterwards.
+        assert_eq!(parsers.check(Language::Python, b"x = 1\n"), Verdict::Clean);
+    }
+
+    /// A character of 2, 3 and 4 bytes on every 4,096-byte boundary, in every
+    /// alignment, in a valid Python and a valid Rust file: clean, the same
+    /// counters twice, and the bytes served at least the length and at most
+    /// twice it and a piece.
+    #[test]
+    fn a_multibyte_character_on_every_chunk_boundary_is_clean() {
+        let units = ["\u{e9}", "\u{20ac}", "\u{1F600}"];
+        let mut parsers = Parsers::new();
+        for unit in units {
+            for pad in 0..4 {
+                let body = unit.repeat(3000);
+                let pad = "a".repeat(pad);
+                let py = format!("x = '{pad}{body}'\n").into_bytes();
+                let rs = format!("const X: &str = \"{pad}{body}\";\n").into_bytes();
+                for (lang, src) in [(Language::Python, py), (Language::Rust, rs)] {
+                    let first = parsers.check_counted(lang, &src);
+                    assert_eq!(first.0, Verdict::Clean, "{lang:?} {unit:?} {first:?}");
+                    assert_eq!(parsers.check_counted(lang, &src), first);
+                    let len = src.len() as u64;
+                    assert!(
+                        (len..=2 * len + CHUNK_BYTES as u64).contains(&first.1.served),
+                        "{lang:?} {unit:?}: {} served for {len}",
+                        first.1.served
+                    );
+                    assert_eq!(first.1.root_end_byte as u64, len);
+                }
+            }
         }
     }
 }
