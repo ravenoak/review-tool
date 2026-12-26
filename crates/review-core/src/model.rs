@@ -185,7 +185,8 @@ pub enum Reason {
     /// the file keeps its line hunks (R59).
     ParseError,
     /// The parse of a Python or Rust file was cut off by a bound (R54, R56): the
-    /// bytes served, the callbacks, or `Options::max_total_parse_bytes`. A note:
+    /// bytes served, the callbacks, a side over the 1 MiB parse cap, or
+    /// `Options::max_total_parse_bytes`. A note:
     /// the file keeps its line hunks (R59).
     ParseBudgetExceeded,
 }

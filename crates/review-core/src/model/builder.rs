@@ -1467,9 +1467,12 @@ mod tests {
 
     /// Two hostile 1 MiB sides with a budget of 2 MiB: the old side stops at the
     /// served-bytes cap (`8 * len + 4 MiB`, 12 MiB) and ends the file. The total
-    /// served is at most the budget, one side's cap and the lengths.
+    /// served is at most the budget, one side's cap and the lengths. A check of
+    /// R54's cap in the engine, not of F3: the old side is not clean, so R55 ends
+    /// the file before the new side under the whole-file check too (the F3 tests
+    /// above are the ones that fail on it).
     #[test]
-    fn two_hostile_mebibyte_sides_stay_within_one_sides_cap() {
+    fn hostile_mebibyte_sides_serve_at_most_one_sides_cap_over_the_budget() {
         let hostile = |tag: &str| format!("{tag}{}", "r#\"".repeat(349_000)).into_bytes();
         let (old, new) = (hostile("// a\n"), hostile("// b\n"));
         let mut repo = RepoBuilder::new();
@@ -1489,6 +1492,33 @@ mod tests {
         let lengths = (old.len() + new.len()) as u64;
         let served = SERVED_TOTAL.with(|c| c.get());
         assert!(served <= budget + side_cap + lengths, "served {served}");
+    }
+
+    /// R56: once a side does not fit, the budget is spent for every later file,
+    /// even a smaller one that would fit on its own. Budget 100: `a.py` charges
+    /// about 50, `b.py` has a 60-byte side and is refused, and `c.py` has a
+    /// 10-byte side that fits in what is left but must still be refused (file
+    /// order, so the model does not depend on which file is small).
+    #[test]
+    fn a_refusal_stays_for_every_later_file_even_a_smaller_one() {
+        let comment = |n: usize| format!("#{}\n", "x".repeat(n - 2)).into_bytes();
+        let mut repo = RepoBuilder::new();
+        repo.write("keep.txt", b"base\n");
+        let base = repo.commit("base");
+        repo.write("a.py", &comment(50));
+        repo.write("b.py", &comment(60));
+        repo.write("c.py", &comment(10));
+        let head = repo.commit("head");
+        let opts = Options {
+            max_total_parse_bytes: 100,
+            ..Options::default()
+        };
+        reset_parses();
+        let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        assert_eq!(reasons_of(&m, "a.py"), []);
+        assert_eq!(reasons_of(&m, "b.py"), [Reason::ParseBudgetExceeded]);
+        assert_eq!(reasons_of(&m, "c.py"), [Reason::ParseBudgetExceeded]);
+        assert_eq!(sides_parsed(), 1, "only a.py was parsed");
     }
 
     /// R55: the old side is parsed first, and a side that is not clean ends the
