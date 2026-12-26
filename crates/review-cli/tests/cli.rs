@@ -201,6 +201,12 @@ fn model_snapshots() {
             review_testkit::lockfile_and_generated(),
         ),
         ("parse_reasons", review_testkit::parse_reasons()),
+        ("whitespace_changes", review_testkit::whitespace_changes()),
+        (
+            "mechanical_group_with_deviant",
+            review_testkit::mechanical_group_with_deviant(),
+        ),
+        ("moved_items", review_testkit::moved_items()),
     ] {
         let out = run(&cmd_args("model", &scenario, &[]));
         assert_eq!(out.code, Some(0), "{name}: {}", out.stderr_text());
