@@ -264,14 +264,14 @@ pub(crate) mod flags;
 mod governs;
 pub mod graph;
 mod groups;
-mod items;
+pub(crate) mod items;
 pub(crate) mod kinds;
 pub(crate) mod language;
 mod moves;
 mod not_analyzed;
 pub(crate) mod rules;
 mod version;
-mod whitespace;
+pub(crate) mod whitespace;
 
 pub use builder::build_model;
 #[cfg(test)]

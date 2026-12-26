@@ -1,13 +1,331 @@
 //! The graph checks of the verifier (ADR 0017, ADR 0024, R74).
+//!
+//! `check_graph` reads the model alone. It runs before any blob is read, and
+//! it reads every count before it walks or allocates for what the count
+//! measures: edges, nodes, the entries of `graph.incomplete`, and the spans of
+//! an edge. The model is hostile, so a list that is longer than the engine
+//! could have made is refused by its length. `check_move_bytes` is the one
+//! check that reads blobs, and it runs after the per-file checks of step 4, so
+//! the hunks its spans lie in were validated against the same blobs.
+//!
+//! Whether an edge or a node should exist, and `graph.incomplete`, are the
+//! recompute's to say.
+
+use std::collections::{BTreeMap, HashMap};
+
+use sha2::{Digest, Sha256};
 
 use super::*;
+use crate::escape_text;
+use crate::model::graph::{DocState, Edge, EdgeKind, Span, SpanSide, doc_id, provenance_allowed};
+use crate::model::items::{MAX_EVIDENCE_ITEMS, MAX_MOVE_ITEMS, trimmed_lines};
+use crate::model::whitespace::line_starts;
 
-/// The checks that read the model alone.
-pub(super) fn check_graph(_model: &Model, _opts: &Options) -> Result<(), Error> {
+/// The codes `graph.incomplete` may hold (R73), in order.
+const KNOWN_INCOMPLETE: [&str; 4] = ["bad_object", "dir_entries", "docs_per_hunk", "move_items"];
+
+/// Most spans of one edge: two for each of at most 32 item pairs (R69).
+const MAX_SPANS: usize = 2 * MAX_EVIDENCE_ITEMS;
+
+/// Most edges for each hunk the options allow, in all (R74): three per hunk
+/// from the groups and the moves, and the docs of a hunk are at most eight, so
+/// 64 is a bound that no honest model nears.
+const EDGES_PER_HUNK: usize = 64;
+
+/// Most item pairs of all `moved_from` edges together: each pair spends two of
+/// the `MAX_MOVE_ITEMS` items the engine keeps (R71).
+const MAX_PAIRS: usize = MAX_MOVE_ITEMS / 2;
+
+/// The spans that want the bytes of one side of a file: `(slot, start, len)`.
+type Wanted = BTreeMap<(usize, SpanSide), Vec<(usize, usize, usize)>>;
+
+/// The order of edges (R68): kind rank, `from`, `to`.
+fn edge_key(e: &Edge) -> (u8, &str, &str) {
+    (e.kind.rank(), &e.from, &e.to)
+}
+
+/// The lines of a hunk on a side: start and count.
+fn range(h: &ModelHunk, side: SpanSide) -> (usize, usize) {
+    match side {
+        SpanSide::Old => (h.old_start, h.old_len),
+        SpanSide::New => (h.new_start, h.new_len),
+    }
+}
+
+/// Whether the span lies inside the hunk, on its own side. No arithmetic can
+/// wrap: a sum that overflows is outside.
+fn inside(s: &Span, h: &ModelHunk) -> bool {
+    let (start, len) = range(h, s.side);
+    s.file == h.file
+        && s.start >= start
+        && matches!(
+            (s.start.checked_add(s.len), start.checked_add(len)),
+            (Some(span_end), Some(hunk_end)) if span_end <= hunk_end
+        )
+}
+
+/// The checks that read the model alone: `graph_order`, `graph_self_edge`,
+/// `graph_provenance`, `graph_endpoint`, `graph_span` and `graph_doc`.
+///
+/// Linear in the nodes, the edges and their spans, each of which is bounded
+/// before it is walked. The work holds no allocation sized by a model value but
+/// one flag for each node and two lookups over the hunks and files already in
+/// memory.
+pub(super) fn check_graph(model: &Model, opts: &Options) -> Result<(), Error> {
+    let (nodes, edges) = (&model.nodes, &model.edges);
+
+    // Counts first.
+    let cap = opts.max_hunks.saturating_mul(EDGES_PER_HUNK);
+    if edges.len() > cap {
+        return Err(fail(
+            "graph_span",
+            format!("{} edges, at most {cap}", edges.len()),
+        ));
+    }
+    // A node exists only if an edge uses it (R72), so there are no more nodes
+    // than edges.
+    if nodes.len() > edges.len() {
+        return Err(fail(
+            "graph_doc",
+            format!("{} nodes, {} edges", nodes.len(), edges.len()),
+        ));
+    }
+    let incomplete = &model.graph.incomplete;
+    if incomplete.len() > KNOWN_INCOMPLETE.len() {
+        return Err(fail(
+            "graph_order",
+            format!("incomplete, {} entries", incomplete.len()),
+        ));
+    }
+
+    // Order: strictly increasing, which is sorted and without repeats.
+    if !incomplete.windows(2).all(|w| w[0] < w[1])
+        || !incomplete
+            .iter()
+            .all(|c| KNOWN_INCOMPLETE.contains(&c.as_str()))
+    {
+        return Err(fail("graph_order", "incomplete"));
+    }
+    if let Some(i) = nodes
+        .windows(2)
+        .position(|w| (w[0].kind, &w[0].id) >= (w[1].kind, &w[1].id))
+    {
+        return Err(fail("graph_order", format!("node {}", i + 1)));
+    }
+    if let Some(i) = edges
+        .windows(2)
+        .position(|w| edge_key(&w[0]) >= edge_key(&w[1]))
+    {
+        return Err(fail("graph_order", format!("edge {}", i + 1)));
+    }
+
+    // Lookups over what is in memory already. Hunk ids are unique (step 1).
+    let hunks: HashMap<&str, &ModelHunk> = model.hunks.iter().map(|h| (h.id.as_str(), h)).collect();
+    let node_at: HashMap<&str, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.as_str(), i))
+        .collect();
+    let mut used = vec![false; nodes.len()];
+    let mut pairs = 0usize;
+
+    for (i, e) in edges.iter().enumerate() {
+        // The length of the evidence, before a span of it is read.
+        let spans = e.evidence.len();
+        if spans > MAX_SPANS {
+            return Err(fail(
+                "graph_span",
+                format!("edge {i}: {spans} spans, at most {MAX_SPANS}"),
+            ));
+        }
+        if e.from == e.to {
+            return Err(fail("graph_self_edge", format!("edge {i}")));
+        }
+        if !provenance_allowed(e.kind, e.provenance) {
+            return Err(fail("graph_provenance", format!("edge {i}")));
+        }
+
+        // Endpoints: hunk to hunk, except that `governs` is from a doc node.
+        // `scope` belongs to `governs` alone.
+        let governs = e.kind == EdgeKind::Governs;
+        if e.scope.is_some() != governs {
+            return Err(fail("graph_endpoint", format!("edge {i}: scope")));
+        }
+        let from_hunk = if governs {
+            let Some(&n) = node_at.get(e.from.as_str()) else {
+                return Err(fail("graph_endpoint", format!("edge {i}: from")));
+            };
+            used[n] = true;
+            None
+        } else {
+            let Some(&h) = hunks.get(e.from.as_str()) else {
+                return Err(fail("graph_endpoint", format!("edge {i}: from")));
+            };
+            Some(h)
+        };
+        let Some(&to_hunk) = hunks.get(e.to.as_str()) else {
+            return Err(fail("graph_endpoint", format!("edge {i}: to")));
+        };
+
+        // Evidence.
+        let moved = e.kind == EdgeKind::MovedFrom;
+        if spans == 0 || (moved && spans % 2 != 0) {
+            return Err(fail("graph_span", format!("edge {i}: {spans} spans")));
+        }
+        let items = if moved { spans / 2 } else { spans };
+        if e.evidence_total < items {
+            return Err(fail("graph_span", format!("edge {i}: evidence_total")));
+        }
+        if moved {
+            pairs = pairs.saturating_add(e.evidence_total);
+            if pairs > MAX_PAIRS {
+                return Err(fail("graph_span", format!("edge {i}: item pairs")));
+            }
+        }
+        for (j, s) in e.evidence.iter().enumerate() {
+            let bad = |what: &str| fail("graph_span", format!("edge {i}, span {j}: {what}"));
+            let Some(file) = model.files.get(s.file) else {
+                return Err(bad("file"));
+            };
+            let has_side = match s.side {
+                SpanSide::Old => file.old_path_bytes_hex.is_some(),
+                SpanSide::New => file.new_path_bytes_hex.is_some(),
+            };
+            if !has_side {
+                return Err(bad("side"));
+            }
+            let fits = if moved {
+                // Old span in the hunk it moved from, new span in the hunk it
+                // moved to, each of at least two lines (R71).
+                let (side, hunk) = if j % 2 == 0 {
+                    (SpanSide::Old, from_hunk)
+                } else {
+                    (SpanSide::New, Some(to_hunk))
+                };
+                s.side == side && s.len >= 2 && hunk.is_some_and(|h| inside(s, h))
+            } else {
+                from_hunk.is_some_and(|h| inside(s, h)) || inside(s, to_hunk)
+            };
+            if !fits {
+                return Err(bad("outside its hunk"));
+            }
+        }
+    }
+
+    check_docs(model, &used)
+}
+
+/// `graph_doc`: each node is used by an edge, its id is the hash of its path
+/// bytes, its path text is the escape of them, and its state follows the
+/// files (R72).
+fn check_docs(model: &Model, used: &[bool]) -> Result<(), Error> {
+    if model.nodes.is_empty() {
+        return Ok(());
+    }
+    // The files by the exact bytes of their old path. A path belongs to one
+    // file (step 2), and both spellings are lowercase hex, so equal text is
+    // equal bytes.
+    let by_old: HashMap<&str, &ModelFile> = model
+        .files
+        .iter()
+        .filter_map(|f| Some((f.old_path_bytes_hex.as_deref()?, f)))
+        .collect();
+    for (i, n) in model.nodes.iter().enumerate() {
+        let bad = |what: &str| fail("graph_doc", format!("node {i}: {what}"));
+        if !used.get(i).copied().unwrap_or(false) {
+            return Err(bad("no edge"));
+        }
+        let Some(bytes) = unhex(&n.path_bytes_hex).filter(|b| !b.is_empty()) else {
+            return Err(bad("path_bytes_hex"));
+        };
+        if n.id != doc_id(&bytes) {
+            return Err(bad("id"));
+        }
+        if n.path != escape_text(&bytes) {
+            return Err(bad("path"));
+        }
+        let state = match by_old.get(n.path_bytes_hex.as_str()) {
+            None => DocState::Unchanged,
+            Some(f) if matches!(f.status.as_str(), "deleted" | "renamed") => DocState::Deleted,
+            Some(_) => DocState::Modified,
+        };
+        if n.state != state {
+            return Err(bad("state"));
+        }
+    }
     Ok(())
 }
 
-/// `graph_move_bytes`, from the blobs.
-pub(super) fn check_move_bytes(_repo: &Repo, _model: &Model, _opts: &Options) -> Result<(), Error> {
+/// `graph_move_bytes`: the old span and the new span of each item pair of a
+/// `moved_from` edge hold the same bytes once ASCII white space is trimmed at
+/// both ends (R71, R74). The bytes come from the blobs, each read once for a
+/// file side, with the engine's own line starts and trim.
+///
+/// A side whose blob is not reachable is skipped, and the pair with it: a
+/// symlink, a submodule, an entry that lies about its object, a blob over
+/// `max_blob_bytes`. An unreadable blob is `blob_unreadable`, as everywhere in
+/// step 4. It runs after `check_graph`, which has bounded the number of spans
+/// (at most 32 pairs for an edge, 50,000 in all) and put each inside a hunk.
+pub(super) fn check_move_bytes(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> {
+    // (edge, item, old span, new span), and for each side of a file the spans
+    // that want its bytes: (slot, start, len), slot 2p for old and 2p + 1 for
+    // new.
+    let mut pairs: Vec<(usize, usize, Span, Span)> = Vec::new();
+    let mut wanted: Wanted = BTreeMap::new();
+    for (i, e) in model.edges.iter().enumerate() {
+        if e.kind != EdgeKind::MovedFrom {
+            continue;
+        }
+        for (k, pair) in e.evidence.as_chunks::<2>().0.iter().enumerate() {
+            let p = pairs.len();
+            for (slot, s) in [(2 * p, pair[0]), (2 * p + 1, pair[1])] {
+                wanted
+                    .entry((s.file, s.side))
+                    .or_default()
+                    .push((slot, s.start, s.len));
+            }
+            pairs.push((i, k, pair[0], pair[1]));
+        }
+    }
+    let mut hashes: Vec<Option<[u8; 32]>> = vec![None; pairs.len() * 2];
+    for ((file, side), spans) in wanted {
+        let Some(f) = model.files.get(file) else {
+            continue;
+        };
+        let (mode, oid) = match side {
+            SpanSide::Old => (&f.old_mode, &f.old_oid),
+            SpanSide::New => (&f.new_mode, &f.new_oid),
+        };
+        if is_special(f) || side_lies(repo, mode, oid, file)? {
+            continue;
+        }
+        match side_size(repo, oid, file)? {
+            Some((_, size)) if size <= opts.max_blob_bytes => {}
+            _ => continue,
+        }
+        let blob = read_side(repo, oid, opts, file)?;
+        let starts = line_starts(&blob);
+        for (slot, start, len) in spans {
+            let text = trimmed_lines(&blob, &starts, start, len);
+            if text.is_empty() {
+                let (edge, item, ..) = pairs[slot / 2];
+                return Err(fail(
+                    "graph_move_bytes",
+                    format!("edge {edge}, item {item}: empty"),
+                ));
+            }
+            hashes[slot] = Some(Sha256::digest(text).into());
+        }
+    }
+    for (p, &(edge, item, ..)) in pairs.iter().enumerate() {
+        if let (Some(old), Some(new)) = (hashes[2 * p], hashes[2 * p + 1])
+            && old != new
+        {
+            return Err(fail(
+                "graph_move_bytes",
+                format!("edge {edge}, item {item}"),
+            ));
+        }
+    }
     Ok(())
 }

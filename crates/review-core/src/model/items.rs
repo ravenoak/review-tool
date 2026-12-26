@@ -63,6 +63,31 @@ fn is_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n')
 }
 
+/// The bytes an item's key hashes, read back from its lines: lines
+/// `first..first + count` of `src`, with ASCII white space trimmed at both ends.
+/// An item covers whole lines (R71), so this is the item's own bytes. The range
+/// is clamped to `src`, so no input panics. The verifier uses it for
+/// `graph_move_bytes`, so the engine and the verifier trim alike.
+pub(crate) fn trimmed_lines<'a>(
+    src: &'a [u8],
+    starts: &[u32],
+    first: usize,
+    count: usize,
+) -> &'a [u8] {
+    let bytes = src
+        .get(byte_range(starts, src.len(), first, count))
+        .unwrap_or_default();
+    let from = bytes
+        .iter()
+        .position(|&b| !is_space(b))
+        .unwrap_or(bytes.len());
+    let to = bytes
+        .iter()
+        .rposition(|&b| !is_space(b))
+        .map_or(from, |i| i + 1);
+    &bytes[from..to]
+}
+
 /// The 0-based line that holds the byte at `pos`.
 fn line_of(starts: &[u32], pos: usize) -> usize {
     starts

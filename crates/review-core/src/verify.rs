@@ -93,6 +93,15 @@ pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
 ///    `not_analyzed_file` (an index out of range), `not_analyzed_path` (the
 ///    path is not the one that names that file) and `not_analyzed_hex` (the
 ///    path bytes are not the file's).
+///    The graph (R74, `verify/graph_checks.rs`) is checked next, from the model
+///    alone, with every count read before the list it measures is walked:
+///    `graph_order` (nodes, edges and `graph.incomplete` strictly sorted, the
+///    last from the known set), `graph_self_edge`, `graph_provenance` (the one
+///    table, `provenance_allowed`), `graph_endpoint` (kinds of endpoint and
+///    `scope` fit the edge kind; each endpoint exists), `graph_span` (at most
+///    `max_hunks` times 64 edges, 64 spans an edge, the side exists, each span
+///    inside its hunk) and `graph_doc` (a node is used, its id and path are its
+///    bytes', its state follows the files).
 /// 4. Per file, from the blobs named by the model. A file with one zero-line
 ///    hunk must have no line changes (`zero_line_changed`): equal bytes, or a
 ///    symlink, submodule, bad-object, over-cap, binary or LFS-pointer file, or a claimed
@@ -115,7 +124,9 @@ pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
 ///    `hunk_overlap`, `hunk_shift`, `hunk_tail`), and `reconstruct` (applying
 ///    the hunks to the old text does not give the new text, or the swapped
 ///    hunks do not give the old text back). `apply_hunks` runs only on hunks
-///    that passed `validate_hunks`.
+///    that passed `validate_hunks`. Then `graph_move_bytes`: the old and new
+///    span of each `moved_from` item pair hold equal bytes once trimmed, read
+///    from the blobs; a side whose blob is not reachable is skipped.
 /// 5. The rule sources, `config.error`, and the tier and flags of each hunk,
 ///    recomputed from the model's own paths with the function the engine uses
 ///    (R40 to R46): `rules_oids`, `config_error_mismatch`, `tier_mismatch`,
@@ -1053,6 +1064,12 @@ fn first_difference(a: &Model, b: &Model) -> &'static str {
         "files"
     } else if a.hunks != b.hunks {
         "hunks"
+    } else if a.nodes != b.nodes {
+        "nodes"
+    } else if a.edges != b.edges {
+        "edges"
+    } else if a.graph != b.graph {
+        "graph"
     } else {
         "not_analyzed"
     }

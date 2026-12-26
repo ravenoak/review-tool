@@ -294,10 +294,14 @@ fn an_edge_from_a_hunk_to_itself_is_graph_self_edge() {
 fn provenance_follows_the_one_table_for_every_kind() {
     let (rich, group) = (rich(), group());
     // The table of R69, written out by hand.
-    let expected = |kind: EdgeKind, p: Provenance| match (kind, p) {
-        (EdgeKind::DeviatesFrom, Provenance::Deterministic | Provenance::Approximate) => true,
-        (_, Provenance::Deterministic) => true,
-        _ => false,
+    let expected = |kind: EdgeKind, p: Provenance| {
+        matches!(
+            (kind, p),
+            (
+                EdgeKind::DeviatesFrom,
+                Provenance::Deterministic | Provenance::Approximate
+            ) | (_, Provenance::Deterministic)
+        )
     };
     for kind in [
         EdgeKind::MovedFrom,
@@ -371,9 +375,18 @@ fn the_endpoint_kinds_must_fit_the_edge_kind() {
     let mut m = f.m.clone();
     m.edges[governs].from = hunk.clone();
     f.fails(&sorted(m), "graph_endpoint");
-    let mut m = f.m.clone();
-    m.edges[governs].to = node.clone();
-    f.fails(&sorted(m), "graph_endpoint");
+    // (`to` a doc node other than the edge's own, so it is no self edge.)
+    let d = docs();
+    let mut m = d.m.clone();
+    let at = kind_at(&m, EdgeKind::Governs);
+    m.edges[at].to = m
+        .nodes
+        .iter()
+        .find(|n| n.id != m.edges[at].from)
+        .unwrap()
+        .id
+        .clone();
+    d.fails(&sorted(m), "graph_endpoint");
     // The group kinds too.
     let g = group();
     let node_like = f.m.nodes[0].id.clone();
@@ -514,6 +527,9 @@ fn a_group_span_must_lie_in_one_of_the_two_hunks() {
     f.fails(&m, "graph_span");
 }
 
+/// A change to the evidence of an edge.
+type Tamper = Box<dyn Fn(&mut Vec<Span>)>;
+
 #[test]
 fn a_moved_from_item_pair_must_be_old_in_the_from_hunk_and_new_in_the_to_hunk() {
     let f = rich();
@@ -525,7 +541,7 @@ fn a_moved_from_item_pair_must_be_old_in_the_from_hunk_and_new_in_the_to_hunk() 
             .unwrap(),
         f.m.hunks.iter().find(|h| h.id == f.m.edges[at].to).unwrap(),
     );
-    let tamper: Vec<(&str, Box<dyn Fn(&mut Vec<Span>)>)> = vec![
+    let tamper: Vec<(&str, Tamper)> = vec![
         (
             "odd length",
             Box::new(|e| {
@@ -665,7 +681,7 @@ fn a_huge_evidence_list_is_refused_by_its_length_before_any_span_is_read() {
     let mut m = r.m.clone();
     let at = kind_at(&m, EdgeKind::MovedFrom);
     m.edges[at].evidence = vec![bad; 300_000];
-    m.edges[at].evidence_total = 150_000;
+    m.edges[at].evidence_total = 32;
     let got = r.fails(&m, "graph_span");
     assert_eq!(
         got,
@@ -814,10 +830,9 @@ fn item_pairs_whose_bytes_differ_are_graph_move_bytes() {
     let mut m = f.m.clone();
     m.edges[at].evidence[1].start += 1;
     f.fails(&m, "graph_move_bytes");
-    // A span that is shorter than the item, with both sides cut alike.
+    // A span that is one line shorter on one side only.
     let mut m = f.m.clone();
     m.edges[at].evidence[0].len -= 1;
-    m.edges[at].evidence[1].len -= 1;
     f.fails(&m, "graph_move_bytes");
 }
 
