@@ -329,38 +329,43 @@ pub fn lockfile_and_generated() -> Scenario {
     Scenario { repo, base, head }
 }
 
-/// Twelve call sites changed the same way and one that is changed differently.
+/// Twelve call sites changed the same way, one that is changed differently,
+/// and one that has a second edit in the same hunk.
 ///
-/// `calls/c00.rs` to `calls/c11.rs` each go from `log(\"call N\");` to
-/// `log_with(Level::Info, \"call N\");`, a mechanical edit. `calls/c12.rs` has
-/// the same edit and a second one on the next line (`retry(3)` becomes
-/// `retry(5)`), so it deviates from the group. `calls/other.rs` changes one
-/// line in an unrelated way.
+/// `calls/c00.rs` to `calls/c11.rs` each go from `log("start");` to
+/// `log_with(Level::Info, "start");`. The edited line is the same text in every
+/// file (only the function name around it differs), so the twelve hunks have one
+/// key and form a mechanical group. `calls/c13.rs` has the same removed line and
+/// another added line (`Level::Warn`), so it is a deviant of that group.
+/// `calls/c12.rs` has the same edit and a second one on the next line (`retry(3)`
+/// becomes `retry(5)`) in the same hunk: its removed text differs, so it is not
+/// in the group and not a deviant, the case that the key cannot see.
+/// `calls/other.rs` changes one line in an unrelated way.
 pub fn mechanical_group_with_deviant() -> Scenario {
     let mut repo = RepoBuilder::new();
-    let file = |n: usize, new: bool| -> String {
-        let call = if new {
-            format!("    log_with(Level::Info, \"call {n}\");\n")
-        } else {
-            format!("    log(\"call {n}\");\n")
-        };
-        format!("fn site_{n}() {{\n{call}}}\n")
-    };
+    let file = |n: usize, call: &str| -> String { format!("fn site_{n}() {{\n    {call}\n}}\n") };
+    let old_call = "log(\"start\");";
+    let info = "log_with(Level::Info, \"start\");";
     for n in 0..12 {
-        repo.write(format!("calls/c{n:02}.rs"), file(n, false).as_bytes());
+        repo.write(format!("calls/c{n:02}.rs"), file(n, old_call).as_bytes());
     }
     repo.write(
         "calls/c12.rs",
-        b"fn site_12() {\n    log(\"call 12\");\n    retry(3);\n}\n",
+        b"fn site_12() {\n    log(\"start\");\n    retry(3);\n}\n",
     );
+    repo.write("calls/c13.rs", file(13, old_call).as_bytes());
     repo.write("calls/other.rs", b"fn other() {\n    size(1);\n}\n");
     let base = repo.commit("base");
     for n in 0..12 {
-        repo.write(format!("calls/c{n:02}.rs"), file(n, true).as_bytes());
+        repo.write(format!("calls/c{n:02}.rs"), file(n, info).as_bytes());
     }
     repo.write(
         "calls/c12.rs",
-        b"fn site_12() {\n    log_with(Level::Info, \"call 12\");\n    retry(5);\n}\n",
+        b"fn site_12() {\n    log_with(Level::Info, \"start\");\n    retry(5);\n}\n",
+    );
+    repo.write(
+        "calls/c13.rs",
+        file(13, "log_with(Level::Warn, \"start\");").as_bytes(),
     );
     repo.write("calls/other.rs", b"fn other() {\n    size(2);\n}\n");
     let head = repo.commit("move the call sites to log_with");

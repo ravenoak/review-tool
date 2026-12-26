@@ -1192,7 +1192,7 @@ fn the_m1_4_fixtures_model_and_pass_check() {
         (
             "mechanical_group_with_deviant",
             review_testkit::mechanical_group_with_deviant(),
-            14,
+            15,
         ),
     ] {
         let m = build(&s);
