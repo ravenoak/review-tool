@@ -5,6 +5,14 @@
 //! the same kind, the same bits and the same bytes. The tokens come from
 //! `facts::extract`. Nothing here parses, and nothing allocates for a token.
 //!
+//! The bits are "inside a macro token tree" and "no byte between this token and
+//! the previous one". The second is set for every token, not only in a macro:
+//! rustc lexes each run of non-whitespace bytes on its own and tree-sitter
+//! splits tokens more finely, so removing a space can glue two grammar tokens
+//! into one rustc token (`1as`, `x <-1`, `return"x"`). Equal bytes, kinds and
+//! adjacency give the same runs of non-whitespace bytes, so the same rustc
+//! tokens. The cost is recall: `a+b` to `a + b` is not whitespace-only.
+//!
 //! Equality is on exact bytes. A whole-file conversion from LF to CRLF changes
 //! the bytes of every line comment (a `//` token ends with `\r`), so rule C of
 //! the spike, which reads `\r\n` as `\n` inside a token, is not taken (ADR 0011,
@@ -70,7 +78,14 @@ fn bytes<'a>(src: &'a [u8], t: &Tok) -> Option<&'a [u8]> {
 
 /// R63: are the tokens that touch the old range of `h` equal to the tokens that
 /// touch its new range? Equal means the same number, and for each pair the same
-/// kind, bits and exact bytes. `false` when either side has no tokens.
+/// kind, bits (macro and adjacency) and exact bytes. `false` when either side
+/// has no tokens, which includes a side with a shebang off byte 0.
+///
+/// A proof that two texts have the same Rust tokens: rustc lexes each run of
+/// non-whitespace bytes on its own, and equal bytes, kinds and adjacency mean the
+/// same runs up to the whitespace between them. Spacing changes between
+/// adjacent tokens (`a:u8` to `a: u8`) are therefore not labeled, a loss of
+/// recall in the safe direction.
 ///
 /// The label means "same tokens" (ADR 0011), not "same behavior". Layout can
 /// change a value without changing a token: `column!()` after a re-indent,

@@ -6,7 +6,15 @@
 //!
 //! * the children of the root node (the items of a file), each with a class
 //!   (R64: a definition, a decoration, or other), for `moved`;
-//! * for Rust, the token sequence (R63), for `whitespace_only`.
+//! * for Rust, the token sequence (R63), for `whitespace_only`. Each token
+//!   carries whether it lies inside a macro token tree and whether any byte lies
+//!   between it and the previous token. The second bit is set for every token:
+//!   rustc lexes each run of non-whitespace bytes on its own and tree-sitter
+//!   splits tokens more finely, so two texts with equal tokens, kinds and
+//!   adjacency have the same runs of non-whitespace bytes, up to the whitespace
+//!   between runs. That costs recall (`a+b` to `a + b` is not whitespace-only) and
+//!   errs toward more attention. A shebang that is not at byte 0 gives no tokens:
+//!   rustc strips only a shebang at byte 0 (G1 to G4 of the M1.4 re-review).
 //!
 //! The walk is a `TreeCursor` loop and never recurses: a 1 MiB file reaches depth
 //! 524,289 (R60). It counts the nodes it visits and stops at `walk_cap(len)`. The
@@ -45,13 +53,17 @@ pub(crate) const GAP: u16 = u16::MAX;
 /// Bit 0 of `Tok::bits`: inside a node whose kind starts with `token_` (a macro
 /// or attribute token tree).
 pub(crate) const IN_MACRO: u8 = 1;
-/// Bit 1 of `Tok::bits`: no byte between this token and the previous token. Set
-/// only together with `IN_MACRO`: outside a token tree the space between two
-/// tokens does not matter to a macro, and inside one it does (`stringify!(a+b)`
-/// and `stringify!(a + b)` differ).
+/// Bit 1 of `Tok::bits`: a previous token exists and no byte lies between it and
+/// this token. Set for every token and every `GAP`, inside a token tree or not.
+/// Inside one a macro can see the space (`stringify!(a+b)` and `stringify!(a + b)`
+/// differ). Outside one rustc can: it lexes each maximal run of non-whitespace
+/// bytes on its own, and tree-sitter splits a run into more tokens than rustc
+/// does, so removing a space can merge two grammar tokens into one rustc token
+/// (`1 as u8` to `1as u8`, `x < -1` to `x <-1`, `return "x"` to `return"x"`).
 pub(crate) const ADJACENT: u8 = 2;
 
-/// One token of a Rust file (R63).
+/// One token of a Rust file (R63): the kind id of the grammar, `bits` (`IN_MACRO`
+/// and `ADJACENT`, which both take part in equality), and the byte range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Tok {
     pub kind: u16,
@@ -65,7 +77,9 @@ pub(crate) struct Tok {
 pub(crate) struct SideFacts {
     /// The named children of the root, in order.
     pub children: Vec<Child>,
-    /// The tokens, sorted and disjoint. `Some` for Rust only.
+    /// The tokens, sorted and disjoint. `Some` for Rust only, and `None` for a
+    /// Rust side with a shebang that does not start at byte 0 (no whitespace
+    /// proof for any pair that has such a side; the children are unaffected).
     pub tokens: Option<Vec<Tok>>,
 }
 
@@ -192,11 +206,12 @@ impl Tokens<'_> {
     }
 
     /// Add a token. `IN_MACRO` is set if `in_macro`, or (for a gap) if the token
-    /// before was inside one.
+    /// before was inside one. `ADJACENT` is set if a token before it ends where
+    /// this one starts, whatever the token is.
     fn push(&mut self, kind: u16, start: usize, end: usize, in_macro: bool) -> Option<()> {
         let prev = self.out.last().copied();
         let in_macro = in_macro || (kind == GAP && prev.is_some_and(|p| p.bits & IN_MACRO != 0));
-        let adjacent = in_macro && prev.is_some_and(|p| p.end as usize == start);
+        let adjacent = prev.is_some_and(|p| p.end as usize == start);
         let bits = (u8::from(in_macro) * IN_MACRO) | (u8::from(adjacent) * ADJACENT);
         self.out.push(Tok {
             kind,
@@ -213,6 +228,8 @@ impl Tokens<'_> {
 fn walk(lang: Language, tree: &Tree, src: &[u8], cap: u64, nodes: &mut u64) -> Option<SideFacts> {
     let rust = lang == Language::Rust;
     let mut children = Vec::new();
+    // A shebang that does not start at byte 0 (G3): no token proof for this side.
+    let mut stray_shebang = false;
     let mut toks = Tokens {
         src,
         out: Vec::new(),
@@ -236,6 +253,9 @@ fn walk(lang: Language, tree: &Tree, src: &[u8], cap: u64, nodes: &mut u64) -> O
             }
             if rust && node.start_byte() != node.end_byte() {
                 let kind = node.kind();
+                if kind == "shebang" && node.start_byte() != 0 {
+                    stray_shebang = true;
+                }
                 if is_atomic(kind) || !cursor.goto_first_child() {
                     let in_macro = macro_depth > 0;
                     toks.gaps(node.start_byte(), in_macro)?;
@@ -265,7 +285,7 @@ fn walk(lang: Language, tree: &Tree, src: &[u8], cap: u64, nodes: &mut u64) -> O
     }
     let tokens = if rust {
         toks.gaps(src.len(), false)?;
-        Some(toks.out)
+        (!stray_shebang).then_some(toks.out)
     } else {
         None
     };
