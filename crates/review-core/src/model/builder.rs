@@ -1155,4 +1155,153 @@ mod tests {
         assert_eq!(m.files.len(), 12);
         assert!(m.hunks.iter().all(|h| h.old_len + h.new_len > 0));
     }
+
+    // ---- R56 amended: a side is charged the larger of its length and its served bytes ----
+
+    /// The bytes tree-sitter serves for the old and the new side of a file: what
+    /// the engine's own parse of it counts.
+    fn served_for(lang: crate::model::language::Language, sides: [&[u8]; 2]) -> u64 {
+        let mut parsers = crate::parse::Parsers::new();
+        sides
+            .into_iter()
+            .map(|s| parsers.check_counted(lang, s).1.served)
+            .sum()
+    }
+
+    /// The first text of R56 charged the input length only. A 4 KiB Rust file of
+    /// `r#"` makes the lexer serve about 20 times its length (85 KB measured), so
+    /// many small hostile files fit under a budget of input bytes and cost far
+    /// more. With the larger of length and served bytes as the charge, the total
+    /// served is at most the budget plus what the one file that passes it served:
+    /// before that file, the total charged was within the budget, and each side
+    /// is charged at least what it served. Later files are not parsed.
+    #[test]
+    fn many_small_hostile_files_are_bounded_by_the_bytes_served() {
+        use crate::model::language::Language::Rust;
+        let valid = |i: usize| format!("fn v{i}() {{}}\n");
+        let hostile = |i: usize| format!("{}{}", valid(i), "r#\"".repeat(1300));
+        let mut repo = RepoBuilder::new();
+        for i in 0..24 {
+            repo.write(format!("h{i:02}.rs"), valid(i).as_bytes());
+        }
+        let base = repo.commit("base");
+        let mut input = 0u64;
+        let mut one_file = 0u64;
+        for i in 0..24 {
+            repo.write(format!("h{i:02}.rs"), hostile(i).as_bytes());
+            input += (valid(i).len() + hostile(i).len()) as u64;
+            one_file = one_file.max(served_for(
+                Rust,
+                [valid(i).as_bytes(), hostile(i).as_bytes()],
+            ));
+        }
+        let head = repo.commit("head");
+        // Room for the input four times over: the length alone never trips it.
+        let budget = 4 * input;
+        assert!(
+            one_file > 10 * 3900,
+            "the fixture is dear: {one_file} served"
+        );
+        let opts = Options {
+            max_total_parse_bytes: budget,
+            ..Options::default()
+        };
+        reset_parses();
+        let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        let served = SERVED_TOTAL.with(|c| c.get());
+        assert!(
+            served <= budget + one_file,
+            "served {served}, budget {budget}, one file {one_file}"
+        );
+        let degraded = m
+            .not_analyzed
+            .iter()
+            .filter(|n| n.reason == Reason::ParseBudgetExceeded)
+            .count();
+        assert!(degraded >= 12, "later files degrade: {degraded} of 24");
+        // The first files are real verdicts, and the rest keep their hunks.
+        let errors = m
+            .not_analyzed
+            .iter()
+            .filter(|n| n.reason == Reason::ParseError)
+            .count();
+        assert!(
+            errors >= 1 && errors + degraded == 24,
+            "{errors} {degraded}"
+        );
+        assert_eq!(m.files.len(), 24);
+        assert!(m.hunks.iter().all(|h| h.old_len + h.new_len > 0));
+    }
+
+    /// The charge of a side is the larger of its length and the bytes served, and
+    /// a file that passes the budget while it is parsed keeps its verdict: the
+    /// next file is the first to degrade. Two valid pairs with a budget of exactly
+    /// their two lengths: the lexer serves a few bytes more than the length, so
+    /// the first file tips the budget and the second does not fit.
+    #[test]
+    fn a_side_is_charged_the_larger_of_its_length_and_its_served_bytes() {
+        use crate::model::language::Language::Python;
+        let pair = |n: usize| [py_text(n, false), py_text(n, true)];
+        let (a, b) = (pair(30), pair(31));
+        let lens = |p: &[Vec<u8>; 2]| (p[0].len() + p[1].len()) as u64;
+        assert!(
+            served_for(Python, [&a[0], &a[1]]) > lens(&a),
+            "served is larger"
+        );
+        let mut repo = RepoBuilder::new();
+        repo.write("a.py", &a[0]);
+        repo.write("b.py", &b[0]);
+        let base = repo.commit("base");
+        repo.write("a.py", &a[1]);
+        repo.write("b.py", &b[1]);
+        let head = repo.commit("head");
+        let opts = Options {
+            max_total_parse_bytes: lens(&a) + lens(&b),
+            ..Options::default()
+        };
+        reset_parses();
+        let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        assert_eq!(reasons_of(&m, "a.py"), [], "it keeps its verdict");
+        assert_eq!(reasons_of(&m, "b.py"), [Reason::ParseBudgetExceeded]);
+        assert_eq!(sides_parsed(), 2, "only a.py was parsed");
+    }
+
+    /// The capacity of the default budget for honest source: valid Python and
+    /// Rust files serve at most twice their length (1.0 for a small file, about
+    /// 1.9 at 70 KB), so 8 MiB of budget holds about 4 MiB of source or more.
+    #[test]
+    fn honest_files_serve_at_most_twice_their_length() {
+        let rs = |n: usize, edit: bool| -> Vec<u8> {
+            (0..n)
+                .map(|i| {
+                    let k = if edit && i == n / 2 { 1000 + i } else { i };
+                    format!("fn f{i}(x: u32) -> u32 {{\n    x + {k}\n}}\n\n")
+                })
+                .collect::<String>()
+                .into_bytes()
+        };
+        let mut repo = RepoBuilder::new();
+        let sizes = [5, 30, 300, 2000];
+        for n in sizes {
+            repo.write(format!("m{n}.py"), &py_text(n, false));
+            repo.write(format!("m{n}.rs"), &rs(n, false));
+        }
+        let base = repo.commit("base");
+        for n in sizes {
+            repo.write(format!("m{n}.py"), &py_text(n, true));
+            repo.write(format!("m{n}.rs"), &rs(n, true));
+        }
+        let head = repo.commit("head");
+        reset_parses();
+        let m = build_model(repo.path(), &base, &head, None, &Options::default()).unwrap();
+        assert!(m.not_analyzed.is_empty(), "{:?}", m.not_analyzed);
+        let (len, served) = (
+            PARSED_BYTES.with(|c| c.get()),
+            SERVED_TOTAL.with(|c| c.get()),
+        );
+        assert!(
+            len > 0 && served <= 2 * len,
+            "served {served} for {len} bytes"
+        );
+    }
 }
