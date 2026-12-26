@@ -451,6 +451,27 @@ mod tests {
         assert!(h.old_len > 0 && h.new_len > 0, "a replace hunk: {h:?}");
         assert_eq!(cand(Language::Rust, Side::Removed, &o, h), None);
         assert_eq!(cand(Language::Rust, Side::Added, &n, h), None);
+        // A replace hunk that covers a whole item on each side (every line
+        // differs, so the diff does not keep a shared `}` out of it).
+        let (py_old, py_new) = (format!("{PY_A}\n{PY_B}"), format!("{PY_C}\n{PY_B}"));
+        let mut p = Parsers::new();
+        let (po, pn) = (
+            blob(&mut p, Language::Python, &py_old),
+            blob(&mut p, Language::Python, &py_new),
+        );
+        let hunks = diff_lines(py_old.as_bytes(), py_new.as_bytes());
+        assert_eq!(hunks.len(), 1);
+        let h = &hunks[0];
+        assert_eq!(
+            (h.old_len, h.new_len),
+            (3, 3),
+            "a whole-item replace: {h:?}"
+        );
+        assert_eq!(cand(Language::Python, Side::Removed, &po, h), None);
+        assert_eq!(cand(Language::Python, Side::Added, &pn, h), None);
+        // Control: the same lines as a pure removal are a candidate.
+        let rm = LineHunk { new_len: 0, ..*h };
+        assert!(cand(Language::Python, Side::Removed, &po, &rm).is_some());
         // The same item removed alone is a candidate (the positive control).
         let gone = per_hunk(Language::Rust, &old, RS_B);
         assert_eq!(gone.len(), 1);
