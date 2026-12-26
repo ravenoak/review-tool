@@ -348,6 +348,39 @@ fn a_removal_in_t0_and_an_insertion_elsewhere_are_not_labeled_moved() {
     check(&with_t0, &m);
 }
 
+/// The labels that the `moved_items` fixture names, case by case (its doc
+/// comment lists them). Each case has its own files, so each line is its own
+/// expectation.
+#[test]
+fn moved_items_has_the_labels_the_fixture_names() {
+    let s = review_testkit::moved_items();
+    let m = build(&s);
+    let moved = |path: &str, n: usize| {
+        assert_eq!(kinds(&m, path), vec![ChangeKind::Moved; n], "{path}");
+    };
+    // The same file: a removal at the top and an insertion at the bottom.
+    moved("same/rs.rs", 2);
+    // Across files, in Rust and in Python (a decorated function and a class).
+    moved("cross/from.rs", 1);
+    moved("cross/to.rs", 1);
+    moved("py/a.py", 1);
+    moved("py/b.py", 1);
+    // A twin: the key is not exactly once on each side.
+    for path in ["twin/a.rs", "twin/b.rs", "twin/c.rs"] {
+        assert!(all_are(&m, path, ChangeKind::Edit), "{path}");
+    }
+    // A t0 path cannot be an end of a move; the control in `src/` can.
+    assert_eq!(hunks_of(&m, "build.rs")[0].tier, review_core::Tier::T0);
+    assert!(all_are(&m, "build.rs", ChangeKind::Edit));
+    assert!(all_are(&m, "src/lib_moved.rs", ChangeKind::Edit));
+    moved("src/ctl_from.rs", 1);
+    moved("src/ctl_to.rs", 1);
+    // Markdown is not parsed for items (comrak is deferred).
+    assert!(all_are(&m, "notes/readme_moved.md", ChangeKind::Edit));
+    assert_eq!(count(&m, ChangeKind::Moved), 8);
+    check(&s, &m);
+}
+
 // ---- flags, modes and zero-line hunks ----
 
 #[test]

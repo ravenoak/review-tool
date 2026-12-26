@@ -1175,6 +1175,22 @@ fn the_m1_4_fixtures_are_in_the_registries() {
     }
 }
 
+/// `moved_items` is in both registries, so the loops over every scenario cover it.
+#[test]
+fn the_moved_items_fixture_is_in_the_registries() {
+    let name = "moved_items";
+    assert!(
+        openable_scenarios().iter().any(|(n, _)| *n == name),
+        "{name} is not openable"
+    );
+    assert!(
+        review_testkit::git_safe_scenarios()
+            .iter()
+            .any(|(n, _)| *n == name),
+        "{name} is not git safe"
+    );
+}
+
 /// `check` passes on each, with the files the fixture says it changes.
 #[test]
 fn the_m1_4_fixtures_model_and_pass_check() {
