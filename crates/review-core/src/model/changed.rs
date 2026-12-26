@@ -89,6 +89,13 @@ pub(crate) struct Changes {
     pub names_skipped: bool,
 }
 
+impl Changes {
+    /// How many (hunk, definition) links there are.
+    pub(crate) fn links(&self) -> usize {
+        self.changed.iter().map(|c| c.hunks.len()).sum()
+    }
+}
+
 /// The changed symbols of one file of the model, kept for the node stage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FileChanged {
@@ -104,10 +111,14 @@ pub(crate) struct FileChanged {
     pub new_symbols: Option<Rc<Symbols>>,
 }
 
-/// The most (hunk, definition) links one file may have (R76). Past it no more
-/// are made and `Changes::cut` is set. A hunk deep inside definitions that have
+/// The most (hunk, definition) links one file may have (R76), and the most one
+/// model may have in all. Past either no more are made and `Changes::cut` is
+/// set (`symbols_links`). A hunk deep inside definitions that have
 /// no body, nested 30,000 deep, ties every one of them.
 pub(crate) const MAX_LINKS: usize = 1_000_000;
+
+/// The most links the files of one model may have together (R76).
+pub(crate) const MAX_MODEL_LINKS: usize = 2_000_000;
 
 /// The definitions of the new side that the hunks change, then the removed ones
 /// of the old side (R76). A side that is `None` has no symbols: it did not parse
@@ -119,7 +130,8 @@ pub(crate) const MAX_LINKS: usize = 1_000_000;
 ///   for every changed definition: whether it is new is unknown.
 ///
 /// With `new_src` empty the file has no new side and every overlapped old
-/// definition is removed. The hunks need not be sorted or disjoint: a range is
+/// definition is removed. At most `room` links are made, and never more than
+/// `MAX_LINKS`; the model's budget is the caller's. The hunks need not be sorted or disjoint: a range is
 /// clipped to start after the one before it, and a range that is clipped away
 /// is dropped.
 pub(crate) fn changed_symbols(
@@ -131,24 +143,11 @@ pub(crate) fn changed_symbols(
     hunks: &[HunkRange],
     room: usize,
 ) -> Changes {
-    // RED: `room` is not used yet.
-    let _ = room;
-    changed_symbols_capped(lang, old, new, old_src, new_src, hunks, MAX_LINKS)
-}
-
-/// `changed_symbols` with the cap on links given, so a test can show the bound
-/// with small input. The one place the cap is set.
-fn changed_symbols_capped(
-    lang: Language,
-    old: Option<&Symbols>,
-    new: Option<&Symbols>,
-    old_src: &[u8],
-    new_src: &[u8],
-    hunks: &[HunkRange],
-    cap: usize,
-) -> Changes {
-    let mut out = Changes::default();
-    let mut budget = cap;
+    let mut out = Changes {
+        names_skipped: old.is_some_and(|s| s.names_skipped) || new.is_some_and(|s| s.names_skipped),
+        ..Changes::default()
+    };
+    let mut budget = room.min(MAX_LINKS);
     if let Some(ns) = new {
         // A pure deletion has no new lines and still has an insertion point.
         let rows = normalize(
@@ -157,7 +156,7 @@ fn changed_symbols_capped(
                 .filter(|h| h.new_len > 0 || h.old_len > 0)
                 .map(|h| Row::new(h.index, h.new_start, h.new_len, h.old_start, h.old_len)),
         );
-        let mut picks = Picks::new(budget);
+        let mut picks = Picks::new(budget, &|_| true);
         let missed = select(&ns.defs, &rows, &mut picks);
         attach(
             lang,
@@ -198,15 +197,15 @@ fn changed_symbols_capped(
                     .filter(|h| h.old_len > 0)
                     .map(|h| Row::new(h.index, h.old_start, h.old_len, 0, 0)),
             );
-            let mut picks = Picks::new(budget);
-            select(&os.defs, &rows, &mut picks);
-            out.cut |= picks.cut;
-            picks.links.retain(|&(def, ..)| {
-                os.defs.get(def as usize).is_some_and(|d| match &gone {
+            let removed = |def: usize| {
+                os.defs.get(def).is_some_and(|d| match &gone {
                     Some(k) => !k.has(d.kind, name_of(old_src, d)),
                     None => true,
                 })
-            });
+            };
+            let mut picks = Picks::new(budget, &removed);
+            select(&os.defs, &rows, &mut picks);
+            out.cut |= picks.cut;
             out.changed
                 .extend(group(picks.links, Side::Removed, &os.defs, |_| {
                     SymState::Removed
@@ -262,22 +261,35 @@ fn normalize(rows: impl Iterator<Item = Row>) -> Vec<Row> {
 }
 
 /// The (definition, hunk, via) links, up to a cap.
-struct Picks {
+struct Picks<'a> {
     links: Vec<(u32, u32, Via)>,
     cap: usize,
     cut: bool,
+    /// Whether a definition may be linked at all: the old side keeps only the
+    /// removed ones, and one that is not removed must not spend room.
+    keep: &'a dyn Fn(usize) -> bool,
+    /// How many candidates `keep` turned away. They cost time though they make
+    /// no link, so they are bounded by `MAX_LINKS` too and then count as a cut.
+    turned_away: usize,
 }
 
-impl Picks {
-    fn new(cap: usize) -> Picks {
+impl<'a> Picks<'a> {
+    fn new(cap: usize, keep: &'a dyn Fn(usize) -> bool) -> Picks<'a> {
         Picks {
             links: Vec::new(),
             cap,
             cut: false,
+            keep,
+            turned_away: 0,
         }
     }
 
     fn push(&mut self, def: usize, hunk: u32, via: Via) {
+        if !(self.keep)(def) {
+            self.turned_away += 1;
+            self.cut |= self.turned_away >= MAX_LINKS;
+            return;
+        }
         if self.links.len() >= self.cap {
             self.cut = true;
         } else {
@@ -389,17 +401,26 @@ fn select(defs: &[Def], rows: &[Row], picks: &mut Picks) -> Vec<usize> {
     missed
 }
 
-/// Whether a line is decoration or blank, by its text (R76). Only whole
-/// lines that begin with a comment, an attribute or a decorator count: the
-/// lines inside a multi-line attribute or comment that do not begin so do not.
-/// That ties fewer hunks, never more.
+/// Whether a line is decoration or blank, by its text (R76). Only whole lines
+/// that begin with a comment, an attribute or a decorator count: Rust `//`,
+/// `/*`, `*/`, `#[` and `#![`; Python `#`, and `@` followed by a letter or `_`.
+/// A bare `*` does not (it starts a dereference or a product), and `@ b` does
+/// not (it continues a matrix product). The lines inside a multi-line attribute
+/// or comment that do not begin so do not count, which ties fewer hunks, never
+/// more. Known limit: a line inside a multi-line string that begins with `#` or
+/// `//`, directly before a definition, is taken for a comment.
 fn is_decoration(lang: Language, line: &[u8]) -> bool {
     let t = line.trim_ascii();
     let any = |starts: &[&[u8]]| starts.iter().any(|s| t.starts_with(s));
     t.is_empty()
         || match lang {
-            Language::Rust => any(&[b"//", b"/*", b"*", b"#[", b"#!["]),
-            Language::Python => any(&[b"#", b"@"]),
+            Language::Rust => any(&[b"//", b"/*", b"*/", b"#[", b"#!["]),
+            Language::Python => {
+                t.starts_with(b"#")
+                    || t.strip_prefix(b"@")
+                        .and_then(<[u8]>::first)
+                        .is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_')
+            }
         }
 }
 

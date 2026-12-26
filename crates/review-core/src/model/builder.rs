@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
-use super::changed::{Changes, FileChanged, HunkRange, changed_symbols};
+use super::changed::{Changes, FileChanged, HunkRange, MAX_MODEL_LINKS, changed_symbols};
 use super::classify::{Flag, classify_files, finish_config, hunk_flags, with_content_flags};
 use super::facts::{self, SideFacts};
 use super::flags::{
@@ -72,6 +72,16 @@ thread_local! {
 /// records, and `(definitions, records, cut)` when it found symbols.
 #[cfg(test)]
 pub(crate) type Collected = (usize, Option<(usize, usize, bool)>);
+
+/// The most links the changed symbols of a model may have (R76). Tests can
+/// replace it.
+fn model_links() -> usize {
+    #[cfg(test)]
+    if let Some(cap) = MODEL_LINKS.with(|c| c.get()) {
+        return cap;
+    }
+    MAX_MODEL_LINKS
+}
 
 /// The most nodes a walk of a side of `len` bytes may visit (R62). Tests can
 /// replace it.
@@ -162,6 +172,9 @@ struct Work {
     /// The identifier records the symbol indexes of this model hold so far,
     /// against `Options::max_index_records` (R75).
     idents_used: usize,
+    /// The (hunk, definition) links the changed symbols of this model hold so
+    /// far, against `MAX_MODEL_LINKS` (R76).
+    links_used: usize,
 }
 
 /// What the parse of a pair in a language gave: its reason (`None`: both sides
@@ -679,16 +692,20 @@ fn parse_reason(
     } else {
         (None, false)
     };
+    // The links are charged once for a pair, when it is first parsed: paths
+    // that hold it share the result.
     let changed = (old_symbols.is_some() || new_symbols.is_some()).then(|| {
-        Rc::new(changed_symbols(
+        let got = changed_symbols(
             lang,
             old_symbols.as_deref(),
             new_symbols.as_deref(),
             &unit.old,
             &unit.new,
             &hunk_ranges(unit),
-            usize::MAX,
-        ))
+            model_links().saturating_sub(work.links_used),
+        );
+        work.links_used = work.links_used.saturating_add(got.links());
+        Rc::new(got)
     });
     let parsed = Parsed {
         reason: answer,
@@ -979,7 +996,7 @@ pub(crate) fn build_model_inner(
         if let Some(changes) = parsed
             .changed
             .as_ref()
-            .filter(|c| !zero_line && (!c.changed.is_empty() || c.cut))
+            .filter(|c| !zero_line && (!c.changed.is_empty() || c.cut || c.names_skipped))
         {
             changed_files.push(FileChanged {
                 file: u32::try_from(index).unwrap_or(u32::MAX),
