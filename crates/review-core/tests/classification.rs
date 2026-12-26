@@ -592,7 +592,9 @@ fn a_spent_budget_gives_the_later_files_built_in_content_kinds() {
     assert_eq!(kind_of(&honest, "zguide.md"), ContentKind::Governance);
     // A budget of the first file only: the second and every later file trip.
     let rules = RuleSet::parse(config).expect("parses");
-    let first = rules.work_units("AGENTS.md".len()) + rules.generated_units("AGENTS.md".len());
+    // The `paths` globs of the `[[governs]]` entry are charged for the file too (R72).
+    let len = "AGENTS.md".len();
+    let first = rules.work_units(len) + rules.generated_units(len) + rules.governs_units(len);
     let m = build_with(&s, &work(first));
     assert_eq!(m.config.error.as_deref(), Some(GLOB_WORK_EXCEEDED));
     assert_eq!(kind_of(&m, "AGENTS.md"), ContentKind::Governance);

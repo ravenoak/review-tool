@@ -289,7 +289,7 @@ impl RuleSet {
     /// The units charged for the `paths` globs of the `[[governs]]` entries
     /// against the path that names a file (R44, R72): the wildcards of each glob
     /// plus one, times `path_len + 1`, saturating. Zero for a rule set with none.
-    pub(crate) fn governs_units(&self, path_len: usize) -> u64 {
+    pub fn governs_units(&self, path_len: usize) -> u64 {
         self.governs_factor
             .saturating_mul((path_len as u64).saturating_add(1))
     }
