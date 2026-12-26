@@ -60,6 +60,9 @@ pub(crate) struct Group {
     pub added: [u8; 32],
     pub members: Vec<usize>,
     pub deviants: Vec<usize>,
+    /// Hunks with the removed side of the group and another added side, when that
+    /// removed side is tiny, blank or only punctuation (ascending).
+    pub weak_deviants: Vec<usize>,
     /// The number of distinct files among the members.
     pub files: u32,
     pub confidence_milli: u16,
@@ -168,6 +171,7 @@ pub(crate) fn groups(metas: &[Option<Meta>]) -> Vec<Group> {
             added: first.added,
             members,
             deviants: Vec::new(),
+            weak_deviants: Vec::new(),
             files,
             confidence_milli: confidence(run.len(), first.content, files),
         });
@@ -339,9 +343,10 @@ mod tests {
     /// A pure insertion has no removed side to deviate from: every insertion
     /// shares the digest of the empty side, so without a guard each unrelated
     /// insertion would be a deviant of the largest header group (F3 of the M1.4
-    /// review).
+    /// review). An empty removed side shares nothing, so it has no weak deviants
+    /// either.
     #[test]
-    fn a_pure_insertion_group_owns_no_deviants() {
+    fn a_pure_insertion_group_owns_no_deviants_and_no_weak_ones() {
         let mut metas: Vec<_> = (0..3).map(|i| Some(mk("", HEADER, i))).collect();
         metas.push(Some(mk("", "fn unrelated() {}\n", 3)));
         metas.push(Some(mk("", "fn another() {}\n", 4)));
@@ -349,13 +354,30 @@ mod tests {
         assert_eq!(g.len(), 1);
         assert_eq!(g[0].members, vec![0, 1, 2]);
         assert!(g[0].deviants.is_empty(), "{:?}", g[0].deviants);
+        assert!(g[0].weak_deviants.is_empty(), "{:?}", g[0].weak_deviants);
+    }
+
+    /// The case of the security review: a one-line removed side that is too small
+    /// to own deviants still relates the hunks that replace it. They are weak
+    /// deviants, so the relation is kept and ranks below a real deviant.
+    #[test]
+    fn a_hunk_that_replaces_the_same_short_line_differently_is_a_weak_deviant() {
+        let added = "let value = compute(2);\n";
+        let mut metas = many(3, "x = 1;\n", added);
+        metas.push(Some(mk("x = 1;\n", "y = compute(7, 8, 9);\n", 3)));
+        let g = groups(&metas);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].members, vec![0, 1, 2]);
+        assert!(g[0].deviants.is_empty(), "{:?}", g[0].deviants);
+        assert_eq!(g[0].weak_deviants, vec![3]);
     }
 
     /// G5 of the M1.4 re-review. A removed side of one blank line is the same
-    /// text in every hunk that replaces a blank line, so without a guard each such
-    /// hunk is a deviant of the group that adds a header.
+    /// text in every hunk that replaces a blank line, so each such hunk is a
+    /// deviant of the group that adds a header. The security review changed this
+    /// contract on purpose: they are kept as weak deviants, not dropped (P4).
     #[test]
-    fn a_blank_line_group_owns_no_deviants() {
+    fn a_blank_line_group_keeps_its_deviants_as_weak() {
         let mut metas = many(3, "\n", HEADER);
         metas.push(Some(mk("\n", "fn unrelated() {}\n", 3)));
         metas.push(Some(mk("\n", "fn another() {}\n", 4)));
@@ -363,12 +385,14 @@ mod tests {
         assert_eq!(g.len(), 1);
         assert_eq!(g[0].members, vec![0, 1, 2]);
         assert!(g[0].deviants.is_empty(), "{:?}", g[0].deviants);
+        assert_eq!(g[0].weak_deviants, vec![3, 4]);
     }
 
     /// A removed side that is only punctuation is as common as a blank line, even
-    /// when it is long enough. The control has the same length and real text.
+    /// when it is long enough. Its deviants are weak. The control has the same
+    /// length and real text, and its deviant is a plain one.
     #[test]
-    fn a_punctuation_only_removed_side_owns_no_deviants() {
+    fn a_punctuation_only_removed_side_keeps_its_deviants_as_weak() {
         let added = "let value = compute(2);\n";
         let other = "let value = compute(3);\n";
         let punct = "}}}}}}}}));\n";
@@ -378,6 +402,7 @@ mod tests {
         let g = groups(&metas);
         assert_eq!(g.len(), 1);
         assert!(g[0].deviants.is_empty(), "{:?}", g[0].deviants);
+        assert_eq!(g[0].weak_deviants, vec![3]);
         // The control: 11 bytes of text instead of punctuation.
         let text = "abcdefghijk\n";
         let mut metas = many(3, text, added);
@@ -385,10 +410,12 @@ mod tests {
         let g = groups(&metas);
         assert_eq!(g.len(), 1);
         assert_eq!(g[0].deviants, vec![3]);
+        assert!(g[0].weak_deviants.is_empty(), "{:?}", g[0].weak_deviants);
     }
 
     /// The least removed content that owns deviants is 8 non-whitespace bytes
-    /// (uncalibrated, issue #83). The added side is long enough for the gate.
+    /// (uncalibrated, issue #83). Below it the deviants are weak. The added side
+    /// is long enough for the gate.
     #[test]
     fn a_removed_side_of_eight_content_bytes_owns_deviants_and_seven_does_not() {
         let added = "let value = compute(2);\n";
@@ -403,9 +430,47 @@ mod tests {
             metas.push(Some(mk(removed, other, 3)));
             let g = groups(&metas);
             assert_eq!(g.len(), 1, "{removed:?}");
-            let want: Vec<usize> = if owns { vec![3] } else { vec![] };
-            assert_eq!(g[0].deviants, want, "{removed:?}");
+            let (strong, weak): (Vec<usize>, Vec<usize>) = if owns {
+                (vec![3], vec![])
+            } else {
+                (vec![], vec![3])
+            };
+            assert_eq!(g[0].deviants, strong, "{removed:?}");
+            assert_eq!(g[0].weak_deviants, weak, "{removed:?}");
         }
+    }
+
+    /// A hunk is a deviant or a weak deviant of one group, never both and never
+    /// of two. Two groups with different removed sides, one of each kind, plus
+    /// strays that fit neither.
+    #[test]
+    fn a_hunk_is_in_at_most_one_bucket() {
+        let strong = "let value = compute(1);\n";
+        let a = "let value = compute(2);\n";
+        let mut metas = many(3, strong, a);
+        metas.extend(many(3, "x = 1;\n", a));
+        metas.extend(many(3, "x = 1;\n", "let value = compute(5);\n"));
+        metas.push(Some(mk(strong, "let value = compute(3);\n", 20))); // 9
+        metas.push(Some(mk("x = 1;\n", "let value = compute(6);\n", 21))); // 10
+        metas.push(Some(mk("x = 2;\n", a, 22))); // 11: fits neither
+        metas.push(None);
+        let g = groups(&metas);
+        assert_eq!(g.len(), 3);
+        let mut seen: Vec<usize> = Vec::new();
+        for x in &g {
+            seen.extend(&x.members);
+            seen.extend(&x.deviants);
+            seen.extend(&x.weak_deviants);
+        }
+        let total = seen.len();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), total, "a hunk is in two places: {g:?}");
+        let deviants: Vec<usize> = g.iter().flat_map(|x| x.deviants.clone()).collect();
+        let weak: Vec<usize> = g.iter().flat_map(|x| x.weak_deviants.clone()).collect();
+        assert_eq!(deviants, vec![9]);
+        assert_eq!(weak, vec![10]);
+        assert!(!seen.contains(&11));
     }
 
     /// A pure deletion group still owns its deviants: same removed text, other
@@ -692,6 +757,60 @@ mod tests {
         for x in &b {
             assert!(x.members.windows(2).all(|p| p[0] < p[1]));
             assert!(x.deviants.windows(2).all(|p| p[0] < p[1]));
+        }
+    }
+
+    #[test]
+    fn weak_deviants_are_sorted_and_stable_under_shuffle() {
+        let r = "x = 1;\n";
+        let mut metas = many(3, r, "let value = compute(2);\n");
+        metas.push(None);
+        for i in 0..6u32 {
+            metas.push(Some(mk(
+                r,
+                &format!("let value = compute({});\n", i + 10),
+                50 + i,
+            )));
+            metas.push(None);
+        }
+        metas.extend(many(
+            3,
+            "let other = compute(1);\n",
+            "let other = compute(2);\n",
+        ));
+        metas.push(Some(mk(
+            "let other = compute(1);\n",
+            "let other = compute(9);\n",
+            70,
+        )));
+        let n = metas.len();
+        let perm: Vec<usize> = (0..n).map(|j| (n - 1 - j + 5) % n).collect();
+        let mut shuffled = vec![None; n];
+        for (j, m) in metas.iter().enumerate() {
+            shuffled[perm[j]] = m.clone();
+        }
+        let mut inverse = vec![0; n];
+        for (j, &p) in perm.iter().enumerate() {
+            inverse[p] = j;
+        }
+        let back = |v: &[usize]| -> Vec<usize> {
+            let mut w: Vec<usize> = v.iter().map(|&k| inverse[k]).collect();
+            w.sort_unstable();
+            w
+        };
+        let a = groups(&metas);
+        let b = groups(&shuffled);
+        assert_eq!(a.len(), 2);
+        assert_eq!(a.len(), b.len());
+        assert_eq!(a.iter().map(|x| x.weak_deviants.len()).sum::<usize>(), 6);
+        assert_eq!(a.iter().map(|x| x.deviants.len()).sum::<usize>(), 1);
+        for (x, y) in a.iter().zip(&b) {
+            assert_eq!((x.removed, x.added), (y.removed, y.added));
+            assert_eq!(x.weak_deviants, back(&y.weak_deviants));
+            assert_eq!(x.deviants, back(&y.deviants));
+        }
+        for x in a.iter().chain(&b) {
+            assert!(x.weak_deviants.windows(2).all(|p| p[0] < p[1]));
         }
     }
 }

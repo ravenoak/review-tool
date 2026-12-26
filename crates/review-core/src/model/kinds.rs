@@ -84,6 +84,8 @@ pub(crate) struct EditGroup {
     pub key: ([u8; 32], [u8; 32]),
     pub members: Vec<HunkRef>,
     pub deviants: Vec<HunkRef>,
+    /// Deviants of a group whose removed side is tiny, blank or only punctuation.
+    pub weak_deviants: Vec<HunkRef>,
     pub files: u32,
     pub content_bytes: u32,
     pub confidence_milli: u16,
@@ -180,6 +182,7 @@ pub(crate) fn label(hunks: &mut [ModelHunk], inputs: &[Input]) -> Relations {
             key: (g.removed, g.added),
             members: g.members.iter().map(|&i| at(i)).collect(),
             deviants: g.deviants.iter().map(|&i| at(i)).collect(),
+            weak_deviants: g.weak_deviants.iter().map(|&i| at(i)).collect(),
             files: g.files,
             content_bytes,
             confidence_milli: g.confidence_milli,
@@ -720,6 +723,53 @@ mod tests {
         for i in [2, 3, 5] {
             assert_eq!(hunks[i].confidence_milli, None, "{i}");
         }
+    }
+
+    /// `Relations` keeps both buckets: a deviant of a group with a real removed
+    /// side, and a weak deviant of a group with a tiny one.
+    #[test]
+    fn relations_carry_weak_deviants() {
+        let short = |added: &[u8], file: u32| Input {
+            meta: Some(meta(b"x = 1;\n", 1, added, 1, file)),
+            ..plain()
+        };
+        let long = b"let value = compute(2);\n";
+        let mut hunks = hunks_of(8);
+        let inputs = vec![
+            short(long, 0),
+            short(long, 1),
+            short(long, 2),
+            short(b"let value = compute(9);\n", 3), // weak deviant
+            member(4),
+            member(5),
+            member(6),
+            Input {
+                meta: other_meta(7),
+                ..plain()
+            }, // deviant
+        ];
+        let rel = label(&mut hunks, &inputs);
+        assert_eq!(rel.groups.len(), 2);
+        let weak: Vec<_> = rel
+            .groups
+            .iter()
+            .filter(|g| !g.weak_deviants.is_empty())
+            .collect();
+        assert_eq!(weak.len(), 1);
+        assert_eq!(weak[0].members, [r(0, 0), r(1, 1), r(2, 2)]);
+        assert_eq!(weak[0].weak_deviants, [r(3, 3)]);
+        assert!(weak[0].deviants.is_empty());
+        let strong: Vec<_> = rel
+            .groups
+            .iter()
+            .filter(|g| !g.deviants.is_empty())
+            .collect();
+        assert_eq!(strong.len(), 1);
+        assert_eq!(strong[0].deviants, [r(7, 7)]);
+        assert!(strong[0].weak_deviants.is_empty());
+        // Both stay `edit` with no confidence.
+        assert_eq!(hunks[3].change_kind, Edit);
+        assert_eq!(hunks[3].confidence_milli, None);
     }
 
     #[test]
