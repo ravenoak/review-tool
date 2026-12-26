@@ -168,7 +168,9 @@ fn independent_checks_with_lock_cap(
 /// `change_kind_mismatch` (ADR 0011, R67: `edit` and `renamed` must equal what
 /// the model's own file fields give; `moved`, `whitespace_only` and `mechanical`
 /// need an eligible hunk with lines, `whitespace_only` a Rust path and `moved` a
-/// Rust or Python path, by the new path, else the old one), `confidence_mismatch`
+/// Rust or Python path, by the new path, else the old one; `whitespace_only` and
+/// `moved` also need a hunk that is not `generated` or `lockfile` in a file with no
+/// note in `not_analyzed` but `rename_limit_exceeded`), `confidence_mismatch`
 /// (`confidence_milli` is present exactly on `mechanical` hunks and is at most
 /// 1000), `content_kind_mismatch` (the kind of the path that names the file,
 /// R46) and `flags_mismatch`.
@@ -223,6 +225,9 @@ fn check_classification(
             format!("expected {}", config.error.as_deref().unwrap_or("none")),
         ));
     }
+    // A file whose note stops the proofs takes no `whitespace_only` and no `moved`
+    // (R67). `rename_limit_exceeded` keeps the proofs.
+    let unproven = claimed(model, |r| r != Reason::RenameLimitExceeded);
     for (i, h) in model.hunks.iter().enumerate() {
         // `hunk_file_range` was checked with the structure.
         let Some(file) = classified.files.get(h.file) else {
@@ -246,7 +251,13 @@ fn check_classification(
             ChangeKind::Edit | ChangeKind::Renamed => {
                 h.change_kind == change_kind_of(model_file, is_zero(h))
             }
-            kind => kind_allowed(kind, h, model_file, is_zero(h)),
+            kind => kind_allowed(
+                kind,
+                h,
+                model_file,
+                is_zero(h),
+                unproven.get(h.file).copied().unwrap_or(true),
+            ),
         };
         if !kind_ok {
             return Err(fail("change_kind_mismatch", format!("hunk {i}")));

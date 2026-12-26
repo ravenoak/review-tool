@@ -11,7 +11,7 @@ use super::groups::{Meta, groups};
 use super::language::{Language, language_for_path};
 use super::moves::{Candidate, pair_moves};
 use crate::Tier;
-use crate::model::{ChangeKind, Flag, ModelFile, ModelHunk};
+use crate::model::{ChangeKind, ContentKind, Flag, ModelFile, ModelHunk};
 use crate::verify::unhex;
 
 /// R61: may a hunk with line changes carry one of the three kinds? Its tier is
@@ -35,18 +35,29 @@ fn language_of(file: &ModelFile) -> Option<Language> {
 /// Is `kind` allowed on hunk `h` of `file` (R67)? For `moved`,
 /// `whitespace_only` and `mechanical`: the hunk has lines, is eligible, and the
 /// language of the file (by the path R57 picks: the new path, else the old one)
-/// allows it. `edit` and `renamed` are not decided here: the verifier compares
-/// them with `change_kind_of`.
+/// allows it. `moved` and `whitespace_only` are byte proofs from a parse, so
+/// they also need a file the engine parses: the hunk's content kind is not
+/// `generated` or `lockfile` (R57), and `unproven` is false. `unproven` means
+/// the file has a note in `not_analyzed` that stops the proofs (any reason but
+/// `rename_limit_exceeded`, which keeps them). `mechanical` is a text match, and
+/// the engine groups any text file. `edit` and `renamed` are not decided here:
+/// the verifier compares them with `change_kind_of`.
 pub(crate) fn kind_allowed(
     kind: ChangeKind,
     h: &ModelHunk,
     file: &ModelFile,
     zero_line: bool,
+    unproven: bool,
 ) -> bool {
+    let parsed = !unproven
+        && !matches!(
+            h.content_kind,
+            ContentKind::Generated | ContentKind::Lockfile
+        );
     let language_ok = match kind {
         ChangeKind::Edit | ChangeKind::Renamed => return true,
-        ChangeKind::WhitespaceOnly => language_of(file) == Some(Language::Rust),
-        ChangeKind::Moved => language_of(file).is_some(),
+        ChangeKind::WhitespaceOnly => parsed && language_of(file) == Some(Language::Rust),
+        ChangeKind::Moved => parsed && language_of(file).is_some(),
         ChangeKind::Mechanical => true,
     };
     language_ok && !zero_line && eligible(h.tier, &h.flags, file)
@@ -381,34 +392,45 @@ mod tests {
         for (path, want_ws, want_moved, want_mech) in table {
             let f = named(path);
             assert_eq!(
-                kind_allowed(WhitespaceOnly, &h, &f, false),
+                kind_allowed(WhitespaceOnly, &h, &f, false, false),
                 want_ws,
                 "{path}"
             );
-            assert_eq!(kind_allowed(Moved, &h, &f, false), want_moved, "{path}");
-            assert_eq!(kind_allowed(Mechanical, &h, &f, false), want_mech, "{path}");
+            assert_eq!(
+                kind_allowed(Moved, &h, &f, false, false),
+                want_moved,
+                "{path}"
+            );
+            assert_eq!(
+                kind_allowed(Mechanical, &h, &f, false, false),
+                want_mech,
+                "{path}"
+            );
             // A zero-line hunk takes none of them.
             for kind in [WhitespaceOnly, Moved, Mechanical] {
-                assert!(!kind_allowed(kind, &h, &f, true), "{path} {kind:?} zero");
+                assert!(
+                    !kind_allowed(kind, &h, &f, true, false),
+                    "{path} {kind:?} zero"
+                );
             }
             // `edit` and `renamed` are the verifier's, by `change_kind_of`.
             for kind in [Edit, Renamed] {
-                assert!(kind_allowed(kind, &h, &f, false), "{path} {kind:?}");
+                assert!(kind_allowed(kind, &h, &f, false, false), "{path} {kind:?}");
             }
         }
         // The path is the new path, else the old one (R57).
         let mut deleted = named("a.rs");
         deleted.new_path = None;
         deleted.new_path_bytes_hex = None;
-        assert!(kind_allowed(WhitespaceOnly, &h, &deleted, false));
+        assert!(kind_allowed(WhitespaceOnly, &h, &deleted, false, false));
         let mut renamed = named("a.rs");
         renamed.new_path = Some("b.py".to_owned());
         renamed.new_path_bytes_hex = Some("622e7079".to_owned());
         assert!(
-            !kind_allowed(WhitespaceOnly, &h, &renamed, false),
+            !kind_allowed(WhitespaceOnly, &h, &renamed, false, false),
             "new path wins"
         );
-        assert!(kind_allowed(Moved, &h, &renamed, false));
+        assert!(kind_allowed(Moved, &h, &renamed, false, false));
         // Ineligible hunks: t0, a flag, a mode change.
         let mut t0 = hunk(0, 0);
         t0.tier = Tier::T0;
@@ -420,10 +442,45 @@ mod tests {
             ..named("a.rs")
         };
         for kind in [WhitespaceOnly, Moved, Mechanical] {
-            assert!(!kind_allowed(kind, &t0, &rs, false), "t0 {kind:?}");
-            assert!(!kind_allowed(kind, &flagged, &rs, false), "flag {kind:?}");
-            assert!(!kind_allowed(kind, &h, &chmod, false), "mode {kind:?}");
+            assert!(!kind_allowed(kind, &t0, &rs, false, false), "t0 {kind:?}");
+            assert!(
+                !kind_allowed(kind, &flagged, &rs, false, false),
+                "flag {kind:?}"
+            );
+            assert!(
+                !kind_allowed(kind, &h, &chmod, false, false),
+                "mode {kind:?}"
+            );
         }
+    }
+
+    /// F6: `whitespace_only` and `moved` are byte proofs of a parse. A generated
+    /// or lockfile hunk, and a file with a stopping note, take neither. `mechanical`
+    /// takes any of them.
+    #[test]
+    fn kind_allowed_refuses_a_proof_where_the_engine_makes_none() {
+        use crate::model::ContentKind;
+        let rs = named("a.rs");
+        let plain = hunk(0, 0);
+        for kind in [WhitespaceOnly, Moved, Mechanical] {
+            assert!(kind_allowed(kind, &plain, &rs, false, false), "{kind:?}");
+        }
+        for content in [ContentKind::Generated, ContentKind::Lockfile] {
+            let mut h = hunk(0, 0);
+            h.content_kind = content;
+            assert!(
+                !kind_allowed(WhitespaceOnly, &h, &rs, false, false),
+                "{content:?}"
+            );
+            assert!(!kind_allowed(Moved, &h, &rs, false, false), "{content:?}");
+            assert!(
+                kind_allowed(Mechanical, &h, &rs, false, false),
+                "{content:?}"
+            );
+        }
+        assert!(!kind_allowed(WhitespaceOnly, &plain, &rs, false, true));
+        assert!(!kind_allowed(Moved, &plain, &rs, false, true));
+        assert!(kind_allowed(Mechanical, &plain, &rs, false, true));
     }
 
     // ---- label ----
