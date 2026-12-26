@@ -1,0 +1,932 @@
+//! Forged models for the graph checks (M1.5a Task 27, R74, ADR 0017).
+//!
+//! Each model is an honest one, built by the engine, with one field tampered.
+//! `independent_checks` stops before the recompute, so a failure here is the
+//! named check and not the rebuild that would refuse any model that differs
+//! from the engine's. `check_conservation` is run on the same model too and
+//! must give the same code.
+
+use super::*;
+use crate::escape_text;
+use crate::model::graph::{
+    DocState, Edge, EdgeKind, Node, NodeKind, Provenance, Scope, Span, SpanSide, doc_id, finish,
+    provenance_allowed,
+};
+use review_testkit::{RepoBuilder, Scenario, TreeEnt, tree_scenario};
+
+struct Fx {
+    s: Scenario,
+    m: Model,
+}
+
+fn fx(s: Scenario) -> Fx {
+    let m = build_model(s.repo.path(), &s.base, &s.head, None, &Options::default())
+        .unwrap_or_else(|e| panic!("build_model: {e}"));
+    Fx { s, m }
+}
+
+fn message(r: Result<(), Error>) -> String {
+    match r {
+        Err(Error::Conservation(m)) => m,
+        other => panic!("expected a conservation failure, got {other:?}"),
+    }
+}
+
+impl Fx {
+    fn independent(&self, m: &Model, opts: &Options) -> Result<(), Error> {
+        independent_checks(&Repo::open(self.s.repo.path()).unwrap(), m, opts)
+    }
+
+    /// The model passes the independent checks and the whole check.
+    fn passes(&self, m: &Model) {
+        self.independent(m, &Options::default())
+            .unwrap_or_else(|e| panic!("independent_checks: {e}"));
+        check_conservation(self.s.repo.path(), m, &Options::default())
+            .unwrap_or_else(|e| panic!("check_conservation: {e}"));
+    }
+
+    /// The model fails with `code`, from the independent checks alone and from
+    /// the whole check. Returns the message.
+    fn fails(&self, m: &Model, code: &str) -> String {
+        self.fails_with(m, &Options::default(), code)
+    }
+
+    fn fails_with(&self, m: &Model, opts: &Options, code: &str) -> String {
+        let got = message(self.independent(m, opts));
+        assert!(
+            got.starts_with(&format!("{code} (")),
+            "expected {code}, got {got}"
+        );
+        let whole = message(check_conservation(self.s.repo.path(), m, opts));
+        assert_eq!(whole, got, "the whole check says the same");
+        got
+    }
+
+    /// The model passes the independent checks and fails the recompute with
+    /// the part named.
+    fn recompute_fails(&self, m: &Model, part: &str) {
+        self.independent(m, &Options::default())
+            .unwrap_or_else(|e| panic!("independent_checks: {e}"));
+        let got = message(check_conservation(
+            self.s.repo.path(),
+            m,
+            &Options::default(),
+        ));
+        assert_eq!(got, format!("recompute ({part})"));
+    }
+}
+
+// ---- scenarios ----
+
+fn rs_fn(name: &str, delta: u32) -> String {
+    format!(
+        "fn {name}(count: u32) -> u32 {{\n    let shifted = count + {delta};\n    shifted\n}}\n"
+    )
+}
+
+/// A root `AGENTS.md`, and `big.rs` split in two. Edges: one `moved_from`
+/// (three items, `big.rs` to `part.rs`) and two `governs` from the one node.
+/// Edge order: `moved_from` first, then the two `governs`.
+fn rich() -> Fx {
+    let (keep, f1, f2, f3) = (
+        rs_fn("split_keep", 1),
+        rs_fn("split_one", 2),
+        rs_fn("split_two", 3),
+        rs_fn("split_three", 4),
+    );
+    let mut repo = RepoBuilder::new();
+    repo.write("AGENTS.md", b"rules\n");
+    repo.write(
+        "big.rs",
+        [&keep, &f1, &f2, &f3]
+            .map(String::as_str)
+            .join("\n")
+            .as_bytes(),
+    );
+    let base = repo.commit("base");
+    repo.write("big.rs", keep.as_bytes());
+    repo.write(
+        "part.rs",
+        [&f1, &f2, &f3].map(String::as_str).join("\n").as_bytes(),
+    );
+    let head = repo.commit("head");
+    fx(Scenario { repo, base, head })
+}
+
+/// Three docs with a state each: `AGENTS.md` modified, `CLAUDE.md` deleted and
+/// `a/AGENTS.md` unchanged. `a/x.txt` is edited and `a/added.txt` is added.
+fn docs() -> Fx {
+    let rules = TreeEnt::File(b"rules\n");
+    fx(tree_scenario(
+        &[
+            (b"AGENTS.md", rules),
+            (b"CLAUDE.md", rules),
+            (b"a/AGENTS.md", rules),
+            (b"a/x.txt", TreeEnt::File(b"one\n")),
+        ],
+        &[
+            (b"AGENTS.md", Some(TreeEnt::File(b"rules, edited\n"))),
+            (b"CLAUDE.md", None),
+            (b"a/x.txt", Some(TreeEnt::File(b"one\ntwo\n"))),
+            (b"a/added.txt", Some(TreeEnt::File(b"new\n"))),
+        ],
+    ))
+}
+
+/// Eleven `same_edit_as` edges, then one `deviates_from`.
+fn group() -> Fx {
+    fx(review_testkit::mechanical_group_with_deviant())
+}
+
+// ---- helpers on a model ----
+
+fn kind_at(m: &Model, kind: EdgeKind) -> usize {
+    m.edges
+        .iter()
+        .position(|e| e.kind == kind)
+        .unwrap_or_else(|| panic!("no {kind:?} edge"))
+}
+
+fn node_at(m: &Model, path: &str) -> usize {
+    m.nodes
+        .iter()
+        .position(|n| n.path == path)
+        .unwrap_or_else(|| panic!("no node {path}"))
+}
+
+fn hunk_of<'a>(m: &'a Model, path: &str) -> &'a ModelHunk {
+    let file = m
+        .files
+        .iter()
+        .position(|f| f.new_path.as_deref().or(f.old_path.as_deref()) == Some(path))
+        .unwrap_or_else(|| panic!("no file {path}"));
+    m.hunks.iter().find(|h| h.file == file).expect("a hunk")
+}
+
+fn new_span(h: &ModelHunk) -> Span {
+    Span {
+        file: h.file,
+        side: SpanSide::New,
+        start: h.new_start,
+        len: h.new_len,
+    }
+}
+
+/// The `governs` edge whose hunk is in a file of this status.
+fn governs_to_status(m: &Model, status: &str) -> usize {
+    m.edges
+        .iter()
+        .position(|e| {
+            e.kind == EdgeKind::Governs
+                && m.hunks
+                    .iter()
+                    .find(|h| h.id == e.to)
+                    .is_some_and(|h| m.files[h.file].status == status)
+        })
+        .unwrap_or_else(|| panic!("no governs edge to a {status} file"))
+}
+
+// ---- the honest models ----
+
+#[test]
+fn the_honest_graph_models_pass() {
+    let (rich, docs, group) = (rich(), docs(), group());
+    assert_eq!(rich.m.edges.len(), 3, "{:?}", rich.m.edges);
+    assert_eq!(rich.m.edges[0].kind, EdgeKind::MovedFrom);
+    assert_eq!(rich.m.edges[0].evidence.len(), 6);
+    assert_eq!(rich.m.nodes.len(), 1);
+    assert_eq!(docs.m.nodes.len(), 3);
+    assert_eq!(group.m.edges.len(), 12);
+    let state = |m: &Model, p: &str| m.nodes[node_at(m, p)].state;
+    assert_eq!(state(&docs.m, "AGENTS.md"), DocState::Modified);
+    assert_eq!(state(&docs.m, "CLAUDE.md"), DocState::Deleted);
+    assert_eq!(state(&docs.m, "a/AGENTS.md"), DocState::Unchanged);
+    for f in [&rich, &docs, &group] {
+        f.passes(&f.m);
+    }
+}
+
+// ---- graph_order ----
+
+#[test]
+fn swapped_edges_are_graph_order() {
+    let f = group();
+    let mut m = f.m.clone();
+    m.edges.swap(0, 1);
+    f.fails(&m, "graph_order");
+}
+
+#[test]
+fn edges_of_two_kinds_in_the_wrong_rank_are_graph_order() {
+    let f = rich();
+    let mut m = f.m.clone();
+    // `governs` (rank 3) before `moved_from` (rank 0).
+    m.edges.rotate_left(1);
+    f.fails(&m, "graph_order");
+}
+
+#[test]
+fn a_duplicate_edge_is_graph_order() {
+    let f = group();
+    let mut m = f.m.clone();
+    let dup = m.edges[3].clone();
+    m.edges.insert(3, dup);
+    f.fails(&m, "graph_order");
+}
+
+#[test]
+fn a_duplicate_node_id_is_graph_order() {
+    let f = rich();
+    let mut m = f.m.clone();
+    let dup = m.nodes[0].clone();
+    m.nodes.push(dup);
+    f.fails(&m, "graph_order");
+}
+
+#[test]
+fn unsorted_nodes_are_graph_order() {
+    let f = docs();
+    let mut m = f.m.clone();
+    m.nodes.swap(0, 2);
+    f.fails(&m, "graph_order");
+}
+
+#[test]
+fn incomplete_must_be_sorted_without_repeats_and_known() {
+    let f = rich();
+    let known = ["bad_object", "dir_entries", "docs_per_hunk", "move_items"];
+    // Any sorted, repeat-free subset of the known set is shaped right (the
+    // recompute says whether it is true).
+    let mut m = f.m.clone();
+    m.graph.incomplete = known.map(str::to_owned).to_vec();
+    f.recompute_fails(&m, "graph");
+    for (name, list) in [
+        ("unsorted", vec!["move_items", "bad_object"]),
+        ("repeat", vec!["bad_object", "bad_object"]),
+        ("unknown", vec!["nothing"]),
+        ("empty text", vec![""]),
+        ("case", vec!["Bad_Object"]),
+    ] {
+        let mut m = f.m.clone();
+        m.graph.incomplete = list.into_iter().map(str::to_owned).collect();
+        let got = f.fails(&m, "graph_order");
+        assert!(got.contains("incomplete"), "{name}: {got}");
+    }
+    // Five entries cannot be sorted, repeat-free and known: refused by count.
+    let mut m = f.m.clone();
+    m.graph.incomplete = vec!["bad_object".to_owned(); 100_000];
+    f.fails(&m, "graph_order");
+}
+
+// ---- graph_self_edge ----
+
+#[test]
+fn an_edge_from_a_hunk_to_itself_is_graph_self_edge() {
+    let f = group();
+    let mut m = f.m.clone();
+    m.edges[0].to = m.edges[0].from.clone();
+    f.fails(&m, "graph_self_edge");
+}
+
+// ---- graph_provenance ----
+
+#[test]
+fn provenance_follows_the_one_table_for_every_kind() {
+    let (rich, group) = (rich(), group());
+    // The table of R69, written out by hand.
+    let expected = |kind: EdgeKind, p: Provenance| match (kind, p) {
+        (EdgeKind::DeviatesFrom, Provenance::Deterministic | Provenance::Approximate) => true,
+        (_, Provenance::Deterministic) => true,
+        _ => false,
+    };
+    for kind in [
+        EdgeKind::MovedFrom,
+        EdgeKind::SameEditAs,
+        EdgeKind::DeviatesFrom,
+        EdgeKind::Governs,
+    ] {
+        let f = if matches!(kind, EdgeKind::SameEditAs | EdgeKind::DeviatesFrom) {
+            &group
+        } else {
+            &rich
+        };
+        for p in [
+            Provenance::Deterministic,
+            Provenance::Approximate,
+            Provenance::Inferred,
+        ] {
+            assert_eq!(provenance_allowed(kind, p), expected(kind, p));
+            let mut m = f.m.clone();
+            let at = kind_at(&m, kind);
+            m.edges[at].provenance = p;
+            if expected(kind, p) {
+                f.independent(&m, &Options::default())
+                    .unwrap_or_else(|e| panic!("{kind:?} {p:?}: {e}"));
+            } else {
+                f.fails(&m, "graph_provenance");
+            }
+        }
+    }
+}
+
+// ---- graph_endpoint ----
+
+#[test]
+fn an_edge_to_a_node_that_does_not_exist_is_graph_endpoint() {
+    let f = group();
+    for (name, from, to) in [("to", false, true), ("from", true, false)] {
+        let mut m = f.m.clone();
+        if to {
+            m.edges[0].to = "00".to_owned();
+        }
+        if from {
+            m.edges[0].from = "00".to_owned();
+        }
+        // The order is not the point of this model: keep it sorted.
+        m.edges.sort();
+        let got = f.fails(&m, "graph_endpoint");
+        assert!(got.starts_with("graph_endpoint ("), "{name}: {got}");
+    }
+}
+
+#[test]
+fn the_endpoint_kinds_must_fit_the_edge_kind() {
+    let f = rich();
+    let hunk = f.m.hunks[0].id.clone();
+    let node = f.m.nodes[0].id.clone();
+    let moved = kind_at(&f.m, EdgeKind::MovedFrom);
+    let governs = kind_at(&f.m, EdgeKind::Governs);
+    let sorted = |mut m: Model| {
+        m.edges.sort();
+        m
+    };
+    // `moved_from` to a doc node, and from one.
+    let mut m = f.m.clone();
+    m.edges[moved].to = node.clone();
+    f.fails(&sorted(m), "graph_endpoint");
+    let mut m = f.m.clone();
+    m.edges[moved].from = node.clone();
+    f.fails(&sorted(m), "graph_endpoint");
+    // `governs` from a hunk, and to a doc node.
+    let mut m = f.m.clone();
+    m.edges[governs].from = hunk.clone();
+    f.fails(&sorted(m), "graph_endpoint");
+    let mut m = f.m.clone();
+    m.edges[governs].to = node.clone();
+    f.fails(&sorted(m), "graph_endpoint");
+    // The group kinds too.
+    let g = group();
+    let node_like = f.m.nodes[0].id.clone();
+    for kind in [EdgeKind::SameEditAs, EdgeKind::DeviatesFrom] {
+        let mut m = g.m.clone();
+        let at = kind_at(&m, kind);
+        m.edges[at].from = node_like.clone();
+        m.edges.sort();
+        g.fails(&m, "graph_endpoint");
+    }
+}
+
+#[test]
+fn a_governs_edge_with_no_node_for_its_doc_is_graph_endpoint() {
+    let f = rich();
+    let mut m = f.m.clone();
+    m.nodes.clear();
+    f.fails(&m, "graph_endpoint");
+}
+
+#[test]
+fn scope_belongs_to_governs_alone() {
+    let f = rich();
+    let mut m = f.m.clone();
+    let governs = kind_at(&m, EdgeKind::Governs);
+    m.edges[governs].scope = None;
+    f.fails(&m, "graph_endpoint");
+    let mut m = f.m.clone();
+    let moved = kind_at(&m, EdgeKind::MovedFrom);
+    m.edges[moved].scope = Some(Scope::Glob);
+    f.fails(&m, "graph_endpoint");
+}
+
+// ---- graph_span ----
+
+#[test]
+fn a_span_with_a_file_outside_the_files_is_graph_span() {
+    let f = docs();
+    let mut m = f.m.clone();
+    let at = kind_at(&m, EdgeKind::Governs);
+    m.edges[at].evidence[0].file = m.files.len();
+    f.fails(&m, "graph_span");
+    m.edges[at].evidence[0].file = usize::MAX;
+    f.fails(&m, "graph_span");
+}
+
+#[test]
+fn a_span_on_a_side_the_file_lacks_is_graph_span() {
+    let f = docs();
+    // The span is empty and sits at the empty range of the hunk, so only the
+    // side check can refuse it.
+    let (deleted, added) = (
+        governs_to_status(&f.m, "deleted"),
+        governs_to_status(&f.m, "added"),
+    );
+    let hunk_of_edge = |m: &Model, e: usize| {
+        m.hunks
+            .iter()
+            .find(|h| h.id == m.edges[e].to)
+            .cloned()
+            .unwrap()
+    };
+    let mut m = f.m.clone();
+    let h = hunk_of_edge(&m, deleted);
+    assert_eq!((h.new_start, h.new_len), (0, 0));
+    m.edges[deleted].evidence[0] = Span {
+        file: h.file,
+        side: SpanSide::New,
+        start: 0,
+        len: 0,
+    };
+    f.fails(&m, "graph_span");
+    let mut m = f.m.clone();
+    let h = hunk_of_edge(&m, added);
+    assert_eq!((h.old_start, h.old_len), (0, 0));
+    m.edges[added].evidence[0] = Span {
+        file: h.file,
+        side: SpanSide::Old,
+        start: 0,
+        len: 0,
+    };
+    f.fails(&m, "graph_span");
+}
+
+#[test]
+fn a_span_outside_its_hunk_is_graph_span() {
+    let f = docs();
+    // `a/x.txt` gains its second line.
+    let h = hunk_of(&f.m, "a/x.txt").clone();
+    let at =
+        f.m.edges
+            .iter()
+            .position(|e| e.to == h.id)
+            .expect("an edge");
+    assert!(h.new_start > 0, "the edit is on the second line");
+    let span = |start: usize, len: usize| Span {
+        file: h.file,
+        side: SpanSide::New,
+        start,
+        len,
+    };
+    // The first line is in the file and out of the hunk; so is a longer span,
+    // and so is a span that wraps around.
+    for bad in [
+        span(0, 1),
+        span(h.new_start, h.new_len + 1),
+        span(h.new_start + 1, h.new_len),
+        span(usize::MAX, 2),
+        span(h.new_start, usize::MAX),
+    ] {
+        let mut m = f.m.clone();
+        m.edges[at].evidence[0] = bad;
+        f.fails(&m, "graph_span");
+    }
+    // The hunk's own span, and any part of it, is fine.
+    let mut m = f.m.clone();
+    m.edges[at].evidence[0] = span(h.new_start, h.new_len);
+    f.independent(&m, &Options::default()).expect("own span");
+}
+
+#[test]
+fn a_group_span_must_lie_in_one_of_the_two_hunks() {
+    let f = group();
+    let mut m = f.m.clone();
+    let other = hunk_of(&m, "calls/other.rs");
+    // `calls/other.rs` is in neither hunk of the edge.
+    m.edges[0].evidence[0] = new_span(other);
+    f.fails(&m, "graph_span");
+    // A span on the old side of the same hunk, past its old range.
+    let mut m = f.m.clone();
+    let from = m.hunks.iter().find(|h| h.id == m.edges[0].from).unwrap();
+    m.edges[0].evidence[1] = Span {
+        file: from.file,
+        side: SpanSide::Old,
+        start: from.old_start + from.old_len,
+        len: 1,
+    };
+    f.fails(&m, "graph_span");
+}
+
+#[test]
+fn a_moved_from_item_pair_must_be_old_in_the_from_hunk_and_new_in_the_to_hunk() {
+    let f = rich();
+    let at = kind_at(&f.m, EdgeKind::MovedFrom);
+    let (from, to) = (
+        f.m.hunks
+            .iter()
+            .find(|h| h.id == f.m.edges[at].from)
+            .unwrap(),
+        f.m.hunks.iter().find(|h| h.id == f.m.edges[at].to).unwrap(),
+    );
+    let tamper: Vec<(&str, Box<dyn Fn(&mut Vec<Span>)>)> = vec![
+        (
+            "odd length",
+            Box::new(|e| {
+                e.pop();
+            }),
+        ),
+        ("empty", Box::new(|e| e.clear())),
+        ("old side twice", Box::new(|e| e[1].side = SpanSide::Old)),
+        ("new side twice", Box::new(|e| e[0].side = SpanSide::New)),
+        ("swapped", Box::new(|e| e.swap(0, 1))),
+        (
+            "old span past the from hunk",
+            Box::new({
+                let end = from.old_start + from.old_len;
+                move |e| e[0].start = end
+            }),
+        ),
+        (
+            "new span past the to hunk",
+            Box::new({
+                let end = to.new_start + to.new_len;
+                move |e| e[1].start = end
+            }),
+        ),
+        (
+            "old span in the wrong file",
+            Box::new({
+                let other = to.file;
+                move |e| e[0].file = other
+            }),
+        ),
+        (
+            "an item of one line",
+            Box::new(|e| {
+                e[0].len = 1;
+                e[1].len = 1;
+            }),
+        ),
+        ("an item of no line", Box::new(|e| e[0].len = 0)),
+    ];
+    for (name, f_tamper) in tamper {
+        let mut m = f.m.clone();
+        f_tamper(&mut m.edges[at].evidence);
+        let got = f.fails(&m, "graph_span");
+        assert!(got.starts_with("graph_span ("), "{name}: {got}");
+    }
+}
+
+#[test]
+fn evidence_total_must_cover_the_items_listed() {
+    let f = rich();
+    let at = kind_at(&f.m, EdgeKind::MovedFrom);
+    assert_eq!(f.m.edges[at].evidence_total, 3);
+    let mut m = f.m.clone();
+    m.edges[at].evidence_total = 2;
+    f.fails(&m, "graph_span");
+    m.edges[at].evidence_total = 0;
+    f.fails(&m, "graph_span");
+    // More than listed is how the cap of 32 shows. It is the recompute's to
+    // say whether it is true.
+    let mut m = f.m.clone();
+    m.edges[at].evidence_total = 4;
+    f.recompute_fails(&m, "edges");
+    // The same for a one-span edge.
+    let mut m = f.m.clone();
+    let g = kind_at(&m, EdgeKind::Governs);
+    m.edges[g].evidence_total = 0;
+    f.fails(&m, "graph_span");
+}
+
+#[test]
+fn more_item_pairs_than_the_engine_keeps_is_graph_span() {
+    // 100,000 items at most (R71), so 50,000 pairs at most in all.
+    let f = rich();
+    let at = kind_at(&f.m, EdgeKind::MovedFrom);
+    let mut m = f.m.clone();
+    m.edges[at].evidence_total = 50_001;
+    f.fails(&m, "graph_span");
+    m.edges[at].evidence_total = usize::MAX;
+    f.fails(&m, "graph_span");
+}
+
+#[test]
+fn an_edge_with_no_evidence_is_graph_span() {
+    let f = docs();
+    let mut m = f.m.clone();
+    let at = kind_at(&m, EdgeKind::Governs);
+    m.edges[at].evidence.clear();
+    f.fails(&m, "graph_span");
+}
+
+#[test]
+fn more_edges_than_max_hunks_times_64_is_refused_before_any_edge_is_read() {
+    let f = group();
+    let line_hunks = f.m.hunks.iter().filter(|h| !is_zero(h)).count();
+    let opts = Options {
+        max_hunks: line_hunks,
+        ..Options::default()
+    };
+    let cap = line_hunks * 64;
+    let mut m = f.m.clone();
+    // The first edge is also out of order, and 64 per hunk is the bound of the
+    // whole list: the count is read first.
+    let dup = m.edges[0].clone();
+    m.edges = vec![dup; cap + 1];
+    let got = f.fails_with(&m, &opts, "graph_span");
+    assert_eq!(
+        got,
+        format!("graph_span ({} edges, at most {cap})", cap + 1)
+    );
+    // At the cap the count is fine: the failure is the order.
+    m.edges.pop();
+    let got = f.fails_with(&m, &opts, "graph_order");
+    assert!(got.starts_with("graph_order ("), "{got}");
+}
+
+#[test]
+fn a_huge_evidence_list_is_refused_by_its_length_before_any_span_is_read() {
+    // The model has no JSON reader, so a list of 10,000,000 spans is not built:
+    // 300,000 are, 9,600,000 bytes, which is enough to tell a check that reads
+    // the length first from one that walks the spans. Span 0 is bad in its own
+    // way (a file past the files), so a walk would fail with another message.
+    let f = group();
+    let mut m = f.m.clone();
+    let bad = Span {
+        file: usize::MAX,
+        side: SpanSide::Old,
+        start: usize::MAX,
+        len: usize::MAX,
+    };
+    m.edges[0].evidence = vec![bad; 300_000];
+    m.edges[0].evidence_total = 300_000;
+    let got = f.fails(&m, "graph_span");
+    assert_eq!(got, "graph_span (edge 0: 300000 spans, at most 64)");
+    // The same for a moved_from edge, whose even length is not the problem.
+    let r = rich();
+    let mut m = r.m.clone();
+    let at = kind_at(&m, EdgeKind::MovedFrom);
+    m.edges[at].evidence = vec![bad; 300_000];
+    m.edges[at].evidence_total = 150_000;
+    let got = r.fails(&m, "graph_span");
+    assert_eq!(
+        got,
+        format!("graph_span (edge {at}: 300000 spans, at most 64)")
+    );
+    // Exactly 64 spans is not too many: the failure is then the span itself.
+    m.edges[at].evidence.truncate(64);
+    let got = r.fails(&m, "graph_span");
+    assert_eq!(got, format!("graph_span (edge {at}, span 0: file)"));
+}
+
+// ---- graph_doc ----
+
+fn forged_node(path: &str) -> Node {
+    let bytes = path.as_bytes();
+    Node {
+        kind: NodeKind::Doc,
+        id: doc_id(bytes),
+        path: escape_text(bytes),
+        path_bytes_hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+        state: DocState::Unchanged,
+    }
+}
+
+#[test]
+fn a_doc_id_must_be_the_hash_of_its_path_bytes() {
+    let f = rich();
+    let other = doc_id(b"CLAUDE.md");
+    let mut flipped = f.m.nodes[0].id.clone();
+    flipped.replace_range(..1, if flipped.starts_with('0') { "1" } else { "0" });
+    for bad in [other, flipped, String::new(), "zz".to_owned()] {
+        let mut m = f.m.clone();
+        let old = m.nodes[0].id.clone();
+        m.nodes[0].id = bad;
+        // Keep the edges pointing at the node, so the id is the only lie.
+        for e in m.edges.iter_mut().filter(|e| e.from == old) {
+            e.from = m.nodes[0].id.clone();
+        }
+        m.edges.sort();
+        f.fails(&m, "graph_doc");
+    }
+}
+
+#[test]
+fn a_doc_path_must_be_the_escape_of_its_bytes() {
+    let f = rich();
+    // The hex is not hex, or not the lowercase form, or not whole bytes.
+    for bad in ["zz", "4147454E54532E6D64", "4147454e54532e6d6", ""] {
+        let mut m = f.m.clone();
+        m.nodes[0].path_bytes_hex = bad.to_owned();
+        f.fails(&m, "graph_doc");
+    }
+    // The hex is other bytes (the id is theirs too, so only the text is wrong).
+    let mut m = f.m.clone();
+    let other = forged_node("CLAUDE.md");
+    m.nodes[0].path_bytes_hex = other.path_bytes_hex;
+    m.nodes[0].id = other.id.clone();
+    for e in m.edges.iter_mut().filter(|e| e.kind == EdgeKind::Governs) {
+        e.from = other.id.clone();
+    }
+    m.edges.sort();
+    f.fails(&m, "graph_doc");
+    // The text is not the escape of the bytes.
+    let mut m = f.m.clone();
+    m.nodes[0].path = "agents.md".to_owned();
+    f.fails(&m, "graph_doc");
+}
+
+#[test]
+fn a_doc_state_must_agree_with_the_files() {
+    let f = docs();
+    let states = [DocState::Unchanged, DocState::Modified, DocState::Deleted];
+    for node in ["AGENTS.md", "CLAUDE.md", "a/AGENTS.md"] {
+        let at = node_at(&f.m, node);
+        for state in states {
+            let mut m = f.m.clone();
+            m.nodes[at].state = state;
+            if state == f.m.nodes[at].state {
+                f.passes(&m);
+            } else {
+                f.fails(&m, "graph_doc");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_renamed_away_doc_is_deleted_and_an_edit_of_it_is_modified() {
+    // A doc that is renamed in the diff has its old path deleted.
+    let rules = TreeEnt::File(b"a rule that is long enough to match a rename\nsecond line\n");
+    let f = fx(tree_scenario(
+        &[(b"AGENTS.md", rules), (b"x.txt", TreeEnt::File(b"one\n"))],
+        &[
+            (b"AGENTS.md", None),
+            (b"docs/AGENTS.md", Some(rules)),
+            (b"x.txt", Some(TreeEnt::File(b"one\ntwo\n"))),
+        ],
+    ));
+    let at = node_at(&f.m, "AGENTS.md");
+    assert_eq!(f.m.nodes[at].state, DocState::Deleted);
+    f.passes(&f.m);
+    let mut m = f.m.clone();
+    m.nodes[at].state = DocState::Modified;
+    f.fails(&m, "graph_doc");
+}
+
+#[test]
+fn a_node_that_no_edge_uses_is_graph_doc() {
+    let f = rich();
+    // A node that is right in every field and has no edge.
+    let mut m = f.m.clone();
+    m.nodes.push(forged_node("zz/AGENTS.md"));
+    m.nodes.sort();
+    f.fails(&m, "graph_doc");
+    // And the same when it is the edges that go.
+    let mut m = f.m.clone();
+    m.edges.retain(|e| e.kind != EdgeKind::Governs);
+    f.fails(&m, "graph_doc");
+}
+
+#[test]
+fn more_nodes_than_edges_is_refused_by_count() {
+    let f = rich();
+    let mut m = f.m.clone();
+    m.nodes = (0..1000)
+        .map(|i| forged_node(&format!("d{i}/AGENTS.md")))
+        .collect();
+    m.nodes.sort();
+    let got = f.fails(&m, "graph_doc");
+    assert_eq!(got, "graph_doc (1000 nodes, 3 edges)");
+}
+
+// ---- graph_move_bytes ----
+
+#[test]
+fn item_pairs_whose_bytes_differ_are_graph_move_bytes() {
+    let f = rich();
+    let at = kind_at(&f.m, EdgeKind::MovedFrom);
+    // Swap the new spans of the first two pairs: each is a whole item inside
+    // the to hunk, and they are not the same bytes.
+    let mut m = f.m.clone();
+    m.edges[at].evidence.swap(1, 3);
+    let got = f.fails(&m, "graph_move_bytes");
+    assert!(got.starts_with("graph_move_bytes ("), "{got}");
+    // A span moved down one line: still inside the hunk, no longer the item.
+    let mut m = f.m.clone();
+    m.edges[at].evidence[1].start += 1;
+    f.fails(&m, "graph_move_bytes");
+    // A span that is shorter than the item, with both sides cut alike.
+    let mut m = f.m.clone();
+    m.edges[at].evidence[0].len -= 1;
+    m.edges[at].evidence[1].len -= 1;
+    f.fails(&m, "graph_move_bytes");
+}
+
+#[test]
+fn a_blob_over_the_cap_has_its_byte_check_skipped_and_does_not_fail() {
+    let f = rich();
+    let at = kind_at(&f.m, EdgeKind::MovedFrom);
+    let repo = Repo::open(f.s.repo.path()).unwrap();
+    let tiny = Options {
+        max_blob_bytes: 1,
+        ..Options::default()
+    };
+    let big = Options::default();
+    // The honest model, and a forged one: with the cap the blobs are not
+    // reachable, so nothing is said; without it the forgery is found.
+    graph_checks::check_move_bytes(&repo, &f.m, &tiny).expect("honest");
+    graph_checks::check_move_bytes(&repo, &f.m, &big).expect("honest");
+    let mut m = f.m.clone();
+    m.edges[at].evidence.swap(1, 3);
+    graph_checks::check_move_bytes(&repo, &m, &tiny).expect("skipped, not failed");
+    assert!(graph_checks::check_move_bytes(&repo, &m, &big).is_err());
+}
+
+// ---- what the independent checks leave to the recompute ----
+
+#[test]
+fn a_removed_edge_fails_the_recompute() {
+    let f = group();
+    let mut m = f.m.clone();
+    m.edges.remove(2);
+    f.recompute_fails(&m, "edges");
+}
+
+#[test]
+fn a_removed_governs_edge_that_leaves_the_node_in_use_fails_the_recompute() {
+    let f = rich();
+    let mut m = f.m.clone();
+    let at = kind_at(&m, EdgeKind::Governs);
+    m.edges.remove(at);
+    f.recompute_fails(&m, "edges");
+}
+
+#[test]
+fn an_added_edge_fails_the_recompute() {
+    let f = group();
+    let mut m = f.m.clone();
+    let (other, rep) = (hunk_of(&m, "calls/other.rs"), m.edges[0].to.clone());
+    let rep_hunk = m.hunks.iter().find(|h| h.id == rep).unwrap();
+    let edge = Edge::new(
+        EdgeKind::DeviatesFrom,
+        other.id.clone(),
+        rep.clone(),
+        Provenance::Approximate,
+        vec![new_span(other), new_span(rep_hunk)],
+        2,
+        None,
+    )
+    .expect("an edge");
+    let (nodes, edges) = finish(m.nodes.clone(), [m.edges.clone(), vec![edge]].concat());
+    m.nodes = nodes;
+    m.edges = edges;
+    f.recompute_fails(&m, "edges");
+}
+
+#[test]
+fn an_added_node_with_its_edge_fails_the_recompute() {
+    let f = rich();
+    let mut m = f.m.clone();
+    let node = forged_node("zz/AGENTS.md");
+    let h = m.hunks[0].clone();
+    let edge = Edge::new(
+        EdgeKind::Governs,
+        node.id.clone(),
+        h.id.clone(),
+        Provenance::Deterministic,
+        vec![new_span(&h)],
+        1,
+        Some(Scope::Directory),
+    )
+    .expect("an edge");
+    m.nodes.push(node);
+    let (nodes, edges) = finish(m.nodes.clone(), [m.edges.clone(), vec![edge]].concat());
+    m.nodes = nodes;
+    m.edges = edges;
+    f.recompute_fails(&m, "nodes");
+}
+
+#[test]
+fn a_node_with_no_edge_is_refused_before_the_recompute() {
+    let f = rich();
+    let mut m = f.m.clone();
+    m.nodes.push(forged_node("zz/AGENTS.md"));
+    m.nodes.sort();
+    f.fails(&m, "graph_doc");
+}
+
+#[test]
+fn a_changed_incomplete_fails_the_recompute() {
+    let f = rich();
+    let mut m = f.m.clone();
+    m.graph.incomplete = vec!["move_items".to_owned()];
+    f.recompute_fails(&m, "graph");
+}
+
+#[test]
+fn a_part_before_the_graph_keeps_its_name_in_the_recompute_message() {
+    let f = rich();
+    let mut m = f.m.clone();
+    m.hunks[0].fingerprint = "00".to_owned();
+    let got = message(check_conservation(f.s.repo.path(), &m, &Options::default()));
+    assert_eq!(got, "recompute (hunks)");
+}

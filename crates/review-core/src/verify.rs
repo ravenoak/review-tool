@@ -26,6 +26,10 @@ use crate::model::{
 use crate::repo::is_full_oid_hex;
 use crate::{Error, Model, Options, Repo, apply_hunks, build_model, validate_hunks};
 
+mod graph_checks;
+#[cfg(test)]
+mod graph_tests;
+
 #[cfg(test)]
 thread_local! {
     /// How many times `check_conservation` called `apply_hunks` on this thread.
@@ -150,7 +154,9 @@ fn independent_checks_with_lock_cap(
     check_structure(model, opts, repo.hex_len())?;
     let modes = check_paths(repo, model, opts)?;
     check_not_analyzed(model)?;
+    graph_checks::check_graph(model, opts)?;
     let content = check_files(repo, model, opts, &modes, lock_cap)?;
+    graph_checks::check_move_bytes(repo, model, opts)?;
     // After `check_files`: a file that lost its hunks to a claim is refused there
     // first, with the code it always had.
     check_parse_reasons(model)?;
