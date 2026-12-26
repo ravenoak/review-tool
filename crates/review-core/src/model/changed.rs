@@ -766,6 +766,29 @@ mod tests {
         );
     }
 
+    /// A hunk that starts inside the multi-line header of a definition and runs
+    /// into a definition in its body ties the outer one by the header rule, and
+    /// the inner one by overlap.
+    #[test]
+    fn a_hunk_from_a_header_into_the_body_ties_the_outer_definition_by_header() {
+        let old = "fn a(\n    x: u8,\n) -> u8 {\n    fn inner() {}\n    x\n}\n";
+        let new = old
+            .replace("x: u8", "x: u16")
+            .replace("inner() {}", "inner() { 1; }");
+        assert_eq!(
+            table(RS, old, &new, &[(1, 3, 1, 3)]),
+            [
+                "new Function a Modified 0:Header",
+                "new Function inner Modified 0:Overlap"
+            ]
+        );
+        // The same from a hunk that starts below the header: only the inner one.
+        assert_eq!(
+            table(RS, old, &new, &[(3, 1, 3, 1)]),
+            ["new Function inner Modified 0:Overlap"]
+        );
+    }
+
     /// A hunk in a method does not link its class, and three methods are three
     /// symbols (R3, U4).
     #[test]
@@ -858,6 +881,10 @@ mod tests {
         // The hunk is the import: not decoration.
         let new = old.replace("fmt", "io");
         assert_eq!(table(RS, old, &new, &[(1, 1, 1, 1)]), Vec::<String>::new());
+        // An import added right before a function, so the hunk has no old lines.
+        let old = "fn b() {}\n";
+        let new = "use std::io;\nfn b() {}\n";
+        assert_eq!(table(RS, old, new, &[(0, 0, 0, 1)]), Vec::<String>::new());
     }
 
     /// A pure deletion changes the definition that strictly contains the
