@@ -1352,3 +1352,92 @@ fn a_rules_tree_that_does_not_lie_has_no_bad_object() {
     );
     assert!(model_of(&s).graph.incomplete.is_empty());
 }
+
+// ---- review findings on M1.5a ----
+
+/// The span of the one `governs` edge to a hunk of the file at `path`, and the
+/// file's hunk.
+fn governs_span(m: &Model, path: &str) -> Span {
+    let index = file_index(m, path);
+    let ids: Vec<&str> = m
+        .hunks
+        .iter()
+        .filter(|h| h.file == index)
+        .map(|h| h.id.as_str())
+        .collect();
+    assert_eq!(ids.len(), 1, "{path}: one hunk");
+    let found: Vec<&review_core::model::graph::Edge> = m
+        .edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::Governs && e.to == ids[0])
+        .collect();
+    assert_eq!(found.len(), 1, "{path}: one governs edge");
+    assert_eq!(found[0].evidence.len(), 1);
+    found[0].evidence[0]
+}
+
+// F1: a hunk with no lines of an added file has no old side, and one of a
+// deleted file has no new side. The span lives on the side the file has, and
+// the verifier accepts it.
+
+#[test]
+fn an_added_binary_and_an_added_empty_file_under_a_doc_pass_the_verifier() {
+    let mut repo = RepoBuilder::new();
+    repo.write("AGENTS.md", b"rules\n");
+    repo.write("a.txt", b"one\n");
+    let base = repo.commit("base");
+    repo.write("img.bin", b"\x00\x01\x02binary\x00");
+    repo.write("empty.txt", b"");
+    let head = repo.commit("head");
+    let s = Scenario { repo, base, head };
+    let m = model_of(&s);
+    check(&s, &m);
+    for path in ["img.bin", "empty.txt"] {
+        let span = governs_span(&m, path);
+        assert_eq!(span.side, SpanSide::New, "{path}");
+        assert_eq!((span.start, span.len), (0, 0), "{path}");
+    }
+}
+
+#[test]
+fn an_added_symlink_and_an_added_submodule_under_a_doc_pass_the_verifier() {
+    let rules = TreeEnt::File(b"rules\n");
+    let s = tree_scenario(
+        &[(b"AGENTS.md", rules), (b"a.txt", TreeEnt::File(b"one\n"))],
+        &[
+            (b"link", Some(TreeEnt::Symlink("a.txt"))),
+            (b"sub", Some(TreeEnt::Gitlink)),
+        ],
+    );
+    let m = model_of(&s);
+    check(&s, &m);
+    for path in ["link", "sub"] {
+        assert_eq!(governs_span(&m, path).side, SpanSide::New, "{path}");
+    }
+}
+
+#[test]
+fn a_deleted_binary_a_deleted_empty_file_and_a_rename_pass_the_verifier() {
+    let mut repo = RepoBuilder::new();
+    repo.write("AGENTS.md", b"rules\n");
+    repo.write("img.bin", b"\x00\x01\x02binary\x00");
+    repo.write("empty.txt", b"");
+    repo.write("old/name.txt", b"one\ntwo\nthree\nfour\n");
+    let base = repo.commit("base");
+    repo.remove("img.bin");
+    repo.remove("empty.txt");
+    repo.remove("old/name.txt");
+    repo.write("new/name.txt", b"one\ntwo\nthree\nfour\n");
+    let head = repo.commit("head");
+    let s = Scenario { repo, base, head };
+    let m = model_of(&s);
+    // A file with no new side has its span on the old side.
+    for path in ["img.bin", "empty.txt"] {
+        assert_eq!(governs_span(&m, path).side, SpanSide::Old, "{path}");
+    }
+    // A pure rename has both sides and no lines: the new side.
+    let renamed = governs_span(&m, "new/name.txt");
+    assert_eq!(renamed.side, SpanSide::New);
+    assert_eq!((renamed.start, renamed.len), (0, 0));
+    check(&s, &m);
+}
