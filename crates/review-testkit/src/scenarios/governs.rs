@@ -255,3 +255,80 @@ pub fn lying_rules(lie: Lie) -> (Scenario, String) {
     let rules = commit_tree(&mut repo, &root, None, "rules");
     (Scenario { repo, base, head }, rules)
 }
+
+/// A tree object whose bytes do not decode: one entry with a mode and a name
+/// and no NUL and no id (`hash-object --literally` stores it as is).
+fn garbage_tree(repo: &mut RepoBuilder) -> String {
+    repo.write("scratch.tree", b"100644 broken-no-nul");
+    let tree = repo
+        .git(&[
+            "hash-object",
+            "-t",
+            "tree",
+            "--literally",
+            "-w",
+            "scratch.tree",
+        ])
+        .trim()
+        .to_owned();
+    repo.remove("scratch.tree");
+    tree
+}
+
+/// The root tree of `corrupt_rules` and `corrupt_base`: `AGENTS.md`, `ok/CLAUDE.md`
+/// and `src`, which names a tree object that does not decode.
+fn corrupt_root(repo: &mut RepoBuilder) -> String {
+    let doc = hash_blob(repo, b"rules\n");
+    let ok = literal_tree(repo, &[("100644", "CLAUDE.md", &doc)]);
+    let bad = garbage_tree(repo);
+    literal_tree(
+        repo,
+        &[
+            ("100644", "AGENTS.md", &doc),
+            ("40000", "ok", &ok),
+            ("40000", "src", &bad),
+        ],
+    )
+}
+
+/// Two ordinary commits that change `src/a.txt` and `ok/b.txt`, a base `fork`
+/// before them, and the head.
+fn corrupt_range(repo: &mut RepoBuilder) -> (String, String) {
+    repo.write("src/a.txt", b"one\n");
+    repo.write("ok/b.txt", b"one\n");
+    let fork = repo.commit("fork");
+    repo.write("src/a.txt", b"one\ntwo\n");
+    repo.write("ok/b.txt", b"one\ntwo\n");
+    let head = repo.commit("head");
+    (fork, head)
+}
+
+/// An ordinary `base` and `head` that change `src/a.txt` and `ok/b.txt`, and a
+/// rules commit (returned) whose tree holds `AGENTS.md`, `ok/CLAUDE.md` and a
+/// `src` that names a tree object that does not decode (R34, review F2). The
+/// model must be built, with `bad_object`, and `ok/b.txt` keeps its docs.
+///
+/// Not git-safe (R17b): exported by name only. It runs no program, and git is
+/// not called after the last write.
+pub fn corrupt_rules() -> (Scenario, String) {
+    let mut repo = RepoBuilder::new();
+    let (base, head) = corrupt_range(&mut repo);
+    let root = corrupt_root(&mut repo);
+    let rules = commit_tree(&mut repo, &root, None, "rules");
+    (Scenario { repo, base, head }, rules)
+}
+
+/// The same tree, in `base` itself: `base` is a child of the fork that `head`
+/// also descends from, so the merge base is the fork, the diff never reads the
+/// `base` tree, and the rules are the `base` tree (R41). The model is built
+/// with no `--rules`.
+///
+/// Not git-safe (R17b): exported by name only. It runs no program, and git is
+/// not called after the last write.
+pub fn corrupt_base() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    let (fork, head) = corrupt_range(&mut repo);
+    let root = corrupt_root(&mut repo);
+    let base = commit_tree(&mut repo, &root, Some(&fork), "base");
+    Scenario { repo, base, head }
+}

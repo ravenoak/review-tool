@@ -1441,3 +1441,36 @@ fn a_deleted_binary_a_deleted_empty_file_and_a_rename_pass_the_verifier() {
     assert_eq!((renamed.start, renamed.len), (0, 0));
     check(&s, &m);
 }
+
+// F2: a subtree of the rules tree whose object does not decode (or cannot be
+// read after a good header) lies like a wrong entry kind (R34): no entries, no
+// docs, `bad_object`, and the model is built. Only the path to the rules config
+// fails closed.
+
+use review_testkit::{corrupt_base, corrupt_rules};
+
+#[test]
+fn a_corrupt_subtree_in_an_explicit_rules_tree_degrades_governs() {
+    let (s, rules) = corrupt_rules();
+    let m = model_with_rules(&s, &rules);
+    assert_eq!(governing(&m, "src/a.txt"), dir(&["AGENTS.md"]));
+    assert_eq!(
+        governing(&m, "ok/b.txt"),
+        dir(&["AGENTS.md", "ok/CLAUDE.md"])
+    );
+    assert_eq!(m.graph.incomplete, vec!["bad_object".to_owned()]);
+    check_with(&s, &m);
+}
+
+#[test]
+fn a_corrupt_subtree_in_the_base_tree_degrades_governs_when_the_diff_never_reads_it() {
+    let s = corrupt_base();
+    let m = model_of(&s);
+    assert_eq!(governing(&m, "src/a.txt"), dir(&["AGENTS.md"]));
+    assert_eq!(
+        governing(&m, "ok/b.txt"),
+        dir(&["AGENTS.md", "ok/CLAUDE.md"])
+    );
+    assert_eq!(m.graph.incomplete, vec!["bad_object".to_owned()]);
+    check_with(&s, &m);
+}
