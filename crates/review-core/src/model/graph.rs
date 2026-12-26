@@ -101,10 +101,11 @@ pub struct Span {
     pub len: usize,
 }
 
-/// A fact that relates two nodes. Build one with `Edge::new`: the private
-/// `sealed` field stops a struct literal outside this module. The fields
+/// A fact that relates two nodes. Build one with `Edge::new`:
+/// `non_exhaustive` stops a struct literal in another crate. The fields
 /// serialize in the order declared here, and `scope` is left out when `None`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[non_exhaustive]
 pub struct Edge {
     pub kind: EdgeKind,
     /// A hunk id, or a node id for the doc of a `governs` edge.
@@ -117,8 +118,6 @@ pub struct Edge {
     pub evidence_total: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<Scope>,
-    #[serde(skip)]
-    sealed: (),
 }
 
 /// The part of the graph the engine did not finish (R73). The codes are sorted
@@ -171,7 +170,6 @@ impl Edge {
             evidence,
             evidence_total,
             scope,
-            sealed: (),
         })
     }
 }
