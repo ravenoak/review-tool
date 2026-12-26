@@ -333,6 +333,63 @@ mod tests {
         assert!(g[0].deviants.is_empty(), "{:?}", g[0].deviants);
     }
 
+    /// G5 of the M1.4 re-review. A removed side of one blank line is the same
+    /// text in every hunk that replaces a blank line, so without a guard each such
+    /// hunk is a deviant of the group that adds a header.
+    #[test]
+    fn a_blank_line_group_owns_no_deviants() {
+        let mut metas = many(3, "\n", HEADER);
+        metas.push(Some(mk("\n", "fn unrelated() {}\n", 3)));
+        metas.push(Some(mk("\n", "fn another() {}\n", 4)));
+        let g = groups(&metas);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].members, vec![0, 1, 2]);
+        assert!(g[0].deviants.is_empty(), "{:?}", g[0].deviants);
+    }
+
+    /// A removed side that is only punctuation is as common as a blank line, even
+    /// when it is long enough. The control has the same length and real text.
+    #[test]
+    fn a_punctuation_only_removed_side_owns_no_deviants() {
+        let added = "let value = compute(2);\n";
+        let other = "let value = compute(3);\n";
+        let punct = "}}}}}}}}));\n";
+        assert_eq!(mk(punct, added, 0).content, 11 + 20);
+        let mut metas = many(3, punct, added);
+        metas.push(Some(mk(punct, other, 3)));
+        let g = groups(&metas);
+        assert_eq!(g.len(), 1);
+        assert!(g[0].deviants.is_empty(), "{:?}", g[0].deviants);
+        // The control: 11 bytes of text instead of punctuation.
+        let text = "abcdefghijk\n";
+        let mut metas = many(3, text, added);
+        metas.push(Some(mk(text, other, 3)));
+        let g = groups(&metas);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].deviants, vec![3]);
+    }
+
+    /// The least removed content that owns deviants is 8 non-whitespace bytes
+    /// (uncalibrated, issue #83). The added side is long enough for the gate.
+    #[test]
+    fn a_removed_side_of_eight_content_bytes_owns_deviants_and_seven_does_not() {
+        let added = "let value = compute(2);\n";
+        let other = "let value = compute(3);\n";
+        for (removed, owns) in [
+            ("abcdefgh\n", true),
+            ("abcdefg\n", false),
+            ("  abcd efgh  \n", true),
+            ("  abc d efg  \n", false),
+        ] {
+            let mut metas = many(3, removed, added);
+            metas.push(Some(mk(removed, other, 3)));
+            let g = groups(&metas);
+            assert_eq!(g.len(), 1, "{removed:?}");
+            let want: Vec<usize> = if owns { vec![3] } else { vec![] };
+            assert_eq!(g[0].deviants, want, "{removed:?}");
+        }
+    }
+
     /// A pure deletion group still owns its deviants: same removed text, other
     /// added text, and an empty added side is another added text.
     #[test]
