@@ -15,7 +15,7 @@
 //! not a parse reason (R62).
 //!
 //! The kind ids of a token are valid only for the pinned grammar. Never store them.
-use tree_sitter::Tree;
+use tree_sitter::{Node, Tree};
 
 use super::language::Language;
 
@@ -71,9 +71,10 @@ pub(crate) struct SideFacts {
 
 /// The most nodes a walk of a side of `len` bytes may visit (R62).
 pub(crate) fn walk_cap(len: usize) -> u64 {
-    // RED stub (Task 17).
-    let _ = len;
-    0
+    u64::try_from(len)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(3)
+        .saturating_add(4096)
 }
 
 /// The facts of a clean tree, or `None` when the walk passes `cap` nodes.
@@ -89,14 +90,175 @@ pub(crate) fn extract_counted(
     src: &[u8],
     cap: u64,
 ) -> (Option<SideFacts>, u64) {
-    // RED stub (Task 17): no facts yet, and nothing is counted.
-    let _ = (lang, tree, src, cap);
-    (None, 0)
+    let mut nodes = 0u64;
+    let facts = walk(lang, tree, src, cap, &mut nodes);
+    (facts, nodes)
+}
+
+/// Count one node, or `None` when that would pass the cap.
+fn visit(nodes: &mut u64, cap: u64) -> Option<()> {
+    if *nodes >= cap {
+        return None;
+    }
+    *nodes += 1;
+    Some(())
+}
+
+/// The class of a child of the root, by the grammar's kind name (pinned against
+/// each grammar's `node-types.json` by the tests).
+fn classify(lang: Language, node: &Node) -> Class {
+    match (lang, node.kind()) {
+        (
+            Language::Rust,
+            "function_item" | "struct_item" | "enum_item" | "union_item" | "impl_item"
+            | "trait_item" | "type_item" | "const_item" | "static_item" | "macro_definition",
+        ) => Class::Definition,
+        // `mod m;` only names a file, so it is not a definition.
+        (Language::Rust, "mod_item") => {
+            if node.child_by_field_name("body").is_some() {
+                Class::Definition
+            } else {
+                Class::Other
+            }
+        }
+        (Language::Rust, "line_comment" | "block_comment" | "attribute_item") => Class::Decoration,
+        (Language::Python, "function_definition" | "class_definition" | "decorated_definition") => {
+            Class::Definition
+        }
+        (Language::Python, "comment") => Class::Decoration,
+        _ => Class::Other,
+    }
+}
+
+/// A node that is one token however it is built inside.
+fn is_atomic(kind: &str) -> bool {
+    matches!(
+        kind,
+        "line_comment" | "block_comment" | "raw_string_literal" | "string_literal" | "char_literal"
+    )
 }
 
 /// ASCII whitespace as R63 means it.
 fn is_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+/// The sequence of tokens, built as the walk finds leaves.
+struct Tokens<'a> {
+    src: &'a [u8],
+    out: Vec<Tok>,
+}
+
+impl Tokens<'_> {
+    /// The end of the last token, or 0.
+    fn last_end(&self) -> usize {
+        self.out.last().map_or(0, |t| t.end as usize)
+    }
+
+    /// One `GAP` token for each maximal run of non-whitespace bytes in
+    /// `from..to`. A gap is inside a token tree if the node that follows it is,
+    /// or the token before it was.
+    fn gaps(&mut self, to: usize, next_in_macro: bool) -> Option<()> {
+        let from = self.last_end();
+        let Some(region) = self.src.get(from..to) else {
+            return Some(());
+        };
+        let mut run: Option<usize> = None;
+        for (i, &b) in region.iter().enumerate() {
+            match (run, is_space(b)) {
+                (None, false) => run = Some(i),
+                (Some(s), true) => {
+                    self.push(GAP, from + s, from + i, next_in_macro)?;
+                    run = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(s) = run {
+            self.push(GAP, from + s, to, next_in_macro)?;
+        }
+        Some(())
+    }
+
+    /// Add a token. `IN_MACRO` is set if `in_macro`, or (for a gap) if the token
+    /// before was inside one.
+    fn push(&mut self, kind: u16, start: usize, end: usize, in_macro: bool) -> Option<()> {
+        let prev = self.out.last().copied();
+        let in_macro = in_macro || (kind == GAP && prev.is_some_and(|p| p.bits & IN_MACRO != 0));
+        let adjacent = in_macro && prev.is_some_and(|p| p.end as usize == start);
+        let bits = (u8::from(in_macro) * IN_MACRO) | (u8::from(adjacent) * ADJACENT);
+        self.out.push(Tok {
+            kind,
+            bits,
+            start: u32::try_from(start).ok()?,
+            end: u32::try_from(end).ok()?,
+        });
+        Some(())
+    }
+}
+
+/// The iterative walk. For Python it visits only the root and its children; for
+/// Rust it visits every node and collects the tokens.
+fn walk(lang: Language, tree: &Tree, src: &[u8], cap: u64, nodes: &mut u64) -> Option<SideFacts> {
+    let rust = lang == Language::Rust;
+    let mut children = Vec::new();
+    let mut toks = Tokens {
+        src,
+        out: Vec::new(),
+    };
+    visit(nodes, cap)?;
+    let mut cursor = tree.walk();
+    if cursor.goto_first_child() {
+        // `depth` is the depth of the cursor below the root; `macro_depth` counts
+        // the `token_*` nodes above it.
+        let mut depth = 1usize;
+        let mut macro_depth = 0usize;
+        'walk: loop {
+            let node = cursor.node();
+            visit(nodes, cap)?;
+            if depth == 1 && node.is_named() {
+                children.push(Child {
+                    class: classify(lang, &node),
+                    start: u32::try_from(node.start_byte()).ok()?,
+                    end: u32::try_from(node.end_byte()).ok()?,
+                });
+            }
+            if rust && node.start_byte() != node.end_byte() {
+                let kind = node.kind();
+                if is_atomic(kind) || !cursor.goto_first_child() {
+                    let in_macro = macro_depth > 0;
+                    toks.gaps(node.start_byte(), in_macro)?;
+                    toks.push(node.kind_id(), node.start_byte(), node.end_byte(), in_macro)?;
+                } else {
+                    depth += 1;
+                    if kind.starts_with("token_") {
+                        macro_depth += 1;
+                    }
+                    continue;
+                }
+            }
+            // The next node: a sibling, or the next sibling of an ancestor.
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    break 'walk;
+                }
+                depth -= 1;
+                if depth == 0 {
+                    break 'walk;
+                }
+                if rust && cursor.node().kind().starts_with("token_") {
+                    macro_depth = macro_depth.saturating_sub(1);
+                }
+            }
+        }
+    }
+    let tokens = if rust {
+        toks.gaps(src.len(), false)?;
+        Some(toks.out)
+    } else {
+        None
+    };
+    Some(SideFacts { children, tokens })
 }
 
 #[cfg(test)]
