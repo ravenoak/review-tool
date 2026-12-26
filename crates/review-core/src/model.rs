@@ -77,14 +77,22 @@ pub struct ModelFile {
     pub similarity_percent: Option<u32>,
 }
 
-/// What kind of change a hunk is (ADR 0011). M1.2 has `edit` and `renamed`;
-/// later parts add `moved`, `whitespace_only` and `mechanical`. A kind is a
-/// label: it never hides a hunk, and nothing collapses in M1 (P4).
+/// What kind of change a hunk is (ADR 0011, ADR 0023). `edit` and `renamed` come
+/// from the file's own fields (`change_kind_of`). `moved`, `whitespace_only` and
+/// `mechanical` are labels on an eligible hunk with lines (R61 to R65): a
+/// statement about bytes, proved by the engine and checked again by the
+/// recompute. A kind never hides a hunk, and nothing collapses in M1 (P4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChangeKind {
     Edit,
     Renamed,
+    /// A pure removal and a pure insertion of the same whole definitions (R64).
+    Moved,
+    /// Rust only: the tokens on both sides are equal (R63).
+    WhitespaceOnly,
+    /// One of at least three hunks with the same removed and added text (R65).
+    Mechanical,
 }
 
 /// The change kind of a hunk of `file`, from the file's own fields (ADR 0011).
@@ -136,6 +144,10 @@ pub struct ModelHunk {
     /// `lockfile_new_source`, `rules_changed`, `zero_width`), sorted by name and
     /// without repeats. They only add attention (P4).
     pub flags: Vec<Flag>,
+    /// 0 to 1000, on `mechanical` hunks only (R65). Absent from the JSON
+    /// otherwise, so a model without that kind has the same output as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence_milli: Option<u16>,
 }
 
 /// Why a file is not fully analyzed.
@@ -253,6 +265,7 @@ pub(crate) mod flags;
     expect(dead_code, reason = "used by the engine from Task 21")
 )]
 mod groups;
+mod kinds;
 pub(crate) mod language;
 // Nothing outside the tests reads this until the engine uses it (M1.4, Task 21).
 #[cfg_attr(

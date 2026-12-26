@@ -48,7 +48,7 @@ fn is_zero(h: &ModelHunk) -> bool {
 }
 
 /// Lowercase hex to bytes, or `None` if it is not that.
-fn unhex(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) {
         return None;
     }
@@ -2075,6 +2075,288 @@ mod tests {
                 code_of(check_conservation(s.repo.path(), &m, &opts)),
                 "recompute",
                 "{name}"
+            );
+        }
+    }
+
+    // ---- M1.4: the change kinds (R61, R67, ADR 0023) ----
+
+    /// A repo with one hunk of each case: an eligible Rust file (`src/value.rs`),
+    /// a Python file, a Go file and a text file, a governance file (`t0`), a
+    /// Rust file with a flagged line, a file whose mode changes with an edit, and
+    /// an exact rename (a zero-line hunk). The model is the honest one: every
+    /// hunk is `edit` or `renamed`, and `confidence_milli` is absent.
+    fn kinds_scenario() -> (review_testkit::Scenario, crate::Model) {
+        let mut repo = RepoBuilder::new();
+        let rust = |n: u32| format!("fn v() -> u32 {{\n    {n}\n}}\n").into_bytes();
+        repo.write("src/value.rs", &rust(1));
+        repo.write("src/tool.py", b"def f():\n    return 1\n");
+        repo.write("src/main.go", b"package main\n\nvar x = 1\n");
+        repo.write("notes.txt", b"one\n");
+        repo.write(".github/workflows/ci.yml", b"name: ci\non: push\n");
+        repo.write("src/flag.rs", b"fn g() {}\n");
+        repo.write("run.sh", b"echo one\n");
+        repo.write("old.txt", b"the same text, moved to a new name\n");
+        let base = repo.commit("base");
+        repo.write("src/value.rs", &rust(2));
+        repo.write("src/tool.py", b"def f():\n    return 2\n");
+        repo.write("src/main.go", b"package main\n\nvar x = 2\n");
+        repo.write("notes.txt", b"two\n");
+        repo.write(".github/workflows/ci.yml", b"name: ci\non: pull_request\n");
+        repo.write("src/flag.rs", "fn g() {}\n// \u{202e}x\n".as_bytes());
+        repo.write("run.sh", b"echo two\n");
+        repo.chmod_x("run.sh");
+        repo.remove("old.txt");
+        repo.write("new.txt", b"the same text, moved to a new name\n");
+        let head = repo.commit("head");
+        let s = review_testkit::Scenario { repo, base, head };
+        let m = build_model(s.repo.path(), &s.base, &s.head, None, &Options::default()).unwrap();
+        (s, m)
+    }
+
+    /// Set the kind of the hunks of `path`. `Mechanical` also gets a confidence,
+    /// so that the label is the only thing wrong.
+    fn forge(m: &mut crate::Model, path: &str, kind: crate::ChangeKind) {
+        let file = index_of(m, path);
+        let mut n = 0;
+        for h in m.hunks.iter_mut().filter(|h| h.file == file) {
+            h.change_kind = kind;
+            h.confidence_milli = (kind == crate::ChangeKind::Mechanical).then_some(500);
+            n += 1;
+        }
+        assert!(n > 0, "no hunk for {path}");
+    }
+
+    const NEW_KINDS: [crate::ChangeKind; 3] = [
+        crate::ChangeKind::Moved,
+        crate::ChangeKind::WhitespaceOnly,
+        crate::ChangeKind::Mechanical,
+    ];
+
+    /// `independent_checks` on a copy of the honest model with `path` forged.
+    fn forged(
+        s: &review_testkit::Scenario,
+        honest: &crate::Model,
+        path: &str,
+        kind: crate::ChangeKind,
+    ) -> Result<(), Error> {
+        let mut m = honest.clone();
+        forge(&mut m, path, kind);
+        independent(&s.repo, &m, &Options::default())
+    }
+
+    #[test]
+    fn the_kinds_scenario_is_what_the_tests_below_assume() {
+        let (s, m) = kinds_scenario();
+        independent(&s.repo, &m, &Options::default()).expect("independent checks");
+        check_conservation(s.repo.path(), &m, &Options::default()).expect("check");
+        let hunk_of = |path: &str| {
+            let file = index_of(&m, path);
+            m.hunks.iter().find(|h| h.file == file).unwrap()
+        };
+        assert_eq!(hunk_of("src/value.rs").tier, crate::Tier::T2);
+        assert!(hunk_of("src/value.rs").flags.is_empty());
+        assert_eq!(hunk_of(".github/workflows/ci.yml").tier, crate::Tier::T0);
+        assert_eq!(hunk_of("src/flag.rs").flags, [crate::Flag::Bidi]);
+        assert_eq!(hunk_of("run.sh").change_kind, crate::ChangeKind::Edit);
+        assert_eq!(
+            m.files[index_of(&m, "run.sh")].old_mode.as_deref(),
+            Some("100644")
+        );
+        assert_eq!(
+            m.files[index_of(&m, "run.sh")].new_mode.as_deref(),
+            Some("100755")
+        );
+        let renamed = hunk_of("new.txt");
+        assert_eq!(renamed.change_kind, crate::ChangeKind::Renamed);
+        assert!(is_zero(renamed));
+    }
+
+    /// The verifier accepts each of the three kinds on an eligible Rust hunk, so
+    /// the failures below come from the check and not from a blanket refusal.
+    /// Python takes `moved` and `mechanical`, and a Go or text file only
+    /// `mechanical` (R67).
+    #[test]
+    fn the_verifier_accepts_a_kind_where_the_language_allows_it() {
+        use crate::ChangeKind::{Mechanical, Moved, WhitespaceOnly};
+        let (s, m) = kinds_scenario();
+        let table = [
+            ("src/value.rs", [true, true, true]),
+            ("src/tool.py", [true, false, true]),
+            ("src/main.go", [false, false, true]),
+            ("notes.txt", [false, false, true]),
+        ];
+        for (path, want) in table {
+            for (kind, ok) in [Moved, WhitespaceOnly, Mechanical].into_iter().zip(want) {
+                let got = forged(&s, &m, path, kind);
+                if ok {
+                    got.unwrap_or_else(|e| panic!("{path} {kind:?}: {e}"));
+                } else {
+                    assert_eq!(code_of(got), "change_kind_mismatch", "{path} {kind:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_forged_label_on_a_t0_hunk_fails_change_kind_mismatch() {
+        let (s, m) = kinds_scenario();
+        forged(&s, &m, "src/value.rs", crate::ChangeKind::WhitespaceOnly).expect("control");
+        for kind in NEW_KINDS {
+            assert_eq!(
+                code_of(forged(&s, &m, ".github/workflows/ci.yml", kind)),
+                "change_kind_mismatch",
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_forged_whitespace_only_on_a_python_hunk_fails() {
+        let (s, m) = kinds_scenario();
+        forged(&s, &m, "src/value.rs", crate::ChangeKind::WhitespaceOnly).expect("rust is fine");
+        assert_eq!(
+            code_of(forged(
+                &s,
+                &m,
+                "src/tool.py",
+                crate::ChangeKind::WhitespaceOnly
+            )),
+            "change_kind_mismatch"
+        );
+    }
+
+    #[test]
+    fn a_forged_moved_on_a_go_or_text_file_fails() {
+        let (s, m) = kinds_scenario();
+        forged(&s, &m, "src/value.rs", crate::ChangeKind::Moved).expect("rust is fine");
+        forged(&s, &m, "src/tool.py", crate::ChangeKind::Moved).expect("python is fine");
+        for path in ["src/main.go", "notes.txt"] {
+            assert_eq!(
+                code_of(forged(&s, &m, path, crate::ChangeKind::Moved)),
+                "change_kind_mismatch",
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_forged_label_on_a_flagged_hunk_fails() {
+        let (s, m) = kinds_scenario();
+        for kind in NEW_KINDS {
+            assert_eq!(
+                code_of(forged(&s, &m, "src/flag.rs", kind)),
+                "change_kind_mismatch",
+                "{kind:?}"
+            );
+        }
+        forged(&s, &m, "src/value.rs", crate::ChangeKind::Mechanical).expect("control");
+    }
+
+    #[test]
+    fn a_forged_label_on_a_mode_change_file_fails() {
+        let (s, m) = kinds_scenario();
+        for kind in NEW_KINDS {
+            assert_eq!(
+                code_of(forged(&s, &m, "run.sh", kind)),
+                "change_kind_mismatch",
+                "{kind:?}"
+            );
+        }
+        forged(&s, &m, "notes.txt", crate::ChangeKind::Mechanical).expect("control");
+    }
+
+    #[test]
+    fn a_forged_label_on_a_zero_line_hunk_fails() {
+        let (s, m) = kinds_scenario();
+        forged(&s, &m, "src/value.rs", crate::ChangeKind::Moved).expect("control");
+        for kind in NEW_KINDS {
+            assert_eq!(
+                code_of(forged(&s, &m, "new.txt", kind)),
+                "change_kind_mismatch",
+                "{kind:?}"
+            );
+        }
+        // `edit` on the exact rename is the old failure, still.
+        assert_eq!(
+            code_of(forged(&s, &m, "new.txt", crate::ChangeKind::Edit)),
+            "change_kind_mismatch"
+        );
+        // `renamed` on a hunk with lines is the old failure, still.
+        assert_eq!(
+            code_of(forged(&s, &m, "src/value.rs", crate::ChangeKind::Renamed)),
+            "change_kind_mismatch"
+        );
+    }
+
+    #[test]
+    fn confidence_is_present_exactly_on_mechanical_hunks() {
+        use crate::ChangeKind::{Edit, Mechanical, Renamed};
+        let (s, honest) = kinds_scenario();
+        let run = |path: &str, kind, confidence: Option<u16>| {
+            let mut m = honest.clone();
+            let file = index_of(&m, path);
+            for h in m.hunks.iter_mut().filter(|h| h.file == file) {
+                h.change_kind = kind;
+                h.confidence_milli = confidence;
+            }
+            independent(&s.repo, &m, &Options::default())
+        };
+        // The honest cases pass: no number on `edit` and `renamed`, and a number
+        // from 0 to 1000 on `mechanical`.
+        run("src/value.rs", Edit, None).expect("edit without");
+        run("new.txt", Renamed, None).expect("renamed without");
+        for c in [0, 1, 500, 1000] {
+            run("src/value.rs", Mechanical, Some(c)).unwrap_or_else(|e| panic!("{c}: {e}"));
+        }
+        // A number on any other kind, and none on `mechanical`.
+        for (path, kind) in [("src/value.rs", Edit), ("new.txt", Renamed)] {
+            assert_eq!(
+                code_of(run(path, kind, Some(500))),
+                "confidence_mismatch",
+                "{kind:?}"
+            );
+        }
+        for kind in [crate::ChangeKind::Moved, crate::ChangeKind::WhitespaceOnly] {
+            assert_eq!(
+                code_of(run("src/value.rs", kind, Some(500))),
+                "confidence_mismatch",
+                "{kind:?}"
+            );
+            run("src/value.rs", kind, None).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        }
+        assert_eq!(
+            code_of(run("src/value.rs", Mechanical, None)),
+            "confidence_mismatch",
+            "mechanical without"
+        );
+        // Over 1000, up to the largest value.
+        for c in [1001, 2000, u16::MAX] {
+            assert_eq!(
+                code_of(run("src/value.rs", Mechanical, Some(c))),
+                "confidence_mismatch",
+                "{c}"
+            );
+        }
+    }
+
+    /// A label on an eligible hunk is a statement about bytes. The independent
+    /// checks cannot tell a true one from a false one (R67), so they pass, and the
+    /// recompute, which builds the labels itself, refuses.
+    #[test]
+    fn a_forged_label_on_an_eligible_hunk_is_caught_by_the_recompute() {
+        let (s, honest) = kinds_scenario();
+        let opts = Options::default();
+        check_conservation(s.repo.path(), &honest, &opts).expect("honest model");
+        // `src/value.rs` changes `1` to `2`: no label is true for it.
+        for kind in NEW_KINDS {
+            let mut m = honest.clone();
+            forge(&mut m, "src/value.rs", kind);
+            independent(&s.repo, &m, &opts).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+            assert_eq!(
+                code_of(check_conservation(s.repo.path(), &m, &opts)),
+                "recompute",
+                "{kind:?}"
             );
         }
     }

@@ -634,6 +634,7 @@ pub(crate) fn build_model_with_lock_cap(
                     hunk_flags(&classified.files[index], config_error),
                     &extra,
                 ),
+                confidence_milli: None,
             });
         }
         files.push(file);

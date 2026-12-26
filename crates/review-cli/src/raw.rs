@@ -1371,6 +1371,7 @@ mod tests {
                 content_kind: review_core::ContentKind::Code,
                 tier: review_core::Tier::T2,
                 flags: Vec::new(),
+                confidence_milli: None,
             });
             model.not_analyzed.push(review_core::model::NotAnalyzed {
                 file: i,
