@@ -322,10 +322,297 @@ mod tests {
                 "fn f() {\n}\n",
                 &[false],
             ),
+            // `'` and an identifier are two leaves of one `lifetime` or `label`
+            // node, and rustc reads `'a` as one token. A space between them is
+            // not layout (F1 of the M1.4 review): rustc rejects the result.
+            (
+                "a space inside a lifetime",
+                "fn f<'a>(x: &'a u8) -> &'a u8 {\n    x\n}\n",
+                "fn f<' a>(x: &' a u8) -> &' a u8 {\n    x\n}\n",
+                &[false],
+            ),
+            (
+                "a space inside a loop label",
+                "fn f() {\n    'o: loop { break 'o; }\n}\n",
+                "fn f() {\n    ' o: loop { break ' o; }\n}\n",
+                &[false],
+            ),
+            (
+                "a space inside a labeled block",
+                "fn f() -> u8 {\n    let x = 'a: { 1 };\n    x\n}\n",
+                "fn f() -> u8 {\n    let x = ' a: { 1 };\n    x\n}\n",
+                &[false],
+            ),
+            (
+                "a space inside a label that a break names, in a labeled block",
+                "fn f() {\n    'a: { break 'a; }\n}\n",
+                "fn f() {\n    ' a: { break ' a; }\n}\n",
+                &[false],
+            ),
+            (
+                "a space inside the lifetime of a for<..> bound",
+                "fn f(g: impl for<'a> Fn(&'a u8)) {}\n",
+                "fn f(g: impl for<' a> Fn(&' a u8)) {}\n",
+                &[false],
+            ),
         ];
         for (name, old, new, want) in cases {
             assert_eq!(&per_hunk(old, new), want, "{name}");
         }
+    }
+
+    /// The answer for each hunk, or `None` if either text does not parse clean
+    /// (a pair that rustc would also refuse, and no label either way).
+    fn try_per_hunk(old: &str, new: &str) -> Option<Vec<bool>> {
+        let mut p = Parsers::new();
+        let o = side(&mut p, Language::Rust, old.as_bytes())?;
+        let n = side(&mut p, Language::Rust, new.as_bytes())?;
+        Some(
+            diff_lines(old.as_bytes(), new.as_bytes())
+                .iter()
+                .map(|h| judge(&o, &n, h))
+                .collect(),
+        )
+    }
+
+    /// The sweep of F1: every named node of tree-sitter-rust 0.24.2 that has more
+    /// than one leaf and that rustc lexes as one token, or reads only if its
+    /// parts touch, as `grammar.json` and `node-types.json` list them. Each row is
+    /// (node kind, verdict, text, the same text with a space added inside the
+    /// node, the answer for that one hunk).
+    ///
+    /// * `atomic`: rustc reads the node as one token (or as parts that must
+    ///   touch). The space must never give `whitespace_only`. The answer is
+    ///   `Some(false)` (both parse, the bytes differ) or `None` (the grammar
+    ///   refuses the spaced text, so no label).
+    /// * `tolerant`: rustc lexes the parts as separate tokens (checked against
+    ///   rustc 1.100.1 with `--emit=metadata`, which accepts each spaced text),
+    ///   so a space there is layout. The answer is `Some(true)` if the grammar
+    ///   parses both texts to the same leaf kinds, and `Some(false)` if it does
+    ///   not (a miss, which errs toward more attention).
+    ///
+    /// Single-leaf nodes (`identifier` with `r#`, `integer_literal` with its
+    /// suffix, `float_literal`, `shebang`, `metavariable`) are one token of the
+    /// grammar, so their bytes are compared exactly. Inside a `token_*` node the
+    /// bare `'` and `$` are covered by the adjacency bit (ADR 0023, rule B).
+    #[test]
+    fn every_multi_leaf_lexical_node_is_atomic_or_whitespace_tolerant() {
+        const ATOMIC: &str = "atomic";
+        const TOLERANT: &str = "tolerant";
+        type Row = (
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static str,
+            Option<bool>,
+        );
+        let rows: &[Row] = &[
+            // ---- atomic: one token in rustc ----
+            (
+                "lifetime",
+                ATOMIC,
+                "fn f<'a>(x: &'a u8) {}\n",
+                "fn f<' a>(x: &' a u8) {}\n",
+                Some(false),
+            ),
+            (
+                "label (loop)",
+                ATOMIC,
+                "fn f() {\n    'o: loop { break 'o; }\n}\n",
+                "fn f() {\n    ' o: loop { break ' o; }\n}\n",
+                Some(false),
+            ),
+            (
+                "label (block)",
+                ATOMIC,
+                "fn f() {\n    'a: { break 'a; }\n}\n",
+                "fn f() {\n    ' a: { break ' a; }\n}\n",
+                Some(false),
+            ),
+            (
+                "`'` in a token tree",
+                ATOMIC,
+                "fn f() {\n    m!('a);\n}\n",
+                "fn f() {\n    m!(' a);\n}\n",
+                Some(false),
+            ),
+            (
+                "`$` in a token tree",
+                ATOMIC,
+                "macro_rules! m {\n    () => { $x + 1 };\n}\n",
+                "macro_rules! m {\n    () => { $ x + 1 };\n}\n",
+                None,
+            ),
+            (
+                "char_literal",
+                ATOMIC,
+                "fn f() {\n    let _c = 'a';\n}\n",
+                "fn f() {\n    let _c = ' a';\n}\n",
+                None,
+            ),
+            (
+                "string_literal",
+                ATOMIC,
+                "fn f() {\n    let _s = \"a b\";\n}\n",
+                "fn f() {\n    let _s = \"a  b\";\n}\n",
+                Some(false),
+            ),
+            (
+                "escape_sequence",
+                ATOMIC,
+                "fn f() {\n    let _s = \"\\u{41}\";\n}\n",
+                "fn f() {\n    let _s = \"\\u{ 41}\";\n}\n",
+                None,
+            ),
+            (
+                "raw_string_literal",
+                ATOMIC,
+                "fn f() {\n    let _s = r#\"a b\"#;\n}\n",
+                "fn f() {\n    let _s = r#\"a  b\"#;\n}\n",
+                Some(false),
+            ),
+            (
+                "line_comment with a doc marker",
+                ATOMIC,
+                "/// d\nfn f() {}\n",
+                "// / d\nfn f() {}\n",
+                Some(false),
+            ),
+            (
+                "block_comment with a doc marker",
+                ATOMIC,
+                "/** d */\nfn f() {}\n",
+                "/* * d */\nfn f() {}\n",
+                Some(false),
+            ),
+            (
+                "integer_literal with a suffix",
+                ATOMIC,
+                "fn f() -> u8 {\n    1u8\n}\n",
+                "fn f() -> u8 {\n    1 u8\n}\n",
+                None,
+            ),
+            (
+                "float_literal with a suffix",
+                ATOMIC,
+                "fn f() -> f32 {\n    1.0f32\n}\n",
+                "fn f() -> f32 {\n    1.0 f32\n}\n",
+                None,
+            ),
+            (
+                "identifier, raw (`r#`)",
+                ATOMIC,
+                "fn r#type() {}\n",
+                "fn r# type() {}\n",
+                None,
+            ),
+            (
+                "shebang",
+                ATOMIC,
+                "#!/usr/bin/env x\nfn f() {}\n",
+                "#! /usr/bin/env x\nfn f() {}\n",
+                Some(false),
+            ),
+            (
+                "macro_rules! (one anonymous token)",
+                ATOMIC,
+                "macro_rules! m {\n    () => {};\n}\n",
+                "macro_rules ! m {\n    () => {};\n}\n",
+                None,
+            ),
+            // ---- tolerant: separate tokens in rustc ----
+            (
+                "attribute_item",
+                TOLERANT,
+                "#[inline]\nfn f() {}\n",
+                "# [inline]\nfn f() {}\n",
+                Some(true),
+            ),
+            (
+                "inner_attribute_item",
+                TOLERANT,
+                "#![allow(dead_code)]\nfn f() {}\n",
+                "# ! [allow(dead_code)]\nfn f() {}\n",
+                Some(true),
+            ),
+            (
+                "negative_literal",
+                TOLERANT,
+                "fn f(x: i32) -> i32 {\n    match x { -1 => 0, _ => 1 }\n}\n",
+                "fn f(x: i32) -> i32 {\n    match x { - 1 => 0, _ => 1 }\n}\n",
+                Some(true),
+            ),
+            (
+                "visibility_modifier",
+                TOLERANT,
+                "pub(crate) fn f() {}\n",
+                "pub (crate) fn f() {}\n",
+                Some(true),
+            ),
+            (
+                "tuple index (field_expression)",
+                TOLERANT,
+                "fn f(t: ((u8, u8), u8)) -> u8 {\n    t.0.1\n}\n",
+                "fn f(t: ((u8, u8), u8)) -> u8 {\n    t . 0 . 1\n}\n",
+                Some(true),
+            ),
+            (
+                "closing `>>` of generics",
+                TOLERANT,
+                "fn f(x: Vec<Vec<u8>>) {}\n",
+                "fn f(x: Vec<Vec<u8> >) {}\n",
+                Some(true),
+            ),
+            (
+                "`&&` as two references",
+                TOLERANT,
+                "fn f() {\n    let _y = &&1;\n}\n",
+                "fn f() {\n    let _y = & &1;\n}\n",
+                Some(true),
+            ),
+            (
+                "`||` as an empty closure",
+                TOLERANT,
+                "fn f() {\n    let _c = || 1;\n}\n",
+                "fn f() {\n    let _c = | | 1;\n}\n",
+                Some(true),
+            ),
+            (
+                "use_wildcard",
+                TOLERANT,
+                "use a::*;\n",
+                "use a:: *;\n",
+                Some(true),
+            ),
+            (
+                "turbofish",
+                TOLERANT,
+                "fn f() {\n    let _v = Vec::<u8>::new();\n}\n",
+                "fn f() {\n    let _v = Vec:: <u8> :: new();\n}\n",
+                Some(true),
+            ),
+            (
+                "range_pattern",
+                TOLERANT,
+                "fn f(x: u8) -> u8 {\n    match x { 0..=5 => 1, _ => 2 }\n}\n",
+                "fn f(x: u8) -> u8 {\n    match x { 0 ..= 5 => 1, _ => 2 }\n}\n",
+                Some(true),
+            ),
+        ];
+        let mut bad = Vec::new();
+        for (kind, verdict, plain, spaced, want) in rows {
+            let got = try_per_hunk(plain, spaced);
+            let want = want.map(|w| vec![w]);
+            if got != want {
+                bad.push(format!("{kind} ({verdict}): got {got:?}, want {want:?}"));
+            }
+            if *verdict == ATOMIC && got.as_deref() == Some(&[true]) {
+                bad.push(format!(
+                    "{kind}: an atomic node was labeled whitespace_only"
+                ));
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     /// A pair whose old range holds only a blank line is equal to an empty new
