@@ -61,6 +61,9 @@ fn reason_name(reason: Reason) -> &'static str {
         Reason::DiffBudgetExceeded => "diff_budget_exceeded",
         Reason::BadObject => "bad_object",
         Reason::DiffWorkExceeded => "diff_work_exceeded",
+        Reason::UnsupportedLanguage => "unsupported_language",
+        Reason::ParseError => "parse_error",
+        Reason::ParseBudgetExceeded => "parse_budget_exceeded",
     }
 }
 
@@ -151,13 +154,23 @@ fn file_notes(file: &ModelFile) -> Vec<String> {
     notes
 }
 
-/// The reason that made a file one zero-line unit, if any. `NonUtf8` and
-/// `RenameLimitExceeded` are notes: those files keep their line hunks (R27).
+/// A reason that is a note: the file keeps its line hunks and the reason
+/// degrades nothing (R27, R59).
+fn is_note(reason: Reason) -> bool {
+    matches!(
+        reason,
+        Reason::NonUtf8
+            | Reason::RenameLimitExceeded
+            | Reason::UnsupportedLanguage
+            | Reason::ParseError
+            | Reason::ParseBudgetExceeded
+    )
+}
+
+/// The reason that made a file one zero-line unit, if any. The notes are not
+/// one: those files keep their line hunks.
 fn degraded(reasons: &[Reason]) -> Option<Reason> {
-    reasons
-        .iter()
-        .copied()
-        .find(|r| !matches!(r, Reason::NonUtf8 | Reason::RenameLimitExceeded))
+    reasons.iter().copied().find(|r| !is_note(*r))
 }
 
 /// The lines `start..start+len` of `lines`, or an error if the hunk does not
@@ -314,7 +327,11 @@ fn push_degraded(
             push(buf, &format!("# not analyzed: {name}"));
             return Ok(push_sizes(buf, repo, file));
         }
-        Reason::NonUtf8 | Reason::RenameLimitExceeded => return Ok(0),
+        Reason::NonUtf8
+        | Reason::RenameLimitExceeded
+        | Reason::UnsupportedLanguage
+        | Reason::ParseError
+        | Reason::ParseBudgetExceeded => return Ok(0),
         Reason::BadObject => {
             push(buf, &format!("# not analyzed: {name}"));
             for (side, oid) in [("old", &file.old_oid), ("new", &file.new_oid)] {
@@ -611,7 +628,7 @@ fn file_chunk(
         push(buf, &note);
     }
     for reason in reasons {
-        if matches!(reason, Reason::NonUtf8 | Reason::RenameLimitExceeded) {
+        if is_note(*reason) {
             push(buf, &format!("# note: {}", reason_name(*reason)));
         }
     }

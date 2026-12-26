@@ -6,6 +6,7 @@
     expect(dead_code, reason = "wired into the engine in M1.3 Task 14")
 )]
 
+use super::ContentKind;
 use super::content::any_spelling_ext_with;
 
 /// A language the parse step has a grammar for.
@@ -30,6 +31,20 @@ pub(crate) fn language_for_path(path: &[u8]) -> Option<Language> {
             None
         }
     })
+}
+
+/// Whether a file gets `unsupported_language` (R58): it has line hunks, and its
+/// content kind is `code` or `test`, and it has no grammar. One function for the
+/// engine and the verifier. The caller has checked that the text is UTF-8: the
+/// verifier cannot, from the model alone, and the recompute does.
+///
+/// RED stub: nothing is unsupported yet.
+pub(crate) fn unsupported_language(
+    _kind: ContentKind,
+    _lang: Option<Language>,
+    _has_line_hunks: bool,
+) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -67,6 +82,24 @@ mod tests {
         ];
         for (path, want) in table {
             assert_eq!(language_for_path(path.as_bytes()), *want, "{path:?}");
+        }
+    }
+
+    /// R58: only a file with line hunks, no grammar and kind `code` or `test`.
+    #[test]
+    fn unsupported_language_is_for_code_and_test_only() {
+        use ContentKind::*;
+        for kind in [Governance, Test, Config, Generated, Lockfile, Prose, Code] {
+            for lang in [None, Some(Python), Some(Rust)] {
+                for hunks in [false, true] {
+                    let want = hunks && lang.is_none() && matches!(kind, Test | Code);
+                    assert_eq!(
+                        unsupported_language(kind, lang, hunks),
+                        want,
+                        "{kind:?} {lang:?} {hunks}"
+                    );
+                }
+            }
         }
     }
 }

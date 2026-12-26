@@ -1886,4 +1886,150 @@ mod tests {
             );
         }
     }
+
+    // ---- M1.3: the parse reasons hide nothing (R59, ADR 0022) ----
+
+    /// `ok.py` (clean), `bad.py` (a parse error), `main.go` (no grammar) and
+    /// `data.json` (config kind), each with line hunks, and the honest model.
+    fn parse_scenario() -> (review_testkit::Scenario, crate::Model) {
+        let mut repo = RepoBuilder::new();
+        let ok = |n: u32| format!("def f(x):\n    return x + {n}\n").into_bytes();
+        repo.write("ok.py", &ok(1));
+        repo.write("bad.py", b"def a():\n    return 1\n");
+        repo.write("main.go", b"package main\n");
+        repo.write("data.json", b"{\"a\": 1}\n");
+        let base = repo.commit("base");
+        repo.write("ok.py", &ok(2));
+        repo.write("bad.py", b"def a(:\n    return 2\n");
+        repo.write("main.go", b"package other\n");
+        repo.write("data.json", b"{\"a\": 2}\n");
+        let head = repo.commit("head");
+        let s = review_testkit::Scenario { repo, base, head };
+        let m = build_model(s.repo.path(), &s.base, &s.head, None, &Options::default()).unwrap();
+        (s, m)
+    }
+
+    fn index_of(m: &crate::Model, path: &str) -> usize {
+        m.files
+            .iter()
+            .position(|f| f.new_path.as_deref() == Some(path))
+            .unwrap_or_else(|| panic!("no file {path}"))
+    }
+
+    fn claim(m: &mut crate::Model, path: &str, reason: Reason) {
+        let file = index_of(m, path);
+        let f = &m.files[file];
+        let entry = crate::model::NotAnalyzed {
+            file,
+            path: f.new_path.clone().unwrap(),
+            path_bytes_hex: f.new_path_bytes_hex.clone().unwrap(),
+            reason,
+        };
+        m.not_analyzed.push(entry);
+        m.not_analyzed.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+
+    /// The file's line hunks replaced by its one zero-line hunk.
+    fn drop_hunks(m: &mut crate::Model, path: &str) {
+        let file = index_of(m, path);
+        let first = m.hunks.iter().position(|h| h.file == file).unwrap();
+        let mut zero = m.hunks[first].clone();
+        zero.id = format!("{:x}", 0xabcdef_u32);
+        (zero.old_start, zero.old_len, zero.new_start, zero.new_len) = (0, 0, 0, 0);
+        m.hunks.retain(|h| h.file != file);
+        m.hunks.insert(first, zero);
+    }
+
+    #[test]
+    fn an_honest_model_with_parse_reasons_passes_the_check() {
+        let (s, m) = parse_scenario();
+        let listed: Vec<_> = m
+            .not_analyzed
+            .iter()
+            .map(|n| (n.path.as_str(), n.reason))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("bad.py", Reason::ParseError),
+                ("main.go", Reason::UnsupportedLanguage)
+            ]
+        );
+        independent(&s.repo, &m, &Options::default()).expect("independent checks");
+        check_conservation(s.repo.path(), &m, &Options::default()).expect("check");
+    }
+
+    /// R59: a parse reason is a note. A file that lost its line hunks and claims
+    /// `parse_error` or `parse_budget_exceeded` is still a changed text file with
+    /// no hunks, and the existing check refuses it. The independent checks alone
+    /// refuse it: it is not the recompute that does.
+    #[test]
+    fn a_zero_line_file_cannot_claim_a_parse_reason_to_excuse_missing_hunks() {
+        let (s, honest) = parse_scenario();
+        for path in ["ok.py", "bad.py"] {
+            for reason in [Reason::ParseError, Reason::ParseBudgetExceeded] {
+                let mut m = honest.clone();
+                drop_hunks(&mut m, path);
+                // `bad.py` already lists `parse_error`; a repeat is the same lie.
+                m.not_analyzed.retain(|n| n.path != path);
+                claim(&mut m, path, reason);
+                assert_eq!(
+                    code_of(independent(&s.repo, &m, &Options::default())),
+                    "zero_line_changed",
+                    "{path} {reason:?}"
+                );
+            }
+        }
+    }
+
+    /// An `unsupported_language` entry that the path, the kind and the hunks of
+    /// the model do not allow is refused by the independent checks, whatever the
+    /// recompute would say (the engine's own function decides).
+    #[test]
+    fn forged_unsupported_language_fails() {
+        let (s, honest) = parse_scenario();
+        // A `.py` file has a grammar; a `config`-kind file is classified by path.
+        for path in ["ok.py", "data.json"] {
+            let mut m = honest.clone();
+            claim(&mut m, path, Reason::UnsupportedLanguage);
+            assert_eq!(
+                code_of(independent(&s.repo, &m, &Options::default())),
+                "parse_reason_mismatch",
+                "{path}"
+            );
+        }
+        // A zero-line file has no line hunks.
+        let mut m = honest.clone();
+        drop_hunks(&mut m, "main.go");
+        assert_eq!(
+            code_of(independent(&s.repo, &m, &Options::default())),
+            "parse_reason_mismatch",
+            "a zero-line file"
+        );
+    }
+
+    /// `parse_error` and `parse_budget_exceeded` depend on running the parser, so
+    /// only the recompute can see a missing or a forged one. They hide nothing
+    /// (R59): the independent checks pass, and the recompute refuses.
+    #[test]
+    fn a_missing_or_forged_parse_error_is_caught_by_the_recompute() {
+        let (s, honest) = parse_scenario();
+        let opts = Options::default();
+        let mut missing = honest.clone();
+        missing
+            .not_analyzed
+            .retain(|n| n.reason != Reason::ParseError);
+        let mut forged = honest.clone();
+        claim(&mut forged, "ok.py", Reason::ParseError);
+        let mut budget = honest.clone();
+        claim(&mut budget, "ok.py", Reason::ParseBudgetExceeded);
+        for (name, m) in [("missing", missing), ("forged", forged), ("budget", budget)] {
+            independent(&s.repo, &m, &opts).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(
+                code_of(check_conservation(s.repo.path(), &m, &opts)),
+                "recompute",
+                "{name}"
+            );
+        }
+    }
 }

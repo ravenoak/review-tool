@@ -39,6 +39,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tree_sitter::{ParseOptions, Parser};
 
+use crate::model::Reason;
 use crate::model::language::Language;
 
 /// The size of one piece of input. The bytes served depend on it, so it is part
@@ -120,6 +121,29 @@ pub(crate) enum Verdict {
     Clean,
     Error(ErrorKind),
     Budget(BudgetKind),
+}
+
+impl Verdict {
+    /// The reason a file gets for this verdict (R55): an error is `parse_error`
+    /// and a bound is `parse_budget_exceeded`. A clean parse gives none.
+    pub(crate) fn reason(self) -> Option<Reason> {
+        match self {
+            Verdict::Clean => None,
+            Verdict::Error(_) => Some(Reason::ParseError),
+            Verdict::Budget(_) => Some(Reason::ParseBudgetExceeded),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What the parses of this thread did, so that a test of the engine can show
+    /// which sides were parsed, and the work they did, without timing: the sides
+    /// parsed, their bytes, and the sums of the bytes served and the callbacks.
+    pub(crate) static PARSES: Cell<usize> = const { Cell::new(0) };
+    pub(crate) static PARSED_BYTES: Cell<u64> = const { Cell::new(0) };
+    pub(crate) static SERVED_TOTAL: Cell<u64> = const { Cell::new(0) };
+    pub(crate) static CALLBACKS_TOTAL: Cell<u64> = const { Cell::new(0) };
 }
 
 /// What a parse counted, for tests: the same input gives the same numbers.
@@ -283,6 +307,13 @@ impl Parsers {
             recovery_seen,
             tree.is_some().then_some(has_error),
         );
+        #[cfg(test)]
+        {
+            PARSES.with(|c| c.set(c.get() + 1));
+            PARSED_BYTES.with(|c| c.set(c.get() + len));
+            SERVED_TOTAL.with(|c| c.set(c.get() + served.get()));
+            CALLBACKS_TOTAL.with(|c| c.set(c.get() + callbacks.get()));
+        }
         let counters = Counters {
             served: served.get(),
             callbacks: callbacks.get(),
@@ -339,6 +370,26 @@ mod tests {
             c.callbacks
         );
         c
+    }
+
+    /// R55: an error is `parse_error`, a bound is `parse_budget_exceeded`, and a
+    /// clean parse has no reason.
+    #[test]
+    fn a_verdict_maps_to_its_reason() {
+        assert_eq!(Verdict::Clean.reason(), None);
+        for kind in [
+            ErrorKind::Recovery,
+            ErrorKind::TreeError,
+            ErrorKind::Internal,
+        ] {
+            assert_eq!(Verdict::Error(kind).reason(), Some(Reason::ParseError));
+        }
+        for kind in [BudgetKind::ReadBytes, BudgetKind::Callbacks] {
+            assert_eq!(
+                Verdict::Budget(kind).reason(),
+                Some(Reason::ParseBudgetExceeded)
+            );
+        }
     }
 
     #[test]

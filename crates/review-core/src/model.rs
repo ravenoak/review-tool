@@ -140,11 +140,13 @@ pub struct ModelHunk {
 
 /// Why a file is not fully analyzed.
 ///
-/// A file listed in `not_analyzed` has exactly one zero-line hunk, with two
-/// exceptions (R27): `NonUtf8` and `RenameLimitExceeded` are notes, not
-/// degradations. A file with either reason keeps its line hunks (a file that
+/// A file listed in `not_analyzed` has exactly one zero-line hunk, with five
+/// exceptions (R27, R59): `NonUtf8`, `RenameLimitExceeded`,
+/// `UnsupportedLanguage`, `ParseError` and `ParseBudgetExceeded` are notes, not
+/// degradations. A file with any of them keeps its line hunks (a file that
 /// changed has them, and one that did not has the zero-line hunk). So
-/// "listed" does not mean "one zero-line hunk".
+/// "listed" does not mean "one zero-line hunk". None of the five excuses a file
+/// that has no line hunks.
 ///
 /// `max_hunks` bounds line hunks only. Zero-line hunks are one per file that
 /// has no line hunks, and are not counted against it.
@@ -175,6 +177,17 @@ pub enum Reason {
     /// (`Options::max_total_diff_lines`, R36). Like `DiffBudgetExceeded`: the
     /// file degrades to one zero-line unit. The byte budget is checked first.
     DiffWorkExceeded,
+    /// A file of content kind `code` or `test` with line hunks, valid UTF-8 and
+    /// no grammar (R58). A note: the file keeps its line hunks (R59).
+    UnsupportedLanguage,
+    /// A Python or Rust file whose old or new side does not parse (R55): the
+    /// grammar found an error, or its recovery rule stopped the parse. A note:
+    /// the file keeps its line hunks (R59).
+    ParseError,
+    /// The parse of a Python or Rust file was cut off by a bound (R54, R56): the
+    /// bytes served, the callbacks, or `Options::max_total_parse_bytes`. A note:
+    /// the file keeps its line hunks (R59).
+    ParseBudgetExceeded,
 }
 
 /// One file that is not fully analyzed, and why. The fields serialize in the

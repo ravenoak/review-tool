@@ -53,6 +53,14 @@ pub struct Options {
     /// deterministic bound, so the model does not depend on the machine (I5).
     /// Must be above 0.
     pub max_glob_work: u64,
+    /// Most bytes tree-sitter may parse in one model (R56): the old plus new
+    /// bytes of the sides to parse, charged before parsing, once for each blob
+    /// pair and language (a pair seen again reuses its answer). When a charge
+    /// would pass it, that file and every later file get
+    /// `parse_budget_exceeded` and no parse, in file order, like the diff
+    /// budgets (R30, R36). A deterministic bound on parse time: no clock (I5).
+    /// Must be above 0.
+    pub max_total_parse_bytes: u64,
 }
 
 impl Default for Options {
@@ -67,6 +75,7 @@ impl Default for Options {
             max_changed_files: 250_000,
             max_tree_depth: 1024,
             max_glob_work: 1 << 33,
+            max_total_parse_bytes: 8 * 1024 * 1024,
         }
     }
 }
