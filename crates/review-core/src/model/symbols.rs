@@ -42,9 +42,11 @@ pub(crate) const MAX_DEFS_PER_FILE: usize = 100_000;
 /// `Ident::enclosing` for an identifier that lies outside every definition.
 pub(crate) const NO_ENCLOSING: u32 = u32::MAX;
 
-/// What a definition is (R75, R77).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum SymKind {
+/// What a definition is (R75, R77). It serializes as the `symbol_kind` of a
+/// symbol node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SymKind {
     Function,
     Struct,
     Enum,
@@ -56,6 +58,25 @@ pub(crate) enum SymKind {
     Macro,
     Module,
     Class,
+}
+
+impl SymKind {
+    /// The text that serializes and enters a symbol id (R77).
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            SymKind::Function => "function",
+            SymKind::Struct => "struct",
+            SymKind::Enum => "enum",
+            SymKind::Union => "union",
+            SymKind::Trait => "trait",
+            SymKind::Type => "type",
+            SymKind::Const => "const",
+            SymKind::Static => "static",
+            SymKind::Macro => "macro",
+            SymKind::Module => "module",
+            SymKind::Class => "class",
+        }
+    }
 }
 
 /// One definition (R75).

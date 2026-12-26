@@ -737,6 +737,7 @@ fn forged_node(path: &str) -> Node {
         path: escape_text(bytes),
         path_bytes_hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
         state: DocState::Unchanged,
+        symbol: None,
     }
 }
 
@@ -980,4 +981,293 @@ fn a_part_before_the_graph_keeps_its_name_in_the_recompute_message() {
     m.hunks[0].fingerprint = "00".to_owned();
     let got = message(check_conservation(f.s.repo.path(), &m, &Options::default()));
     assert_eq!(got, "recompute (hunks)");
+}
+
+// ---- symbol nodes and `defines` edges (M1.5b Task 31, R77) ----
+//
+// Task 34 adds the symbol-specific checks (`graph_symbol`). These tests pin what
+// Task 31 extended: a well-formed symbol node and `defines` edge pass, and the
+// checks that already exist refuse the malformed ones.
+
+const RS_OLD: &str = "fn alpha() {\n    one();\n}\n";
+const RS_NEW: &str = "fn alpha() {\n    uno();\n}\n";
+
+/// A doc, and two Rust files that each change one function: nodes in order
+/// `doc`, then two `changed_symbol`; edges `governs` x2, then `defines` x2.
+fn symbols() -> Fx {
+    let mut repo = RepoBuilder::new();
+    repo.write("AGENTS.md", b"rules\n");
+    repo.write("a.rs", RS_OLD.as_bytes());
+    repo.write("b.rs", RS_OLD.replace("alpha", "beta").as_bytes());
+    let base = repo.commit("base");
+    repo.write("a.rs", RS_NEW.as_bytes());
+    repo.write("b.rs", RS_NEW.replace("alpha", "beta").as_bytes());
+    let head = repo.commit("head");
+    fx(Scenario { repo, base, head })
+}
+
+fn symbol_node(m: &Model, name: &str) -> usize {
+    m.nodes
+        .iter()
+        .position(|n| n.symbol.as_ref().is_some_and(|s| s.name == name))
+        .unwrap_or_else(|| panic!("no symbol {name}"))
+}
+
+fn sorted(mut m: Model) -> Model {
+    m.edges.sort();
+    m.nodes.sort();
+    m
+}
+
+#[test]
+fn an_honest_symbol_model_passes_and_has_the_expected_shape() {
+    let f = symbols();
+    let kinds: Vec<NodeKind> = f.m.nodes.iter().map(|n| n.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            NodeKind::Doc,
+            NodeKind::ChangedSymbol,
+            NodeKind::ChangedSymbol
+        ]
+    );
+    let edges: Vec<EdgeKind> = f.m.edges.iter().map(|e| e.kind).collect();
+    assert_eq!(
+        edges,
+        [
+            EdgeKind::Governs,
+            EdgeKind::Governs,
+            EdgeKind::Defines,
+            EdgeKind::Defines
+        ]
+    );
+    f.passes(&f.m);
+}
+
+#[test]
+fn a_defines_edge_must_run_from_a_hunk_to_a_changed_symbol() {
+    let f = symbols();
+    let first = kind_at(&f.m, EdgeKind::Defines);
+    let doc = f.m.nodes[node_at(&f.m, "AGENTS.md")].id.clone();
+    let other_node = f.m.nodes[symbol_node(&f.m, "beta")].id.clone();
+    let hunks: Vec<String> = f.m.hunks.iter().map(|h| h.id.clone()).collect();
+    let own_to = f.m.edges[first].to.clone();
+    let own_from = f.m.edges[first].from.clone();
+    let other_hunk = hunks
+        .iter()
+        .find(|h| **h != own_from)
+        .expect("another hunk")
+        .clone();
+    for (what, from, to) in [
+        ("to a doc node", own_from.clone(), doc.clone()),
+        ("to a hunk", own_from.clone(), other_hunk.clone()),
+        ("to nothing", own_from.clone(), "00".to_owned()),
+        ("from a doc node", doc.clone(), own_to.clone()),
+        ("from a symbol node", other_node.clone(), own_to.clone()),
+        ("from nothing", "00".to_owned(), own_to.clone()),
+    ] {
+        let mut m = f.m.clone();
+        m.edges[first].from = from;
+        m.edges[first].to = to;
+        let got = f.fails(&sorted(m), "graph_endpoint");
+        assert!(got.starts_with("graph_endpoint ("), "{what}: {got}");
+    }
+    // A hunk-to-hunk or doc-to-hunk edge of another kind never ends at a symbol.
+    let mut m = f.m.clone();
+    let g = kind_at(&m, EdgeKind::Governs);
+    m.edges[g].to = own_to;
+    f.fails(&sorted(m), "graph_endpoint");
+}
+
+#[test]
+fn a_uses_edge_is_refused_until_a_stage_emits_it() {
+    let f = symbols();
+    let (a, b) = (
+        f.m.nodes[symbol_node(&f.m, "alpha")].id.clone(),
+        f.m.nodes[symbol_node(&f.m, "beta")].id.clone(),
+    );
+    let h = f.m.hunks[0].clone();
+    for provenance in [Provenance::Approximate, Provenance::Inferred] {
+        let mut m = f.m.clone();
+        let e = Edge::new(
+            EdgeKind::Uses,
+            a.clone(),
+            b.clone(),
+            provenance,
+            vec![new_span(&h)],
+            1,
+            None,
+        )
+        .expect("a uses edge builds");
+        m.edges.push(e);
+        f.fails(&sorted(m), "graph_endpoint");
+    }
+}
+
+#[test]
+fn a_defines_edge_may_be_deterministic_or_approximate_and_never_inferred() {
+    let f = symbols();
+    let at = kind_at(&f.m, EdgeKind::Defines);
+    for (p, ok) in [
+        (Provenance::Deterministic, true),
+        (Provenance::Approximate, true),
+        (Provenance::Inferred, false),
+    ] {
+        let mut m = f.m.clone();
+        m.edges[at].provenance = p;
+        if ok {
+            // Shaped right: only the recompute knows it is the wrong word.
+            f.independent(&m, &Options::default())
+                .unwrap_or_else(|e| panic!("{p:?}: {e}"));
+        } else {
+            f.fails(&m, "graph_provenance");
+        }
+    }
+}
+
+#[test]
+fn a_symbol_node_needs_its_fields_and_a_doc_node_must_not_have_them() {
+    let f = symbols();
+    let at = symbol_node(&f.m, "alpha");
+    // A symbol node with no fields.
+    let mut m = f.m.clone();
+    m.nodes[at].symbol = None;
+    f.fails(&sorted(m), "graph_doc");
+    // A doc node with the fields of a symbol.
+    let mut m = f.m.clone();
+    let doc = node_at(&m, "AGENTS.md");
+    m.nodes[doc].symbol = m.nodes[at].symbol.clone();
+    f.fails(&sorted(m), "graph_doc");
+    // A symbol node with a doc's states, or none of the symbol ones.
+    let mut m = f.m.clone();
+    m.nodes[at].state = DocState::Deleted;
+    f.fails(&sorted(m), "graph_doc");
+}
+
+#[test]
+fn a_symbol_path_must_be_the_escape_of_its_bytes_and_a_symbol_node_needs_an_edge() {
+    let f = symbols();
+    let at = symbol_node(&f.m, "alpha");
+    for bad in ["zz", "", "4147454E54532E6D64"] {
+        let mut m = f.m.clone();
+        m.nodes[at].path_bytes_hex = bad.to_owned();
+        f.fails(&m, "graph_doc");
+    }
+    let mut m = f.m.clone();
+    m.nodes[at].path = "other.rs".to_owned();
+    f.fails(&m, "graph_doc");
+    // Without its `defines` edge a symbol node is used by nothing.
+    let mut m = f.m.clone();
+    let id = m.nodes[at].id.clone();
+    m.edges.retain(|e| e.to != id);
+    f.fails(&m, "graph_doc");
+}
+
+#[test]
+fn a_symbol_edge_must_keep_its_evidence_inside_its_hunk() {
+    let f = symbols();
+    let at = kind_at(&f.m, EdgeKind::Defines);
+    let hunk =
+        f.m.hunks
+            .iter()
+            .find(|h| h.id == f.m.edges[at].from)
+            .expect("hunk")
+            .clone();
+    // The span moved past the hunk, onto the other side, or onto another file.
+    for (what, span) in [
+        (
+            "past the hunk",
+            Span {
+                start: hunk.new_start + 9,
+                ..new_span(&hunk)
+            },
+        ),
+        (
+            "on the old side",
+            Span {
+                side: SpanSide::Old,
+                ..new_span(&hunk)
+            },
+        ),
+        (
+            "on another file",
+            Span {
+                file: 1 - hunk.file,
+                ..new_span(&hunk)
+            },
+        ),
+        (
+            "on no file",
+            Span {
+                file: 99,
+                ..new_span(&hunk)
+            },
+        ),
+    ] {
+        let mut m = f.m.clone();
+        m.edges[at].evidence = vec![span];
+        let got = f.fails(&m, "graph_span");
+        assert!(got.starts_with("graph_span ("), "{what}: {got}");
+    }
+    // No evidence at all.
+    let mut m = f.m.clone();
+    m.edges[at].evidence.clear();
+    f.fails(&m, "graph_span");
+}
+
+#[test]
+fn the_edge_cap_counts_defines_edges_by_the_symbol_nodes_and_hunks() {
+    let f = symbols();
+    // Two hunks, two symbol nodes: at most hunks * 9 + 2 * 2 edges in all. A
+    // model with more is refused by count, before any edge is read.
+    let mut m = f.m.clone();
+    let at = kind_at(&m, EdgeKind::Defines);
+    let cap = m.hunks.len() * 9 + m.nodes.len() * m.hunks.len();
+    m.edges = vec![m.edges[at].clone(); cap + 10];
+    let got = f.fails(&m, "graph_span");
+    assert!(got.contains("edges, at most"), "{got}");
+    // With no symbol node the extra room is not there.
+    let d = docs();
+    let before: usize =
+        d.m.hunks.len() * 9 + d.m.hunks.iter().map(|h| h.old_len / 2).sum::<usize>();
+    let mut m = d.m.clone();
+    let any = m.edges[0].clone();
+    m.edges = vec![any; before + 1];
+    let got = d.fails(&m, "graph_span");
+    assert!(got.contains(&format!("at most {before}")), "{got}");
+}
+
+#[test]
+fn the_new_incomplete_codes_are_known_and_a_removed_edge_or_node_fails_the_recompute() {
+    let f = symbols();
+    let known = [
+        "symbols_links",
+        "symbols_names",
+        "symbols_nodes",
+        "symbols_walk",
+    ];
+    let mut m = f.m.clone();
+    m.graph.incomplete = known.map(str::to_owned).to_vec();
+    f.recompute_fails(&m, "graph");
+    // A `defines` edge dropped, with its node (the independent checks pass).
+    let mut m = f.m.clone();
+    let at = kind_at(&m, EdgeKind::Defines);
+    let id = m.edges[at].to.clone();
+    m.edges.remove(at);
+    m.nodes.retain(|n| n.id != id);
+    f.recompute_fails(&m, "edges");
+    // A `defines` edge from another hunk to the same node.
+    let mut m = f.m.clone();
+    let at = kind_at(&m, EdgeKind::Defines);
+    let other = m
+        .hunks
+        .iter()
+        .find(|h| h.id != m.edges[at].from)
+        .expect("hunk")
+        .clone();
+    let mut e = m.edges[at].clone();
+    e.from = other.id.clone();
+    e.evidence = vec![new_span(&other)];
+    m.edges.push(e);
+    f.recompute_fails(&sorted(m), "edges");
 }

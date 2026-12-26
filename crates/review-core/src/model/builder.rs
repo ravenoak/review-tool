@@ -13,6 +13,7 @@ use super::flags::{
     lock_not_compared, read_head_attrs,
 };
 use super::governs::{FilePaths, governs};
+use super::graph::defines_edges;
 use super::groups::{Meta, meta};
 use super::items::{Item, MAX_MOVE_ITEMS, items, move_edges, pair_items};
 use super::kinds::{self, Input, Relations};
@@ -175,6 +176,8 @@ struct Work {
     /// The (hunk, definition) links the changed symbols of this model hold so
     /// far, against `MAX_MODEL_LINKS` (R76).
     links_used: usize,
+    /// Some pair had a side whose symbol walk failed (R81, `symbols_walk`).
+    symbols_walk: bool,
 }
 
 /// What the parse of a pair in a language gave: its reason (`None`: both sides
@@ -204,8 +207,7 @@ struct Parsed {
     /// every path that holds the pair shares it.
     changed: Option<Rc<Changes>>,
     /// A side that parsed clean has no symbols because its walk passed the cap:
-    /// `graph.incomplete` gets `symbols_walk` (read in Task 31).
-    #[allow(dead_code)]
+    /// `graph.incomplete` gets `symbols_walk` (R81).
     symbols_walk: bool,
     /// An index was cut at the record cap: `uses_records` (read in Task 32).
     #[allow(dead_code)]
@@ -929,6 +931,7 @@ pub(crate) fn build_model_inner(
         if let Some(reason) = parsed.reason {
             not_analyzed.push((display_path(c).to_vec(), reason, index));
         }
+        work.symbols_walk |= parsed.symbols_walk;
         // The rename search was cut short: an added or deleted file may be the
         // other half of a rename that was not found.
         if stats.rename_limit_exceeded && matches!(c.status, Status::Added | Status::Deleted) {
@@ -998,13 +1001,16 @@ pub(crate) fn build_model_inner(
             .as_ref()
             .filter(|c| !zero_line && (!c.changed.is_empty() || c.cut || c.names_skipped))
         {
-            changed_files.push(FileChanged {
+            changed_files.extend(language_for_path(display_path(c)).map(|lang| FileChanged {
                 file: u32::try_from(index).unwrap_or(u32::MAX),
                 hunk_base: u32::try_from(hunks.len()).unwrap_or(u32::MAX),
+                lang,
                 changes: Rc::clone(changes),
                 old_symbols: parsed.old_symbols.clone(),
                 new_symbols: parsed.new_symbols.clone(),
-            });
+                old_src: Rc::clone(&old),
+                new_src: Rc::clone(&new),
+            }));
         }
         for (j, ((h, fingerprint), id)) in line_hunks.iter().zip(fingerprints).zip(ids).enumerate()
         {
@@ -1100,9 +1106,17 @@ pub(crate) fn build_model_inner(
         &globs_ok,
     )?;
     edges.extend(found.edges);
-    let (nodes, edges) = super::graph::finish(found.nodes, edges);
+    // The changed symbols and the hunks that define them (R77).
+    let symbols = defines_edges(&relations.changed, &hunks, &files, &paths);
+    edges.extend(symbols.edges);
+    let mut nodes = found.nodes;
+    nodes.extend(symbols.nodes);
+    let (nodes, edges) = super::graph::finish(nodes, edges);
     // Each code once, sorted (R68). A bound that cut the graph adds its code.
     let mut incomplete: Vec<String> = found.incomplete.iter().map(|c| (*c).to_owned()).collect();
+    incomplete.extend(symbols.incomplete.iter().map(|c| (*c).to_owned()));
+    // RED stub: `symbols_walk` is not reported yet.
+    let _ = work.symbols_walk;
     if work.items_dropped {
         incomplete.push("move_items".to_owned());
     }
@@ -2445,5 +2459,42 @@ mod tests {
             .map(|f| (f.file, f.changes.changed.len(), f.changes.names_skipped))
             .collect();
         assert_eq!(got, [(0, 0, true), (1, 1, false)]);
+    }
+
+    // ---- M1.5b Task 31: the codes the builder derives (R81) ----
+
+    /// A side whose walk fails has no symbols, and the graph says so; a model
+    /// whose walks finish does not.
+    #[test]
+    fn a_side_whose_walk_failed_sets_symbols_walk() {
+        let (repo, base, head) = reindent_at(&["a.rs"]);
+        let opts = Options::default();
+        let with = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        assert!(with.graph.incomplete.is_empty(), "{:?}", with.graph);
+        assert_eq!(with.nodes.len(), 1, "the function that was reindented");
+        let without = with_walk_cap(Some(0), || {
+            build_model(repo.path(), &base, &head, None, &opts).unwrap()
+        });
+        assert_eq!(without.graph.incomplete, ["symbols_walk"]);
+        assert!(without.nodes.is_empty());
+    }
+
+    /// The links of the whole model run out: the graph says `symbols_links`,
+    /// and no more than the room is linked.
+    #[test]
+    fn the_model_link_budget_sets_symbols_links() {
+        use super::MODEL_LINKS;
+        let (repo, base, head) = header_chain_repo(6);
+        let run = |room: Option<usize>| {
+            MODEL_LINKS.with(|c| c.set(room));
+            let m = build_model(repo.path(), &base, &head, None, &Options::default()).unwrap();
+            MODEL_LINKS.with(|c| c.set(None));
+            m
+        };
+        let free = run(None);
+        assert!(free.graph.incomplete.is_empty(), "{:?}", free.graph);
+        let tight = run(Some(5_000));
+        assert_eq!(tight.graph.incomplete, ["symbols_links"]);
+        assert!(tight.edges.len() < free.edges.len());
     }
 }

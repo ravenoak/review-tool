@@ -558,6 +558,7 @@ pub(crate) fn governs(
                     state: facts[slot]
                         .as_ref()
                         .map_or(DocState::Unchanged, |f| f.state),
+                    symbol: None,
                 });
                 node_id[slot] = Some(id);
             }

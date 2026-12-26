@@ -104,11 +104,15 @@ pub(crate) struct FileChanged {
     /// The model's index of the file's first hunk: `Changed::hunks` hold the
     /// file's own numbers.
     pub hunk_base: u32,
+    pub lang: Language,
     /// Shared by every path that holds the same pair of blobs.
     pub changes: Rc<Changes>,
     /// The symbols each `Changed::def` indexes, of the side that parsed clean.
     pub old_symbols: Option<Rc<Symbols>>,
     pub new_symbols: Option<Rc<Symbols>>,
+    /// The bytes of each side, which the names of `Def::name` index.
+    pub old_src: Rc<Vec<u8>>,
+    pub new_src: Rc<Vec<u8>>,
 }
 
 /// The most (hunk, definition) links one file may have (R76), and the most one

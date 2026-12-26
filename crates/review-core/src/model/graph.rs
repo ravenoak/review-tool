@@ -11,39 +11,113 @@ use std::collections::BTreeSet;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use super::changed::FileChanged;
+use super::governs::FilePaths;
 use super::kinds::EditGroup;
 use super::{ModelFile, ModelHunk};
+
+pub use super::language::Language;
+pub use super::symbols::SymKind;
 
 /// The domain tag of a `doc` node id.
 const DOC_DOMAIN: &[u8] = b"gov1";
 
-/// The kind of a node other than a hunk. M1.5a has `doc` only.
+/// The domain tag of a symbol node id (R77).
+const SYMBOL_DOMAIN: &[u8] = b"sym1";
+
+/// The most `changed_symbol` nodes a model has (R77). Past it no more are made
+/// and `graph.incomplete` says `symbols_nodes`.
+pub(crate) const MAX_SYMBOL_NODES: usize = 20_000;
+
+/// The most `defines` edges a model has. R78 caps the edges of `defines` and
+/// `uses` together at 100,000, and `defines` comes first in the order, so it
+/// takes the room first. Past it no more are made and `graph.incomplete` says
+/// `symbols_links`.
+pub(crate) const MAX_SYMBOL_EDGES: usize = 100_000;
+
+#[cfg(test)]
+thread_local! {
+    /// The caps a test runs the stage with, on this thread, in place of
+    /// `MAX_SYMBOL_NODES` and `MAX_SYMBOL_EDGES`: a test cannot afford the real
+    /// ones for every case.
+    pub(crate) static SYMBOL_NODES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(MAX_SYMBOL_NODES) };
+    pub(crate) static SYMBOL_EDGES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(MAX_SYMBOL_EDGES) };
+}
+
+fn symbol_node_cap() -> usize {
+    #[cfg(test)]
+    return SYMBOL_NODES.with(|c| c.get());
+    #[cfg(not(test))]
+    MAX_SYMBOL_NODES
+}
+
+fn symbol_edge_cap() -> usize {
+    #[cfg(test)]
+    return SYMBOL_EDGES.with(|c| c.get());
+    #[cfg(not(test))]
+    MAX_SYMBOL_EDGES
+}
+
+/// The kind of a node other than a hunk, in the order of the rank that sorts
+/// them (R77): `doc` 0, `changed_symbol` 1, `affected_symbol` 2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeKind {
     Doc,
+    ChangedSymbol,
+    AffectedSymbol,
 }
 
-/// Whether the file of a `doc` node changed in the diff (R72).
+/// The state of a node. A `doc` node is `unchanged`, `modified` or `deleted`
+/// (R72): whether its file changed in the diff. A symbol node is `added`,
+/// `modified` or `removed` when it is a changed symbol and `unchanged` when it
+/// is an affected one (R77). The name is the M1.5a one, kept so the doc tests
+/// keep reading it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DocState {
     Unchanged,
     Modified,
     Deleted,
+    /// A changed symbol that is new (R76). Symbol nodes only.
+    Added,
+    /// A changed symbol that is gone (R76). Symbol nodes only.
+    Removed,
+}
+
+/// The fields a symbol node adds to a doc node's (R77). They serialize after
+/// `state`, in this order, and are left out of a doc node.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct SymbolFields {
+    /// `escape_text` of the name bytes.
+    pub name: String,
+    /// The exact name bytes, lowercase hex.
+    pub name_bytes_hex: String,
+    pub symbol_kind: SymKind,
+    pub lang: Language,
+    /// The side of the file the symbol is on: `new`, or `old` for a removed one.
+    pub side: SpanSide,
+    /// The 0-based line offset and the line count of the definition on `side`.
+    pub start: usize,
+    pub len: usize,
 }
 
 /// A node that is not a hunk. The fields serialize in the order declared here.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct Node {
     pub kind: NodeKind,
-    /// Lowercase hex SHA-256 from `doc_id`.
+    /// Lowercase hex SHA-256 from `doc_id` or `symbol_id`.
     pub id: String,
     /// `escape_text` of the path bytes.
     pub path: String,
     /// The exact path bytes, lowercase hex.
     pub path_bytes_hex: String,
     pub state: DocState,
+    /// Present on a symbol node, absent on a doc node (R77).
+    #[serde(flatten)]
+    pub symbol: Option<SymbolFields>,
 }
 
 /// The kind of an edge. The variants are declared in rank order (R68), so the
@@ -55,17 +129,23 @@ pub enum EdgeKind {
     SameEditAs,
     DeviatesFrom,
     Governs,
+    /// A hunk to a changed symbol it lies on (R77).
+    Defines,
+    /// A symbol to a changed symbol it mentions (R78). No stage emits it yet.
+    Uses,
 }
 
 impl EdgeKind {
-    /// The rank that orders edges (R68): `moved_from` 0, `same_edit_as` 1,
-    /// `deviates_from` 2, `governs` 3.
+    /// The rank that orders edges (R68, R77): `moved_from` 0, `same_edit_as` 1,
+    /// `deviates_from` 2, `governs` 3, `defines` 4, `uses` 5.
     pub fn rank(self) -> u8 {
         match self {
             EdgeKind::MovedFrom => 0,
             EdgeKind::SameEditAs => 1,
             EdgeKind::DeviatesFrom => 2,
             EdgeKind::Governs => 3,
+            EdgeKind::Defines => 4,
+            EdgeKind::Uses => 5,
         }
     }
 }
@@ -93,6 +173,16 @@ pub enum Scope {
 pub enum SpanSide {
     Old,
     New,
+}
+
+impl SpanSide {
+    /// The text that serializes and enters a symbol id (R77).
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            SpanSide::Old => "old",
+            SpanSide::New => "new",
+        }
+    }
 }
 
 /// A run of lines of one side of one file: 0-based start and a count, like a
@@ -135,7 +225,9 @@ pub struct Graph {
 /// The one table of which provenance a kind may claim (R69), shared by the
 /// engine and the verifier.
 pub fn provenance_allowed(kind: EdgeKind, provenance: Provenance) -> bool {
+    // RED stub: the new kinds allow nothing, so an edge of either cannot be built.
     match kind {
+        EdgeKind::Defines | EdgeKind::Uses => false,
         EdgeKind::MovedFrom | EdgeKind::SameEditAs | EdgeKind::Governs => {
             provenance == Provenance::Deterministic
         }
@@ -189,6 +281,55 @@ pub fn doc_id(path: &[u8]) -> String {
         sha.update(part);
     }
     sha.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The id of a symbol node (R77): lowercase hex SHA-256 over the domain `sym1`,
+/// then the language, the side, the path bytes, the symbol kind, the name bytes
+/// and the ordinal, each part framed by its length as `u64` little-endian. The
+/// ordinal is the number of definitions of equal (kind, name) before this one in
+/// that file and side, as four `u32` little-endian bytes. No line, offset or
+/// clock enters an id.
+pub fn symbol_id(
+    lang: Language,
+    side: SpanSide,
+    path: &[u8],
+    kind: SymKind,
+    name: &[u8],
+    ordinal: u32,
+) -> String {
+    // RED stub.
+    let _ = (SYMBOL_DOMAIN, lang.as_str(), side.as_str(), kind.as_str());
+    let _ = (path, name, ordinal);
+    String::new()
+}
+
+/// The nodes and `defines` edges of the changed symbols (R77), and the
+/// `graph.incomplete` codes that cut them.
+#[derive(Debug, Default)]
+pub(crate) struct SymbolGraph {
+    pub nodes: Vec<Node>,
+    pub edges: Vec<Edge>,
+    pub incomplete: Vec<&'static str>,
+}
+
+/// One `changed_symbol` node for each changed symbol of each path, and one
+/// `defines` edge from each hunk that changed it (R77).
+pub(crate) fn defines_edges(
+    changed: &[FileChanged],
+    hunks: &[ModelHunk],
+    files: &[ModelFile],
+    paths: &[FilePaths],
+) -> SymbolGraph {
+    // RED stub.
+    let _ = (
+        changed,
+        hunks,
+        files,
+        paths,
+        symbol_node_cap(),
+        symbol_edge_cap(),
+    );
+    SymbolGraph::default()
 }
 
 /// Sorts nodes by (kind rank, id) and edges by (kind rank, `from`, `to`), and
@@ -365,6 +506,7 @@ mod tests {
             path: "AGENTS.md".to_owned(),
             path_bytes_hex: "4147454e54532e6d64".to_owned(),
             state: DocState::Unchanged,
+            symbol: None,
         }
     }
 
@@ -876,5 +1018,747 @@ mod tests {
             let got = span_side(&with(old_len, new_len), file);
             assert_eq!(got, want, "{old_len} old lines, {new_len} new lines");
         }
+    }
+}
+
+/// Symbol nodes, ids and `defines` edges (M1.5b Task 31, R77).
+#[cfg(test)]
+mod symbol_tests {
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::config::Tier;
+    use crate::linediff::diff_lines;
+    use crate::model::changed::{
+        Changed, Changes, HunkRange, MAX_LINKS, SymState, Via, changed_symbols,
+    };
+    use crate::model::facts::walk_cap;
+    use crate::model::moves::Side;
+    use crate::model::symbols::{self, Def, Symbols};
+    use crate::model::{ChangeKind, ContentKind};
+    use crate::parse::{Limits, Parsers, Verdict};
+
+    const RS: Language = Language::Rust;
+    const PY: Language = Language::Python;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn reference_id(parts: &[&[u8]]) -> String {
+        let mut sha = Sha256::new();
+        for part in parts {
+            sha.update((part.len() as u64).to_le_bytes());
+            sha.update(part);
+        }
+        sha.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn parse(lang: Language, src: &[u8]) -> Option<Rc<Symbols>> {
+        let (verdict, _, got) = Parsers::new().parse_with(lang, src, Limits::DEFAULT, |t| {
+            symbols::collect(lang, t, src, walk_cap(src.len()), usize::MAX)
+        });
+        if verdict != Verdict::Clean {
+            return None;
+        }
+        got.flatten().map(|(s, _)| Rc::new(s))
+    }
+
+    /// The engine's inputs for one pair of texts seen at several paths: one
+    /// `FileChanged` for each, with its own hunks, as `build_model` makes them.
+    struct Case {
+        changed: Vec<FileChanged>,
+        hunks: Vec<ModelHunk>,
+        files: Vec<ModelFile>,
+        paths: Vec<Vec<u8>>,
+    }
+
+    impl Case {
+        /// `old` is `None` for an added file and `new` for a deleted one. A path
+        /// is the new path, or the old one for a deleted file.
+        fn new(lang: Language, paths: &[&str], old: Option<&str>, new: Option<&str>) -> Case {
+            let (o, n) = (old.unwrap_or("").as_bytes(), new.unwrap_or("").as_bytes());
+            let (os, ns) = (parse(lang, o), parse(lang, n));
+            let hunk_list = diff_lines(o, n);
+            let to = |x: usize| u32::try_from(x).unwrap();
+            let ranges: Vec<HunkRange> = hunk_list
+                .iter()
+                .enumerate()
+                .map(|(i, h)| HunkRange {
+                    index: to(i),
+                    old_start: to(h.old_start),
+                    old_len: to(h.old_len),
+                    new_start: to(h.new_start),
+                    new_len: to(h.new_len),
+                })
+                .collect();
+            let changes = Rc::new(changed_symbols(
+                lang,
+                old.and(os.as_deref()),
+                new.and(ns.as_deref()),
+                o,
+                n,
+                &ranges,
+                MAX_LINKS,
+            ));
+            let (mut changed, mut hunks, mut files) = (Vec::new(), Vec::new(), Vec::new());
+            for (i, p) in paths.iter().enumerate() {
+                changed.push(FileChanged {
+                    file: to(i),
+                    hunk_base: to(hunks.len()),
+                    lang,
+                    changes: Rc::clone(&changes),
+                    old_symbols: old.and(os.clone()),
+                    new_symbols: new.and(ns.clone()),
+                    old_src: Rc::new(o.to_vec()),
+                    new_src: Rc::new(n.to_vec()),
+                });
+                let h = hex(p.as_bytes());
+                files.push(ModelFile {
+                    status: match (old, new) {
+                        (None, _) => "added",
+                        (_, None) => "deleted",
+                        _ => "modified",
+                    }
+                    .to_owned(),
+                    old_path: old.map(|_| (*p).to_owned()),
+                    new_path: new.map(|_| (*p).to_owned()),
+                    old_path_bytes_hex: old.map(|_| h.clone()),
+                    new_path_bytes_hex: new.map(|_| h.clone()),
+                    old_mode: None,
+                    new_mode: None,
+                    old_oid: None,
+                    new_oid: None,
+                    similarity_percent: None,
+                });
+                for (j, lh) in hunk_list.iter().enumerate() {
+                    hunks.push(ModelHunk {
+                        id: format!("hunk-{i}-{j}"),
+                        fingerprint: String::new(),
+                        file: i,
+                        old_start: lh.old_start,
+                        old_len: lh.old_len,
+                        new_start: lh.new_start,
+                        new_len: lh.new_len,
+                        change_kind: ChangeKind::Edit,
+                        content_kind: ContentKind::Code,
+                        tier: Tier::T2,
+                        flags: Vec::new(),
+                        confidence_milli: None,
+                    });
+                }
+            }
+            Case {
+                changed,
+                hunks,
+                files,
+                paths: paths.iter().map(|p| p.as_bytes().to_vec()).collect(),
+            }
+        }
+
+        fn run(&self) -> SymbolGraph {
+            let paths: Vec<FilePaths> = self
+                .changed
+                .iter()
+                .zip(&self.paths)
+                .map(|(_, p)| (Some(p.as_slice()), Some(p.as_slice())))
+                .collect();
+            defines_edges(&self.changed, &self.hunks, &self.files, &paths)
+        }
+    }
+
+    fn rs(old: &str, new: &str) -> SymbolGraph {
+        Case::new(RS, &["src/lib.rs"], Some(old), Some(new)).run()
+    }
+
+    /// Puts the caps back when it drops.
+    struct Caps;
+
+    impl Caps {
+        fn set(nodes: usize, edges: usize) -> Caps {
+            SYMBOL_NODES.with(|c| c.set(nodes));
+            SYMBOL_EDGES.with(|c| c.set(edges));
+            Caps
+        }
+    }
+
+    impl Drop for Caps {
+        fn drop(&mut self) {
+            SYMBOL_NODES.with(|c| c.set(MAX_SYMBOL_NODES));
+            SYMBOL_EDGES.with(|c| c.set(MAX_SYMBOL_EDGES));
+        }
+    }
+
+    // ---- ids ----
+
+    #[test]
+    fn symbol_id_is_a_framed_hash() {
+        let id = |path: &[u8], name: &[u8], n: u32| {
+            symbol_id(RS, SpanSide::New, path, SymKind::Function, name, n)
+        };
+        // Fixed vectors, computed outside this crate with the layout of R77.
+        assert_eq!(
+            id(b"src/lib.rs", b"alpha", 0),
+            "a299598a4239d2ed0e1be6d4f5c1bbaabdb744a0e27fa6d8b3c08e27ff703d5c"
+        );
+        assert_eq!(
+            id(b"src/lib.rs", b"alpha", 1),
+            "2e87fcd116fae36948de77e695ee6d9d4f3a13b700fe936fda614144717a32f7"
+        );
+        assert_eq!(
+            symbol_id(PY, SpanSide::Old, b"d\xff/a.py", SymKind::Class, b"K", 2),
+            "cc4f2ccde03dff6f94501aef6f244f2b2c702736e3e0771178392718de3ccbbf"
+        );
+        // Two inputs whose concatenation is equal differ.
+        assert_ne!(id(b"ab", b"c", 0), id(b"a", b"bc", 0));
+        assert_ne!(id(b"a", b"bc", 0), id(b"abc", b"", 0));
+        // Every part enters the hash: the domain is `sym1` and the ordinal is
+        // four little-endian bytes.
+        let parts: [&[u8]; 7] = [
+            b"sym1",
+            b"rust",
+            b"new",
+            b"src/lib.rs",
+            b"function",
+            b"alpha",
+            &0u32.to_le_bytes(),
+        ];
+        assert_eq!(id(b"src/lib.rs", b"alpha", 0), reference_id(&parts));
+        // Another domain is another id.
+        let mut other = parts;
+        other[0] = b"gov1";
+        assert_ne!(reference_id(&other), id(b"src/lib.rs", b"alpha", 0));
+        let other_lang = symbol_id(
+            PY,
+            SpanSide::New,
+            b"src/lib.rs",
+            SymKind::Function,
+            b"alpha",
+            0,
+        );
+        assert_ne!(other_lang, id(b"src/lib.rs", b"alpha", 0));
+        let other_side = symbol_id(
+            RS,
+            SpanSide::Old,
+            b"src/lib.rs",
+            SymKind::Function,
+            b"alpha",
+            0,
+        );
+        assert_ne!(other_side, id(b"src/lib.rs", b"alpha", 0));
+        let other_kind = symbol_id(RS, SpanSide::New, b"src/lib.rs", SymKind::Type, b"alpha", 0);
+        assert_ne!(other_kind, id(b"src/lib.rs", b"alpha", 0));
+    }
+
+    #[test]
+    fn the_ordinal_separates_same_named_definitions() {
+        // Two functions named `f` in one file, both edited.
+        let old = "def f():\n    return 1\n\ndef f():\n    return 2\n";
+        let new = old
+            .replace("return 1", "return 10")
+            .replace("return 2", "return 20");
+        let got = Case::new(PY, &["m.py"], Some(old), Some(&new)).run();
+        assert_eq!(got.nodes.len(), 2, "{:?}", got.nodes);
+        let want: Vec<String> = (0..2)
+            .map(|n| symbol_id(PY, SpanSide::New, b"m.py", SymKind::Function, b"f", n))
+            .collect();
+        let mut ids: Vec<&String> = got.nodes.iter().map(|n| &n.id).collect();
+        ids.sort();
+        let mut want_sorted: Vec<&String> = want.iter().collect();
+        want_sorted.sort();
+        assert_eq!(ids, want_sorted);
+        // The second definition is ordinal 1, and starts on line 3.
+        let second = got
+            .nodes
+            .iter()
+            .find(|n| n.symbol.as_ref().is_some_and(|s| s.start == 3))
+            .expect("the second f");
+        assert_eq!(second.id, want[1]);
+        // One of two same-named definitions changing: its ordinal is still its
+        // place among both.
+        let new = old.replace("return 2", "return 20");
+        let got = Case::new(PY, &["m.py"], Some(old), Some(&new)).run();
+        assert_eq!(got.nodes.len(), 1);
+        assert_eq!(got.nodes[0].id, want[1]);
+    }
+
+    #[test]
+    fn an_id_has_no_line_in_it() {
+        let text =
+            |pad: usize, v: u8| format!("{}fn target() {{\n    {v};\n}}\n", "// pad\n".repeat(pad));
+        let at = |pad: usize| {
+            let got = rs(&text(pad, 1), &text(pad, 2));
+            assert_eq!(got.nodes.len(), 1, "{pad}");
+            let n = got.nodes[0].clone();
+            let start = n.symbol.as_ref().expect("symbol").start;
+            (n.id, start)
+        };
+        let (id0, start0) = at(0);
+        let (id100, start100) = at(100);
+        assert_eq!(id0, id100, "a shift of 100 lines changes no id");
+        assert_eq!((start0, start100), (0, 100));
+    }
+
+    // ---- the tables ----
+
+    #[test]
+    fn provenance_allowed_covers_defines_and_uses() {
+        use EdgeKind::*;
+        use Provenance::*;
+        // R77 and R69, written out by hand: all six kinds, all three provenances.
+        let table = [
+            (MovedFrom, [true, false, false]),
+            (SameEditAs, [true, false, false]),
+            (DeviatesFrom, [true, true, false]),
+            (Governs, [true, false, false]),
+            (Defines, [true, true, false]),
+            (Uses, [false, true, true]),
+        ];
+        for (kind, allowed) in table {
+            for (p, want) in [Deterministic, Approximate, Inferred]
+                .into_iter()
+                .zip(allowed)
+            {
+                assert_eq!(provenance_allowed(kind, p), want, "{kind:?} {p:?}");
+                let scope = (kind == Governs).then_some(Scope::Directory);
+                let built = Edge::new(kind, "a".into(), "b".into(), p, Vec::new(), 0, scope);
+                assert_eq!(built.is_some(), want, "{kind:?} {p:?}: Edge::new");
+            }
+        }
+        assert_eq!(
+            [Defines.rank(), Uses.rank()],
+            [4, 5],
+            "the ranks of the new kinds"
+        );
+        assert!(NodeKind::Doc < NodeKind::ChangedSymbol);
+        assert!(NodeKind::ChangedSymbol < NodeKind::AffectedSymbol);
+    }
+
+    #[test]
+    fn a_doc_node_json_is_unchanged() {
+        let n = Node {
+            kind: NodeKind::Doc,
+            id: "aa".into(),
+            path: "AGENTS.md".into(),
+            path_bytes_hex: "4147454e54532e6d64".into(),
+            state: DocState::Modified,
+            symbol: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&n).expect("json"),
+            r#"{"kind":"doc","id":"aa","path":"AGENTS.md","path_bytes_hex":"4147454e54532e6d64","state":"modified"}"#
+        );
+    }
+
+    #[test]
+    fn a_symbol_node_json_has_the_r77_fields() {
+        let n = Node {
+            kind: NodeKind::ChangedSymbol,
+            id: "bb".into(),
+            path: "src/lib.rs".into(),
+            path_bytes_hex: hex(b"src/lib.rs"),
+            state: DocState::Removed,
+            symbol: Some(SymbolFields {
+                name: "alpha".into(),
+                name_bytes_hex: hex(b"alpha"),
+                symbol_kind: SymKind::Module,
+                lang: RS,
+                side: SpanSide::Old,
+                start: 7,
+                len: 3,
+            }),
+        };
+        assert_eq!(
+            serde_json::to_string(&n).expect("json"),
+            concat!(
+                r#"{"kind":"changed_symbol","id":"bb","path":"src/lib.rs","#,
+                r#""path_bytes_hex":"7372632f6c69622e7273","state":"removed","#,
+                r#""name":"alpha","name_bytes_hex":"616c706861","symbol_kind":"module","#,
+                r#""lang":"rust","side":"old","start":7,"len":3}"#
+            )
+        );
+        // The names of the closed sets.
+        let kinds = [
+            (SymKind::Function, "function"),
+            (SymKind::Struct, "struct"),
+            (SymKind::Enum, "enum"),
+            (SymKind::Union, "union"),
+            (SymKind::Trait, "trait"),
+            (SymKind::Type, "type"),
+            (SymKind::Const, "const"),
+            (SymKind::Static, "static"),
+            (SymKind::Macro, "macro"),
+            (SymKind::Module, "module"),
+            (SymKind::Class, "class"),
+        ];
+        for (k, text) in kinds {
+            assert_eq!(
+                serde_json::to_string(&k).expect("json"),
+                format!("\"{text}\"")
+            );
+        }
+        for (s, text) in [
+            (DocState::Added, "added"),
+            (DocState::Removed, "removed"),
+            (DocState::Unchanged, "unchanged"),
+            (DocState::Modified, "modified"),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&s).expect("json"),
+                format!("\"{text}\"")
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&NodeKind::AffectedSymbol).expect("json"),
+            "\"affected_symbol\""
+        );
+    }
+
+    // ---- defines_edges ----
+
+    const FN_OLD: &str = "fn alpha() {\n    one();\n}\n\nfn beta() {\n    two();\n}\n";
+
+    #[test]
+    fn a_changed_function_is_a_node_and_one_defines_edge() {
+        let new = FN_OLD.replace("one()", "uno()");
+        let got = rs(FN_OLD, &new);
+        assert_eq!((got.nodes.len(), got.edges.len()), (1, 1), "{got:?}");
+        assert!(got.incomplete.is_empty());
+        let n = &got.nodes[0];
+        let id = symbol_id(
+            RS,
+            SpanSide::New,
+            b"src/lib.rs",
+            SymKind::Function,
+            b"alpha",
+            0,
+        );
+        let s = n.symbol.as_ref().expect("symbol fields");
+        assert_eq!(
+            (n.kind, n.id.as_str(), n.path.as_str(), n.state),
+            (
+                NodeKind::ChangedSymbol,
+                id.as_str(),
+                "src/lib.rs",
+                DocState::Modified
+            )
+        );
+        assert_eq!(n.path_bytes_hex, hex(b"src/lib.rs"));
+        assert_eq!(
+            (
+                s.name.as_str(),
+                s.symbol_kind,
+                s.lang,
+                s.side,
+                s.start,
+                s.len
+            ),
+            ("alpha", SymKind::Function, RS, SpanSide::New, 0, 3)
+        );
+        assert_eq!(s.name_bytes_hex, hex(b"alpha"));
+        let e = &got.edges[0];
+        assert_eq!(
+            (
+                e.kind,
+                e.from.as_str(),
+                e.to.as_str(),
+                e.provenance,
+                e.evidence_total,
+                e.scope
+            ),
+            (
+                EdgeKind::Defines,
+                "hunk-0-0",
+                id.as_str(),
+                Provenance::Deterministic,
+                1,
+                None
+            )
+        );
+        // The evidence is the hunk's own span, from the shared function.
+        let h = Case::new(RS, &["src/lib.rs"], Some(FN_OLD), Some(&new));
+        let want = hunk_span(&h.hunks[0], &h.files);
+        assert_eq!(e.evidence, vec![want]);
+        assert_eq!((want.side, want.start, want.len), (SpanSide::New, 1, 1));
+    }
+
+    #[test]
+    fn overlap_is_deterministic_and_header_and_decoration_are_approximate() {
+        // Overlap: a body edit.
+        let new = FN_OLD.replace("two()", "deux()");
+        let got = rs(FN_OLD, &new);
+        assert_eq!(got.edges[0].provenance, Provenance::Deterministic);
+        // Decoration: a doc comment directly before a function.
+        let old = "fn a() {}\n\n// about b\nfn b() {}\n";
+        let new = old.replace("// about b", "// about b, now longer");
+        let got = rs(old, &new);
+        assert_eq!(got.nodes.len(), 1, "{got:?}");
+        assert_eq!(got.nodes[0].symbol.as_ref().expect("symbol").name, "b");
+        assert_eq!(got.edges[0].provenance, Provenance::Approximate);
+        // Header: a touch of the first line of an enclosing module and a function
+        // inside it.
+        let old = "mod m {\n    fn f() {\n        x();\n    }\n}\n";
+        let new = old
+            .replace("mod m", "pub mod m")
+            .replace("fn f()", "pub fn f()");
+        let got = rs(old, &new);
+        let by_name = |name: &str| {
+            let n = got
+                .nodes
+                .iter()
+                .find(|n| n.symbol.as_ref().is_some_and(|s| s.name == name))
+                .unwrap_or_else(|| panic!("no node {name}"));
+            got.edges.iter().find(|e| e.to == n.id).expect("its edge")
+        };
+        assert_eq!(by_name("m").provenance, Provenance::Approximate);
+        assert_eq!(by_name("f").provenance, Provenance::Deterministic);
+    }
+
+    #[test]
+    fn there_is_one_edge_for_each_hunk_and_symbol() {
+        // Two hunks in one function: one node, two edges.
+        let old = "fn big() {\n    a();\n    b();\n    c();\n    d();\n}\n";
+        let new = old.replace("a()", "aa()").replace("d()", "dd()");
+        let got = rs(old, &new);
+        assert_eq!((got.nodes.len(), got.edges.len()), (1, 2), "{got:?}");
+        assert!(got.edges.iter().all(|e| e.to == got.nodes[0].id));
+        assert_ne!(got.edges[0].from, got.edges[1].from);
+        // One hunk across two functions: two nodes, two edges.
+        let old = "fn p() {\n    a();\n}\nfn q() {\n    b();\n}\n";
+        let new = old.replace("a()", "aa()").replace("b()", "bb()");
+        let got = rs(old, &new);
+        assert_eq!((got.nodes.len(), got.edges.len()), (2, 2), "{got:?}");
+        assert_eq!(got.edges[0].from, got.edges[1].from);
+        assert_ne!(got.edges[0].to, got.edges[1].to);
+    }
+
+    #[test]
+    fn a_removed_symbol_is_a_node_on_the_old_side() {
+        let old = "fn keep() {}\nfn gone() {\n    1;\n}\n";
+        let new = "fn keep() {}\n";
+        let got = rs(old, new);
+        assert_eq!((got.nodes.len(), got.edges.len()), (1, 1), "{got:?}");
+        let n = &got.nodes[0];
+        let s = n.symbol.as_ref().expect("symbol");
+        assert_eq!(n.state, DocState::Removed);
+        assert_eq!(
+            (s.name.as_str(), s.side, s.start, s.len),
+            ("gone", SpanSide::Old, 1, 3)
+        );
+        assert_eq!(
+            n.id,
+            symbol_id(
+                RS,
+                SpanSide::Old,
+                b"src/lib.rs",
+                SymKind::Function,
+                b"gone",
+                0
+            )
+        );
+        // The hunk only removes lines, so its span is on the old side too.
+        assert_eq!(got.edges[0].evidence[0].side, SpanSide::Old);
+    }
+
+    #[test]
+    fn an_added_function_has_the_state_added() {
+        let new = format!("{FN_OLD}\nfn gamma() {{}}\n");
+        let got = rs(FN_OLD, &new);
+        assert_eq!(got.nodes.len(), 1, "{got:?}");
+        assert_eq!(got.nodes[0].state, DocState::Added);
+    }
+
+    #[test]
+    fn a_deleted_file_lists_its_symbols_on_the_old_side_with_the_old_path() {
+        let got = Case::new(RS, &["old/gone.rs"], Some(FN_OLD), None).run();
+        assert_eq!(got.nodes.len(), 2, "{got:?}");
+        for n in &got.nodes {
+            let s = n.symbol.as_ref().expect("symbol");
+            assert_eq!(
+                (n.state, s.side, n.path.as_str()),
+                (DocState::Removed, SpanSide::Old, "old/gone.rs")
+            );
+        }
+        assert_eq!(got.edges.len(), 2);
+    }
+
+    #[test]
+    fn two_paths_with_an_identical_blob_pair_give_two_nodes_and_two_edge_sets() {
+        let new = FN_OLD.replace("one()", "uno()");
+        let case = Case::new(RS, &["a/lib.rs", "b/lib.rs"], Some(FN_OLD), Some(&new));
+        // The pair is shared: one `Changes`.
+        assert!(Rc::ptr_eq(
+            &case.changed[0].changes,
+            &case.changed[1].changes
+        ));
+        let got = case.run();
+        assert_eq!((got.nodes.len(), got.edges.len()), (2, 2), "{got:?}");
+        let paths: Vec<&str> = got.nodes.iter().map(|n| n.path.as_str()).collect();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.contains(&"a/lib.rs") && paths.contains(&"b/lib.rs"));
+        assert_ne!(got.nodes[0].id, got.nodes[1].id);
+        let froms: BTreeSet<&str> = got.edges.iter().map(|e| e.from.as_str()).collect();
+        assert_eq!(froms, BTreeSet::from(["hunk-0-0", "hunk-1-0"]));
+        // Each edge ends at the node of its own path.
+        for e in &got.edges {
+            let n = got.nodes.iter().find(|n| n.id == e.to).expect("node");
+            let want = if e.from == "hunk-0-0" {
+                "a/lib.rs"
+            } else {
+                "b/lib.rs"
+            };
+            assert_eq!(n.path, want);
+        }
+    }
+
+    #[test]
+    fn the_node_cap_counts_every_path_and_sets_symbols_nodes() {
+        let old = "fn a() {\n    1;\n}\nfn b() {\n    1;\n}\nfn c() {\n    1;\n}\n";
+        let new = old.replace("1;", "2;");
+        let case = Case::new(RS, &["x.rs", "y.rs"], Some(old), Some(&new));
+        // 6 symbols over two paths, a cap of 4: the first path's 3, then 1.
+        let _caps = Caps::set(4, MAX_SYMBOL_EDGES);
+        let got = case.run();
+        assert_eq!(got.nodes.len(), 4, "{:?}", got.nodes);
+        assert_eq!(got.incomplete, ["symbols_nodes"]);
+        let on_y = got.nodes.iter().filter(|n| n.path == "y.rs").count();
+        assert_eq!(on_y, 1, "file order, then definition order");
+        // A cap that fits exactly says nothing.
+        let _caps = Caps::set(6, MAX_SYMBOL_EDGES);
+        let got = case.run();
+        assert_eq!(got.nodes.len(), 6);
+        assert!(got.incomplete.is_empty());
+        // No edge ends at a symbol that has no node.
+        let ids: BTreeSet<&str> = got.nodes.iter().map(|n| n.id.as_str()).collect();
+        assert!(got.edges.iter().all(|e| ids.contains(e.to.as_str())));
+    }
+
+    #[test]
+    fn the_edge_cap_sets_symbols_links_and_leaves_no_node_without_an_edge() {
+        let old = "fn a() {\n    1;\n}\nfn b() {\n    1;\n}\nfn c() {\n    1;\n}\n";
+        let new = old.replace("1;", "2;");
+        let case = Case::new(RS, &["x.rs"], Some(old), Some(&new));
+        let _caps = Caps::set(MAX_SYMBOL_NODES, 2);
+        let got = case.run();
+        assert_eq!((got.nodes.len(), got.edges.len()), (2, 2), "{got:?}");
+        assert_eq!(got.incomplete, ["symbols_links"]);
+        let ids: BTreeSet<&str> = got.edges.iter().map(|e| e.to.as_str()).collect();
+        assert!(got.nodes.iter().all(|n| ids.contains(n.id.as_str())));
+    }
+
+    #[test]
+    fn a_cut_in_the_links_and_a_skipped_name_set_their_codes() {
+        let one = |cut: bool, names_skipped: bool| {
+            let mut case = Case::new(RS, &["x.rs"], Some(FN_OLD), Some(FN_OLD));
+            case.changed[0].changes = Rc::new(Changes {
+                changed: Vec::new(),
+                cut,
+                names_skipped,
+            });
+            case.run().incomplete
+        };
+        assert!(one(false, false).is_empty());
+        assert_eq!(one(true, false), ["symbols_links"]);
+        assert_eq!(one(false, true), ["symbols_names"]);
+        assert_eq!(one(true, true), ["symbols_links", "symbols_names"]);
+    }
+
+    #[test]
+    fn a_name_with_a_control_or_bidi_mark_is_escaped_with_its_exact_bytes() {
+        // A hostile model: no parser gives such an identifier, but the stage
+        // reads the name from the bytes a `Def` points at.
+        let src: &[u8] = b"fn a\x1b\xe2\x80\xaeb\xff() {}\n";
+        let name = 4..src.len() - 6;
+        let name_bytes = src.get(name.clone()).expect("name").to_vec();
+        assert_eq!(name_bytes, b"a\x1b\xe2\x80\xaeb\xff");
+        let def = Def {
+            kind: SymKind::Function,
+            name: u32::try_from(name.start).unwrap()..u32::try_from(name.end).unwrap(),
+            start_byte: 0,
+            end_byte: u32::try_from(src.len()).unwrap(),
+            first_row: 0,
+            last_row: 0,
+            header_rows: 1,
+        };
+        let syms = Rc::new(Symbols {
+            defs: vec![def],
+            idents: Vec::new(),
+            names_skipped: false,
+        });
+        let mut case = Case::new(
+            RS,
+            &["p/x.rs"],
+            Some("fn a() {}\n"),
+            Some("fn a() { 1; }\n"),
+        );
+        case.changed[0].new_symbols = Some(Rc::clone(&syms));
+        case.changed[0].new_src = Rc::new(src.to_vec());
+        case.changed[0].changes = Rc::new(Changes {
+            changed: vec![Changed {
+                def: 0,
+                side: Side::Added,
+                state: SymState::Modified,
+                hunks: vec![(0, Via::Overlap)],
+            }],
+            cut: false,
+            names_skipped: false,
+        });
+        let got = case.run();
+        assert_eq!(got.nodes.len(), 1, "{got:?}");
+        let s = got.nodes[0].symbol.as_ref().expect("symbol");
+        assert_eq!(s.name, crate::escape_text(&name_bytes));
+        assert!(
+            !s.name.contains('\x1b') && !s.name.contains('\u{202e}'),
+            "{:?}",
+            s.name
+        );
+        assert_eq!(s.name_bytes_hex, hex(&name_bytes));
+        assert_eq!(
+            got.nodes[0].id,
+            symbol_id(
+                RS,
+                SpanSide::New,
+                b"p/x.rs",
+                SymKind::Function,
+                &name_bytes,
+                0
+            )
+        );
+    }
+
+    #[test]
+    fn a_path_with_a_control_character_or_non_utf8_bytes_is_escaped_with_hex() {
+        let new = FN_OLD.replace("one()", "uno()");
+        let mut case = Case::new(RS, &["x.rs"], Some(FN_OLD), Some(&new));
+        let path: &[u8] = b"d\xff\x1b/\xe2\x80\xae.rs";
+        case.paths = vec![path.to_vec()];
+        let got = case.run();
+        let n = &got.nodes[0];
+        assert_eq!(n.path, crate::escape_text(path));
+        assert!(!n.path.contains('\x1b'));
+        assert_eq!(n.path_bytes_hex, hex(path));
+        assert_eq!(
+            n.id,
+            symbol_id(RS, SpanSide::New, path, SymKind::Function, b"alpha", 0)
+        );
+    }
+
+    #[test]
+    fn a_hostile_changes_list_makes_no_node_and_no_panic() {
+        // A def index, a hunk index and a name range that point nowhere.
+        let mut case = Case::new(RS, &["x.rs"], Some(FN_OLD), Some(FN_OLD));
+        let bad = |def: u32, hunk: u32| Changed {
+            def,
+            side: Side::Added,
+            state: SymState::Modified,
+            hunks: vec![(hunk, Via::Overlap)],
+        };
+        case.changed[0].changes = Rc::new(Changes {
+            changed: vec![bad(99, 0), bad(0, 99)],
+            cut: false,
+            names_skipped: false,
+        });
+        let got = case.run();
+        assert!(got.nodes.is_empty() && got.edges.is_empty(), "{got:?}");
     }
 }
