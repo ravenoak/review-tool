@@ -1249,6 +1249,9 @@ fn every_hunk_has_kinds_and_ids() {
                 ContentKind::Generated
             } else if path.ends_with(".txt") || path.ends_with(".md") {
                 ContentKind::Prose
+            } else if path.ends_with(".json") {
+                // `parse_reasons` has one config file (R46).
+                ContentKind::Config
             } else {
                 ContentKind::Code
             };
