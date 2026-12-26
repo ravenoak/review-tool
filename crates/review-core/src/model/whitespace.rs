@@ -1382,7 +1382,11 @@ pub fn tally(items: &[&str]) -> BTreeMap<String, u32> {
         let toks: Vec<Tok> = b.facts.tokens.clone().expect("tokens");
         let (mut semantic, mut reflow, mut skipped) = (0usize, 0usize, 0usize);
         let (mut hunks_total, mut hunks_true) = (0usize, 0usize);
-        for i in 0..200u64 {
+        // 400 draws: since G1 to G4 the generator's added spaces between adjacent
+        // tokens are not whole-file token-equal, so the filter below drops them
+        // and fewer than 30 reflow mutants survive 200 draws. The thresholds are
+        // the same.
+        for i in 0..400u64 {
             let mut rng = Rng::new(i);
             let is_semantic = i % 2 == 0;
             let mut edits = Vec::new();
