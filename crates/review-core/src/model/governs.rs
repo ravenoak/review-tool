@@ -396,7 +396,7 @@ pub(crate) fn governs(
                 from,
                 h.id.clone(),
                 Provenance::Deterministic,
-                vec![hunk_span(h)],
+                vec![hunk_span(h, files)],
                 1,
                 Some(scope),
             ));

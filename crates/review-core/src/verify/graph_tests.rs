@@ -903,12 +903,14 @@ fn an_added_node_with_its_edge_fails_the_recompute() {
     let mut m = f.m.clone();
     let node = forged_node("zz/AGENTS.md");
     let h = m.hunks[0].clone();
+    // Hunk 0 has no new lines: its span is on the old side (R72).
+    let own = crate::model::graph::hunk_span(&h, &m.files);
     let edge = Edge::new(
         EdgeKind::Governs,
         node.id.clone(),
         h.id.clone(),
         Provenance::Deterministic,
-        vec![new_span(&h)],
+        vec![own],
         1,
         Some(Scope::Directory),
     )

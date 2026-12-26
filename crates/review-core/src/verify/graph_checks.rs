@@ -17,7 +17,9 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::escape_text;
-use crate::model::graph::{DocState, Edge, EdgeKind, Span, SpanSide, doc_id, provenance_allowed};
+use crate::model::graph::{
+    DocState, Edge, EdgeKind, Span, SpanSide, doc_id, provenance_allowed, span_side,
+};
 use crate::model::items::{MAX_EVIDENCE_ITEMS, MAX_MOVE_ITEMS, trimmed_lines};
 use crate::model::whitespace::line_starts;
 
@@ -204,7 +206,11 @@ pub(super) fn check_graph(model: &Model, opts: &Options) -> Result<(), Error> {
                 };
                 s.side == side && s.len >= 2 && hunk.is_some_and(|h| inside(s, h))
             } else {
-                from_hunk.is_some_and(|h| inside(s, h)) || inside(s, to_hunk)
+                // Inside one of the two hunks, on the side `span_side` gives
+                // that hunk: the engine's own function (R70, R72).
+                let on =
+                    |h: &ModelHunk| inside(s, h) && s.side == span_side(h, model.files.get(h.file));
+                from_hunk.is_some_and(on) || on(to_hunk)
             };
             if !fits {
                 return Err(bad("outside its hunk"));

@@ -923,7 +923,7 @@ pub(crate) fn build_model_inner(
 
     // The labels come last: a move needs every hunk of the model (R64).
     let relations = kinds::label(&mut hunks, &inputs);
-    let mut edges = super::graph::group_edges(&relations.groups, &hunks);
+    let mut edges = super::graph::group_edges(&relations.groups, &hunks, &files);
     edges.extend(move_edges(&pair_items(&move_items), &hunks));
     drop(move_items);
     // Docs of the rules commit's tree govern hunks (R72, I4).

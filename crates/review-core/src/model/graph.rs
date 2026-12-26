@@ -11,8 +11,8 @@ use std::collections::BTreeSet;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::ModelHunk;
 use super::kinds::EditGroup;
+use super::{ModelFile, ModelHunk};
 
 /// The domain tag of a `doc` node id.
 const DOC_DOMAIN: &[u8] = b"gov1";
@@ -203,23 +203,40 @@ pub fn finish(mut nodes: Vec<Node>, mut edges: Vec<Edge>) -> (Vec<Node>, Vec<Edg
     (nodes, edges)
 }
 
-/// The span a hunk covers: the new side, or the old side for a hunk with no
-/// new lines.
-pub(super) fn hunk_span(h: &ModelHunk) -> Span {
-    if h.new_len > 0 {
-        Span {
-            file: h.file,
-            side: SpanSide::New,
-            start: h.new_start,
-            len: h.new_len,
-        }
-    } else {
-        Span {
-            file: h.file,
-            side: SpanSide::Old,
-            start: h.old_start,
-            len: h.old_len,
-        }
+/// The side a hunk's span lives on (R70, R72). The one function of the engine
+/// and the verifier, so they cannot disagree about it.
+///
+/// A file with one side only has the span on it: the new side for an added
+/// file, the old side for a deleted one, even when the hunk has no lines (a
+/// binary, an empty file, a symlink or a submodule). A file with both sides has
+/// it on the new side, or on the old side for a hunk that removes lines and adds
+/// none. A hunk with no lines of a file with both sides is on the new side.
+pub(crate) fn span_side(h: &ModelHunk, file: Option<&ModelFile>) -> SpanSide {
+    let has = |hex: fn(&ModelFile) -> &Option<String>| file.is_some_and(|f| hex(f).is_some());
+    let (old, new) = (
+        has(|f| &f.old_path_bytes_hex),
+        has(|f| &f.new_path_bytes_hex),
+    );
+    match (old, new) {
+        (true, false) => SpanSide::Old,
+        (false, true) => SpanSide::New,
+        _ if h.new_len == 0 && h.old_len > 0 => SpanSide::Old,
+        _ => SpanSide::New,
+    }
+}
+
+/// The span a hunk covers, on the side `span_side` names.
+pub(crate) fn hunk_span(h: &ModelHunk, files: &[ModelFile]) -> Span {
+    let side = span_side(h, files.get(h.file));
+    let (start, len) = match side {
+        SpanSide::Old => (h.old_start, h.old_len),
+        SpanSide::New => (h.new_start, h.new_len),
+    };
+    Span {
+        file: h.file,
+        side,
+        start,
+        len,
     }
 }
 
@@ -231,7 +248,11 @@ pub(super) fn hunk_span(h: &ModelHunk) -> Span {
 /// A hunk is in at most one role, the first of member, deviant, weak deviant,
 /// and never has an edge to itself. A `HunkRef.hunk` that names no hunk is
 /// skipped. The work is linear in the group sizes.
-pub(crate) fn group_edges(groups: &[EditGroup], hunks: &[ModelHunk]) -> Vec<Edge> {
+pub(crate) fn group_edges(
+    groups: &[EditGroup],
+    hunks: &[ModelHunk],
+    files: &[ModelFile],
+) -> Vec<Edge> {
     let mut edges = Vec::new();
     for g in groups {
         let rep = g
@@ -241,7 +262,7 @@ pub(crate) fn group_edges(groups: &[EditGroup], hunks: &[ModelHunk]) -> Vec<Edge
             .filter(|&i| i < hunks.len())
             .min_by(|&a, &b| hunks[a].id.as_bytes().cmp(hunks[b].id.as_bytes()));
         let Some(rep) = rep else { continue };
-        let rep_span = hunk_span(&hunks[rep]);
+        let rep_span = hunk_span(&hunks[rep], files);
         let mut seen = BTreeSet::from([rep]);
         let roles = [
             (&g.members, EdgeKind::SameEditAs, Provenance::Deterministic),
@@ -269,7 +290,7 @@ pub(crate) fn group_edges(groups: &[EditGroup], hunks: &[ModelHunk]) -> Vec<Edge
                     hunks[i].id.clone(),
                     hunks[rep].id.clone(),
                     provenance,
-                    vec![hunk_span(&hunks[i]), rep_span],
+                    vec![hunk_span(&hunks[i], files), rep_span],
                     2,
                     None,
                 );
@@ -545,6 +566,26 @@ mod tests {
         }
     }
 
+    /// One modified file, with both sides, for each hunk of the list.
+    fn files_for(hunks: &[ModelHunk]) -> Vec<ModelFile> {
+        let hex = Some("612e7273".to_owned());
+        hunks
+            .iter()
+            .map(|_| ModelFile {
+                status: "modified".to_owned(),
+                old_path: Some("a.rs".to_owned()),
+                new_path: Some("a.rs".to_owned()),
+                old_path_bytes_hex: hex.clone(),
+                new_path_bytes_hex: hex.clone(),
+                old_mode: Some("100644".to_owned()),
+                new_mode: Some("100644".to_owned()),
+                old_oid: None,
+                new_oid: None,
+                similarity_percent: None,
+            })
+            .collect()
+    }
+
     fn at(hunk: usize, file: usize) -> HunkRef {
         HunkRef {
             file: u32::try_from(file).expect("file"),
@@ -590,7 +631,7 @@ mod tests {
         assert_eq!(ids[1], "h00");
         let hunks = hunks_with(&ids);
         let members: Vec<usize> = (0..12).collect();
-        let edges = group_edges(&[group(&members, &[], &[])], &hunks);
+        let edges = group_edges(&[group(&members, &[], &[])], &hunks, &files_for(&hunks));
         assert_eq!(edges.len(), 11);
         let mut froms = Vec::new();
         for e in &edges {
@@ -609,7 +650,7 @@ mod tests {
     fn the_representative_is_chosen_by_the_bytes_of_the_id() {
         // As bytes "h10" < "h9"; as numbers 9 < 10.
         let hunks = hunks_with(&["h9", "h10", "h8x"]);
-        let edges = group_edges(&[group(&[0, 1, 2], &[], &[])], &hunks);
+        let edges = group_edges(&[group(&[0, 1, 2], &[], &[])], &hunks, &files_for(&hunks));
         assert_eq!(
             shape(&edges),
             [
@@ -632,7 +673,7 @@ mod tests {
     #[test]
     fn a_deviant_has_one_deviates_from_edge_and_no_same_edit_as() {
         let hunks = hunks_with(&["b", "a", "c", "z"]);
-        let edges = group_edges(&[group(&[0, 1, 2], &[3], &[])], &hunks);
+        let edges = group_edges(&[group(&[0, 1, 2], &[3], &[])], &hunks, &files_for(&hunks));
         assert_eq!(edges.len(), 3, "two members and one deviant");
         let from_z: Vec<_> = edges.iter().filter(|e| e.from == "z").collect();
         assert_eq!(from_z.len(), 1);
@@ -650,7 +691,7 @@ mod tests {
     #[test]
     fn a_weak_deviant_edge_is_approximate() {
         let hunks = hunks_with(&["b", "a", "z", "y"]);
-        let edges = group_edges(&[group(&[0, 1], &[2], &[3])], &hunks);
+        let edges = group_edges(&[group(&[0, 1], &[2], &[3])], &hunks, &files_for(&hunks));
         assert_eq!(
             shape(&edges),
             [
@@ -680,7 +721,7 @@ mod tests {
     fn two_groups_do_not_link() {
         let hunks = hunks_with(&["a1", "a2", "a3", "b1", "b2", "bd", "ad"]);
         let groups = [group(&[0, 1, 2], &[6], &[]), group(&[3, 4], &[5], &[])];
-        let edges = group_edges(&groups, &hunks);
+        let edges = group_edges(&groups, &hunks, &files_for(&hunks));
         assert_eq!(edges.len(), 2 + 1 + 1 + 1);
         for e in &edges {
             let side = |id: &str| id.chars().next();
@@ -694,7 +735,7 @@ mod tests {
     #[test]
     fn a_group_of_one_member_has_no_same_edit_as_but_its_deviants_point_at_it() {
         let hunks = hunks_with(&["m", "d1", "d2"]);
-        let edges = group_edges(&[group(&[0], &[1], &[2])], &hunks);
+        let edges = group_edges(&[group(&[0], &[1], &[2])], &hunks, &files_for(&hunks));
         assert_eq!(
             shape(&edges),
             [
@@ -720,7 +761,7 @@ mod tests {
         // Hunk 2 has no new lines: its span is on the old side.
         hunks[2].new_len = 0;
         hunks[2].new_start = 0;
-        let edges = group_edges(&[group(&[0, 1, 2], &[3], &[])], &hunks);
+        let edges = group_edges(&[group(&[0, 1, 2], &[3], &[])], &hunks, &files_for(&hunks));
         let by_from = |id: &str| {
             edges
                 .iter()
@@ -761,7 +802,7 @@ mod tests {
         // too; hunk 3 is listed twice as a member.
         let hunks = hunks_with(&["a", "b", "c", "d"]);
         let g = group(&[0, 1, 3, 3], &[1, 2, 0], &[1, 2]);
-        let edges = group_edges(&[g], &hunks);
+        let edges = group_edges(&[g], &hunks, &files_for(&hunks));
         for e in &edges {
             assert_ne!(e.from, e.to);
         }
@@ -793,11 +834,47 @@ mod tests {
     #[test]
     fn a_group_without_members_has_no_edges_and_a_bad_index_is_skipped() {
         let hunks = hunks_with(&["a", "b"]);
-        assert!(group_edges(&[group(&[], &[1], &[])], &hunks).is_empty());
-        assert!(group_edges(&[], &hunks).is_empty());
+        assert!(group_edges(&[group(&[], &[1], &[])], &hunks, &files_for(&hunks)).is_empty());
+        assert!(group_edges(&[], &hunks, &files_for(&hunks)).is_empty());
         // An index past the end names no hunk: no panic, no edge for it.
-        let edges = group_edges(&[group(&[0, 1, 7], &[9], &[])], &hunks);
+        let edges = group_edges(&[group(&[0, 1, 7], &[9], &[])], &hunks, &files_for(&hunks));
         assert_eq!(edges.len(), 1);
         assert_eq!((edges[0].from.as_str(), edges[0].to.as_str()), ("b", "a"));
+    }
+
+    #[test]
+    fn the_span_side_follows_the_file_and_then_the_lines() {
+        let both = files_for(&[hunk("a", 0)]).remove(0);
+        let added = ModelFile {
+            old_path_bytes_hex: None,
+            ..both.clone()
+        };
+        let deleted = ModelFile {
+            new_path_bytes_hex: None,
+            ..both.clone()
+        };
+        let with = |old_len: usize, new_len: usize| ModelHunk {
+            old_len,
+            new_len,
+            ..hunk("a", 0)
+        };
+        // (file, old_len, new_len, side)
+        let table = [
+            (Some(&added), 0, 0, SpanSide::New),
+            (Some(&added), 0, 3, SpanSide::New),
+            (Some(&deleted), 0, 0, SpanSide::Old),
+            (Some(&deleted), 3, 0, SpanSide::Old),
+            (Some(&both), 0, 0, SpanSide::New),
+            (Some(&both), 3, 0, SpanSide::Old),
+            (Some(&both), 3, 2, SpanSide::New),
+            (Some(&both), 0, 2, SpanSide::New),
+            // A hunk whose file is not in the list: the lines decide.
+            (None, 3, 0, SpanSide::Old),
+            (None, 0, 0, SpanSide::New),
+        ];
+        for (file, old_len, new_len, want) in table {
+            let got = span_side(&with(old_len, new_len), file);
+            assert_eq!(got, want, "{old_len} old lines, {new_len} new lines");
+        }
     }
 }
