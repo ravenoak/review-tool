@@ -309,6 +309,40 @@ mod tests {
         assert_eq!(g[0].deviants, vec![5]);
     }
 
+    /// A pure insertion has no removed side to deviate from: every insertion
+    /// shares the digest of the empty side, so without a guard each unrelated
+    /// insertion would be a deviant of the largest header group (F3 of the M1.4
+    /// review).
+    #[test]
+    fn a_pure_insertion_group_owns_no_deviants() {
+        let mut metas: Vec<_> = (0..3).map(|i| Some(mk("", HEADER, i))).collect();
+        metas.push(Some(mk("", "fn unrelated() {}\n", 3)));
+        metas.push(Some(mk("", "fn another() {}\n", 4)));
+        let g = groups(&metas);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].members, vec![0, 1, 2]);
+        assert!(g[0].deviants.is_empty(), "{:?}", g[0].deviants);
+    }
+
+    /// A pure deletion group still owns its deviants: same removed text, other
+    /// added text, and an empty added side is another added text.
+    #[test]
+    fn a_pure_deletion_group_keeps_its_deviants() {
+        let r = "let value = compute(1);\n";
+        let mut metas = many(3, r, "");
+        // The same removed text, added text that is not empty.
+        metas.push(Some(mk(r, "let value = compute(2);\n", 3)));
+        let g = groups(&metas);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].deviants, vec![3]);
+        // The reverse: a group that adds text, and a hunk that only deletes.
+        let mut metas = many(3, r, "let value = compute(2);\n");
+        metas.push(Some(mk(r, "", 3)));
+        let g = groups(&metas);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].deviants, vec![3]);
+    }
+
     #[test]
     fn two_small_hunks_with_the_removed_side_of_a_group_are_its_deviants() {
         let r = "let value = compute(1);\n";
