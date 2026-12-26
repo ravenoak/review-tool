@@ -31,7 +31,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tree_sitter::{ParseOptions, Parser};
+use tree_sitter::{ParseOptions, Parser, Tree};
 
 use crate::model::Reason;
 use crate::model::language::Language;
@@ -283,6 +283,24 @@ impl Parsers {
         src: &[u8],
         limits: Limits,
     ) -> (Verdict, Counters) {
+        let (verdict, counters, _) = self.parse_with(lang, src, limits, |_| ());
+        (verdict, counters)
+    }
+
+    /// `check_with`, and on `Verdict::Clean` the answer of `f` on the tree (R62).
+    /// `f` runs once, after the `has_error` check, and the tree is dropped when it
+    /// returns: the tree is visible only inside the closure, and `R` cannot borrow
+    /// it (a closure that returns the tree, or a node of it, does not compile,
+    /// because the tree's lifetime is local to this call). The closure adds no
+    /// parse, no bytes served and no callbacks, so R56 charges the side once. Any
+    /// walk inside `f` must be iterative (R60).
+    pub(crate) fn parse_with<R>(
+        &mut self,
+        lang: Language,
+        src: &[u8],
+        limits: Limits,
+        f: impl FnOnce(&Tree) -> R,
+    ) -> (Verdict, Counters, Option<R>) {
         let none = Counters {
             served: 0,
             callbacks: 0,
@@ -292,16 +310,16 @@ impl Parsers {
         // Over the side cap nothing is parsed, so no memory goes to a tree of
         // a side of any size a caller lets in (F4).
         if src.len() > MAX_PARSE_SIDE_BYTES {
-            return (Verdict::Budget(BudgetKind::SideTooLarge), none);
+            return (Verdict::Budget(BudgetKind::SideTooLarge), none, None);
         }
         // The reader serves whole characters, and says so only for UTF-8: a
         // source that is not never reaches it. The engine checks first
         // (`non_utf8`); this is the guarantee that does not rest on the caller.
         if std::str::from_utf8(src).is_err() {
-            return (Verdict::Error(ErrorKind::Internal), none);
+            return (Verdict::Error(ErrorKind::Internal), none, None);
         }
         let Some(entry) = self.entry(lang) else {
-            return (Verdict::Error(ErrorKind::Internal), none);
+            return (Verdict::Error(ErrorKind::Internal), none, None);
         };
         entry.recovery.store(false, Ordering::Relaxed);
         let len = u64::try_from(src.len()).unwrap_or(u64::MAX);
@@ -364,7 +382,9 @@ impl Parsers {
             root_end_byte,
             recovery_seen,
         };
-        (verdict, counters)
+        // RED stub (R62): the closure is not run yet.
+        let _ = (tree, f);
+        (verdict, counters, None)
     }
 }
 
@@ -948,5 +968,125 @@ mod tests {
         assert_eq!(v, Verdict::Budget(BudgetKind::SideTooLarge));
         assert_eq!((c.served, c.callbacks, c.root_end_byte), (0, 0, 0));
         assert_eq!(PARSES.with(|c| c.get()), 0, "no parse was made");
+    }
+    // ---- R62: facts from the same parse ----
+
+    /// Every node of a tree, by a `TreeCursor` (never by recursion).
+    fn count_nodes(tree: &Tree) -> u64 {
+        let mut cursor = tree.walk();
+        let mut n = 1u64;
+        'walk: loop {
+            if cursor.goto_first_child() {
+                n += 1;
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    break 'walk;
+                }
+            }
+            n += 1;
+        }
+        n
+    }
+
+    /// R62: `parse_with` gives the verdict and the counters of `check_with` for
+    /// valid, error, hostile, invalid and oversize inputs, whether the closure
+    /// does nothing or walks the whole tree. It makes one parse and serves no
+    /// byte more. The closure runs once, and only on `Clean`, and it sees the tree
+    /// of this input.
+    ///
+    /// The tree cannot be kept: `R` cannot borrow it, so a closure like
+    /// `|t| t.root_node()` does not compile (the node borrows a tree that the
+    /// call drops). There is no test for that, as it is a compile error.
+    #[test]
+    fn parse_with_gives_the_same_verdict_and_counters_as_check_with() {
+        let inputs: Vec<(&str, Language, Vec<u8>)> = vec![
+            (
+                "py valid",
+                Language::Python,
+                b"x = 1
+"
+                .to_vec(),
+            ),
+            ("py empty", Language::Python, Vec::new()),
+            ("rs valid", Language::Rust, b"fn main() {}\n".to_vec()),
+            ("py [[[", Language::Python, brackets(1000)),
+            (
+                "py error",
+                Language::Python,
+                b"def b(:\n    pass\n".to_vec(),
+            ),
+            ("rs error", Language::Rust, b"fn a( {".to_vec()),
+            ("rs tree error", Language::Rust, repeat("m!{", 24)),
+            ("py ~in ", Language::Python, repeat("~in ", 8 * 1024)),
+            ("py \\t=~", Language::Python, repeat("\t=~", 4 * 1024)),
+            ("rs raw flood", Language::Rust, repeat("r#\"", 64 * 1024)),
+            (
+                "rs not utf-8",
+                Language::Rust,
+                b"fn a() {}\n\xe2\x82".to_vec(),
+            ),
+            ("py over 1 MiB", Language::Python, repeat("x", MIB + 1)),
+        ];
+        let mut parsers = Parsers::new();
+        for (what, lang, src) in inputs {
+            let (v, c) = Parsers::new().check_with(lang, &src, Limits::DEFAULT);
+            // A side that is not UTF-8 or is over the cap is not parsed at all.
+            let parsed =
+                usize::from(std::str::from_utf8(&src).is_ok() && src.len() <= MAX_PARSE_SIDE_BYTES);
+            // A closure that does nothing, and one that walks the whole tree.
+            for walks in [false, true] {
+                let ran = Cell::new(0u32);
+                let (p0, s0, c0) = (
+                    PARSES.with(|p| p.get()),
+                    SERVED_TOTAL.with(|p| p.get()),
+                    CALLBACKS_TOTAL.with(|p| p.get()),
+                );
+                let (v2, c2, r) = parsers.parse_with(lang, &src, Limits::DEFAULT, |tree| {
+                    ran.set(ran.get() + 1);
+                    let nodes = if walks { count_nodes(tree) } else { 0 };
+                    (tree.root_node().end_byte(), nodes)
+                });
+                assert_eq!((v2, c2), (v, c), "{what} walks={walks}");
+                assert_eq!(
+                    PARSES.with(|p| p.get()) - p0,
+                    parsed,
+                    "{what}: one parse, and the closure adds none"
+                );
+                assert_eq!(SERVED_TOTAL.with(|p| p.get()) - s0, c.served, "{what}");
+                assert_eq!(
+                    CALLBACKS_TOTAL.with(|p| p.get()) - c0,
+                    c.callbacks,
+                    "{what}"
+                );
+                if v == Verdict::Clean {
+                    assert_eq!(ran.get(), 1, "{what}: the closure runs once");
+                    let (end, nodes) = r.expect("a clean parse gives the result");
+                    assert_eq!(end, c.root_end_byte, "{what}: the tree of this input");
+                    assert_eq!(nodes > 0, walks, "{what}");
+                } else {
+                    assert_eq!(ran.get(), 0, "{what}: no closure on {v:?}");
+                    assert!(r.is_none(), "{what}");
+                }
+            }
+        }
+    }
+
+    /// A cancelled parse resets the parser: the closure of the next `parse_with`
+    /// sees the tree of the next file, not the old one.
+    #[test]
+    fn parse_with_after_a_cancelled_parse_sees_the_next_file() {
+        let mut parsers = Parsers::new();
+        let hostile = repeat("~in ", 64 * 1024);
+        let (v, _, r) = parsers.parse_with(Language::Python, &hostile, Limits::DEFAULT, |_| ());
+        assert_eq!(v, Verdict::Error(ErrorKind::Recovery));
+        assert!(r.is_none());
+        let (v, c, r) = parsers.parse_with(Language::Python, b"x = 1\n", Limits::DEFAULT, |t| {
+            t.root_node().end_byte()
+        });
+        assert_eq!(v, Verdict::Clean);
+        assert_eq!(r, Some(6));
+        assert_eq!(c.root_end_byte, 6);
     }
 }

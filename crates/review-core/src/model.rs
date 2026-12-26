@@ -240,6 +240,12 @@ pub const CONFIG_PATH: &str = ".review-tool/config.toml";
 mod builder;
 pub(crate) mod classify;
 pub(crate) mod content;
+// Nothing outside the tests reads the facts until the engine uses them (M1.4, Task 19).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by the engine from Task 19")
+)]
+mod facts;
 pub(crate) mod flags;
 pub(crate) mod language;
 mod not_analyzed;
