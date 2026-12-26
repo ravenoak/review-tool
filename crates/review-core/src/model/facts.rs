@@ -53,8 +53,9 @@ pub(crate) const GAP: u16 = u16::MAX;
 /// Bit 0 of `Tok::bits`: inside a node whose kind starts with `token_` (a macro
 /// or attribute token tree).
 pub(crate) const IN_MACRO: u8 = 1;
-/// Bit 1 of `Tok::bits`: a previous token exists and no byte lies between it and
-/// this token. Set for every token and every `GAP`, inside a token tree or not.
+/// Bit 1 of `Tok::bits`: a previous token exists, no byte lies between it and
+/// this token, and the previous token does not end in whitespace (a doc comment
+/// keeps its line ending, which already separates the runs). Set for every token and every `GAP`, inside a token tree or not.
 /// Inside one a macro can see the space (`stringify!(a+b)` and `stringify!(a + b)`
 /// differ). Outside one rustc can: it lexes each maximal run of non-whitespace
 /// bytes on its own, and tree-sitter splits a run into more tokens than rustc
@@ -208,11 +209,20 @@ impl Tokens<'_> {
 
     /// Add a token. `IN_MACRO` is set if `in_macro`, or (for a gap) if the token
     /// before was inside one. `ADJACENT` is set if a token before it ends where
-    /// this one starts, whatever the token is.
+    /// this one starts and does not end in whitespace, whatever the token is.
     fn push(&mut self, kind: u16, start: usize, end: usize, in_macro: bool) -> Option<()> {
         let prev = self.out.last().copied();
         let in_macro = in_macro || (kind == GAP && prev.is_some_and(|p| p.bits & IN_MACRO != 0));
-        let adjacent = prev.is_some_and(|p| p.end as usize == start);
+        // A token that ends in whitespace (a doc comment or a shebang keeps its
+        // line ending) already puts a run boundary before the next token, so the
+        // next token is not adjacent to it (H1, H2 of the third M1.4 review).
+        let adjacent = prev.is_some_and(|p| {
+            p.end as usize == start
+                && p.end
+                    .checked_sub(1)
+                    .and_then(|i| self.src.get(i as usize))
+                    .is_some_and(|&b| !is_space(b))
+        });
         let bits = (u8::from(in_macro) * IN_MACRO) | (u8::from(adjacent) * ADJACENT);
         self.out.push(Tok {
             kind,
@@ -502,8 +512,9 @@ fn main() {
         assert!(in_macro > 0 && in_macro < 40, "{in_macro}");
     }
 
-    /// Bit 1 is set on every token that has a previous token and no byte between
-    /// them, inside a token tree or not (G1 to G4 of the M1.4 re-review: rustc
+    /// Bit 1 is set on every token that has a previous token, no byte between
+    /// them and a previous token that does not end in whitespace, inside a token
+    /// tree or not (G1 to G4 of the M1.4 re-review: rustc
     /// lexes each run of non-whitespace bytes on its own). It is never set on the
     /// first token, and never where a byte lies between.
     #[test]
@@ -511,7 +522,11 @@ fn main() {
         let tokens = rust(SAMPLE).tokens.expect("tokens");
         let mut adjacent_outside_macro = 0;
         for (i, t) in tokens.iter().enumerate() {
-            let want = i > 0 && tokens[i - 1].end == t.start;
+            // Not adjacent after a token that ends in whitespace (a doc comment
+            // keeps its line ending: H1 of the third M1.4 review).
+            let want = i > 0
+                && tokens[i - 1].end == t.start
+                && !is_space(SAMPLE.as_bytes()[tokens[i - 1].end as usize - 1]);
             assert_eq!(t.bits & ADJACENT != 0, want, "{i}: {t:?}");
             if want && t.bits & IN_MACRO == 0 {
                 adjacent_outside_macro += 1;

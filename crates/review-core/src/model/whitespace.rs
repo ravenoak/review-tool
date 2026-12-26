@@ -974,7 +974,15 @@ pub fn run(items: &[u8]) -> u8 {
         for w in toks.windows(2) {
             let (first, next) = (w[0], w[1]);
             let (pos, gap) = (first.end as usize, (next.start - first.end) as usize);
+            // A token that ends in whitespace (a doc comment keeps its line ending)
+            // is not adjacent to the next one in the sense of rule B (H1 of the third
+            // review), so a space added after it is a plain re-indent.
+            let ends_in_space = pos
+                .checked_sub(1)
+                .and_then(|i| base.get(i))
+                .is_some_and(|&c| matches!(c, b' ' | b'\t' | b'\r' | b'\n'));
             let edit = match (gap, base.get(pos)) {
+                (0, _) if ends_in_space => continue,
                 (0, _) => Edit {
                     pos,
                     del: 0,
