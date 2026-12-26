@@ -6,7 +6,10 @@
 //! as mechanical only if it passes the gate: at least 3 members, at least 16
 //! non-whitespace bytes per hunk, the two sides not equal after dropping ASCII
 //! whitespace, and not only punctuation. A hunk in no group that has the
-//! removed digest of a group is a deviant of the largest such group.
+//! removed digest of a group is a deviant of the largest such group. A group of
+//! pure insertions (no removed lines) has no removed side to deviate from, so it
+//! owns no deviants: otherwise every unrelated insertion would be one. A group of
+//! pure deletions keeps its deviants.
 //!
 //! `meta` reads each side once. `groups` sorts the hunks by key, so the work is
 //! `O(n log n)` in the number of hunks, with no comparison between texts.
@@ -162,7 +165,13 @@ pub(crate) fn groups(metas: &[Option<Meta>]) -> Vec<Group> {
     // key, and only a strictly larger group replaces an owner, so a tie keeps
     // the smaller key.
     let mut owner: BTreeMap<[u8; 32], usize> = BTreeMap::new();
+    // A group with no removed lines (a pure insertion) owns nothing: all pure
+    // insertions have the digest of the empty side, so they would all deviate.
+    let empty = scan(&[], 0).0;
     for (g, group) in out.iter().enumerate() {
+        if group.removed == empty {
+            continue;
+        }
         let better = owner
             .get(&group.removed)
             .is_none_or(|&o| group.members.len() > out[o].members.len());
