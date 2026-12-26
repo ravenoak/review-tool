@@ -7,6 +7,7 @@ pub mod id;
 pub mod linediff;
 pub mod model;
 pub mod options;
+mod parse;
 pub mod repo;
 mod text;
 #[rustfmt::skip]

@@ -1,0 +1,621 @@
+//! The parse verdict of one side of one file (ADR 0022, R54 to R60).
+//!
+//! One function parses one side of one file with tree-sitter and says whether it
+//! parsed, was refused as a parse error, or was cut off by a bound. It keeps no
+//! tree (R60): M1.4 adds the code that reads one, and that code must walk it with
+//! a `TreeCursor`, never by recursion, because a 1 MiB file reaches depth 524,289.
+//!
+//! The bound is counters only, never a clock (I5):
+//!
+//! * The input is served in `CHUNK_BYTES` pieces and the bytes served are counted.
+//!   A lexer that re-scans calls the reader again, so the count measures lexer
+//!   work. Past the cap the reader returns nothing, which ends the lexing.
+//! * A logger flags the four C core messages that mark the start of error
+//!   recovery. The logger cannot cancel a parse, so the progress callback (at most
+//!   100 parser actions later) returns `Break`.
+//! * The progress callback counts itself, as a safety net.
+//!
+//! The logger and the progress callback run in `extern "C"` frames: a panic in
+//! either aborts the process. Both use `Cell` and atomics, saturating arithmetic
+//! and `starts_with`, and nothing that can panic.
+// Used by the engine, which a later commit wires in.
+#![cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired into the engine in M1.3 Task 14")
+)]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use tree_sitter::Parser;
+
+use crate::model::language::Language;
+
+/// The size of one piece of input. The bytes served depend on it, so it is part
+/// of the bound's definition and a constant.
+pub(crate) const CHUNK_BYTES: usize = 4096;
+
+/// The prefixes of the C core's log messages that mark error recovery
+/// (`parser.c`: `skip_token symbol:..`, `recover_to_previous state:..`,
+/// `recover_with_missing symbol:..`, `skip_unrecognized_character`). Not
+/// `recover_eof` and not `detect_error`: both are logged for valid files. The
+/// text is not an API, so the crates are pinned with `=` and a test per bump
+/// (`recovery_rule_fires_on_the_four_messages`).
+pub(crate) const RECOVERY_MESSAGES: [&str; 4] = [
+    "skip_token",
+    "recover_to_previous",
+    "recover_with_missing",
+    "skip_unrecognized_character",
+];
+
+/// Whether a log message of the C core marks the start of error recovery. The
+/// logger calls this in an `extern "C"` frame: it must never panic.
+pub(crate) fn is_recovery_message(message: &str) -> bool {
+    RECOVERY_MESSAGES.iter().any(|m| message.starts_with(m))
+}
+
+/// The caps of one parse, as a function of the input length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Limits {
+    /// Bytes served may reach `len * read_factor + read_slack`.
+    pub read_factor: u64,
+    pub read_slack: u64,
+    /// Callbacks may reach `len / callback_divisor + callback_slack`.
+    pub callback_divisor: u64,
+    pub callback_slack: u64,
+}
+
+impl Limits {
+    /// R54: served bytes `8 * len + 4 MiB`, callbacks `len / 8 + 1024`.
+    pub(crate) const DEFAULT: Limits = Limits {
+        read_factor: 8,
+        read_slack: 4 * 1024 * 1024,
+        callback_divisor: 8,
+        callback_slack: 1024,
+    };
+
+    fn read_cap(&self, len: u64) -> u64 {
+        len.saturating_mul(self.read_factor)
+            .saturating_add(self.read_slack)
+    }
+
+    fn callback_cap(&self, len: u64) -> u64 {
+        len.checked_div(self.callback_divisor)
+            .unwrap_or(0)
+            .saturating_add(self.callback_slack)
+    }
+}
+
+/// Why a file is a parse error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ErrorKind {
+    /// The C core started error recovery and the parse was stopped.
+    Recovery,
+    /// The parse finished and the tree has an `ERROR` or `MISSING` node.
+    TreeError,
+    /// No parse could be made (a grammar that did not load).
+    Internal,
+}
+
+/// Which bound stopped the parse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BudgetKind {
+    ReadBytes,
+    Callbacks,
+}
+
+/// The answer for one side of one file (R55).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Clean,
+    Error(ErrorKind),
+    Budget(BudgetKind),
+}
+
+/// What a parse counted, for tests: the same input gives the same numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Counters {
+    pub served: u64,
+    pub callbacks: u64,
+    /// The end byte of the root node, or 0 when no tree came back. Measured: it
+    /// equals the input length for every input tried (clean, and with errors), but
+    /// no code relies on that. The tests use it to tell the tree of one document
+    /// from the tree of another.
+    pub root_end_byte: usize,
+    pub recovery_seen: bool,
+}
+
+/// The verdict from what one parse saw, in the order of R55: the served-bytes
+/// cap, then the callback cap (both a budget), then a recovery stop, then the
+/// tree. `tree_error` is `None` when no tree came back (the parse was
+/// cancelled for a reason that none of the flags names).
+fn decide(
+    read_over: bool,
+    callbacks_over: bool,
+    recovery: bool,
+    tree_error: Option<bool>,
+) -> Verdict {
+    if read_over {
+        Verdict::Budget(BudgetKind::ReadBytes)
+    } else if callbacks_over {
+        Verdict::Budget(BudgetKind::Callbacks)
+    } else if recovery {
+        Verdict::Error(ErrorKind::Recovery)
+    } else {
+        match tree_error {
+            None => Verdict::Error(ErrorKind::Internal),
+            Some(true) => Verdict::Error(ErrorKind::TreeError),
+            Some(false) => Verdict::Clean,
+        }
+    }
+}
+
+/// One tree-sitter parser with the flag its logger sets.
+struct Entry {
+    parser: Parser,
+    recovery: Arc<AtomicBool>,
+}
+
+impl Entry {
+    fn new(lang: Language) -> Option<Entry> {
+        let grammar = match lang {
+            Language::Python => tree_sitter_python::LANGUAGE,
+            Language::Rust => tree_sitter_rust::LANGUAGE,
+        };
+        let mut parser = Parser::new();
+        parser.set_language(&grammar.into()).ok()?;
+        let recovery = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&recovery);
+        parser.set_logger(Some(Box::new(move |_, message| {
+            if is_recovery_message(message) {
+                seen.store(true, Ordering::Relaxed);
+            }
+        })));
+        Some(Entry { parser, recovery })
+    }
+}
+
+/// One parser per language, each built on first use and reused for every file.
+/// A parse that was cancelled resets its parser, so a file never sees the
+/// leftovers of another.
+#[derive(Default)]
+pub(crate) struct Parsers {
+    python: Option<Entry>,
+    rust: Option<Entry>,
+}
+
+impl Parsers {
+    pub(crate) fn new() -> Parsers {
+        Parsers::default()
+    }
+
+    fn entry(&mut self, lang: Language) -> Option<&mut Entry> {
+        let slot = match lang {
+            Language::Python => &mut self.python,
+            Language::Rust => &mut self.rust,
+        };
+        if slot.is_none() {
+            *slot = Entry::new(lang);
+        }
+        slot.as_mut()
+    }
+
+    /// The verdict for `src`, which the caller has checked is UTF-8.
+    pub(crate) fn check(&mut self, lang: Language, src: &[u8]) -> Verdict {
+        self.check_counted(lang, src).0
+    }
+
+    pub(crate) fn check_counted(&mut self, lang: Language, src: &[u8]) -> (Verdict, Counters) {
+        self.check_with(lang, src, Limits::DEFAULT)
+    }
+
+    /// RED stub: fails closed, every file is an internal error.
+    pub(crate) fn check_with(
+        &mut self,
+        lang: Language,
+        _src: &[u8],
+        _limits: Limits,
+    ) -> (Verdict, Counters) {
+        let _ = self.entry(lang);
+        let none = Counters {
+            served: 0,
+            callbacks: 0,
+            root_end_byte: 0,
+            recovery_seen: false,
+        };
+        (Verdict::Error(ErrorKind::Internal), none)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: usize = 1024 * 1024;
+
+    /// `len` bytes of `unit` repeated (the units here are ASCII).
+    fn repeat(unit: &str, len: usize) -> Vec<u8> {
+        unit.repeat(len / unit.len() + 1).as_bytes()[..len].to_vec()
+    }
+
+    /// `prefix`, `unit` n times, `last`, then `suffix`: a deep chain.
+    fn chain(prefix: &str, unit: &str, n: usize, last: &str, suffix: &str) -> Vec<u8> {
+        format!("{prefix}{}{last}{suffix}", unit.repeat(n)).into_bytes()
+    }
+
+    /// `x = [[[...]]]`, `n` deep.
+    fn brackets(n: usize) -> Vec<u8> {
+        let mut v = b"x = ".to_vec();
+        v.extend(std::iter::repeat_n(b'[', n));
+        v.extend(std::iter::repeat_n(b']', n));
+        v.push(b'\n');
+        v
+    }
+
+    /// The tree depth of `1+1+...+1` with this many operators.
+    const DEEP: usize = 524_288;
+
+    /// The verdict, with the counters held to the bound of R54: served bytes
+    /// within `8 * len + 4 MiB` and one chunk, callbacks within `len / 8 + 1024`
+    /// and one. No clock: a bound that failed would show as a count.
+    fn bounded(name: &str, lang: Language, src: &[u8], want: Verdict) -> Counters {
+        let (verdict, c) = Parsers::new().check_counted(lang, src);
+        assert_eq!(verdict, want, "{name}: {c:?}");
+        let len = src.len() as u64;
+        assert!(
+            c.served <= 8 * len + 4 * MIB as u64 + CHUNK_BYTES as u64,
+            "{name}: served {}",
+            c.served
+        );
+        assert!(
+            c.callbacks <= len / 8 + 1025,
+            "{name}: callbacks {}",
+            c.callbacks
+        );
+        c
+    }
+
+    #[test]
+    fn every_grammar_loads() {
+        // A grammar that does not load (an ABI mismatch after a bump) is
+        // `Internal`; it must not happen.
+        let mut parsers = Parsers::new();
+        for lang in [Language::Python, Language::Rust] {
+            assert!(parsers.entry(lang).is_some(), "{lang:?}");
+            assert_eq!(parsers.check(lang, b""), Verdict::Clean, "{lang:?}");
+        }
+    }
+
+    #[test]
+    fn valid_python_and_rust_are_clean() {
+        let py: &[&[u8]] = &[
+            b"x = 1\n",
+            b"import os\n\n\ndef f(a, b=2):\n    return [a, b, {'k': (1, 2)}]\n\n\nclass C:\n    pass\n",
+            // `recover_eof` is logged for this valid input: it is not in the
+            // rule, and a rule that had it would reject the file.
+            &brackets(1000),
+        ];
+        let rs: &[&[u8]] = &[
+            b"fn main() {\n    let v = vec![1, 2, 3];\n    println!(\"{:?}\", v);\n}\n",
+            b"use std::fmt;\n\npub struct S<'a> {\n    pub name: &'a str,\n}\n\nimpl<'a> S<'a> {\n    fn n(&self) -> usize { self.name.len() }\n}\n",
+        ];
+        let mut parsers = Parsers::new();
+        for src in py {
+            let (v, c) = parsers.check_counted(Language::Python, src);
+            assert_eq!(v, Verdict::Clean, "{}", String::from_utf8_lossy(src));
+            assert!(!c.recovery_seen);
+        }
+        for src in rs {
+            let (v, c) = parsers.check_counted(Language::Rust, src);
+            assert_eq!(v, Verdict::Clean, "{}", String::from_utf8_lossy(src));
+            assert!(!c.recovery_seen);
+        }
+    }
+
+    #[test]
+    fn syntax_errors_are_parse_errors() {
+        let mut parsers = Parsers::new();
+        for (lang, src) in [
+            (Language::Python, &b"def b(:\n    pass\n"[..]),
+            (Language::Python, b"x = ("),
+            (Language::Rust, b"fn a( {"),
+            (Language::Rust, b"fn a() {}\nfn b( {\nfn c() {}\n"),
+        ] {
+            let v = parsers.check(lang, src);
+            assert!(
+                matches!(
+                    v,
+                    Verdict::Error(ErrorKind::Recovery | ErrorKind::TreeError)
+                ),
+                "{lang:?} {}: {v:?}",
+                String::from_utf8_lossy(src)
+            );
+        }
+    }
+
+    /// An error the C core finds only at the end logs no recovery message, so the
+    /// verdict comes from the tree (`has_error`).
+    #[test]
+    fn a_tree_with_an_error_and_no_recovery_is_a_parse_error() {
+        let src = repeat("m!{", 24);
+        let (v, c) = Parsers::new().check_counted(Language::Rust, &src);
+        assert_eq!(v, Verdict::Error(ErrorKind::TreeError), "{c:?}");
+        assert!(!c.recovery_seen);
+    }
+
+    /// Review Focus 1: repeated `~in ` and `\t=~` (and a token soup) stop at the
+    /// first sign of recovery with small counters, at 4 to 8 KiB and at 1 MiB.
+    /// Unbounded these ran 3.8 s at 4 KiB (`\t=~`) and hours at 1 MiB (`~in `).
+    #[test]
+    fn hostile_inputs_that_start_recovery_stop_at_once() {
+        let cases: Vec<(&str, Language, Vec<u8>)> = vec![
+            ("py ~in 4k", Language::Python, repeat("~in ", 4 * 1024)),
+            ("py ~in 8k", Language::Python, repeat("~in ", 8 * 1024)),
+            ("py ~in 1M", Language::Python, repeat("~in ", MIB)),
+            ("py tab=~ 4k", Language::Python, repeat("\t=~", 4 * 1024)),
+            ("py tab=~ 8k", Language::Python, repeat("\t=~", 8 * 1024)),
+            ("py tab=~ 1M", Language::Python, repeat("\t=~", MIB)),
+            ("py ]|| 1M", Language::Python, repeat("]||", MIB)),
+            ("rs ]|| 1M", Language::Rust, repeat("]||", MIB)),
+        ];
+        for (name, lang, src) in &cases {
+            let c = bounded(name, *lang, src, Verdict::Error(ErrorKind::Recovery));
+            assert!(c.recovery_seen, "{name}");
+            assert!(
+                c.served <= 4 * CHUNK_BYTES as u64 && c.callbacks <= 8,
+                "{name}: {c:?}"
+            );
+        }
+    }
+
+    /// Review Focus 2: `r#"` repeated is quadratic inside one token. At 64 KiB the
+    /// recovery rule stops it; at 1 MiB the callback never comes (0 callbacks) and
+    /// the served-bytes cap ends the lexing. Unbounded, 1 MiB took over 90 s.
+    #[test]
+    fn a_rust_raw_string_flood_stops_at_the_served_bytes_cap() {
+        let src = repeat("r#\"", 64 * 1024);
+        bounded(
+            "rs r#\" 64k",
+            Language::Rust,
+            &src,
+            Verdict::Error(ErrorKind::Recovery),
+        );
+        let src = repeat("r#\"", MIB);
+        let c = bounded(
+            "rs r#\" 1M",
+            Language::Rust,
+            &src,
+            Verdict::Budget(BudgetKind::ReadBytes),
+        );
+        let cap = Limits::DEFAULT.read_cap(src.len() as u64);
+        assert!(c.served >= cap, "stopped at the cap: {c:?}");
+    }
+
+    /// A long valid prefix and then an error: stopped at the first callback after
+    /// the error, not at the end of the file.
+    #[test]
+    fn an_error_after_a_long_valid_prefix_is_a_recovery_stop() {
+        let src = chain("", "1+", 128 * 1024, "1+", "\n");
+        bounded(
+            "py prefix",
+            Language::Python,
+            &src,
+            Verdict::Error(ErrorKind::Recovery),
+        );
+    }
+
+    /// Review Focus 3: valid but extremely deep input parses and drops. The
+    /// tree is not walked here (R60).
+    #[test]
+    fn deep_valid_input_is_clean() {
+        bounded(
+            "py [[[",
+            Language::Python,
+            &brackets(MIB / 2 - 4),
+            Verdict::Clean,
+        );
+        let src = chain("fn f() { let x = ", "1+", DEEP, "1", "; }\n");
+        bounded("rs 1+1", Language::Rust, &src, Verdict::Clean);
+    }
+
+    /// Review Focus 3: the same on a 2 MiB thread stack, for the parse and for
+    /// the drop of a tree 524,289 deep.
+    #[test]
+    fn deep_valid_input_parses_and_drops_on_a_two_mebibyte_stack() {
+        let src = chain("", "1+", DEEP, "1", "\n");
+        let h = std::thread::Builder::new()
+            .stack_size(2 * MIB)
+            .spawn(move || bounded("py 1+1", Language::Python, &src, Verdict::Clean))
+            .expect("spawns");
+        let c = h.join().expect("no stack overflow");
+        assert!(c.root_end_byte > 0);
+    }
+
+    /// Review Focus 4: a parse that was cancelled leaves nothing for the next
+    /// file on the same parser. Without `reset()` the next `parse` resumes the
+    /// cancelled one and returns the tree of the old document.
+    #[test]
+    fn a_cancelled_parse_does_not_leak_into_the_next_file() {
+        let fresh = Parsers::new().check_counted(Language::Python, b"x = 1\n");
+        assert_eq!(fresh.0, Verdict::Clean);
+        let mut parsers = Parsers::new();
+        let hostile = repeat("~in ", 64 * 1024);
+        let (v, c) = parsers.check_counted(Language::Python, &hostile);
+        assert_eq!(v, Verdict::Error(ErrorKind::Recovery));
+        assert_eq!(c.root_end_byte, 0, "cancelled: no tree");
+        let after = parsers.check_counted(Language::Python, b"x = 1\n");
+        assert_eq!(after.0, Verdict::Clean);
+        assert_eq!(after.1.root_end_byte, fresh.1.root_end_byte);
+        assert_eq!(
+            after, fresh,
+            "the same verdict and counters as a fresh parser"
+        );
+        // The same after a read-cap stop, which leaves a tree and no cancel.
+        let flood = repeat("r#\"", MIB);
+        let (v, _) = parsers.check_counted(Language::Rust, &flood);
+        assert_eq!(v, Verdict::Budget(BudgetKind::ReadBytes));
+        let fresh = Parsers::new().check_counted(Language::Rust, b"fn a() {}\n");
+        assert_eq!(fresh.0, Verdict::Clean);
+        assert_eq!(parsers.check_counted(Language::Rust, b"fn a() {}\n"), fresh);
+    }
+
+    /// The abort point is the same every time: on a fresh parser, on a reused one
+    /// and on another thread.
+    #[test]
+    fn the_same_input_gives_the_same_counters() {
+        let valid = repeat("def f(x):\n    return x + 1\n\n", 100_000);
+        let cases: Vec<(Language, Vec<u8>)> = vec![
+            (Language::Python, repeat("~in ", 8 * 1024)),
+            (Language::Python, valid),
+            (Language::Rust, repeat("r#\"", 64 * 1024)),
+        ];
+        for (lang, src) in cases {
+            let first = Parsers::new().check_counted(lang, &src);
+            let mut reused = Parsers::new();
+            for _ in 0..3 {
+                assert_eq!(reused.check_counted(lang, &src), first, "{lang:?} reused");
+                assert_eq!(Parsers::new().check_counted(lang, &src), first, "{lang:?}");
+            }
+            let copy = src.clone();
+            let other = std::thread::spawn(move || Parsers::new().check_counted(lang, &copy))
+                .join()
+                .expect("thread");
+            assert_eq!(other, first, "{lang:?} on another thread");
+        }
+    }
+
+    /// Each cap alone gives its own budget on a valid file, and the served-bytes
+    /// cap is the first (R55).
+    #[test]
+    fn read_cap_and_callback_cap_each_give_their_budget() {
+        let src = repeat("def f(x):\n    return x + 1\n\n", 100_000);
+        let roomy = Limits::DEFAULT;
+        let mut parsers = Parsers::new();
+        assert_eq!(
+            parsers.check_with(Language::Python, &src, roomy).0,
+            Verdict::Clean
+        );
+
+        let read = Limits {
+            read_factor: 0,
+            read_slack: 8192,
+            ..roomy
+        };
+        let (v, c) = parsers.check_with(Language::Python, &src, read);
+        assert_eq!(v, Verdict::Budget(BudgetKind::ReadBytes), "{c:?}");
+        assert!(
+            (8192..8192 + CHUNK_BYTES as u64).contains(&c.served),
+            "{c:?}"
+        );
+
+        let calls = Limits {
+            callback_divisor: 0,
+            callback_slack: 3,
+            ..roomy
+        };
+        let (v, c) = parsers.check_with(Language::Python, &src, calls);
+        assert_eq!(v, Verdict::Budget(BudgetKind::Callbacks), "{c:?}");
+        assert_eq!(c.callbacks, 4, "stopped at the callback past the cap");
+
+        // And the parser is fine afterwards.
+        assert_eq!(
+            parsers.check_with(Language::Python, &src, roomy).0,
+            Verdict::Clean
+        );
+    }
+
+    /// R55: the order of the verdict. Each row is (served-bytes cap hit, callback
+    /// cap hit, recovery seen, tree: none or has an error) and the verdict.
+    #[test]
+    fn the_verdict_follows_the_order_of_r55() {
+        use BudgetKind::{Callbacks, ReadBytes};
+        use ErrorKind::{Internal, Recovery, TreeError};
+        let table = [
+            (true, true, true, Some(true), Verdict::Budget(ReadBytes)),
+            (true, false, false, Some(false), Verdict::Budget(ReadBytes)),
+            (true, false, true, None, Verdict::Budget(ReadBytes)),
+            (false, true, true, Some(true), Verdict::Budget(Callbacks)),
+            (false, true, false, None, Verdict::Budget(Callbacks)),
+            (false, false, true, None, Verdict::Error(Recovery)),
+            (false, false, true, Some(false), Verdict::Error(Recovery)),
+            (false, false, false, Some(true), Verdict::Error(TreeError)),
+            (false, false, false, None, Verdict::Error(Internal)),
+            (false, false, false, Some(false), Verdict::Clean),
+        ];
+        for (read, calls, recovery, tree, want) in table {
+            assert_eq!(
+                decide(read, calls, recovery, tree),
+                want,
+                "{read} {calls} {recovery} {tree:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_limits_are_the_documented_constants() {
+        assert_eq!(CHUNK_BYTES, 4096);
+        assert_eq!(
+            Limits::DEFAULT,
+            Limits {
+                read_factor: 8,
+                read_slack: 4 * 1024 * 1024,
+                callback_divisor: 8,
+                callback_slack: 1024
+            }
+        );
+        assert_eq!(Limits::DEFAULT.read_cap(10), 80 + 4 * 1024 * 1024);
+        assert_eq!(Limits::DEFAULT.callback_cap(80), 10 + 1024);
+        assert_eq!(Limits::DEFAULT.read_cap(u64::MAX), u64::MAX);
+        assert_eq!(
+            RECOVERY_MESSAGES,
+            [
+                "skip_token",
+                "recover_to_previous",
+                "recover_with_missing",
+                "skip_unrecognized_character"
+            ]
+        );
+    }
+
+    /// The guard for a tree-sitter bump (R54): the rule reads the text of the C
+    /// core's log messages. A known-bad input must set the flag, a valid one
+    /// (including the `recover_eof` case) must not.
+    #[test]
+    fn recovery_rule_fires_on_the_four_messages() {
+        for m in [
+            "skip_token symbol:identifier",
+            "recover_to_previous state:12, depth:3",
+            "recover_with_missing symbol:)",
+            "skip_unrecognized_character",
+        ] {
+            assert!(is_recovery_message(m), "{m}");
+        }
+        for m in [
+            "recover_eof",
+            "detect_error lookahead:identifier",
+            "lexed_lookahead sym:identifier, size:1",
+            "consume character:'a'",
+            "",
+        ] {
+            assert!(!is_recovery_message(m), "{m}");
+        }
+        let mut parsers = Parsers::new();
+        for (lang, src) in [
+            (Language::Python, &b"def b(:\n    pass\n"[..]),
+            (Language::Python, b"a b c\n"),
+            (Language::Rust, b"fn a( {"),
+            (Language::Rust, b"struct S {"),
+        ] {
+            let (_, c) = parsers.check_counted(lang, src);
+            assert!(c.recovery_seen, "{lang:?} {}", String::from_utf8_lossy(src));
+        }
+        for (lang, src) in [
+            (Language::Python, brackets(1000)),
+            (Language::Python, b"x = 1\n".to_vec()),
+            (Language::Rust, b"fn a() {}\n".to_vec()),
+        ] {
+            let (_, c) = parsers.check_counted(lang, &src);
+            assert!(!c.recovery_seen, "{lang:?}");
+        }
+    }
+}
