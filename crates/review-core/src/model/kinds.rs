@@ -17,10 +17,6 @@ use crate::verify::unhex;
 /// R61: may a hunk with line changes carry one of the three kinds? Its tier is
 /// not `t0`, it has no flag, and its file has no mode change (both modes
 /// present and different).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the engine in Task 21b")
-)]
 pub(crate) fn eligible(tier: Tier, flags: &[Flag], file: &ModelFile) -> bool {
     let mode_change = matches!((&file.old_mode, &file.new_mode), (Some(a), Some(b)) if a != b);
     tier != Tier::T0 && flags.is_empty() && !mode_change
@@ -41,10 +37,6 @@ fn language_of(file: &ModelFile) -> Option<Language> {
 /// language of the file (by the path R57 picks: the new path, else the old one)
 /// allows it. `edit` and `renamed` are not decided here: the verifier compares
 /// them with `change_kind_of`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the engine in Task 21b")
-)]
 pub(crate) fn kind_allowed(
     kind: ChangeKind,
     h: &ModelHunk,
@@ -579,14 +571,14 @@ mod tests {
             }),
             // An eligible insertion of the same key: no label on either end.
             with_cand(Added, 3),
-            // Three metas with the ineligible one among them: a group of two.
+            // Two metas, one ineligible: no group.
             member(3),
         ];
         let rel = label(&mut hunks, &inputs);
         assert_eq!(kinds(&hunks), [Edit; 4]);
         assert!(rel.moves.is_empty());
         assert!(rel.groups.is_empty());
-        // A positive control: all four eligible gives all three kinds' effects.
+        // A positive control: the same hunks, all eligible, are labeled.
         let mut ok = hunks_of(4);
         let inputs = vec![
             ws(),

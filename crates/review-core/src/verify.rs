@@ -17,9 +17,12 @@ use crate::model::flags::{
     exact_into_lock, hunk_content_flags, is_cargo_lock, lock_baseline, lock_new_source,
     lock_not_compared, read_head_attrs,
 };
+use crate::model::kinds::kind_allowed;
 use crate::model::language::{language_for_path, unsupported_language};
 use crate::model::rules::read_rule_sources;
-use crate::model::{ModelFile, ModelHunk, Reason, change_kind_of, is_binary, is_lfs_pointer};
+use crate::model::{
+    ChangeKind, ModelFile, ModelHunk, Reason, change_kind_of, is_binary, is_lfs_pointer,
+};
 use crate::repo::is_full_oid_hex;
 use crate::{Error, Model, Options, Repo, apply_hunks, build_model, validate_hunks};
 
@@ -112,7 +115,8 @@ pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
 /// 5. The rule sources, `config.error`, and the tier and flags of each hunk,
 ///    recomputed from the model's own paths with the function the engine uses
 ///    (R40 to R46): `rules_oids`, `config_error_mismatch`, `tier_mismatch`,
-///    `change_kind_mismatch`, `content_kind_mismatch`, `flags_mismatch`.
+///    `change_kind_mismatch`, `confidence_mismatch`, `content_kind_mismatch`,
+///    `flags_mismatch`.
 /// 6. `recompute`: `build_model` over the revisions the model records (not
 ///    ref names) must give a model equal to this one. This catches everything
 ///    the checks above cannot see: fingerprints, ids, modes, oids of files
@@ -161,9 +165,13 @@ fn independent_checks_with_lock_cap(
 /// `glob_work_exceeded` if the meter, run over the model's files in their
 /// order, is spent. Codes: `rules_oids` (the list is not the one the commits
 /// and `--rules` give), `config_error_mismatch`, `tier_mismatch`,
-/// `change_kind_mismatch` (ADR 0011: from the model's own file fields),
-/// `content_kind_mismatch` (the kind of the path that names the file, R46) and
-/// `flags_mismatch`.
+/// `change_kind_mismatch` (ADR 0011, R67: `edit` and `renamed` must equal what
+/// the model's own file fields give; `moved`, `whitespace_only` and `mechanical`
+/// need an eligible hunk with lines, `whitespace_only` a Rust path and `moved` a
+/// Rust or Python path, by the new path, else the old one), `confidence_mismatch`
+/// (`confidence_milli` is present exactly on `mechanical` hunks and is at most
+/// 1000), `content_kind_mismatch` (the kind of the path that names the file,
+/// R46) and `flags_mismatch`.
 ///
 /// The commits are resolved from the recorded revisions and the merge base is
 /// computed again, not read from the model. Linear in the files and hunks of the
@@ -231,8 +239,26 @@ fn check_classification(
             .files
             .get(h.file)
             .ok_or_else(|| fail("hunk_file_range", format!("hunk {i}")))?;
-        if h.change_kind != change_kind_of(model_file, is_zero(h)) {
+        // `edit` and `renamed` come from the file's fields. The three labels are
+        // allowed only where R61 and R67 say; whether one is true is the
+        // recompute's to decide.
+        let kind_ok = match h.change_kind {
+            ChangeKind::Edit | ChangeKind::Renamed => {
+                h.change_kind == change_kind_of(model_file, is_zero(h))
+            }
+            kind => kind_allowed(kind, h, model_file, is_zero(h)),
+        };
+        if !kind_ok {
             return Err(fail("change_kind_mismatch", format!("hunk {i}")));
+        }
+        // A confidence belongs to `mechanical` hunks only, from 0 to 1000.
+        let confidence_ok = match (h.change_kind, h.confidence_milli) {
+            (ChangeKind::Mechanical, Some(c)) => c <= 1000,
+            (ChangeKind::Mechanical, None) => false,
+            (_, c) => c.is_none(),
+        };
+        if !confidence_ok {
+            return Err(fail("confidence_mismatch", format!("hunk {i}")));
         }
         if h.content_kind != file.content_kind {
             return Err(fail("content_kind_mismatch", format!("hunk {i}")));
