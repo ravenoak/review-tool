@@ -2,8 +2,9 @@
 //!
 //! One function parses one side of one file with tree-sitter and says whether it
 //! parsed, was refused as a parse error, or was cut off by a bound. It keeps no
-//! tree (R60): M1.4 adds the code that reads one, and that code must walk it with
-//! a `TreeCursor`, never by recursion, because a 1 MiB file reaches depth 524,289.
+//! tree (R60). `parse_with` lends the tree of a clean parse to a closure and
+//! drops it after (R62); a walk in that closure must use a `TreeCursor`, never
+//! recursion, because a 1 MiB file reaches depth 524,289.
 //!
 //! The bound is counters only, never a clock (I5):
 //!
@@ -382,9 +383,14 @@ impl Parsers {
             root_end_byte,
             recovery_seen,
         };
-        // RED stub (R62): the closure is not run yet.
-        let _ = (tree, f);
-        (verdict, counters, None)
+        // Only a clean tree is read, and it is dropped here (R60, R62).
+        let result = if verdict == Verdict::Clean {
+            tree.as_ref().map(f)
+        } else {
+            None
+        };
+        drop(tree);
+        (verdict, counters, result)
     }
 }
 
