@@ -1490,4 +1490,38 @@ mod tests {
         let served = SERVED_TOTAL.with(|c| c.get());
         assert!(served <= budget + side_cap + lengths, "served {served}");
     }
+
+    /// R55: the old side is parsed first, and a side that is not clean ends the
+    /// file. An old side with a syntax error and a new side that parses: only the
+    /// old side is parsed. (The reverse, a clean old side and a broken new side,
+    /// parses both.)
+    #[test]
+    fn the_old_side_is_parsed_first_and_a_bad_one_ends_the_file() {
+        let mut repo = RepoBuilder::new();
+        repo.write("old_bad.py", b"def a(:\n    pass\n");
+        repo.write("new_bad.py", b"def a():\n    pass\n");
+        let base = repo.commit("base");
+        repo.write("old_bad.py", b"def a():\n    pass\n");
+        repo.write("new_bad.py", b"def a(:\n    pass\n");
+        let head = repo.commit("head");
+        let opts = Options::default();
+
+        reset_parses();
+        let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        assert_eq!(reasons_of(&m, "old_bad.py"), [Reason::ParseError]);
+        assert_eq!(reasons_of(&m, "new_bad.py"), [Reason::ParseError]);
+        // old_bad.py: its old side only. new_bad.py: both.
+        assert_eq!(sides_parsed(), 1 + 2);
+
+        // Alone, the file with the bad old side parses exactly one side.
+        let mut repo = RepoBuilder::new();
+        repo.write("a.py", b"def a(:\n    pass\n");
+        let base = repo.commit("base");
+        repo.write("a.py", b"def a():\n    pass\n");
+        let head = repo.commit("head");
+        reset_parses();
+        let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        assert_eq!(reasons_of(&m, "a.py"), [Reason::ParseError]);
+        assert_eq!(sides_parsed(), 1, "the new side was not parsed");
+    }
 }

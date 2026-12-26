@@ -393,7 +393,6 @@ mod tests {
         v
     }
 
-    /// The tree depth of `1+1+...+1` with this many operators.
     /// Operators in a chain of exactly `MAX_PARSE_SIDE_BYTES` bytes (F4: the cap
     /// is 1 MiB, so the chain that had 524,288 operators, one byte over it, has
     /// one fewer): `1+1+...+1\n` is `2 * DEEP + 2` bytes.
@@ -591,16 +590,32 @@ mod tests {
     }
 
     /// Review Focus 3: the same on a 2 MiB thread stack, for the parse and for
-    /// the drop of a tree 524,289 deep.
+    /// the drop of a tree 524,289 deep. Three shapes: a Python chain and a Rust
+    /// chain of `1+1+...`, and Python `x = [[[...]]]` (524,285 deep, the most
+    /// that fits the 1 MiB side cap with its `x = ` and a newline). The parse
+    /// and the drop of each happen on the small stack.
     #[test]
     fn deep_valid_input_parses_and_drops_on_a_two_mebibyte_stack() {
-        let src = chain("", "1+", DEEP, "1", "\n");
-        let h = std::thread::Builder::new()
-            .stack_size(2 * MIB)
-            .spawn(move || bounded("py 1+1", Language::Python, &src, Verdict::Clean))
-            .expect("spawns");
-        let c = h.join().expect("no stack overflow");
-        assert!(c.root_end_byte > 0);
+        let cases: [(&'static str, Language, Vec<u8>); 3] = [
+            ("py 1+1", Language::Python, chain("", "1+", DEEP, "1", "\n")),
+            (
+                "rs 1+1",
+                Language::Rust,
+                chain("fn f() { let x = ", "1+", DEEP_RS, "1", "; }\n"),
+            ),
+            ("py [[[", Language::Python, brackets(524_285)),
+        ];
+        for (what, lang, src) in cases {
+            assert!(src.len() <= MAX_PARSE_SIDE_BYTES, "{what}");
+            let h = std::thread::Builder::new()
+                .stack_size(2 * MIB)
+                .spawn(move || bounded(what, lang, &src, Verdict::Clean))
+                .expect("spawns");
+            let c = h
+                .join()
+                .unwrap_or_else(|_| panic!("{what}: stack overflow"));
+            assert!(c.root_end_byte > 0, "{what}");
+        }
     }
 
     /// Review Focus 4: a parse that was cancelled leaves nothing for the next
