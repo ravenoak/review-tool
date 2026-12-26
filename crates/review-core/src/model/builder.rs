@@ -1394,7 +1394,7 @@ mod tests {
         assert_eq!(reasons_of(&m, "d_after.py"), []);
         // a: both sides. b: its old side (the new is over). c: none (the old is
         // over, and the old side comes first). d: both sides.
-        assert_eq!(sides_parsed(), 2 + 1 + 0 + 2);
+        assert_eq!(sides_parsed(), 2 + 1 + 2);
         assert!(m.hunks.iter().all(|h| h.old_len + h.new_len > 0));
     }
 
