@@ -127,5 +127,67 @@ expression: redact(out.stdout_text())
       "flags": []
     }
   ],
+  "nodes": [
+    {
+      "kind": "doc",
+      "id": "b431e9f809902706ad134590cc0de496f57425961b2da319198ff86997ce68bb",
+      "path": "AGENTS.md",
+      "path_bytes_hex": "4147454e54532e6d64",
+      "state": "modified"
+    }
+  ],
+  "edges": [
+    {
+      "kind": "governs",
+      "from": "b431e9f809902706ad134590cc0de496f57425961b2da319198ff86997ce68bb",
+      "to": "11bcc75f577743d9d446b341c5ca8e94ef7e43079a0edd8819f9a8135ecaec9e",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 2,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1,
+      "scope": "directory"
+    },
+    {
+      "kind": "governs",
+      "from": "b431e9f809902706ad134590cc0de496f57425961b2da319198ff86997ce68bb",
+      "to": "4620bdb61438156e77abf4e144e0ef43a543f546dc3db282e0735f9d658936ad",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 3,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1,
+      "scope": "directory"
+    },
+    {
+      "kind": "governs",
+      "from": "b431e9f809902706ad134590cc0de496f57425961b2da319198ff86997ce68bb",
+      "to": "def129c4c33a94c4c9005444a4053ecbced71909b66ac90882f995fc54cd7359",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 0,
+          "side": "new",
+          "start": 3,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1,
+      "scope": "directory"
+    }
+  ],
+  "graph": {
+    "incomplete": []
+  },
   "not_analyzed": []
 }

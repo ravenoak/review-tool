@@ -26,6 +26,10 @@ use crate::model::{
 use crate::repo::is_full_oid_hex;
 use crate::{Error, Model, Options, Repo, apply_hunks, build_model, validate_hunks};
 
+mod graph_checks;
+#[cfg(test)]
+mod graph_tests;
+
 #[cfg(test)]
 thread_local! {
     /// How many times `check_conservation` called `apply_hunks` on this thread.
@@ -89,6 +93,16 @@ pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
 ///    `not_analyzed_file` (an index out of range), `not_analyzed_path` (the
 ///    path is not the one that names that file) and `not_analyzed_hex` (the
 ///    path bytes are not the file's).
+///    The graph (R74, `verify/graph_checks.rs`) is checked next, from the model
+///    alone, with every count read before the list it measures is walked:
+///    `graph_order` (nodes, edges and `graph.incomplete` strictly sorted, the
+///    last from the known set), `graph_self_edge`, `graph_provenance` (the one
+///    table, `provenance_allowed`), `graph_endpoint` (kinds of endpoint and
+///    `scope` fit the edge kind; each endpoint exists), `graph_span` (at most
+///    nine edges for each hunk of the model plus the `moved_from` edges the old
+///    lines allow, 50,000 at most; 64 spans an edge; the side is the one
+///    `span_side` gives; each span inside its hunk) and `graph_doc` (a node is used, its id and path are its
+///    bytes', its state follows the files).
 /// 4. Per file, from the blobs named by the model. A file with one zero-line
 ///    hunk must have no line changes (`zero_line_changed`): equal bytes, or a
 ///    symlink, submodule, bad-object, over-cap, binary or LFS-pointer file, or a claimed
@@ -111,7 +125,9 @@ pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
 ///    `hunk_overlap`, `hunk_shift`, `hunk_tail`), and `reconstruct` (applying
 ///    the hunks to the old text does not give the new text, or the swapped
 ///    hunks do not give the old text back). `apply_hunks` runs only on hunks
-///    that passed `validate_hunks`.
+///    that passed `validate_hunks`. Then `graph_move_bytes`: the old and new
+///    span of each `moved_from` item pair hold equal bytes once trimmed, read
+///    from the blobs; a side whose blob is not reachable is skipped.
 /// 5. The rule sources, `config.error`, and the tier and flags of each hunk,
 ///    recomputed from the model's own paths with the function the engine uses
 ///    (R40 to R46): `rules_oids`, `config_error_mismatch`, `tier_mismatch`,
@@ -150,7 +166,9 @@ fn independent_checks_with_lock_cap(
     check_structure(model, opts, repo.hex_len())?;
     let modes = check_paths(repo, model, opts)?;
     check_not_analyzed(model)?;
+    graph_checks::check_graph(model)?;
     let content = check_files(repo, model, opts, &modes, lock_cap)?;
+    graph_checks::check_move_bytes(repo, model, opts)?;
     // After `check_files`: a file that lost its hunks to a claim is refused there
     // first, with the code it always had.
     check_parse_reasons(model)?;
@@ -1047,6 +1065,12 @@ fn first_difference(a: &Model, b: &Model) -> &'static str {
         "files"
     } else if a.hunks != b.hunks {
         "hunks"
+    } else if a.nodes != b.nodes {
+        "nodes"
+    } else if a.edges != b.edges {
+        "edges"
+    } else if a.graph != b.graph {
+        "graph"
     } else {
         "not_analyzed"
     }

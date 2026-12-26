@@ -46,8 +46,9 @@ pub struct Options {
     /// Most units of glob matching work in one model (R44). A tier glob
     /// evaluated against a path costs `(wildcards in the glob + 1) * (path
     /// length + 1)` units, and every glob of the rule set is evaluated for each
-    /// path. Files are charged in the model's file order, the old and the new
-    /// path both (once when equal). When a charge would pass the limit, that
+    /// path. The `paths` globs of the `[[governs]]` entries are charged the same
+    /// way, once for the path that names the file (R72). Files are charged in
+    /// the model's file order, the old and the new path both (once when equal). When a charge would pass the limit, that
     /// file and every later file get tier `t0`, every hunk gets the flag
     /// `config_error`, and `config.error` is `glob_work_exceeded`. A
     /// deterministic bound, so the model does not depend on the machine (I5).

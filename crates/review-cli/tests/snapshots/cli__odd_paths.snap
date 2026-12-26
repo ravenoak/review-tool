@@ -100,6 +100,11 @@ expression: redact(out.stdout_text())
       "flags": []
     }
   ],
+  "nodes": [],
+  "edges": [],
+  "graph": {
+    "incomplete": []
+  },
   "not_analyzed": [
     {
       "file": 0,

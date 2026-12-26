@@ -376,5 +376,128 @@ expression: redact(out.stdout_text())
       "flags": []
     }
   ],
+  "nodes": [],
+  "edges": [
+    {
+      "kind": "moved_from",
+      "from": "3a38762b1d7a967d51adcb9f40573be51c0c1fd6586007f1c74f927ca7e48966",
+      "to": "abb9415277b712baf349676e8b5e4955c9ccc9d3452fb09617c7a1f99243b07d",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 7,
+          "side": "old",
+          "start": 5,
+          "len": 4
+        },
+        {
+          "file": 8,
+          "side": "new",
+          "start": 5,
+          "len": 4
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "moved_from",
+      "from": "4d46967224c5a15bcf83371ef73abedf455ebb1f66d1423b54ad35540c4eed97",
+      "to": "9d462ff984ee3daaad15f117825290dee19fafee16c9ceb7656650ebd21ba652",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 6,
+          "side": "old",
+          "start": 0,
+          "len": 6
+        },
+        {
+          "file": 6,
+          "side": "new",
+          "start": 15,
+          "len": 6
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "moved_from",
+      "from": "7bcb0f8b416450d8688e07cc33220899e32ab987bb13797aa16c8a29f37648b4",
+      "to": "a956fb66da005fae77d92210b0699fa6f9694ebdffd93387bd6b4e96b8a33543",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 0,
+          "side": "old",
+          "start": 5,
+          "len": 4
+        },
+        {
+          "file": 9,
+          "side": "new",
+          "start": 5,
+          "len": 4
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "moved_from",
+      "from": "ba18d949de89893a8a1dc66b7413382f812c403e6a171149b44d7c7eee208463",
+      "to": "658eef50161ede59302e1b43cefb96b22d92d8d1af313a42656f4ff18835a200",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 1,
+          "side": "old",
+          "start": 5,
+          "len": 4
+        },
+        {
+          "file": 2,
+          "side": "new",
+          "start": 5,
+          "len": 4
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "moved_from",
+      "from": "f927232e69e939ac4a0175711741a47b01c592039e776c8942744317d22345b3",
+      "to": "acc15e96f9a4f1dca1ee9dc3c351635689ccd889cf432a63b0a7a8e33e1aa38f",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 4,
+          "side": "old",
+          "start": 5,
+          "len": 4
+        },
+        {
+          "file": 5,
+          "side": "new",
+          "start": 5,
+          "len": 4
+        },
+        {
+          "file": 4,
+          "side": "old",
+          "start": 11,
+          "len": 3
+        },
+        {
+          "file": 5,
+          "side": "new",
+          "start": 11,
+          "len": 3
+        }
+      ],
+      "evidence_total": 2
+    }
+  ],
+  "graph": {
+    "incomplete": []
+  },
   "not_analyzed": []
 }

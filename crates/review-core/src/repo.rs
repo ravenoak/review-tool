@@ -169,6 +169,53 @@ pub enum Found {
     File(gix::ObjectId),
 }
 
+/// What a directory entry is, from its mode (M1.5a, R72).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    /// A regular file, executable or not.
+    Blob,
+    /// A symlink. Its target is never read.
+    Link,
+    /// A directory.
+    Tree,
+    /// A submodule: its commit is not in the object store.
+    Commit,
+}
+
+/// The entries of one directory of a commit's tree, in tree order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirRead {
+    /// At most `max_entries` of them: name bytes, kind, object id.
+    pub entries: Vec<(Vec<u8>, EntryKind, gix::ObjectId)>,
+    /// The directory has more entries than `max_entries`.
+    pub truncated: bool,
+}
+
+/// The largest tree object the engine loads: 65,536 entries (the cap of one
+/// directory) at a generous 255 bytes of name each. A tree over it is not read
+/// (R72, review G1).
+pub(crate) const MAX_TREE_BYTES: u64 = 16 * 1024 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// How many tree objects `Repo` read for a directory listing, on this
+    /// thread. A test reads it to prove that the governs pass reads each
+    /// directory once.
+    pub(crate) static TREE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The kind of a tree entry, from its mode (the stored bits can lie about
+/// anything but the kind git reads from them).
+fn entry_kind(mode: gix::objs::tree::EntryMode) -> EntryKind {
+    use gix::objs::tree::EntryKind as Kind;
+    match mode.kind() {
+        Kind::Tree => EntryKind::Tree,
+        Kind::Blob | Kind::BlobExecutable => EntryKind::Blob,
+        Kind::Link => EntryKind::Link,
+        Kind::Commit => EntryKind::Commit,
+    }
+}
+
 /// A repository opened for reading only.
 #[derive(Debug)]
 pub struct Repo {
@@ -340,6 +387,141 @@ impl Repo {
             }
         }
         Ok(Found::Missing)
+    }
+
+    /// The id of the root tree of `commit`.
+    pub(crate) fn tree_id_of(&self, commit: gix::ObjectId) -> Result<gix::ObjectId, Error> {
+        Ok(self
+            .repo
+            .find_commit(commit)
+            .map_err(git_error)?
+            .tree_id()
+            .map_err(git_error)?
+            .detach())
+    }
+
+    /// The size in bytes of tree `id` from its header, or `None` if the object
+    /// is not a tree or its header cannot be read. The tree is not loaded.
+    pub(crate) fn tree_size(&self, id: gix::ObjectId) -> Option<u64> {
+        let header = self.repo.find_header(id).ok()?;
+        (header.kind() == gix::object::Kind::Tree).then(|| header.size())
+    }
+
+    /// The bytes of tree `id`, or `None` if the object is not a tree, is over
+    /// `MAX_TREE_BYTES` or its header cannot be read. The kind is read from the header first: an entry
+    /// with a directory mode can name a blob (R34), and the object is never
+    /// read as a tree then. An object that cannot be read after a good header is
+    /// an `Error::Git`.
+    fn try_load_tree(&self, id: gix::ObjectId) -> Result<Option<Vec<u8>>, Error> {
+        // The size comes from the header, before the object is loaded, as for a
+        // blob: a tree over `MAX_TREE_BYTES` is not loaded at all.
+        match self.repo.find_header(id) {
+            Ok(header)
+                if header.kind() == gix::object::Kind::Tree && header.size() <= MAX_TREE_BYTES => {}
+            _ => return Ok(None),
+        }
+        #[cfg(test)]
+        TREE_READS.with(|c| c.set(c.get() + 1));
+        Ok(Some(
+            self.repo.find_object(id).map_err(git_error)?.detach().data,
+        ))
+    }
+
+    /// `try_load_tree`, where an object that is not a tree is an `Error::Git`
+    /// that names it (R34).
+    fn load_tree(&self, id: gix::ObjectId) -> Result<Vec<u8>, Error> {
+        self.try_load_tree(id)?.ok_or_else(|| {
+            Error::Git(shown(
+                &format!("object {id} is not a tree, or cannot be read"),
+                CAUSE_CHARS,
+            ))
+        })
+    }
+
+    /// Whether `id` is a blob, from its header: false for any other kind and
+    /// for an object that is not there. Never pass a gitlink's id.
+    pub(crate) fn is_blob(&self, id: gix::ObjectId) -> bool {
+        self.repo
+            .find_header(id)
+            .is_ok_and(|h| h.kind() == gix::object::Kind::Blob)
+    }
+
+    /// Calls `visit` with the name, kind and object id of each of the first
+    /// `max` entries of tree `id`, in tree order, and returns `Some(more)`:
+    /// whether there were more. `None` if `id` is not a tree (a lying entry,
+    /// R34): nothing is visited. The tree is never trusted to be sorted. The
+    /// entries are decoded one at a time and none is kept, so the work and the
+    /// memory are bounded by `max` and not by the size of the tree. A tree that
+    /// does not decode is an `Error::Git`.
+    pub(crate) fn scan_tree(
+        &self,
+        id: gix::ObjectId,
+        max: usize,
+        mut visit: impl FnMut(&[u8], EntryKind, gix::ObjectId),
+    ) -> Result<Option<bool>, Error> {
+        let Some(data) = self.try_load_tree(id)? else {
+            return Ok(None);
+        };
+        let mut entries = gix::objs::TreeRefIter::from_bytes(&data, self.repo.object_hash());
+        let mut seen = 0usize;
+        loop {
+            let next = entries.next().transpose().map_err(git_error)?;
+            let Some(entry) = next else {
+                return Ok(Some(false));
+            };
+            if seen == max {
+                return Ok(Some(true));
+            }
+            seen += 1;
+            visit(entry.filename, entry_kind(entry.mode), entry.oid.to_owned());
+        }
+    }
+
+    /// The entries of the directory `dir` (`/`-separated, empty for the root)
+    /// of `commit`'s tree, in tree order: at most `max_entries`, and
+    /// `truncated` if there were more. The scan stops at the cap, and so does
+    /// the memory (`entries` never holds more than `max_entries`).
+    ///
+    /// A directory that is not there gives no entries: a missing name, a part
+    /// that is empty, a file, a symlink or a submodule at the path or on the way
+    /// to it. Nothing is followed. A directory entry that names an object that
+    /// is not a tree is an `Error::Git` (R34), as for `find_file`. Each part
+    /// must match a name exactly.
+    pub fn read_dir_entries(
+        &self,
+        commit: gix::ObjectId,
+        dir: &[u8],
+        max_entries: usize,
+    ) -> Result<DirRead, Error> {
+        let none = DirRead {
+            entries: Vec::new(),
+            truncated: false,
+        };
+        let mut tree = self.tree_id_of(commit)?;
+        if !dir.is_empty() {
+            for part in dir.split(|&b| b == b'/') {
+                let data = self.load_tree(tree)?;
+                let found = gix::objs::TreeRefIter::from_bytes(&data, self.repo.object_hash())
+                    .filter_map(Result::ok)
+                    .find(|entry| entry.filename.as_ref() as &[u8] == part);
+                match found {
+                    Some(entry) if entry.mode.is_tree() => tree = entry.oid.to_owned(),
+                    _ => return Ok(none),
+                }
+            }
+        }
+        let mut entries = Vec::with_capacity(max_entries.min(1024));
+        let truncated = self
+            .scan_tree(tree, max_entries, |name, kind, id| {
+                entries.push((name.to_vec(), kind, id));
+            })?
+            .ok_or_else(|| {
+                Error::Git(shown(
+                    &format!("object {tree} is not a tree, or cannot be read"),
+                    CAUSE_CHARS,
+                ))
+            })?;
+        Ok(DirRead { entries, truncated })
     }
 
     /// The kind of object `id` (blob, tree, commit or tag), from its header:

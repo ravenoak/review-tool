@@ -56,3 +56,6 @@ Models now show `prose`, `governance`, `lockfile`, `generated`, `test` and `conf
 
 ## Undo
 Drop a flag by removing its code and the row in ADR 0018. Go back to `code` for all hunks by making `content_kind` return `Code` and dropping the verifier check.
+
+## Update
+Updated: 2026-12-26, M1.5a (ADR 0024, R72). The `governs` pass finds a doc by the same fold as the `governance` kind: a name that equals `AGENTS.md` or `CLAUDE.md` under the ASCII case fold, as written or after the characters of `FOLDS_TO_ASCII` are mapped (`agent`, U+017F and `.md` is `AGENTS.md`). The path keeps its exact bytes. Only an entry of regular-file mode counts: a symlink, a submodule or a directory of that name is not a doc. Other Unicode folds are not applied, here or in the kind.

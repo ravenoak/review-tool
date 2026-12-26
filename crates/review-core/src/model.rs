@@ -232,6 +232,13 @@ pub struct Model {
     pub files: Vec<ModelFile>,
     /// Sorted by (file, old_start). Every file has at least one.
     pub hunks: Vec<ModelHunk>,
+    /// The nodes that are not hunks (R68), sorted by (kind, id). Empty when
+    /// nothing relates.
+    pub nodes: Vec<graph::Node>,
+    /// The edges (R68, R69), sorted by (kind rank, from, to).
+    pub edges: Vec<graph::Edge>,
+    /// What the graph did not finish (R73).
+    pub graph: graph::Graph,
     pub not_analyzed: Vec<NotAnalyzed>,
 }
 
@@ -254,14 +261,17 @@ pub(crate) mod classify;
 pub(crate) mod content;
 mod facts;
 pub(crate) mod flags;
+pub(crate) mod governs;
+pub mod graph;
 mod groups;
+pub(crate) mod items;
 pub(crate) mod kinds;
 pub(crate) mod language;
 mod moves;
 mod not_analyzed;
 pub(crate) mod rules;
 mod version;
-mod whitespace;
+pub(crate) mod whitespace;
 
 pub use builder::build_model;
 #[cfg(test)]
