@@ -1336,4 +1336,51 @@ mod tests {
             "served {served} for {len} bytes"
         );
     }
+
+    // ---- F4: a side over 1 MiB is never parsed ----
+
+    /// With the blob cap raised, a side of 1 MiB is parsed and one of 1 MiB and
+    /// a byte is `parse_budget_exceeded` with no parse and no charge: the next
+    /// file still has the whole budget.
+    #[test]
+    fn a_side_over_one_mebibyte_is_a_budget_reason_and_costs_no_charge() {
+        let mib = 1024 * 1024;
+        let line = "x  = 1 \n";
+        let exact = line.repeat(mib / 8).into_bytes();
+        let over = format!("{}\n", line.repeat(mib / 8)).into_bytes();
+        let mut repo = RepoBuilder::new();
+        repo.write("a_exact.py", b"x = 0\n");
+        repo.write("b_over_new.py", b"x = 0\n");
+        repo.write("c_over_old.py", &over);
+        repo.write("d_after.py", b"x = 0\n");
+        let base = repo.commit("base");
+        repo.write("a_exact.py", &exact);
+        repo.write("b_over_new.py", &over);
+        repo.write("c_over_old.py", b"x = 1\n");
+        repo.write("d_after.py", b"x = 1\n");
+        let head = repo.commit("head");
+        let opts = Options {
+            max_blob_bytes: 2 * mib as u64,
+            // Room for the exact file and the small ones, and not for an
+            // oversize side: if it were charged, `d_after.py` would be refused.
+            max_total_parse_bytes: 3 * mib as u64,
+            ..Options::default()
+        };
+        reset_parses();
+        let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        assert_eq!(reasons_of(&m, "a_exact.py"), []);
+        assert_eq!(
+            reasons_of(&m, "b_over_new.py"),
+            [Reason::ParseBudgetExceeded]
+        );
+        assert_eq!(
+            reasons_of(&m, "c_over_old.py"),
+            [Reason::ParseBudgetExceeded]
+        );
+        assert_eq!(reasons_of(&m, "d_after.py"), []);
+        // a: both sides. b: its old side (the new is over). c: none (the old is
+        // over, and the old side comes first). d: both sides.
+        assert_eq!(sides_parsed(), 2 + 1 + 0 + 2);
+        assert!(m.hunks.iter().all(|h| h.old_len + h.new_len > 0));
+    }
 }

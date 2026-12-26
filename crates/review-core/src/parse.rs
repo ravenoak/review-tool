@@ -40,6 +40,12 @@ use crate::model::language::Language;
 /// of the bound's definition and a constant.
 pub(crate) const CHUNK_BYTES: usize = 4096;
 
+/// The largest side that is parsed: 1 MiB, the default `max_blob_bytes`. A larger
+/// side (a caller raised the blob cap) gets `Budget(SideTooLarge)` and no parse
+/// (F4, R54): one parse takes up to 649 MiB of memory for each MiB of input
+/// (measured in the spike), and a constant here keeps that out of the options.
+pub(crate) const MAX_PARSE_SIDE_BYTES: usize = 1024 * 1024;
+
 /// The prefixes of the C core's log messages that mark error recovery
 /// (`parser.c`: `skip_token symbol:..`, `recover_to_previous state:..`,
 /// `recover_with_missing symbol:..`, `skip_unrecognized_character`). Not
@@ -107,6 +113,8 @@ pub(crate) enum ErrorKind {
 pub(crate) enum BudgetKind {
     ReadBytes,
     Callbacks,
+    /// The side is over `MAX_PARSE_SIDE_BYTES`: nothing was parsed.
+    SideTooLarge,
 }
 
 /// The answer for one side of one file (R55).
@@ -415,7 +423,11 @@ mod tests {
         ] {
             assert_eq!(Verdict::Error(kind).reason(), Some(Reason::ParseError));
         }
-        for kind in [BudgetKind::ReadBytes, BudgetKind::Callbacks] {
+        for kind in [
+            BudgetKind::ReadBytes,
+            BudgetKind::Callbacks,
+            BudgetKind::SideTooLarge,
+        ] {
             assert_eq!(
                 Verdict::Budget(kind).reason(),
                 Some(Reason::ParseBudgetExceeded)
@@ -887,5 +899,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ---- F4: one side is at most 1 MiB ----
+
+    /// A side of exactly 1 MiB is parsed; one byte more is not, and nothing is
+    /// served or counted for it.
+    #[test]
+    fn a_side_over_one_mebibyte_is_not_parsed() {
+        assert_eq!(MAX_PARSE_SIDE_BYTES, MIB);
+        // 8 bytes of valid Python, so the cut at 1 MiB is on a line.
+        let mut src = "x  = 1 \n".repeat(MIB / 8).into_bytes();
+        assert_eq!(src.len(), MAX_PARSE_SIDE_BYTES);
+        let (v, c) = Parsers::new().check_counted(Language::Python, &src);
+        assert_eq!(v, Verdict::Clean, "exactly 1 MiB is parsed: {c:?}");
+        assert!(c.served >= src.len() as u64);
+
+        src.push(b'\n');
+        PARSES.with(|c| c.set(0));
+        let (v, c) = Parsers::new().check_counted(Language::Python, &src);
+        assert_eq!(v, Verdict::Budget(BudgetKind::SideTooLarge));
+        assert_eq!((c.served, c.callbacks, c.root_end_byte), (0, 0, 0));
+        assert_eq!(PARSES.with(|c| c.get()), 0, "no parse was made");
     }
 }
