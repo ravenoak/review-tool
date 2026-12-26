@@ -1239,8 +1239,8 @@ async def coro(): pass
 
     /// Runs the closure on a worker with a time limit.
     fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
-        // Measured on a debug build, M1 Max: under 3 s for each case. The limit
-        // is 20 times that, to catch a quadratic walk (30,000 nested modules and
+        // Measured on a debug build, M1 Max: under 5 s for each case. The limit
+        // is 12 times that, to catch a quadratic walk (30,000 nested modules and
         // 30,000 uses is 900 million steps with a parent climb) and not a busy
         // machine.
         review_testkit::with_timeout(Duration::from_secs(60), what, f)
@@ -1335,6 +1335,32 @@ async def coro(): pass
             assert_eq!(defs, n_defs, "{what}");
             assert_eq!(found.len(), n_f, "{what}");
             assert!(found.iter().all(|k| *k == around), "{what}");
+        }
+    }
+
+    /// 250,000 identifiers in one 1 MiB file with no record cap: every one gets
+    /// a record, the walk stays under `walk_cap`, and each is inside the one
+    /// function. Python the same with a call for each line.
+    #[test]
+    fn a_flood_of_identifiers_is_indexed_in_one_pass() {
+        let rs = format!("fn g() {{{}}}\n", "f();".repeat(250_000));
+        let py = format!("def g():\n{}", " f()\n".repeat(200_000));
+        for (lang, src, want) in [
+            (Language::Rust, rs, 250_001),
+            (Language::Python, py, 200_001),
+        ] {
+            assert!(src.len() <= MIB);
+            let len = src.len();
+            let (n, outside, nodes) = within("flood", move || {
+                let (got, nodes) = run(lang, src.as_bytes(), walk_cap(len), usize::MAX);
+                let (s, cut) = got.expect("symbols");
+                assert!(!cut);
+                let outside = s.idents.iter().filter(|i| i.enclosing != 0).count();
+                (s.idents.len(), outside, nodes)
+            });
+            assert_eq!(n, want, "{lang:?}: g and each f");
+            assert_eq!(outside, 0, "{lang:?}");
+            assert!(nodes <= walk_cap(len), "{lang:?}: {nodes}");
         }
     }
 
