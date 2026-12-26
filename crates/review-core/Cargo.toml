@@ -28,6 +28,14 @@ gix-glob = "=0.30.0"
 serde = { version = "1.0.230", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
 thiserror = "2.0.21"
+# Parse verdicts (ADR 0022). Pinned with `=`: the recovery rule reads the text of
+# tree-sitter's log messages, which is not an API. All three are MIT. The C core
+# and the two grammars are compiled by their build scripts through `cc`, so a C
+# compiler is a build requirement. `default-features = false` drops `std`, which
+# only turns on regex's std and perf features.
+tree-sitter = { version = "=0.27.3", default-features = false }
+tree-sitter-python = "=0.25.0"
+tree-sitter-rust = "=0.24.2"
 
 [build-dependencies]
 # build.rs hashes src/ for the analyzer version (ADR 0012).
