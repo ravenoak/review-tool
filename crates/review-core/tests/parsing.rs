@@ -336,3 +336,37 @@ fn default_parse_budget_is_eight_mebibytes() {
     let json = serde_json::to_value(Options::default()).expect("serializes");
     assert_eq!(json["max_total_parse_bytes"], 8 * 1024 * 1024);
 }
+
+/// The `parse_reasons` fixture shows each reason on the files that earn it, and
+/// every file keeps its line hunks (R59). `check` passes on it.
+#[test]
+fn the_parse_reasons_scenario_shows_each_reason_and_keeps_every_hunk() {
+    let s = review_testkit::parse_reasons();
+    let m = build(&s, &Options::default());
+    let reasons = |path: &str| -> Vec<Reason> {
+        let file = file_index(&m, path);
+        m.not_analyzed
+            .iter()
+            .filter(|n| n.file == file)
+            .map(|n| n.reason)
+            .collect()
+    };
+    for ok in ["src/ok.py", "src/ok.rs", "docs/notes.md", "data/rows.json"] {
+        assert_eq!(reasons(ok), [], "{ok}");
+    }
+    for bad in ["src/bad.py", "src/bad.rs", "src/hostile.py"] {
+        assert_eq!(reasons(bad), [Reason::ParseError], "{bad}");
+    }
+    for none in ["tools/extra.go", "Makefile"] {
+        assert_eq!(reasons(none), [Reason::UnsupportedLanguage], "{none}");
+    }
+    for (i, f) in m.files.iter().enumerate() {
+        let hunks: Vec<_> = m.hunks.iter().filter(|h| h.file == i).collect();
+        assert!(
+            hunks.iter().any(|h| h.new_len > 0 || h.old_len > 0),
+            "{:?} keeps its line hunks",
+            f.new_path
+        );
+    }
+    check_conservation(s.repo.path(), &m, &Options::default()).expect("check passes");
+}

@@ -200,6 +200,7 @@ fn model_snapshots() {
             "lockfile_and_generated",
             review_testkit::lockfile_and_generated(),
         ),
+        ("parse_reasons", review_testkit::parse_reasons()),
     ] {
         let out = run(&cmd_args("model", &scenario, &[]));
         assert_eq!(out.code, Some(0), "{name}: {}", out.stderr_text());

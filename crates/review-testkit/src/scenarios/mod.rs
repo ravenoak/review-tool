@@ -19,6 +19,7 @@ mod config;
 mod flags;
 mod hostile;
 mod open;
+mod parse;
 mod poisoned;
 mod rules;
 
@@ -27,6 +28,7 @@ pub use config::*;
 pub use flags::*;
 pub use hostile::*;
 pub use open::*;
+pub use parse::*;
 pub use poisoned::*;
 pub use rules::*;
 
