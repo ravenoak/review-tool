@@ -263,6 +263,7 @@ mod facts;
 pub(crate) mod flags;
 pub mod graph;
 mod groups;
+mod items;
 pub(crate) mod kinds;
 pub(crate) mod language;
 mod moves;
