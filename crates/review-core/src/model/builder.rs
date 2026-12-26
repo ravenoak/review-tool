@@ -10,13 +10,15 @@ use super::flags::{
     exact_into_lock, hunk_content_flags, is_cargo_lock, lock_baseline, lock_new_source,
     lock_not_compared, read_head_attrs,
 };
+use super::language::{Language, language_for_path, unsupported_language};
 use super::rules::read_rule_sources;
 use super::{
-    Model, ModelFile, ModelHunk, NotAnalyzed, Reason, Revisions, Rules, SCHEMA_VERSION,
-    analyzer_version, change_kind_of, is_binary, is_lfs_pointer,
+    ContentKind, Model, ModelFile, ModelHunk, NotAnalyzed, Reason, Revisions, Rules,
+    SCHEMA_VERSION, analyzer_version, change_kind_of, is_binary, is_lfs_pointer,
 };
 use crate::changes::{entry_lies, mode_kind, validate};
 use crate::linediff::LineHunk;
+use crate::parse::Parsers;
 use crate::{
     Error, FileChange, Options, Repo, Status, assign_ids, diff_lines, empty_hunk_file_identity,
     escape_text, file_changes, file_fingerprints, line_count, line_file_identity,
@@ -87,6 +89,10 @@ fn model_file(c: &FileChange) -> ModelFile {
 ///   of the three bounds is ever spent: once one is, nothing is diffed.
 /// * The result for a pair of blob ids is kept, so paths that point at the same
 ///   two blobs are read and diffed once, and counted once.
+/// * The bytes tree-sitter parses are counted against `max_total_parse_bytes`
+///   (old plus new, for the sides to parse, charged before parsing and once for
+///   each pair and language). After the first charge that would pass it, every
+///   file that has a parse to make degrades as `parse_budget_exceeded` (R56).
 #[derive(Default)]
 struct Work {
     hunks_used: usize,
@@ -95,13 +101,23 @@ struct Work {
     diff_spent: bool,
     diff_lines_used: u64,
     work_spent: bool,
-    pairs: HashMap<(Option<gix::ObjectId>, Option<gix::ObjectId>), Rc<Pair>>,
+    pairs: HashMap<PairKey, Rc<Pair>>,
     /// The `lockfile_new_source` answer of a blob renamed exactly into a
     /// `Cargo.lock` name, by blob id: it reads and parses the blob once.
     empty_baseline: HashMap<gix::ObjectId, bool>,
     /// The bytes parsed for those answers, against `MAX_LOCK_BASELINE_BYTES`.
     lock_budget: LockBaselineBudget,
+    parse_used: u64,
+    parse_spent: bool,
+    parsers: Parsers,
+    /// The parse reason of a pair in a language (`None`: it parsed), the first
+    /// answer, reused when the pair comes again (R56). Only looked up, never
+    /// walked, so its order reaches no output.
+    parsed: HashMap<(PairKey, Language), Option<Reason>>,
 }
+
+/// The blob ids of the two sides of a file, either of which may be absent.
+type PairKey = (Option<gix::ObjectId>, Option<gix::ObjectId>);
 
 /// What reading and diffing the two blobs of a pair gives. A function of the
 /// two ids only, so it is the same for every path that holds the pair.
@@ -393,6 +409,57 @@ fn analyze_unit(
     })
 }
 
+/// The parse reason of a file, if it has one (R55 to R58): `unsupported_language`
+/// for a `code` or `test` file with no grammar, else the verdict of parsing its
+/// old side and then its new side, which stops at the first side that is not
+/// clean. Only a file with line hunks, as UTF-8, is looked at, so a degraded
+/// file, a binary file, a pointer, a symlink and a non-UTF-8 file never are. A
+/// `generated` file and a lockfile are labels and are never parsed (R57). The
+/// language is by the new path, the old one for a deleted file.
+///
+/// A pair of blobs is charged old plus new for the sides that exist, once for
+/// each language, before it is parsed (R56). When the charge would pass the
+/// budget, this file and every later file that needs a parse is
+/// `parse_budget_exceeded` and nothing is parsed. The first answer of a pair in
+/// a language is reused.
+fn parse_reason(
+    c: &FileChange,
+    unit: &Unit,
+    kind: ContentKind,
+    opts: &Options,
+    work: &mut Work,
+) -> Option<Reason> {
+    if unit.hunks.is_empty() || unit.reasons.contains(&Reason::NonUtf8) {
+        return None;
+    }
+    let lang = language_for_path(display_path(c));
+    if unsupported_language(kind, lang, true) {
+        return Some(Reason::UnsupportedLanguage);
+    }
+    let lang = lang.filter(|_| !matches!(kind, ContentKind::Generated | ContentKind::Lockfile))?;
+    let key = ((c.old_oid, c.new_oid), lang);
+    if let Some(&done) = work.parsed.get(&key) {
+        return done;
+    }
+    let sides: Vec<&[u8]> = [(c.old_oid, &unit.old), (c.new_oid, &unit.new)]
+        .into_iter()
+        .filter_map(|(oid, bytes)| oid.map(|_| bytes.as_slice()))
+        .collect();
+    let bytes = sides.iter().map(|s| s.len() as u64).sum::<u64>();
+    let answer =
+        if work.parse_spent || work.parse_used.saturating_add(bytes) > opts.max_total_parse_bytes {
+            work.parse_spent = true;
+            Some(Reason::ParseBudgetExceeded)
+        } else {
+            work.parse_used += bytes;
+            sides
+                .into_iter()
+                .find_map(|side| work.parsers.check(lang, side).reason())
+        };
+    work.parsed.insert(key, answer);
+    answer
+}
+
 /// Builds the model of `base..head`: the diff from the merge base of the two
 /// to `head`, with the rules read from the commit `rules` names.
 ///
@@ -455,12 +522,23 @@ pub(crate) fn build_model_with_lock_cap(
     let mut hunks = Vec::new();
     let mut work = Work {
         lock_budget: LockBaselineBudget::new(lock_cap),
+        parsers: Parsers::new(),
         ..Work::default()
     };
     for (index, c) in changes.iter().enumerate() {
         let unit = analyze(&repo, c, opts, &mut work)?;
         for reason in &unit.reasons {
             not_analyzed.push((display_path(c).to_vec(), *reason, index));
+        }
+        // A note: the file keeps its line hunks (R59).
+        if let Some(reason) = parse_reason(
+            c,
+            &unit,
+            classified.files[index].content_kind,
+            opts,
+            &mut work,
+        ) {
+            not_analyzed.push((display_path(c).to_vec(), reason, index));
         }
         // The rename search was cut short: an added or deleted file may be the
         // other half of a rename that was not found.
@@ -895,7 +973,8 @@ mod tests {
         repo.write("mod.py", &py_text(10, false));
         let base = repo.commit("base");
         repo.remove("gone.py");
-        repo.write("new.py", &py_text(10, false));
+        // Not the same text as `gone.py`: that would be an exact rename.
+        repo.write("new.py", b"x = 1\ny = 2\n");
         repo.write("mod.py", &py_text(10, true));
         let head = repo.commit("head");
         reset_parses();

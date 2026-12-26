@@ -1,11 +1,4 @@
 //! The language of a file, by path (ADR 0022, R57).
-// Used by the parse step of the engine, which a later commit adds. A test build
-// uses it already, so the expectation is for the other builds only.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into the engine in M1.3 Task 14")
-)]
-
 use super::ContentKind;
 use super::content::any_spelling_ext_with;
 
@@ -37,14 +30,12 @@ pub(crate) fn language_for_path(path: &[u8]) -> Option<Language> {
 /// content kind is `code` or `test`, and it has no grammar. One function for the
 /// engine and the verifier. The caller has checked that the text is UTF-8: the
 /// verifier cannot, from the model alone, and the recompute does.
-///
-/// RED stub: nothing is unsupported yet.
 pub(crate) fn unsupported_language(
-    _kind: ContentKind,
-    _lang: Option<Language>,
-    _has_line_hunks: bool,
+    kind: ContentKind,
+    lang: Option<Language>,
+    has_line_hunks: bool,
 ) -> bool {
-    false
+    has_line_hunks && lang.is_none() && matches!(kind, ContentKind::Code | ContentKind::Test)
 }
 
 #[cfg(test)]

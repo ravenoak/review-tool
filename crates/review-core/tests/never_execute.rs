@@ -95,14 +95,22 @@ fn poisoned_repo_still_models_correctly() {
     assert_eq!(lines("README.md"), [(1, 0, 1, 1)]);
     assert_eq!(lines("b.py"), [(0, 0, 0, 1)]);
     assert_eq!(lines(".gitmodules"), [(0, 0, 0, 4)]);
-    // The gitlink is one zero-line hunk and the only file not analyzed.
+    // The gitlink is one zero-line hunk and the only file not analyzed. Since
+    // M1.3 `.gitmodules` (kind `code`, no grammar) also carries the note
+    // `unsupported_language`, and keeps its line hunks (R59).
     assert_eq!(lines("vendor/lib"), [(0, 0, 0, 0)]);
     let reasons: Vec<(&str, Reason)> = m
         .not_analyzed
         .iter()
         .map(|n| (n.path.as_str(), n.reason))
         .collect();
-    assert_eq!(reasons, [("vendor/lib", Reason::Submodule)]);
+    assert_eq!(
+        reasons,
+        [
+            (".gitmodules", Reason::UnsupportedLanguage),
+            ("vendor/lib", Reason::Submodule)
+        ]
+    );
     assert!(
         m.hunks
             .iter()

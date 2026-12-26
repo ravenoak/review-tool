@@ -17,6 +17,7 @@ use crate::model::flags::{
     exact_into_lock, hunk_content_flags, is_cargo_lock, lock_baseline, lock_new_source,
     lock_not_compared, read_head_attrs,
 };
+use crate::model::language::{language_for_path, unsupported_language};
 use crate::model::rules::read_rule_sources;
 use crate::model::{ModelFile, ModelHunk, Reason, change_kind_of, is_binary, is_lfs_pointer};
 use crate::repo::is_full_oid_hex;
@@ -96,7 +97,11 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 ///    that does not claim the budget is `budget_missing`. After a file that
 ///    claims `diff_work_exceeded` (neither of the others spent first, R36), a
 ///    file with line hunks is `hunk_after_work` and a changed text file with
-///    none that does not claim it is `work_missing`. A
+///    none that does not claim it is `work_missing`. An `unsupported_language`
+///    entry that the path, the content kind and the hunks of the model do not
+///    allow is `parse_reason_mismatch` (R58, R59); `parse_error` and
+///    `parse_budget_exceeded` are left to the recompute, because they hide
+///    nothing, and none of the three excuses a file with no line hunks. A
 ///    file with line hunks:
 ///    `special_file`, `blob_oid`, `blob_unreadable`, `blob_too_large`, the
 ///    hunk problems of `validate_hunks` (`hunk_empty`, `hunk_range`,
@@ -142,6 +147,9 @@ fn independent_checks_with_lock_cap(
     let modes = check_paths(repo, model, opts)?;
     check_not_analyzed(model)?;
     let content = check_files(repo, model, opts, &modes, lock_cap)?;
+    // After `check_files`: a file that lost its hunks to a claim is refused there
+    // first, with the code it always had.
+    check_parse_reasons(model)?;
     check_classification(repo, model, opts, &content)
 }
 
@@ -387,6 +395,40 @@ fn check_not_analyzed(model: &Model) -> Result<(), Error> {
             .or(f.old_path_bytes_hex.as_ref());
         if bytes != Some(&n.path_bytes_hex) {
             return Err(fail("not_analyzed_hex", format!("entry {i}")));
+        }
+    }
+    Ok(())
+}
+
+/// `unsupported_language` is decided from the model alone: the path that names
+/// the file, the content kind its hunks carry and whether it has line hunks, with
+/// the engine's own function (`parse_reason_mismatch`). Linear in the model. It
+/// cannot see whether the text is UTF-8, and the recompute does. `parse_error`
+/// and `parse_budget_exceeded` depend on running the parser, so the recompute
+/// alone checks them, and that is deliberate (R59): a wrong one changes no line.
+/// A missing one is caught the same way. None of the three excuses a file that
+/// has no line hunks: only `check_files` accepts a zero-line hunk, and it reads
+/// the three bounds and nothing else.
+fn check_parse_reasons(model: &Model) -> Result<(), Error> {
+    // Per file: the kind of its first hunk, and whether it has a line hunk.
+    let mut shape: Vec<Option<(crate::ContentKind, bool)>> = vec![None; model.files.len()];
+    for h in &model.hunks {
+        if let Some(slot) = shape.get_mut(h.file) {
+            slot.get_or_insert((h.content_kind, false)).1 |= !is_zero(h);
+        }
+    }
+    for (i, n) in model.not_analyzed.iter().enumerate() {
+        if n.reason != Reason::UnsupportedLanguage {
+            continue;
+        }
+        let (Some(f), Some(Some((kind, lines)))) = (model.files.get(n.file), shape.get(n.file))
+        else {
+            return Err(fail("parse_reason_mismatch", format!("entry {i}")));
+        };
+        let (old, new) = file_paths(f, n.file)?;
+        let path = new.or(old).unwrap_or_default();
+        if !unsupported_language(*kind, language_for_path(&path), *lines) {
+            return Err(fail("parse_reason_mismatch", format!("entry {i}")));
         }
     }
     Ok(())
@@ -1898,11 +1940,15 @@ mod tests {
         repo.write("bad.py", b"def a():\n    return 1\n");
         repo.write("main.go", b"package main\n");
         repo.write("data.json", b"{\"a\": 1}\n");
+        repo.write("old.go", b"package moved\n");
         let base = repo.commit("base");
         repo.write("ok.py", &ok(2));
         repo.write("bad.py", b"def a(:\n    return 2\n");
         repo.write("main.go", b"package other\n");
         repo.write("data.json", b"{\"a\": 2}\n");
+        // An exact rename: a file with no line hunks, and no line changes.
+        repo.remove("old.go");
+        repo.write("moved.go", b"package moved\n");
         let head = repo.commit("head");
         let s = review_testkit::Scenario { repo, base, head };
         let m = build_model(s.repo.path(), &s.base, &s.head, None, &Options::default()).unwrap();
@@ -1998,9 +2044,9 @@ mod tests {
                 "{path}"
             );
         }
-        // A zero-line file has no line hunks.
+        // A zero-line file has no line hunks, so no language is unsupported.
         let mut m = honest.clone();
-        drop_hunks(&mut m, "main.go");
+        claim(&mut m, "moved.go", Reason::UnsupportedLanguage);
         assert_eq!(
             code_of(independent(&s.repo, &m, &Options::default())),
             "parse_reason_mismatch",

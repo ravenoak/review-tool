@@ -26,12 +26,6 @@
 //! The logger and the progress callback run in `extern "C"` frames: a panic in
 //! either aborts the process. Both use `Cell` and atomics, saturating arithmetic
 //! and `starts_with`, and nothing that can panic.
-// Used by the engine, which a later commit wires in.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into the engine in M1.3 Task 14")
-)]
-
 use std::cell::Cell;
 use std::ops::ControlFlow;
 use std::sync::Arc;

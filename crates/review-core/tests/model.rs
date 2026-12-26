@@ -664,8 +664,11 @@ fn a_script_that_borrows_the_lfs_version_line_is_analyzed() {
     let head = repo.commit("swap");
     let m = build(&Scenario { repo, base, head });
     assert_line_hunks(&m, "deploy.sh");
-    assert!(
-        reasons_of(&m, "deploy.sh").is_empty(),
+    // Not the `lfs_pointer` skip. A `.sh` file has no grammar, so since M1.3 it
+    // carries the note `unsupported_language` (R58) and nothing else.
+    assert_eq!(
+        reasons_of(&m, "deploy.sh"),
+        [review_core::model::Reason::UnsupportedLanguage],
         "{:#?}",
         m.not_analyzed
     );
