@@ -248,6 +248,12 @@ pub(crate) mod content;
 mod facts;
 pub(crate) mod flags;
 pub(crate) mod language;
+// Nothing outside the tests reads this until the engine uses it (M1.4, Task 21).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by the engine from Task 21")
+)]
+mod moves;
 mod not_analyzed;
 pub(crate) mod rules;
 mod version;
