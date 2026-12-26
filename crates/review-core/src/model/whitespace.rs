@@ -776,6 +776,59 @@ mod tests {
     /// whitespace. A side with a shebang off byte 0 has no tokens, so no pair
     /// that includes it gets a whitespace proof (R63). A shebang at byte 0 is one
     /// ordinary token, and a re-indented body is still `whitespace_only`.
+    /// H1 of the third M1.4 review. tree-sitter ends a doc comment token
+    /// (`///`, `//!`) with its line ending, so the next token starts exactly where
+    /// the comment ends. Whitespace is inside the comment token, so rustc sees a
+    /// run boundary there: the next token is not "adjacent" in the sense of rule
+    /// B. Re-indenting doc-commented items must stay `whitespace_only`, as it is
+    /// with a plain `//` comment.
+    #[test]
+    fn a_token_after_a_doc_comment_is_not_adjacent_to_it() {
+        for doc in ["/// d", "//! d"] {
+            let old = format!("mod m {{\n{doc}\nfn f() {{}}\n}}\n");
+            let new = format!("mod m {{\n    {doc}\n    fn f() {{}}\n}}\n");
+            assert_eq!(per_hunk(&old, &new), [true], "doc comment {doc:?}");
+        }
+        let old = "impl S {\n/// a\nfn f() {}\n/// b\nfn g() {}\n}\n";
+        let new = "impl S {\n    /// a\n    fn f() {}\n    /// b\n    fn g() {}\n}\n";
+        assert!(per_hunk(old, new).iter().all(|&b| b), "two doc-commented fns");
+        // The controls that were already true.
+        for c in ["// d", "/** d */"] {
+            let old = format!("mod m {{\n{c}\nfn f() {{}}\n}}\n");
+            let new = format!("mod m {{\n    {c}\n    fn f() {{}}\n}}\n");
+            assert_eq!(per_hunk(&old, &new), [true], "control {c:?}");
+        }
+    }
+
+    /// H2 of the third M1.4 review: a blank line inserted after a doc comment
+    /// changes the bit of a token outside every hunk (`fn`), which no hunk checks.
+    /// The bit must not depend on it: the token after a token that ends in
+    /// whitespace is never adjacent.
+    #[test]
+    fn the_adjacency_bit_after_a_token_that_ends_in_whitespace_is_clear() {
+        let facts_of = |src: &str| {
+            let mut p = Parsers::new();
+            side(&mut p, Language::Rust, src.as_bytes()).expect("parses clean")
+        };
+        let one = facts_of("/// d\nfn f() {}\n");
+        let two = facts_of("/// d\n\nfn f() {}\n");
+        let fn_bits = |f: &Side| {
+            f.facts
+                .tokens
+                .as_ref()
+                .expect("rust tokens")
+                .iter()
+                .find(|t| &f.src[t.start as usize..t.end as usize] == b"fn")
+                .map(|t| t.bits)
+                .expect("a `fn` token")
+        };
+        assert_eq!(fn_bits(&one), fn_bits(&two));
+        assert_eq!(
+            per_hunk("/// d\nfn f() {}\n", "/// d\n\nfn f() {}\n"),
+            [true]
+        );
+    }
+
     #[test]
     fn shebang_off_byte_zero_has_no_token_proof() {
         let sb = "#!/usr/bin/env x\nfn f() {}\n";
