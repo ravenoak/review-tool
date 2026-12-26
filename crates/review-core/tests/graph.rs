@@ -1027,6 +1027,25 @@ fn a_governs_edge_changes_no_hunk_field() {
 }
 
 #[test]
+fn a_doc_name_with_a_mapped_character_is_a_doc() {
+    // U+017F (long s) names `AGENTS.md` on a case-insensitive filesystem (R40,
+    // ADR 0021): the doc counts, and its path keeps the exact bytes.
+    let doc = "a/agent\u{17F}.md";
+    let s = governed(&[(doc, RULES)], &[], "a/x.txt");
+    let m = model_of(&s);
+    assert_eq!(m.nodes.len(), 1, "{:?}", m.nodes);
+    assert_eq!(m.nodes[0].path_bytes_hex, hex_of(doc));
+    assert_eq!(m.edges.len(), 1, "{:?}", m.edges);
+    assert_eq!(m.edges[0].kind, EdgeKind::Governs);
+    assert_eq!(m.edges[0].from, m.nodes[0].id);
+    check(&s, &m);
+}
+
+fn hex_of(p: &str) -> String {
+    p.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
 fn a_non_utf8_directory_name_is_escaped_with_exact_bytes() {
     let s = tree_scenario(
         &[
