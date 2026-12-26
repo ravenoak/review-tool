@@ -224,10 +224,25 @@ mod tests {
                 "fn f(x: implTr) {}\n",
                 &[false],
             ),
+            // Corrected for G1 to G4: the adjacency bit is set for every token, so
+            // a space between two adjacent tokens is not layout even outside a
+            // macro. This costs recall, in the safe direction.
             (
                 "a+b to a + b outside a macro",
                 "fn f() {\n    let x = a+b;\n}\n",
                 "fn f() {\n    let x = a + b;\n}\n",
+                &[false],
+            ),
+            (
+                "a:u8 to a: u8 outside a macro",
+                "fn f(a:u8) {}\n",
+                "fn f(a: u8) {}\n",
+                &[false],
+            ),
+            (
+                "a space between two tokens that were already apart",
+                "fn f() {\n    let x = a + b;\n}\n",
+                "fn f() {\n    let x = a  +  b;\n}\n",
                 &[true],
             ),
             (
@@ -392,10 +407,12 @@ mod tests {
     ///   `Some(false)` (both parse, the bytes differ) or `None` (the grammar
     ///   refuses the spaced text, so no label).
     /// * `tolerant`: rustc lexes the parts as separate tokens (checked against
-    ///   rustc 1.100.1 with `--emit=metadata`, which accepts each spaced text),
-    ///   so a space there is layout. The answer is `Some(true)` if the grammar
-    ///   parses both texts to the same leaf kinds, and `Some(false)` if it does
-    ///   not (a miss, which errs toward more attention).
+    ///   rustc 1.100.1 with `--emit=metadata`, which accepts each spaced text).
+    ///   The adjacency bit is set for every token (G1 to G4 of the M1.4
+    ///   re-review), so the space changes the bits and the answer is
+    ///   `Some(false)`: a miss, which errs toward more attention. Before that
+    ///   rule the answer was `Some(true)` where the grammar parsed both texts to
+    ///   the same leaf kinds. This is the recall that the rule costs.
     ///
     /// Single-leaf nodes (`identifier` with `r#`, `integer_literal` with its
     /// suffix, `float_literal`, `shebang`, `metavariable`) are one token of the
@@ -532,77 +549,77 @@ mod tests {
                 TOLERANT,
                 "#[inline]\nfn f() {}\n",
                 "# [inline]\nfn f() {}\n",
-                Some(true),
+                Some(false),
             ),
             (
                 "inner_attribute_item",
                 TOLERANT,
                 "#![allow(dead_code)]\nfn f() {}\n",
                 "# ! [allow(dead_code)]\nfn f() {}\n",
-                Some(true),
+                Some(false),
             ),
             (
                 "negative_literal",
                 TOLERANT,
                 "fn f(x: i32) -> i32 {\n    match x { -1 => 0, _ => 1 }\n}\n",
                 "fn f(x: i32) -> i32 {\n    match x { - 1 => 0, _ => 1 }\n}\n",
-                Some(true),
+                Some(false),
             ),
             (
                 "visibility_modifier",
                 TOLERANT,
                 "pub(crate) fn f() {}\n",
                 "pub (crate) fn f() {}\n",
-                Some(true),
+                Some(false),
             ),
             (
                 "tuple index (field_expression)",
                 TOLERANT,
                 "fn f(t: ((u8, u8), u8)) -> u8 {\n    t.0.1\n}\n",
                 "fn f(t: ((u8, u8), u8)) -> u8 {\n    t . 0 . 1\n}\n",
-                Some(true),
+                Some(false),
             ),
             (
                 "closing `>>` of generics",
                 TOLERANT,
                 "fn f(x: Vec<Vec<u8>>) {}\n",
                 "fn f(x: Vec<Vec<u8> >) {}\n",
-                Some(true),
+                Some(false),
             ),
             (
                 "`&&` as two references",
                 TOLERANT,
                 "fn f() {\n    let _y = &&1;\n}\n",
                 "fn f() {\n    let _y = & &1;\n}\n",
-                Some(true),
+                Some(false),
             ),
             (
                 "`||` as an empty closure",
                 TOLERANT,
                 "fn f() {\n    let _c = || 1;\n}\n",
                 "fn f() {\n    let _c = | | 1;\n}\n",
-                Some(true),
+                Some(false),
             ),
             (
                 "use_wildcard",
                 TOLERANT,
                 "use a::*;\n",
                 "use a:: *;\n",
-                Some(true),
+                Some(false),
             ),
             (
                 "turbofish",
                 TOLERANT,
                 "fn f() {\n    let _v = Vec::<u8>::new();\n}\n",
                 "fn f() {\n    let _v = Vec:: <u8> :: new();\n}\n",
-                Some(true),
+                Some(false),
             ),
             (
                 "range_pattern",
                 TOLERANT,
                 "fn f(x: u8) -> u8 {\n    match x { 0..=5 => 1, _ => 2 }\n}\n",
                 "fn f(x: u8) -> u8 {\n    match x { 0 ..= 5 => 1, _ => 2 }\n}\n",
-                Some(true),
+                Some(false),
             ),
         ];
         let mut bad = Vec::new();
@@ -619,6 +636,322 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// G1 to G4 of the M1.4 re-review. rustc lexes each maximal run of
+    /// non-whitespace bytes on its own, and tree-sitter splits tokens more finely
+    /// than that. Removing a space between two tokens of the grammar can merge
+    /// them into one rustc token (a literal suffix `1as`, the `<-` of `x <-1`, a
+    /// reserved prefix `return"x"`), and a shebang is a shebang only at byte 0.
+    /// Each pair below is a text that compiles and the same text with a space
+    /// removed (or added) that rustc 1.100.1 rejects or reads differently, and
+    /// tree-sitter parses both clean. None may be `whitespace_only`. The macro
+    /// cases that were already covered stay here as controls.
+    #[test]
+    fn removing_a_space_between_tokens_that_rustc_glues_is_not_whitespace_only() {
+        let wrap = |ret: &str, body: &str| format!("fn f() -> {ret} {{\n    {body}\n}}\n");
+        let pair = |ret: &str, a: &str, b: &str| (wrap(ret, a), wrap(ret, b));
+        let mut cases: Vec<(&str, String, String)> = Vec::new();
+        let mut add = |name: &'static str, (o, n): (String, String)| cases.push((name, o, n));
+        // G1: literal suffixes.
+        add("1 as u8", pair("u8", "1 as u8", "1as u8"));
+        add("1.0 as f32", pair("f32", "1.0 as f32", "1.0as f32"));
+        add("'a' as u8", pair("u8", "'a' as u8", "'a'as u8"));
+        add(
+            "\"a\" as &str",
+            pair("&'static str", "\"a\" as &str", "\"a\"as &str"),
+        );
+        add(
+            "b\"x\" as &[u8; 1]",
+            pair(
+                "&'static [u8; 1]",
+                "b\"x\" as &[u8; 1]",
+                "b\"x\"as &[u8; 1]",
+            ),
+        );
+        // `0x1as u8` is hex digits `1a` and a suffix `s` for the grammar, which
+        // refuses it (no label); binary and octal show the same glue.
+        add("0b1 as u8", pair("u8", "0b1 as u8", "0b1as u8"));
+        add("0o1 as u8", pair("u8", "0o1 as u8", "0o1as u8"));
+        add(
+            "1 if true",
+            (
+                "fn f(x: u8) -> u8 {\n    match x { 1 if true => 0, _ => 1 }\n}\n".to_string(),
+                "fn f(x: u8) -> u8 {\n    match x { 1if true => 0, _ => 1 }\n}\n".to_string(),
+            ),
+        );
+        // G2: `<-` is one token for rustc.
+        add(
+            "x < -1",
+            (
+                "fn f(x: i32) -> bool {\n    x < -1\n}\n".to_string(),
+                "fn f(x: i32) -> bool {\n    x <-1\n}\n".to_string(),
+            ),
+        );
+        // G3: a shebang off byte 0 (the dedicated test below checks the facts).
+        let sb = "#!/usr/bin/env x\nfn f() {}\n";
+        add(
+            "a newline before a shebang",
+            (sb.to_string(), format!("\n{sb}")),
+        );
+        add(
+            "a space before a shebang",
+            (sb.to_string(), format!(" {sb}")),
+        );
+        // G4: reserved prefixes (edition 2021 and later).
+        add(
+            "break 'o",
+            (
+                "fn f() {\n    'o: loop { break 'o; }\n}\n".to_string(),
+                "fn f() {\n    'o: loop { break'o; }\n}\n".to_string(),
+            ),
+        );
+        add(
+            "extern \"C\"",
+            (
+                "extern \"C\" fn f() {}\n".to_string(),
+                "extern\"C\" fn f() {}\n".to_string(),
+            ),
+        );
+        add(
+            "return \"x\"",
+            pair("&'static str", "return \"x\";", "return\"x\";"),
+        );
+        add("return 'a'", pair("char", "return 'a';", "return'a';"));
+        add(
+            "in \"abc\"",
+            (
+                "fn f() {\n    for _c in \"abc\".chars() {}\n}\n".to_string(),
+                "fn f() {\n    for _c in\"abc\".chars() {}\n}\n".to_string(),
+            ),
+        );
+        // The macro cases that were covered before, and a space added instead of
+        // removed.
+        add(
+            "a+b to a + b in a macro",
+            (
+                "fn f() {\n    m!(a+b);\n}\n".to_string(),
+                "fn f() {\n    m!(a + b);\n}\n".to_string(),
+            ),
+        );
+        add(
+            "a + b to a+b in a macro",
+            (
+                "fn f() {\n    m!(a + b);\n}\n".to_string(),
+                "fn f() {\n    m!(a+b);\n}\n".to_string(),
+            ),
+        );
+        add("a space added: 1 as u8", pair("u8", "1as u8", "1 as u8"));
+        let mut bad = Vec::new();
+        for (name, old, new) in &cases {
+            let got = try_per_hunk(old, new);
+            if got
+                .as_ref()
+                .is_none_or(|v| v.is_empty() || v.contains(&true))
+            {
+                bad.push(format!("{name}: {got:?}\n--- old\n{old}--- new\n{new}"));
+            }
+        }
+        assert!(cases.len() >= 19, "{}", cases.len());
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// G3: rustc strips a shebang only at byte 0, and tree-sitter takes one after
+    /// whitespace. A side with a shebang off byte 0 has no tokens, so no pair
+    /// that includes it gets a whitespace proof (R63). A shebang at byte 0 is one
+    /// ordinary token, and a re-indented body is still `whitespace_only`.
+    #[test]
+    fn shebang_off_byte_zero_has_no_token_proof() {
+        let sb = "#!/usr/bin/env x\nfn f() {}\n";
+        let mut p = Parsers::new();
+        for off in ["\n", " "] {
+            let moved = format!("{off}{sb}");
+            let new = side(&mut p, Language::Rust, moved.as_bytes()).expect("clean");
+            assert!(new.facts.tokens.is_none(), "{moved:?}");
+            assert_eq!(per_hunk(sb, &moved), [false], "{moved:?}");
+            // Either direction.
+            assert_eq!(per_hunk(&moved, sb), [false], "{moved:?}");
+            // And a pair of two such sides: no proof, whatever the bytes.
+            let both = format!("{off}{off}{sb}");
+            assert_eq!(per_hunk(&moved, &both), [false], "{both:?}");
+        }
+        // The positive control: at byte 0, unchanged, with a re-indented body.
+        let old = "#!/usr/bin/env x\nfn f() {\nlet x = 1;\n}\n";
+        let new = "#!/usr/bin/env x\nfn f() {\n    let x = 1;\n}\n";
+        let side0 = side(&mut p, Language::Rust, old.as_bytes()).expect("clean");
+        assert!(side0.facts.tokens.is_some());
+        assert_eq!(per_hunk(old, new), [true]);
+    }
+
+    /// A rich sample for the systematic test below: generics, lifetimes and
+    /// labels, closures, `&&`, ranges, turbofish, attributes, macros, strings,
+    /// raw strings, characters, byte literals, numbers with suffixes, casts, a
+    /// `match` with guards, `unsafe`, `async` and `where` clauses.
+    const RICH: &str = r###"//! A sample for the systematic adjacency test.
+#![allow(dead_code)]
+use std::collections::BTreeMap;
+use std::fmt::{self, Debug};
+
+macro_rules! twice {
+    ($e:expr) => { $e + $e };
+    ($($x:tt),*) => { 0 };
+}
+
+#[derive(Debug, Clone)]
+pub struct Holder<'a, T: Debug + 'a> {
+    pub name: &'a str,
+    pub items: Vec<T>,
+}
+
+impl<'a, T> Holder<'a, T>
+where
+    T: Debug + Clone + 'a,
+{
+    pub fn new(name: &'a str) -> Self {
+        Holder { name, items: Vec::new() }
+    }
+
+    #[inline]
+    pub fn first(&self) -> Option<&T> {
+        self.items.first()
+    }
+}
+
+extern "C" fn callback(x: u8) -> u8 {
+    x as u8 + 1
+}
+
+pub fn numbers(x: i32, y: u8) -> (i64, u8, f32, u32) {
+    let a = 1 as u8;
+    let b = 2.5 as f32;
+    let c = 0xff as u32;
+    let d = 1_000u32 + 2u32;
+    let e = 3.5f32 * 2.0f32;
+    let neg = x < -1;
+    let pair = (x as i64, y as u8);
+    let ok = a < 3 && b > 1.0 || neg;
+    if ok { return (pair.0, pair.1, e, c + d); }
+    (pair.0, a, b, c)
+}
+
+pub fn text(n: u8) -> String {
+    let raw = r#"a "quoted" word"#;
+    let bytes = b"xy";
+    let ch = 'x';
+    let by = b'z';
+    let s = "a b";
+    for c in "abc".chars() { let _ = c; }
+    if n > 2 { return "x".to_string(); }
+    format!("{} {} {:?} {} {}", raw, s, bytes, ch, by)
+}
+
+pub fn control(items: &[u8]) -> u8 {
+    let mut total = 0u8;
+    'outer: for i in 0..=3 {
+        for j in 0..i {
+            if j > 2 { break 'outer; }
+            match items.get(j) {
+                Some(1) if i > 0 => total += 1,
+                Some(v) if *v > 4 => total += *v,
+                Some(_) | None => {}
+            }
+        }
+    }
+    let f = |x: u8| x + 1;
+    let g = || 7u8;
+    let v = Vec::<u8>::new();
+    let m: BTreeMap<u8, u8> = BTreeMap::new();
+    let r = &&total;
+    println!("{} {} {}", f(total), g(), v.len() + m.len() + **r as usize);
+    total
+}
+
+pub async fn later(x: u8) -> u8 {
+    let y = other(x).await;
+    y + 1
+}
+
+async fn other(x: u8) -> u8 {
+    x
+}
+
+pub fn raw(p: *const u8) -> u8 {
+    unsafe { *p }
+}
+
+pub fn run(items: &[u8]) -> u8 {
+    let x = twice!(1);
+    let y = control(items) + callback(1);
+    x + y
+}
+"###;
+
+    /// Every change of the space between two tokens of the sample is a change of
+    /// the token sequence for the adjacency rule (G1 to G4): where two tokens
+    /// touch, insert one space between them, and where exactly one space or tab
+    /// lies between two tokens, remove it. No hunk that touches the edit may be
+    /// `whitespace_only`. The count of mutants is asserted so that the test cannot
+    /// pass without exercising anything. A mutant that does not parse clean on
+    /// either side gets no label and is skipped.
+    #[test]
+    fn changing_adjacency_anywhere_is_never_whitespace_only() {
+        let base = RICH.as_bytes();
+        assert!(RICH.lines().count() >= 60, "{}", RICH.lines().count());
+        let mut p = Parsers::new();
+        let b = side(&mut p, Language::Rust, base).expect("the sample parses clean");
+        let toks: Vec<Tok> = b.facts.tokens.clone().expect("tokens");
+        let (mut added, mut removed, mut skipped) = (0usize, 0usize, 0usize);
+        let mut bad = Vec::new();
+        for w in toks.windows(2) {
+            let (first, next) = (w[0], w[1]);
+            let (pos, gap) = (first.end as usize, (next.start - first.end) as usize);
+            let edit = match (gap, base.get(pos)) {
+                (0, _) => Edit {
+                    pos,
+                    del: 0,
+                    ins: " ",
+                },
+                (1, Some(b' ' | b'\t')) => Edit {
+                    pos,
+                    del: 1,
+                    ins: "",
+                },
+                _ => continue,
+            };
+            let (del, ins) = (edit.del, edit.ins.len());
+            let mutant = apply(base, &[edit]);
+            let Some(m) = side(&mut p, Language::Rust, &mutant) else {
+                skipped += 1;
+                continue;
+            };
+            if ins > 0 {
+                added += 1;
+            } else {
+                removed += 1;
+            }
+            let hunks = diff_lines(base, &mutant);
+            let mut touched = 0;
+            for h in &hunks {
+                let old_r = byte_range(&b.starts, base.len(), h.old_start, h.old_len);
+                let new_r = byte_range(&m.starts, mutant.len(), h.new_start, h.new_len);
+                if touches(&old_r, pos, pos + del) || touches(&new_r, pos, pos + ins) {
+                    touched += 1;
+                    if judge(&b, &m, h) {
+                        bad.push(format!(
+                            "{h:?} at {pos}: {:?}",
+                            String::from_utf8_lossy(
+                                &mutant[pos.saturating_sub(12)..(pos + 12).min(mutant.len())]
+                            )
+                        ));
+                    }
+                }
+            }
+            assert!(touched > 0, "no hunk touches the edit at {pos}");
+        }
+        eprintln!("adjacency mutants: {added} added, {removed} removed, {skipped} skipped");
+        assert!(added + removed >= 200, "{added} + {removed}");
+        assert!(added >= 50 && removed >= 50, "{added}, {removed}");
+        assert!(bad.is_empty(), "{} labeled:\n{}", bad.len(), bad.join("\n"));
     }
 
     /// Pins a decision of the owner's delegate (ADR 0023, "What the label does not

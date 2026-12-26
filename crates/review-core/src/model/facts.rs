@@ -475,17 +475,48 @@ fn main() {
             end = t.end as usize;
         }
         assert!(SAMPLE.as_bytes()[end..].iter().all(|&b| is_space(b)));
-        // Outside a token tree nothing carries a bit. The `derive(...)` and
-        // `println!(...)` arguments do.
-        let flagged = tokens.iter().filter(|t| t.bits != 0).count();
-        assert!(flagged > 0 && flagged < 40, "{flagged}");
+        // Only the tokens of a token tree carry the macro bit: the `derive(...)`
+        // and `println!(...)` arguments. Adjacency is a different bit (below).
+        let in_macro = tokens.iter().filter(|t| t.bits & IN_MACRO != 0).count();
+        assert!(in_macro > 0 && in_macro < 40, "{in_macro}");
     }
 
-    /// Bit 1 only ever comes with bit 0.
+    /// Bit 1 is set on every token that has a previous token and no byte between
+    /// them, inside a token tree or not (G1 to G4 of the M1.4 re-review: rustc
+    /// lexes each run of non-whitespace bytes on its own). It is never set on the
+    /// first token, and never where a byte lies between.
     #[test]
-    fn adjacency_never_comes_without_the_macro_bit() {
-        for t in rust(SAMPLE).tokens.expect("tokens") {
-            assert!(t.bits & ADJACENT == 0 || t.bits & IN_MACRO != 0, "{t:?}");
+    fn adjacency_is_set_on_every_token_with_no_byte_before_it() {
+        let tokens = rust(SAMPLE).tokens.expect("tokens");
+        let mut adjacent_outside_macro = 0;
+        for (i, t) in tokens.iter().enumerate() {
+            let want = i > 0 && tokens[i - 1].end == t.start;
+            assert_eq!(t.bits & ADJACENT != 0, want, "{i}: {t:?}");
+            if want && t.bits & IN_MACRO == 0 {
+                adjacent_outside_macro += 1;
+            }
+        }
+        assert!(adjacent_outside_macro > 40, "{adjacent_outside_macro}");
+    }
+
+    /// A shebang is only a shebang for rustc at byte 0, and tree-sitter takes one
+    /// after whitespace too (G3). A side with a shebang off byte 0 has no tokens,
+    /// so no whitespace proof, and its children are unaffected. At byte 0 it is
+    /// one ordinary token.
+    #[test]
+    fn a_shebang_off_byte_zero_gives_no_tokens() {
+        let at_zero = "#!/usr/bin/env x\nfn f() {}\n";
+        // The children are the shebang and the function, wherever it starts.
+        let shape = |f: &SideFacts| -> Vec<Class> { f.children.iter().map(|c| c.class).collect() };
+        let f = rust(at_zero);
+        assert!(f.tokens.is_some());
+        let want = shape(&f);
+        assert_eq!(want.iter().filter(|c| **c == Class::Definition).count(), 1);
+        for off in ["\n", " ", "\n\n", "\t"] {
+            let src = format!("{off}{at_zero}");
+            let f = rust(&src);
+            assert_eq!(f.tokens, None, "{src:?}");
+            assert_eq!(shape(&f), want, "{src:?}");
         }
     }
 
@@ -523,10 +554,11 @@ fn main() {
         assert_ne!(kind("// line  c"), kind("/* blk\n\n c */"));
     }
 
-    /// Inside a macro the space between two tokens is part of the token
-    /// sequence, and outside it is not.
+    /// The space between two tokens is part of the token sequence everywhere: the
+    /// adjacency bit is set for every token with no byte before it, and inside a
+    /// macro token tree the macro bit comes with it.
     #[test]
-    fn macro_tokens_carry_the_adjacency_bits() {
+    fn tokens_carry_the_adjacency_bits() {
         let tight = "fn f() { m!(a+b); }\n";
         let loose = "fn f() { m!(a + b); }\n";
         let (t, l) = (rust(tight), rust(loose));
@@ -543,13 +575,13 @@ fn main() {
             bits(tight, &t),
             [
                 s(0, "m"),
-                s(0, "!"),
+                s(ADJACENT, "!"),
                 s(both, "("),
                 s(both, "a"),
                 s(both, "+"),
                 s(both, "b"),
                 s(both, ")"),
-                s(0, ";"),
+                s(ADJACENT, ";"),
                 s(0, "}"),
             ]
         );
@@ -557,27 +589,46 @@ fn main() {
             bits(loose, &l),
             [
                 s(0, "m"),
-                s(0, "!"),
+                s(ADJACENT, "!"),
                 s(both, "("),
                 s(both, "a"),
                 s(IN_MACRO, "+"),
                 s(IN_MACRO, "b"),
                 s(both, ")"),
-                s(0, ";"),
+                s(ADJACENT, ";"),
                 s(0, "}"),
             ]
         );
-        assert_ne!(toks(tight, &t).len(), 0);
-        // The same edit outside a macro gives equal tokens, kinds, bits and text.
+        // The same edit outside a macro gives equal kinds and text and different
+        // bits: the space between two adjacent tokens counts there too (G1 to G4).
         let a = "fn f() { let x = a+b; }\n";
         let b = "fn f() { let x = a + b; }\n";
-        let strip = |src: &str, f: &SideFacts| -> Vec<(u16, u8, String)> {
+        let strip = |src: &str, f: &SideFacts| -> Vec<(u16, String)> {
             toks(src, f)
                 .into_iter()
-                .map(|(k, b, s)| (k, b, s.to_string()))
+                .map(|(k, _, s)| (k, s.to_string()))
                 .collect()
         };
-        assert_eq!(strip(a, &rust(a)), strip(b, &rust(b)));
+        let (fa, fb) = (rust(a), rust(b));
+        assert_eq!(strip(a, &fa), strip(b, &fb));
+        let bits_of = |f: &SideFacts| -> Vec<u8> {
+            f.tokens
+                .as_ref()
+                .expect("tokens")
+                .iter()
+                .map(|t| t.bits)
+                .collect()
+        };
+        assert_ne!(bits_of(&fa), bits_of(&fb));
+        assert_eq!(
+            bits_of(&fa).iter().filter(|b| *b & ADJACENT != 0).count(),
+            5
+        );
+        assert_eq!(
+            bits_of(&fb).iter().filter(|b| *b & ADJACENT != 0).count(),
+            3
+        );
+        assert_ne!(toks(tight, &t).len(), 0);
     }
 
     /// Bytes between tokens that are not whitespace and that the grammar does not
