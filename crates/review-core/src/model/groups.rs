@@ -6,10 +6,12 @@
 //! as mechanical only if it passes the gate: at least 3 members, at least 16
 //! non-whitespace bytes per hunk, the two sides not equal after dropping ASCII
 //! whitespace, and not only punctuation. A hunk in no group that has the
-//! removed digest of a group is a deviant of the largest such group. A group of
-//! pure insertions (no removed lines) has no removed side to deviate from, so it
-//! owns no deviants: otherwise every unrelated insertion would be one. A group of
-//! pure deletions keeps its deviants.
+//! removed digest of a group is a deviant of the largest such group. A group owns
+//! deviants only if its removed side has at least `MIN_DEVIANT_REMOVED_CONTENT`
+//! non-whitespace bytes and is not only punctuation: a pure insertion (empty
+//! removed side), a blank line and `});` are the removed side of unrelated hunks
+//! all over a model, and each of them would be a deviant (F3 and G5 of the M1.4
+//! reviews). A group of pure deletions keeps its deviants.
 //!
 //! `meta` reads each side once. `groups` sorts the hunks by key, so the work is
 //! `O(n log n)` in the number of hunks, with no comparison between texts.
@@ -22,6 +24,9 @@ use sha2::{Digest, Sha256};
 const MIN_MEMBERS: usize = 3;
 /// The fewest non-whitespace bytes in one hunk (removed and added together).
 const MIN_CONTENT: u32 = 16;
+/// The fewest non-whitespace bytes in the removed side of a group that owns
+/// deviants. Review finding G5 added this guard. 8 is uncalibrated (issue #83).
+const MIN_DEVIANT_REMOVED_CONTENT: u32 = 8;
 /// How much of a side is hashed and counted at a time.
 const CHUNK: usize = 8192;
 
@@ -38,6 +43,11 @@ pub(crate) struct Meta {
     pub ws_equal: bool,
     /// Every non-whitespace byte of both sides is one of `{}()[];,`.
     pub punct_only: bool,
+    /// Non-whitespace bytes of the removed side alone.
+    pub removed_content: u32,
+    /// Every non-whitespace byte of the removed side is one of `{}()[];,`
+    /// (true for an empty side).
+    pub removed_punct_only: bool,
     /// Index of the hunk's file in the model.
     pub file: u32,
 }
@@ -106,6 +116,8 @@ pub(crate) fn meta(
         content: u32::try_from(rc.saturating_add(ac)).unwrap_or(u32::MAX),
         ws_equal: rc == ac && non_space(removed).eq(non_space(added)),
         punct_only: rp && ap,
+        removed_content: u32::try_from(rc).unwrap_or(u32::MAX),
+        removed_punct_only: rp,
         file,
     }
 }
@@ -165,11 +177,15 @@ pub(crate) fn groups(metas: &[Option<Meta>]) -> Vec<Group> {
     // key, and only a strictly larger group replaces an owner, so a tie keeps
     // the smaller key.
     let mut owner: BTreeMap<[u8; 32], usize> = BTreeMap::new();
-    // A group with no removed lines (a pure insertion) owns nothing: all pure
-    // insertions have the digest of the empty side, so they would all deviate.
-    let empty = scan(&[], 0).0;
+    // A group whose removed side is empty (a pure insertion), a blank line or
+    // only punctuation, or tiny, owns nothing: that removed side is shared by
+    // unrelated hunks, so they would all deviate. Every member of a group has the
+    // same removed side, so the first member says it.
     for (g, group) in out.iter().enumerate() {
-        if group.removed == empty {
+        let Some(first) = group.members.first().and_then(|&i| metas[i].as_ref()) else {
+            continue;
+        };
+        if first.removed_content < MIN_DEVIANT_REMOVED_CONTENT || first.removed_punct_only {
             continue;
         }
         let better = owner
@@ -231,6 +247,8 @@ mod tests {
             content,
             ws_equal: false,
             punct_only: false,
+            removed_content: 100,
+            removed_punct_only: false,
             file,
         })
     }
@@ -535,6 +553,26 @@ mod tests {
             assert_eq!(m.content, content, "content of {r:?} {a:?}");
             assert_eq!(m.ws_equal, ws, "ws_equal of {r:?} {a:?}");
             assert_eq!(m.punct_only, punct, "punct_only of {r:?} {a:?}");
+        }
+    }
+
+    /// The guard of G5 reads the removed side alone, and its size is pinned (R66).
+    #[test]
+    fn the_deviant_guard_reads_the_removed_side_alone() {
+        assert_eq!(MIN_DEVIANT_REMOVED_CONTENT, 8);
+        // (removed, added, removed_content, removed_punct_only)
+        let cases: [(&str, &str, u32, bool); 6] = [
+            ("", "let x = 1;\n", 0, true),
+            ("\n", "let x = 1;\n", 0, true),
+            ("});\n", "let x = 1;\n", 3, true),
+            ("  a b  \n", "}\n", 2, false),
+            ("abcdefgh\n", "", 8, false),
+            ("}}}}}}}}}\n", "x\n", 9, true),
+        ];
+        for (r, a, content, punct) in cases {
+            let m = mk(r, a, 0);
+            assert_eq!(m.removed_content, content, "removed_content of {r:?}");
+            assert_eq!(m.removed_punct_only, punct, "removed_punct_only of {r:?}");
         }
     }
 
