@@ -49,3 +49,5 @@ Updated: 2026-12-19, M0b. M0b implemented the fingerprint and the id (`crates/re
 **Cost.** `file_fingerprints` splits each blob once and computes every hunk of a file in time that does not depend on the file's size (R23). Ids of identical hunks change when another identical hunk appears.
 
 **For M2.** The store records the group size when it records a mark, and treats a changed group size as stale.
+
+Updated: 2026-12-25, M1.4 (ADR 0023). The change kind label (`moved`, `whitespace_only`, `mechanical`, `edit`, `renamed`) and `confidence_milli` are not inputs to the fingerprint or the id (R61). A hunk keeps its id when its label changes, so a reviewed mark does not go stale because the engine learned a new label.

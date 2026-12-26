@@ -24,6 +24,8 @@ Updated: 2026-12-25, M1.2 (ADR 0021). Content kind gains a seventh value, `prose
 
 Updated: 2026-12-25, M1.3 (ADR 0022). Three more reasons join `not_analyzed`: `unsupported_language` (a file of content kind `code` or `test` with line hunks and no grammar, R58), `parse_error` and `parse_budget_exceeded` (R55, R56). Like `non_utf8` (R27), each leaves the file its line hunks, and none excuses a file that has no line hunks (R59, P4). A file that does not parse is a plain diff that stays listed.
 
+Updated: 2026-12-25, M1.4 (ADR 0023). Change kind now also takes the values `moved`, `whitespace_only` and `mechanical`, as labels only: nothing collapses in M1. A hunk gets one only if it is eligible, meaning its tier is not `t0`, its flags are empty and its file has no mode change (R61). `whitespace_only` is Rust only, with literal bytes compared exactly (R63): a whole-file LF to CRLF conversion stays `edit`. `moved` covers whole Python and Rust definitions, paired by exact bytes exactly once on each side (R64). Markdown section moves wait for comrak (issue #75). `mechanical` is a group of at least 3 hunks with the same removed and added text, and it carries `confidence_milli` (R65). A deviant stays `edit`, and its `deviates-from` edge waits for M1.5 (R66). A label is a statement about bytes, not intent.
+
 ## Consequences
 Big mechanical changes show more expanded items than a tool that trusts heuristics. The reviewer can always see why.
 
