@@ -1504,3 +1504,83 @@ fn forty_files_under_two_docs_with_max_hunks_one_pass_the_verifier() {
     check_conservation(repo.path(), &m, &opts)
         .unwrap_or_else(|e| panic!("check_conservation: {e}"));
 }
+
+// F4: an item is read from each side that parsed clean, whatever the other
+// side did (R71). A file whose new side has a syntax error still has its old
+// side's items, so a twin in it is counted.
+
+const DUP: &str = "fn dup(a: u32) -> u32 {\n    let b = a + 1;\n    b\n}\n";
+
+/// `x.rs` and `y.rs` hold `DUP` at base. `x.rs` loses it and its new side does
+/// not parse. `y.rs` loses it (`y_loses`), and `z.rs` gains it.
+fn twin_in_a_broken_file(y_loses: bool) -> Scenario {
+    let keep = |tag: &str, n: u32| format!("fn keep{tag}() {{\n    let q = {n};\n}}\n");
+    let x_old = format!("{}\n{DUP}", keep("x", 1));
+    let y_old = if y_loses {
+        format!("{}\n{DUP}", keep("y", 2))
+    } else {
+        keep("y", 2)
+    };
+    let x_new = format!("{}\nfn broken( {{\n", keep("x", 1));
+    let y_new = keep("y", 2);
+    let z_new = format!("{}\n{DUP}", keep("z", 3));
+    two_commits(
+        &[("x.rs", &x_old), ("y.rs", &y_old), ("z.rs", &keep("z", 3))],
+        &[
+            ("x.rs", Some(&x_new)),
+            ("y.rs", Some(&y_new)),
+            ("z.rs", Some(&z_new)),
+        ],
+    )
+}
+
+#[test]
+fn a_twin_in_a_file_whose_new_side_does_not_parse_is_counted() {
+    // `dup` leaves `x.rs` (new side unparsed) and `y.rs`, and enters `z.rs`.
+    // The old side of `x.rs` parsed clean, so its item counts: the key is twice
+    // among the removed items, and nothing pairs.
+    let s = twin_in_a_broken_file(true);
+    let m = model_of(&s);
+    assert!(
+        m.not_analyzed.iter().any(|n| n.path == "x.rs"),
+        "the new side of x.rs is unparsed: {:?}",
+        m.not_analyzed
+    );
+    assert_eq!(move_edges(&m), [], "{:?}", m.edges);
+    check(&s, &m);
+}
+
+#[test]
+fn an_item_of_the_clean_old_side_of_a_file_with_a_broken_new_side_still_moves() {
+    // The control: `dup` leaves `x.rs` only, so it pairs with the one in
+    // `z.rs`, from the old side of a file whose new side is unparsed.
+    let s = twin_in_a_broken_file(false);
+    let m = model_of(&s);
+    assert_eq!(move_edges(&m), [("x.rs".to_owned(), "z.rs".to_owned(), 1)]);
+    check(&s, &m);
+}
+
+#[test]
+fn past_the_item_cap_no_moved_from_edge_is_emitted() {
+    // `a.rs` has 60,000 two-line items, all removed, and `b.rs` gains the first
+    // three of them. `c.rs` has 50,000 more removed items, of which only 39,997
+    // fit under the cap of 100,000. The first three of `a.rs` pair with `b.rs`
+    // among the kept items, but the dropped items were never counted, so the
+    // pairing could be false: no `moved_from` edge at all, and `move_items`.
+    let a = two_line_fns("a", 60_000);
+    let b = two_line_fns("a", 3);
+    let c = two_line_fns("c", 50_000);
+    assert!([&a, &c].iter().all(|t| t.len() < 1024 * 1024));
+    let s = two_commits(
+        &[("a.rs", &a), ("c.rs", &c)],
+        &[("a.rs", None), ("b.rs", Some(&b)), ("c.rs", None)],
+    );
+    let m = review_testkit::with_timeout(
+        std::time::Duration::from_secs(60),
+        "item cap with pairs",
+        move || (model_of(&s), s),
+    );
+    let (m, _s) = m;
+    assert_eq!(m.graph.incomplete, ["move_items"]);
+    assert_eq!(move_edges(&m), [], "{:?}", m.edges);
+}
