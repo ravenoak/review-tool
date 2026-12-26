@@ -893,4 +893,31 @@ mod tests {
         assert!(m.edges.is_empty());
         assert_eq!(m.graph.incomplete, vec!["bad_object".to_owned()]);
     }
+
+    #[test]
+    fn a_tree_that_appears_at_two_depths_is_read_and_charged_once() {
+        // `a` (depth 1) and `b/c/d` (depth 3) hold the same two files, so they
+        // are one tree object. The cost is the root (2 entries), that tree
+        // (2), `b` (1) and `b/c` (1): 6. A pass that dedups per level scans the
+        // tree twice, reads 5 trees, and has no budget left for `b/c/d`.
+        let file = TreeEnt::File(b"one\n");
+        let s = tree_scenario(
+            &[
+                (b"a/AGENTS.md", RULES),
+                (b"a/x.txt", file),
+                (b"b/c/d/AGENTS.md", RULES),
+                (b"b/c/d/x.txt", file),
+            ],
+            &[
+                (b"a/x.txt", Some(TreeEnt::File(b"one\ntwo\n"))),
+                (b"b/c/d/x.txt", Some(TreeEnt::File(b"one\ntwo\n"))),
+            ],
+        );
+        let _total = Total::set(6);
+        let (reads, m) = with_total(&s);
+        assert_eq!(reads, 4, "the root, a, b and b/c; b/c/d is a cached tree");
+        assert_eq!(docs_of(&m, "a/x.txt"), ["a/AGENTS.md"]);
+        assert_eq!(docs_of(&m, "b/c/d/x.txt"), ["b/c/d/AGENTS.md"]);
+        assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
+    }
 }
