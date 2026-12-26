@@ -3,7 +3,7 @@
 //!
 //! The rules tree is the tree of the rules commit, never head or the work tree
 //! (I4). A *doc* is a regular-file entry named `AGENTS.md` or `CLAUDE.md`, ASCII
-//! case folded; a symlink, a submodule or a directory of that name is not one.
+//! case folded and with the characters that fold to ASCII mapped; a symlink, a submodule or a directory of that name is not one.
 //!
 //! The pass reads each distinct existing ancestor directory of the changed paths
 //! once, top down. The directories are the nodes of a trie whose names borrow
@@ -19,6 +19,7 @@ use super::graph::{
     DocState, Edge, EdgeKind, Node, NodeKind, Provenance, Scope, doc_id, hunk_span,
 };
 use super::{ModelFile, ModelHunk};
+use crate::config::ascii_fold_map;
 use crate::{EntryKind, Error, Repo, RuleSet, escape_text};
 
 /// Most docs that govern one hunk (R72).
@@ -40,9 +41,12 @@ pub(crate) struct Governs {
 /// The two doc names, in their order: `AGENTS.md` first.
 const DOC_NAMES: [&[u8]; 2] = [b"AGENTS.md", b"CLAUDE.md"];
 
-/// The rank of a name that is a doc name under ASCII case fold.
+/// The rank of a name that is a doc name under ASCII case fold, as written and
+/// with the characters a filesystem folds to ASCII mapped (R40, ADR 0021:
+/// U+017F is `s`).
 fn doc_rank(name: &[u8]) -> Option<usize> {
-    DOC_NAMES.iter().position(|d| name.eq_ignore_ascii_case(d))
+    let rank = |n: &[u8]| DOC_NAMES.iter().position(|d| n.eq_ignore_ascii_case(d));
+    rank(name).or_else(|| ascii_fold_map(name).and_then(|m| rank(&m)))
 }
 
 const NO_PARENT: usize = usize::MAX;
