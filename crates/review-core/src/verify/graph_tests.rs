@@ -191,12 +191,21 @@ fn governs_to_status(m: &Model, status: &str) -> usize {
 #[test]
 fn the_honest_graph_models_pass() {
     let (rich, docs, group) = (rich(), docs(), group());
-    assert_eq!(rich.m.edges.len(), 3, "{:?}", rich.m.edges);
+    // `rich` and `group` are Rust files, so they also have `defines` edges and
+    // symbol nodes (M1.5b): the counts below are of the M1.5a kinds.
+    let of = |m: &Model, k: EdgeKind| m.edges.iter().filter(|e| e.kind == k).count();
+    let docs_in = |m: &Model| m.nodes.iter().filter(|n| n.kind == NodeKind::Doc).count();
+    assert_eq!(
+        rich.m.edges.len() - of(&rich.m, EdgeKind::Defines),
+        3,
+        "{:?}",
+        rich.m.edges
+    );
     assert_eq!(rich.m.edges[0].kind, EdgeKind::MovedFrom);
     assert_eq!(rich.m.edges[0].evidence.len(), 6);
-    assert_eq!(rich.m.nodes.len(), 1);
+    assert_eq!(docs_in(&rich.m), 1);
     assert_eq!(docs.m.nodes.len(), 3);
-    assert_eq!(group.m.edges.len(), 12);
+    assert_eq!(group.m.edges.len() - of(&group.m, EdgeKind::Defines), 12);
     let state = |m: &Model, p: &str| m.nodes[node_at(m, p)].state;
     assert_eq!(state(&docs.m, "AGENTS.md"), DocState::Modified);
     assert_eq!(state(&docs.m, "CLAUDE.md"), DocState::Deleted);
@@ -657,10 +666,12 @@ fn more_edges_than_the_hunks_allow_are_refused_before_any_edge_is_read() {
 /// The most edges an honest model can have, worked out here and not taken from
 /// the code under test: one group edge and at most eight `governs` edges for
 /// each hunk, and one `moved_from` edge for each item pair, where an item has
-/// two lines or more and lies in the old range of one hunk.
+/// two lines or more and lies in the old range of one hunk, and one `defines`
+/// edge at most for each hunk and symbol node, and at most 100,000 (R77).
 fn honest_edge_bound(m: &Model) -> usize {
     let moves: usize = m.hunks.iter().map(|h| h.old_len / 2).sum();
-    m.hunks.len() * 9 + moves.min(50_000)
+    let symbols = m.nodes.iter().filter(|n| n.kind != NodeKind::Doc).count();
+    m.hunks.len() * 9 + moves.min(50_000) + (symbols * m.hunks.len()).min(100_000)
 }
 
 #[test]
@@ -846,7 +857,10 @@ fn more_nodes_than_edges_is_refused_by_count() {
         .collect();
     m.nodes.sort();
     let got = f.fails(&m, "graph_doc");
-    assert_eq!(got, "graph_doc (1000 nodes, 3 edges)");
+    assert_eq!(
+        got,
+        format!("graph_doc (1000 nodes, {} edges)", f.m.edges.len())
+    );
 }
 
 // ---- graph_move_bytes ----
@@ -1049,9 +1063,15 @@ fn a_defines_edge_must_run_from_a_hunk_to_a_changed_symbol() {
     let f = symbols();
     let first = kind_at(&f.m, EdgeKind::Defines);
     let doc = f.m.nodes[node_at(&f.m, "AGENTS.md")].id.clone();
-    let other_node = f.m.nodes[symbol_node(&f.m, "beta")].id.clone();
     let hunks: Vec<String> = f.m.hunks.iter().map(|h| h.id.clone()).collect();
     let own_to = f.m.edges[first].to.clone();
+    let other_node =
+        f.m.nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::ChangedSymbol && n.id != own_to)
+            .expect("another symbol node")
+            .id
+            .clone();
     let own_from = f.m.edges[first].from.clone();
     let other_hunk = hunks
         .iter()
@@ -1075,7 +1095,11 @@ fn a_defines_edge_must_run_from_a_hunk_to_a_changed_symbol() {
     // A hunk-to-hunk or doc-to-hunk edge of another kind never ends at a symbol.
     let mut m = f.m.clone();
     let g = kind_at(&m, EdgeKind::Governs);
-    m.edges[g].to = own_to;
+    m.edges[g].to = own_to.clone();
+    f.fails(&sorted(m), "graph_endpoint");
+    // A `governs` edge runs from a doc node, not from a symbol node.
+    let mut m = f.m.clone();
+    m.edges[g].from = other_node;
     f.fails(&sorted(m), "graph_endpoint");
 }
 
@@ -1255,7 +1279,7 @@ fn the_new_incomplete_codes_are_known_and_a_removed_edge_or_node_fails_the_recom
     let id = m.edges[at].to.clone();
     m.edges.remove(at);
     m.nodes.retain(|n| n.id != id);
-    f.recompute_fails(&m, "edges");
+    f.recompute_fails(&m, "nodes");
     // A `defines` edge from another hunk to the same node.
     let mut m = f.m.clone();
     let at = kind_at(&m, EdgeKind::Defines);

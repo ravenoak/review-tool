@@ -99,8 +99,7 @@ pub(crate) struct Relations {
     pub moves: Vec<MovePair>,
     pub groups: Vec<EditGroup>,
     /// The changed symbols of each file that has any, in file order (R76). Read
-    /// by the node and `defines` stage (Task 31).
-    #[allow(dead_code)]
+    /// by the node and `defines` stage (R77).
     pub changed: Vec<FileChanged>,
 }
 

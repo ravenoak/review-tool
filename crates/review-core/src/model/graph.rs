@@ -6,15 +6,19 @@
 //! fingerprint, tier, flag or kind (P4). An edge cannot be built without a
 //! provenance that its kind allows: `Edge::new` is the only way in.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::changed::FileChanged;
+use super::changed::{Changes, FileChanged, SymState, Via};
 use super::governs::FilePaths;
 use super::kinds::EditGroup;
+use super::moves::Side;
+use super::symbols::Symbols;
 use super::{ModelFile, ModelHunk};
+use crate::escape_text;
 
 pub use super::language::Language;
 pub use super::symbols::SymKind;
@@ -225,9 +229,13 @@ pub struct Graph {
 /// The one table of which provenance a kind may claim (R69), shared by the
 /// engine and the verifier.
 pub fn provenance_allowed(kind: EdgeKind, provenance: Provenance) -> bool {
-    // RED stub: the new kinds allow nothing, so an edge of either cannot be built.
     match kind {
-        EdgeKind::Defines | EdgeKind::Uses => false,
+        EdgeKind::Defines => matches!(
+            provenance,
+            Provenance::Deterministic | Provenance::Approximate
+        ),
+        // Never deterministic: a name is not a binding (R78).
+        EdgeKind::Uses => matches!(provenance, Provenance::Approximate | Provenance::Inferred),
         EdgeKind::MovedFrom | EdgeKind::SameEditAs | EdgeKind::Governs => {
             provenance == Provenance::Deterministic
         }
@@ -297,10 +305,22 @@ pub fn symbol_id(
     name: &[u8],
     ordinal: u32,
 ) -> String {
-    // RED stub.
-    let _ = (SYMBOL_DOMAIN, lang.as_str(), side.as_str(), kind.as_str());
-    let _ = (path, name, ordinal);
-    String::new()
+    let mut sha = Sha256::new();
+    let ordinal = ordinal.to_le_bytes();
+    let parts: [&[u8]; 7] = [
+        SYMBOL_DOMAIN,
+        lang.as_str().as_bytes(),
+        side.as_str().as_bytes(),
+        path,
+        kind.as_str().as_bytes(),
+        name,
+        &ordinal,
+    ];
+    for part in parts {
+        sha.update((part.len() as u64).to_le_bytes());
+        sha.update(part);
+    }
+    sha.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The nodes and `defines` edges of the changed symbols (R77), and the
@@ -312,24 +332,163 @@ pub(crate) struct SymbolGraph {
     pub incomplete: Vec<&'static str>,
 }
 
+/// The ordinal of every definition of `symbols` among the definitions of equal
+/// (kind, name) before it, in the order of the walk (R77). `src` holds the names.
+fn ordinals(symbols: &Symbols, src: &[u8]) -> Vec<u32> {
+    let mut seen: BTreeMap<(SymKind, &[u8]), u32> = BTreeMap::new();
+    symbols
+        .defs
+        .iter()
+        .map(|d| {
+            let name = src
+                .get(d.name.start as usize..d.name.end as usize)
+                .unwrap_or_default();
+            let n = seen.entry((d.kind, name)).or_insert(0);
+            let ordinal = *n;
+            *n = n.saturating_add(1);
+            ordinal
+        })
+        .collect()
+}
+
 /// One `changed_symbol` node for each changed symbol of each path, and one
 /// `defines` edge from each hunk that changed it (R77).
+///
+/// The files come in file order and each file's symbols in definition order, so
+/// a cap keeps a prefix of that order. Paths that share a blob pair share their
+/// `Changes`, but a node belongs to a path: its id and its `path` are the
+/// path's own (the old path for a removed symbol), and the caps count every
+/// node. A symbol gets a node only with an edge, so no node is unused.
+///
+/// Work: one pass over the definitions of each distinct pair and side for the
+/// ordinals (cached by pair), then at most `MAX_SYMBOL_NODES` nodes and
+/// `MAX_SYMBOL_EDGES` edges. Nothing is sized by a count in the model, and a
+/// hunk, definition or name that points nowhere is skipped.
 pub(crate) fn defines_edges(
     changed: &[FileChanged],
     hunks: &[ModelHunk],
     files: &[ModelFile],
     paths: &[FilePaths],
 ) -> SymbolGraph {
-    // RED stub.
-    let _ = (
-        changed,
-        hunks,
-        files,
-        paths,
-        symbol_node_cap(),
-        symbol_edge_cap(),
-    );
-    SymbolGraph::default()
+    let mut out = SymbolGraph::default();
+    for fc in changed {
+        if fc.changes.names_skipped {
+            out.incomplete.push("symbols_names");
+        }
+        if fc.changes.cut {
+            out.incomplete.push("symbols_links");
+        }
+    }
+    let (node_cap, edge_cap) = (symbol_node_cap(), symbol_edge_cap());
+    // The ordinals of a pair's side, by the address of its shared `Changes` and
+    // whether it is the old side. Looked up only, never walked.
+    let mut seen: HashMap<(*const Changes, bool), Vec<u32>> = HashMap::new();
+    'files: for fc in changed {
+        let Some(&(old_path, new_path)) = paths.get(fc.file as usize) else {
+            continue;
+        };
+        for ch in &fc.changes.changed {
+            let removed = ch.side == Side::Removed;
+            let (symbols, src, path, side) = if removed {
+                (
+                    fc.old_symbols.as_deref(),
+                    &fc.old_src,
+                    old_path,
+                    SpanSide::Old,
+                )
+            } else {
+                (
+                    fc.new_symbols.as_deref(),
+                    &fc.new_src,
+                    new_path,
+                    SpanSide::New,
+                )
+            };
+            let (Some(symbols), Some(path)) = (symbols, path) else {
+                continue;
+            };
+            let Some(def) = symbols.defs.get(ch.def as usize) else {
+                continue;
+            };
+            let Some(name) = src.get(def.name.start as usize..def.name.end as usize) else {
+                continue;
+            };
+            if out.nodes.len() >= node_cap {
+                out.incomplete.push("symbols_nodes");
+                break 'files;
+            }
+            if out.edges.len() >= edge_cap {
+                out.incomplete.push("symbols_links");
+                break 'files;
+            }
+            let ordinal = seen
+                .entry((Rc::as_ptr(&fc.changes), removed))
+                .or_insert_with(|| ordinals(symbols, src))
+                .get(ch.def as usize)
+                .copied()
+                .unwrap_or(0);
+            let id = symbol_id(fc.lang, side, path, def.kind, name, ordinal);
+            let mut made = Vec::new();
+            for &(hunk, via) in &ch.hunks {
+                if out.edges.len() + made.len() >= edge_cap {
+                    out.incomplete.push("symbols_links");
+                    break;
+                }
+                let at = (fc.hunk_base as usize).saturating_add(hunk as usize);
+                let Some(h) = hunks.get(at).filter(|h| h.file == fc.file as usize) else {
+                    continue;
+                };
+                // A hunk on the definition's own lines is a fact of the parse.
+                // A hunk tied by the header or decoration rule is a rule (R76).
+                let provenance = match via {
+                    Via::Overlap => Provenance::Deterministic,
+                    Via::Header | Via::Decoration => Provenance::Approximate,
+                };
+                made.extend(Edge::new(
+                    EdgeKind::Defines,
+                    h.id.clone(),
+                    id.clone(),
+                    provenance,
+                    vec![hunk_span(h, files)],
+                    1,
+                    None,
+                ));
+            }
+            if made.is_empty() {
+                continue;
+            }
+            out.edges.append(&mut made);
+            out.nodes.push(Node {
+                kind: NodeKind::ChangedSymbol,
+                id,
+                path: escape_text(path),
+                path_bytes_hex: hex(path),
+                state: match ch.state {
+                    SymState::Added => DocState::Added,
+                    SymState::Removed => DocState::Removed,
+                    SymState::Modified => DocState::Modified,
+                },
+                symbol: Some(SymbolFields {
+                    name: escape_text(name),
+                    name_bytes_hex: hex(name),
+                    symbol_kind: def.kind,
+                    lang: fc.lang,
+                    side,
+                    start: def.first_row as usize,
+                    len: (def.last_row as usize)
+                        .saturating_sub(def.first_row as usize)
+                        .saturating_add(1),
+                }),
+            });
+        }
+    }
+    out.incomplete.sort_unstable();
+    out.incomplete.dedup();
+    out
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Sorts nodes by (kind rank, id) and edges by (kind rank, `from`, `to`), and
@@ -1525,7 +1684,7 @@ mod symbol_tests {
         assert_ne!(got.edges[0].from, got.edges[1].from);
         // One hunk across two functions: two nodes, two edges.
         let old = "fn p() {\n    a();\n}\nfn q() {\n    b();\n}\n";
-        let new = old.replace("a()", "aa()").replace("b()", "bb()");
+        let new = old.replace("}\nfn q() {", "} // end\nfn q() { // start");
         let got = rs(old, &new);
         assert_eq!((got.nodes.len(), got.edges.len()), (2, 2), "{got:?}");
         assert_eq!(got.edges[0].from, got.edges[1].from);
@@ -1668,7 +1827,7 @@ mod symbol_tests {
         // A hostile model: no parser gives such an identifier, but the stage
         // reads the name from the bytes a `Def` points at.
         let src: &[u8] = b"fn a\x1b\xe2\x80\xaeb\xff() {}\n";
-        let name = 4..src.len() - 6;
+        let name = 3..src.len() - 6;
         let name_bytes = src.get(name.clone()).expect("name").to_vec();
         assert_eq!(name_bytes, b"a\x1b\xe2\x80\xaeb\xff");
         let def = Def {

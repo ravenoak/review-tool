@@ -2043,8 +2043,25 @@ mod tests {
         let mut zero = m.hunks[first].clone();
         zero.id = format!("{:x}", 0xabcdef_u32);
         (zero.old_start, zero.old_len, zero.new_start, zero.new_len) = (0, 0, 0, 0);
+        let gone: Vec<String> = m
+            .hunks
+            .iter()
+            .filter(|h| h.file == file)
+            .map(|h| h.id.clone())
+            .collect();
         m.hunks.retain(|h| h.file != file);
         m.hunks.insert(first, zero);
+        // The edges of the dropped hunks, and the symbol nodes that only they
+        // used, go too (M1.5b): the model then has no graph fault, and the
+        // check that is under test is the one that sees the missing hunks.
+        m.edges
+            .retain(|e| !gone.contains(&e.from) && !gone.contains(&e.to));
+        let used: Vec<String> = m
+            .edges
+            .iter()
+            .flat_map(|e| [e.from.clone(), e.to.clone()])
+            .collect();
+        m.nodes.retain(|n| used.contains(&n.id));
     }
 
     #[test]

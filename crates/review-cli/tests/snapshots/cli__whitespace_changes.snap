@@ -175,8 +175,126 @@ expression: redact(out.stdout_text())
       "flags": []
     }
   ],
-  "nodes": [],
-  "edges": [],
+  "nodes": [
+    {
+      "kind": "changed_symbol",
+      "id": "3e86738f9ac2c3f2460a91d568c17d0f21542f7373793cc43e955c1a3663989d",
+      "path": "src/value.rs",
+      "path_bytes_hex": "7372632f76616c75652e7273",
+      "state": "modified",
+      "name": "total",
+      "name_bytes_hex": "746f74616c",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 0,
+      "len": 9
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "46f13063b3a27f019ff901cb5dbd866715324915d31f70b37be656037c85fe5b",
+      "path": "src/joined.rs",
+      "path_bytes_hex": "7372632f6a6f696e65642e7273",
+      "state": "modified",
+      "name": "f",
+      "name_bytes_hex": "66",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 0,
+      "len": 1
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "889a1f0c62cd815ca2dd35790125450dc51d3a9096e10cad0382320393648c9d",
+      "path": "src/indent.py",
+      "path_bytes_hex": "7372632f696e64656e742e7079",
+      "state": "modified",
+      "name": "run",
+      "name_bytes_hex": "72756e",
+      "symbol_kind": "function",
+      "lang": "python",
+      "side": "new",
+      "start": 0,
+      "len": 4
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "ef6e6ca668eb5f6cc573cb329a9e3fa3f98fc20402b0cd32395b4102f6fe4e82",
+      "path": "src/layout.rs",
+      "path_bytes_hex": "7372632f6c61796f75742e7273",
+      "state": "modified",
+      "name": "total",
+      "name_bytes_hex": "746f74616c",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 0,
+      "len": 9
+    }
+  ],
+  "edges": [
+    {
+      "kind": "defines",
+      "from": "1d1a1ca4c59b2dc6076f82fa20e91aa922b7e45dc46e978ab8ad57c5a13b7732",
+      "to": "ef6e6ca668eb5f6cc573cb329a9e3fa3f98fc20402b0cd32395b4102f6fe4e82",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 3,
+          "side": "new",
+          "start": 1,
+          "len": 7
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "9876c6e3a268c40dd4b1a3a5b25cbb73f18eefaf62b649376c3678cc5df5e4cc",
+      "to": "889a1f0c62cd815ca2dd35790125450dc51d3a9096e10cad0382320393648c9d",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 1,
+          "side": "new",
+          "start": 3,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "bd9e9e2c4d149b6d37164dd996870c2b088b80cdde90aadac4b60fcb11c80cf8",
+      "to": "3e86738f9ac2c3f2460a91d568c17d0f21542f7373793cc43e955c1a3663989d",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 5,
+          "side": "new",
+          "start": 1,
+          "len": 7
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "d9fc49e2246fbb251b4a95c7d8c5fb1e8caef84b1883b863975f87a6319b1306",
+      "to": "46f13063b3a27f019ff901cb5dbd866715324915d31f70b37be656037c85fe5b",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 2,
+          "side": "new",
+          "start": 0,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    }
+  ],
   "graph": {
     "incomplete": []
   },

@@ -19,13 +19,23 @@ use super::*;
 use crate::escape_text;
 use crate::model::governs::MAX_DOCS_PER_HUNK;
 use crate::model::graph::{
-    DocState, Edge, EdgeKind, Span, SpanSide, doc_id, provenance_allowed, span_side,
+    DocState, Edge, EdgeKind, MAX_SYMBOL_EDGES, NodeKind, Span, SpanSide, doc_id,
+    provenance_allowed, span_side,
 };
 use crate::model::items::{MAX_EVIDENCE_ITEMS, MAX_MOVE_ITEMS, trimmed_lines};
 use crate::model::whitespace::line_starts;
 
 /// The codes `graph.incomplete` may hold (R73), in order.
-const KNOWN_INCOMPLETE: [&str; 4] = ["bad_object", "dir_entries", "docs_per_hunk", "move_items"];
+const KNOWN_INCOMPLETE: [&str; 8] = [
+    "bad_object",
+    "dir_entries",
+    "docs_per_hunk",
+    "move_items",
+    "symbols_links",
+    "symbols_names",
+    "symbols_nodes",
+    "symbols_walk",
+];
 
 /// Most spans of one edge: two for each of at most 32 item pairs (R69).
 const MAX_SPANS: usize = 2 * MAX_EVIDENCE_ITEMS;
@@ -42,7 +52,18 @@ const MAX_SPANS: usize = 2 * MAX_EVIDENCE_ITEMS;
 ///   item, of two lines or more, inside the old range of the hunk it is `from`,
 ///   and no two items share a line. So the edges from a hunk are at most half
 ///   its old lines, and the edges in all are at most `MAX_PAIRS`.
+/// - A `defines` edge is one (hunk, symbol node) pair, so there are at most
+///   hunks times symbol nodes of them, and the engine keeps at most
+///   `MAX_SYMBOL_EDGES` (R77). R80 adds a bound per node in Task 34.
 fn edge_cap(model: &Model) -> usize {
+    let symbols = model
+        .nodes
+        .iter()
+        .filter(|n| n.kind != NodeKind::Doc)
+        .count();
+    let defines = symbols
+        .saturating_mul(model.hunks.len())
+        .min(MAX_SYMBOL_EDGES);
     let moves = model
         .hunks
         .iter()
@@ -53,6 +74,7 @@ fn edge_cap(model: &Model) -> usize {
         .len()
         .saturating_mul(1 + MAX_DOCS_PER_HUNK)
         .saturating_add(moves)
+        .saturating_add(defines)
 }
 
 /// Most item pairs of all `moved_from` edges together: each pair spends two of
@@ -168,17 +190,31 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
             return Err(fail("graph_provenance", format!("edge {i}")));
         }
 
-        // Endpoints: hunk to hunk, except that `governs` is from a doc node.
-        // `scope` belongs to `governs` alone.
+        // Endpoints: hunk to hunk, except that `governs` is from a doc node and
+        // `defines` is from a hunk to a changed symbol. `scope` belongs to
+        // `governs` alone. A `uses` edge needs a symbol node at both ends and no
+        // stage emits one yet, so none is accepted (R78, Task 32).
         let governs = e.kind == EdgeKind::Governs;
+        let defines = e.kind == EdgeKind::Defines;
         if e.scope.is_some() != governs {
             return Err(fail("graph_endpoint", format!("edge {i}: scope")));
         }
+        if e.kind == EdgeKind::Uses {
+            return Err(fail("graph_endpoint", format!("edge {i}: uses")));
+        }
+        // A node of the kind the edge needs, and it is used.
+        let mut node_of = |id: &str, kind: NodeKind, what: &str| match node_at
+            .get(id)
+            .filter(|&&n| nodes[n].kind == kind)
+        {
+            Some(&n) => {
+                used[n] = true;
+                Ok(())
+            }
+            None => Err(fail("graph_endpoint", format!("edge {i}: {what}"))),
+        };
         let from_hunk = if governs {
-            let Some(&n) = node_at.get(e.from.as_str()) else {
-                return Err(fail("graph_endpoint", format!("edge {i}: from")));
-            };
-            used[n] = true;
+            node_of(&e.from, NodeKind::Doc, "from")?;
             None
         } else {
             let Some(&h) = hunks.get(e.from.as_str()) else {
@@ -186,8 +222,14 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
             };
             Some(h)
         };
-        let Some(&to_hunk) = hunks.get(e.to.as_str()) else {
-            return Err(fail("graph_endpoint", format!("edge {i}: to")));
+        let to_hunk = if defines {
+            node_of(&e.to, NodeKind::ChangedSymbol, "to")?;
+            None
+        } else {
+            let Some(&h) = hunks.get(e.to.as_str()) else {
+                return Err(fail("graph_endpoint", format!("edge {i}: to")));
+            };
+            Some(h)
         };
 
         // Evidence.
@@ -223,7 +265,7 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
                 let (side, hunk) = if j % 2 == 0 {
                     (SpanSide::Old, from_hunk)
                 } else {
-                    (SpanSide::New, Some(to_hunk))
+                    (SpanSide::New, to_hunk)
                 };
                 s.side == side && s.len >= 2 && hunk.is_some_and(|h| inside(s, h))
             } else {
@@ -231,7 +273,7 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
                 // that hunk: the engine's own function (R70, R72).
                 let on =
                     |h: &ModelHunk| inside(s, h) && s.side == span_side(h, model.files.get(h.file));
-                from_hunk.is_some_and(on) || on(to_hunk)
+                from_hunk.is_some_and(on) || to_hunk.is_some_and(on)
             };
             if !fits {
                 return Err(bad("outside its hunk"));
@@ -242,9 +284,12 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
     check_docs(model, &used)
 }
 
-/// `graph_doc`: each node is used by an edge, its id is the hash of its path
-/// bytes, its path text is the escape of them, and its state follows the
-/// files (R72).
+/// `graph_doc`: each node is used by an edge, its path text is the escape of its
+/// path bytes, and the fields that fit its kind are present. A `doc` node's id is
+/// the hash of its path bytes, and its state follows the files (R72). A symbol
+/// node has its R77 fields, and its state is one of the symbol ones; whether its
+/// id, name and range are right is the recompute's until Task 34 adds
+/// `graph_symbol`.
 fn check_docs(model: &Model, used: &[bool]) -> Result<(), Error> {
     if model.nodes.is_empty() {
         return Ok(());
@@ -265,11 +310,29 @@ fn check_docs(model: &Model, used: &[bool]) -> Result<(), Error> {
         let Some(bytes) = unhex(&n.path_bytes_hex).filter(|b| !b.is_empty()) else {
             return Err(bad("path_bytes_hex"));
         };
-        if n.id != doc_id(&bytes) {
-            return Err(bad("id"));
-        }
         if n.path != escape_text(&bytes) {
             return Err(bad("path"));
+        }
+        if n.kind != NodeKind::Doc {
+            // A changed symbol is `added`, `modified` or `removed`, an affected
+            // one `unchanged`.
+            let fits = match n.kind {
+                NodeKind::ChangedSymbol => matches!(
+                    n.state,
+                    DocState::Added | DocState::Modified | DocState::Removed
+                ),
+                _ => n.state == DocState::Unchanged,
+            };
+            if n.symbol.is_none() || !fits {
+                return Err(bad("symbol fields"));
+            }
+            continue;
+        }
+        if n.symbol.is_some() {
+            return Err(bad("symbol fields on a doc"));
+        }
+        if n.id != doc_id(&bytes) {
+            return Err(bad("id"));
         }
         let state = match by_old.get(n.path_bytes_hex.as_str()) {
             None => DocState::Unchanged,

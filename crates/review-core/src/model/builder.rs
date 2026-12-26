@@ -1115,8 +1115,9 @@ pub(crate) fn build_model_inner(
     // Each code once, sorted (R68). A bound that cut the graph adds its code.
     let mut incomplete: Vec<String> = found.incomplete.iter().map(|c| (*c).to_owned()).collect();
     incomplete.extend(symbols.incomplete.iter().map(|c| (*c).to_owned()));
-    // RED stub: `symbols_walk` is not reported yet.
-    let _ = work.symbols_walk;
+    if work.symbols_walk {
+        incomplete.push("symbols_walk".to_owned());
+    }
     if work.items_dropped {
         incomplete.push("move_items".to_owned());
     }
@@ -2306,7 +2307,7 @@ mod tests {
 
     /// Real pairs give changed symbols per file (R76): one entry for each file
     /// that has any, with the file's index and the index of its first hunk, and a
-    /// pair seen under two paths shares one result. No node or edge is made yet.
+    /// pair seen under two paths shares one result.
     #[test]
     fn the_changed_symbols_of_real_pairs_are_kept_per_file() {
         let mut repo = RepoBuilder::new();
@@ -2354,8 +2355,14 @@ mod tests {
             );
         }
         assert!(Rc::ptr_eq(&rel.changed[0].changes, &rel.changed[2].changes));
-        // No node came from them: the repository has no docs.
-        assert!(m.nodes.is_empty(), "{:?}", m.nodes);
+        // Their nodes are symbol nodes (R77), one for each file: the repository
+        // has no docs, so no node is a doc.
+        assert_eq!(m.nodes.len(), 3, "{:?}", m.nodes);
+        assert!(
+            m.nodes
+                .iter()
+                .all(|n| n.kind == super::super::graph::NodeKind::ChangedSymbol)
+        );
     }
 
     /// `n` Rust files `f0.rs`, ... each a chain of 100 nested constants (a

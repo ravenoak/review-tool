@@ -412,7 +412,218 @@ expression: redact(out.stdout_text())
       "flags": []
     }
   ],
-  "nodes": [],
+  "nodes": [
+    {
+      "kind": "changed_symbol",
+      "id": "110eeb0def4c979ad4b65294a9ceda9bcfe18f344f712f4f85dfa8df62202f3c",
+      "path": "calls/c03.rs",
+      "path_bytes_hex": "63616c6c732f6330332e7273",
+      "state": "modified",
+      "name": "site_3",
+      "name_bytes_hex": "736974655f33",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 0,
+      "len": 3
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "13511062bd68db065d9114eb088738f044b5f2ce8d35d810e38d623c9e84269e",
+      "path": "calls/c10.rs",
+      "path_bytes_hex": "63616c6c732f6331302e7273",
+      "state": "modified",
+      "name": "site_10",
+      "name_bytes_hex": "736974655f3130",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 0,
+      "len": 3
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "300b951edd0a4b2906fcfd6814ba7335767f9253d957fc67d8affc8bb2216162",
+      "path": "calls/c05.rs",
+      "path_bytes_hex": "63616c6c732f6330352e7273",
+      "state": "modified",
+      "name": "site_5",
+      "name_bytes_hex": "736974655f35",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 0,
+      "len": 3
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "32822f9ee3f9a7ada1337f8d83b7eaf9e2b197b8dd35213b625f4ca3a963f8fe",
+      "path": "calls/c06.rs",
+      "path_bytes_hex": "63616c6c732f6330362e7273",
+      "state": "modified",
+      "name": "site_6",
+      "name_bytes_hex": "736974655f36",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 0,
+      "len": 3
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "43b4f19237f1ee1e4ad824dba24590afc8f784b0e2e750cfd66f0aaa7b034295",
+      "path": "calls/c07.rs",
+      "path_bytes_hex": "63616c6c732f6330372e7273",
+      "state": "modified",
+      "name": "site_7",
+      "name_bytes_hex": "736974655f37",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 0,
+      "len": 3
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "57410db97eeac6bf21030ff2173095e0e6cd7b947c9df97b9d5a26a57beab1ec",
+      "path": "calls/c08.rs",
+      "path_bytes_hex": "63616c6c732f6330382e7273",
+      "state": "modified",
+      "name": "site_8",
+      "name_bytes_hex": "736974655f38",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 0,
+      "len": 3
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "5fc7386baea3c11547653e41bf6b15546f0cde0620a25d8fdcf5e8a93f3879f2",
+      "path": "calls/c11.rs",
+      "path_bytes_hex": "63616c6c732f6331312e7273",
+      "state": "modified",
+      "name": "site_11",
+      "name_bytes_hex": "736974655f3131",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 0,
+      "len": 3
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "62d4901d0cc71f09f5a4bb21d98ec20dfce2546bcab50ccb72fe6f309830c452",
+      "path": "calls/c00.rs",
+      "path_bytes_hex": "63616c6c732f6330302e7273",
+      "state": "modified",
+      "name": "site_0",
+      "name_bytes_hex": "736974655f30",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 0,
+      "len": 3
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "641e05f9514d96151d23298901efd78d5d883f263ba645362b86f1c32fcc7bd5",
+      "path": "calls/c09.rs",
+      "path_bytes_hex": "63616c6c732f6330392e7273",
+      "state": "modified",
+      "name": "site_9",
+      "name_bytes_hex": "736974655f39",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 0,
+      "len": 3
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "9015f40ebfc6cc43e289041fa51ce56dba5695bcc00707ab985147be76837961",
+      "path": "calls/other.rs",
+      "path_bytes_hex": "63616c6c732f6f746865722e7273",
+      "state": "modified",
+      "name": "other",
+      "name_bytes_hex": "6f74686572",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 0,
+      "len": 3
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "b9087a0827eae507b781b96caa0e8be74960c83e98f77b835502793b2f27d9f7",
+      "path": "calls/c13.rs",
+      "path_bytes_hex": "63616c6c732f6331332e7273",
+      "state": "modified",
+      "name": "site_13",
+      "name_bytes_hex": "736974655f3133",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 0,
+      "len": 3
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "b9f8695f977f86e7aa05924e32b3721391c5d0701701e5fbd4b58beb7af52cac",
+      "path": "calls/c01.rs",
+      "path_bytes_hex": "63616c6c732f6330312e7273",
+      "state": "modified",
+      "name": "site_1",
+      "name_bytes_hex": "736974655f31",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 0,
+      "len": 3
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "e213890c50596927a605f20eb0ed4cf5127d32c37c84982ed87f528924e494ca",
+      "path": "calls/c12.rs",
+      "path_bytes_hex": "63616c6c732f6331322e7273",
+      "state": "modified",
+      "name": "site_12",
+      "name_bytes_hex": "736974655f3132",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 0,
+      "len": 4
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "e787d645f8545c18cfb3d488a22113a1012a1df3efc8480e4a8d84f8ed2229c5",
+      "path": "calls/c04.rs",
+      "path_bytes_hex": "63616c6c732f6330342e7273",
+      "state": "modified",
+      "name": "site_4",
+      "name_bytes_hex": "736974655f34",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 0,
+      "len": 3
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "f26b79dc9debdd4ed53b7ca747a56ba6cc08079a756c7235911bb476d0ca6feb",
+      "path": "calls/c02.rs",
+      "path_bytes_hex": "63616c6c732f6330322e7273",
+      "state": "modified",
+      "name": "site_2",
+      "name_bytes_hex": "736974655f32",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 0,
+      "len": 3
+    }
+  ],
   "edges": [
     {
       "kind": "same_edit_as",
@@ -665,6 +876,231 @@ expression: redact(out.stdout_text())
         }
       ],
       "evidence_total": 2
+    },
+    {
+      "kind": "defines",
+      "from": "065a7b93a6ec57b6cdf6f96b1cc1b27b596d6af9a70fa4f067a287f60eef6276",
+      "to": "e213890c50596927a605f20eb0ed4cf5127d32c37c84982ed87f528924e494ca",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 12,
+          "side": "new",
+          "start": 1,
+          "len": 2
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "0f38ab4822afac2678d52a02c52af67d71ae8afe81708e3b28b4d81171bbab7d",
+      "to": "110eeb0def4c979ad4b65294a9ceda9bcfe18f344f712f4f85dfa8df62202f3c",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 3,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "2a6a6de0be6ee2e83f37969b511ec126722dde0bc533b9daa52eed20d06e1672",
+      "to": "32822f9ee3f9a7ada1337f8d83b7eaf9e2b197b8dd35213b625f4ca3a963f8fe",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 6,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "3067f2d63c46bdc30524acbe581a6bda4cba916cb75bafbc400a247599b27eba",
+      "to": "e787d645f8545c18cfb3d488a22113a1012a1df3efc8480e4a8d84f8ed2229c5",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 4,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "31568d1f7b1bf2cd52fe8e9470da13b4a7291906637b105b745c8e74952e4816",
+      "to": "5fc7386baea3c11547653e41bf6b15546f0cde0620a25d8fdcf5e8a93f3879f2",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 11,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "4c74b7e976a8143ed33252d18ebe5163e85a703905098a7d91891c1406b16d80",
+      "to": "43b4f19237f1ee1e4ad824dba24590afc8f784b0e2e750cfd66f0aaa7b034295",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 7,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "58a35497abbc79fd74a0dbc3a6937b3440efd93cf0df3458479d8a2cc5f5821f",
+      "to": "13511062bd68db065d9114eb088738f044b5f2ce8d35d810e38d623c9e84269e",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 10,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "6a43949aa9122fb69ac647be2259e3581039dcc4bf1f2441a8e40fff68c8f01f",
+      "to": "9015f40ebfc6cc43e289041fa51ce56dba5695bcc00707ab985147be76837961",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 14,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "7045fdcc13e23ddf298518552df06a3938e01085f3c1c3d1ecef6bab9226608d",
+      "to": "641e05f9514d96151d23298901efd78d5d883f263ba645362b86f1c32fcc7bd5",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 9,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "9f9378bfed90cb8dbece94af34d64b504eb6efa6fb1a41c568de8a807baaf68c",
+      "to": "300b951edd0a4b2906fcfd6814ba7335767f9253d957fc67d8affc8bb2216162",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 5,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "a79a4a17666be1312c467f3b6fecfbdae35aabbd2272f817afdab2c34a0afb2c",
+      "to": "b9f8695f977f86e7aa05924e32b3721391c5d0701701e5fbd4b58beb7af52cac",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 1,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "aca9ac872cab75b2a64a161cc539aa2f7ae715e21076860168f584538d77943f",
+      "to": "57410db97eeac6bf21030ff2173095e0e6cd7b947c9df97b9d5a26a57beab1ec",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 8,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "c6c9f706578c54b306917ff7f4a98979d5e1186fb168d3db5cc272a8b9f56a18",
+      "to": "f26b79dc9debdd4ed53b7ca747a56ba6cc08079a756c7235911bb476d0ca6feb",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 2,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "e5e5e1c2dc1f2771ffedc0731e06144c56232eb0467d7f73371cad4d7589ebf6",
+      "to": "62d4901d0cc71f09f5a4bb21d98ec20dfce2546bcab50ccb72fe6f309830c452",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 0,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "fc7a47e6598efad1e3aabab03e01c8bbf289cca9c7518ab916c5f3f9c9b80913",
+      "to": "b9087a0827eae507b781b96caa0e8be74960c83e98f77b835502793b2f27d9f7",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 13,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
     }
   ],
   "graph": {

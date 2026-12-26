@@ -3,12 +3,13 @@
 use review_core::{Options, build_model};
 use review_testkit::{RepoBuilder, Scenario};
 
-/// One file, edited in place: no move, no group, no doc.
+/// One file, edited in place: no move, no group, no doc. It is a Go file: a
+/// Rust or Python file has symbols, and so nodes and `defines` edges (M1.5b).
 fn simple() -> Scenario {
     let mut repo = RepoBuilder::new();
-    repo.write("src/lib.rs", b"fn one() {}\n");
+    repo.write("src/lib.go", b"func one() {}\n");
     let base = repo.commit("base");
-    repo.write("src/lib.rs", b"fn one() {}\nfn two() {}\n");
+    repo.write("src/lib.go", b"func one() {}\nfunc two() {}\n");
     let head = repo.commit("head");
     Scenario { repo, base, head }
 }
@@ -35,6 +36,24 @@ fn every_model_has_an_empty_graph_when_nothing_relates() {
 use review_core::check_conservation;
 use review_core::model::Model;
 use review_core::model::graph::{EdgeKind, Provenance, SpanSide};
+
+/// The edges M1.5a makes. The Rust and Python files of the fixtures also give
+/// `defines` edges and symbol nodes (M1.5b, `tests/symbols.rs`), which these
+/// tests leave out: they are about the other kinds.
+fn relation_edges(m: &Model) -> Vec<&review_core::model::graph::Edge> {
+    m.edges
+        .iter()
+        .filter(|e| e.kind != EdgeKind::Defines)
+        .collect()
+}
+
+/// The doc nodes of the model.
+fn doc_nodes(m: &Model) -> Vec<&review_core::model::graph::Node> {
+    m.nodes
+        .iter()
+        .filter(|n| n.kind == review_core::model::graph::NodeKind::Doc)
+        .collect()
+}
 
 fn model_of(s: &Scenario) -> Model {
     build_model(s.repo.path(), &s.base, &s.head, None, &Options::default())
@@ -67,7 +86,10 @@ fn the_deviant_c13_deviates_from_the_representative() {
     let ids = member_ids(&m);
     let rep = ids.iter().min().expect("members").clone();
     let c13 = hunk_id(&m, "calls/c13.rs");
-    let from_c13: Vec<_> = m.edges.iter().filter(|e| e.from == c13).collect();
+    let from_c13: Vec<_> = relation_edges(&m)
+        .into_iter()
+        .filter(|e| e.from == c13)
+        .collect();
     assert_eq!(from_c13.len(), 1, "{from_c13:?}");
     let e = from_c13[0];
     assert_eq!(e.kind, EdgeKind::DeviatesFrom);
@@ -89,8 +111,12 @@ fn the_deviant_c13_deviates_from_the_representative() {
         same.iter()
             .all(|e| e.provenance == Provenance::Deterministic)
     );
-    assert_eq!(m.edges.len(), 12, "no other edge exists");
-    assert!(m.nodes.is_empty());
+    assert_eq!(
+        relation_edges(&m).len(),
+        12,
+        "no other relation edge exists"
+    );
+    assert!(doc_nodes(&m).is_empty());
     assert!(m.graph.incomplete.is_empty());
     check_conservation(s.repo.path(), &m, &Options::default())
         .unwrap_or_else(|e| panic!("check_conservation: {e}"));
@@ -104,11 +130,13 @@ fn c12_the_superset_has_no_edge() {
     let s = review_testkit::mechanical_group_with_deviant();
     let m = model_of(&s);
     // The model has the group, so the test is not vacuous.
-    assert_eq!(m.edges.len(), 12);
+    assert_eq!(relation_edges(&m).len(), 12);
     for path in ["calls/c12.rs", "calls/other.rs"] {
         let id = hunk_id(&m, path);
         assert!(
-            m.edges.iter().all(|e| e.from != id && e.to != id),
+            relation_edges(&m)
+                .iter()
+                .all(|e| e.from != id && e.to != id),
             "{path} has an edge"
         );
     }
@@ -118,7 +146,7 @@ fn c12_the_superset_has_no_edge() {
 fn the_group_edges_carry_the_new_side_spans_of_both_hunks() {
     let s = review_testkit::mechanical_group_with_deviant();
     let m = model_of(&s);
-    assert_eq!(m.edges.len(), 12);
+    assert_eq!(relation_edges(&m).len(), 12);
     let rep = member_ids(&m).into_iter().min().expect("members");
     let rep_hunk = m.hunks.iter().find(|h| h.id == rep).expect("rep hunk");
     let want = |h: &review_core::model::ModelHunk| review_core::model::graph::Span {
@@ -127,7 +155,7 @@ fn the_group_edges_carry_the_new_side_spans_of_both_hunks() {
         start: h.new_start,
         len: h.new_len,
     };
-    for e in &m.edges {
+    for e in relation_edges(&m) {
         let from = m.hunks.iter().find(|h| h.id == e.from).expect("from hunk");
         assert_eq!(e.evidence, [want(from), want(rep_hunk)]);
     }
@@ -237,8 +265,8 @@ fn a_file_split_gives_moved_from_edges_between_the_hunks() {
     let from = hunks_of(&m, "big.rs");
     let to = hunks_of(&m, "part.rs");
     assert_eq!((from.len(), to.len()), (1, 1));
-    assert_eq!(m.edges.len(), 1, "{:?}", m.edges);
-    let e = &m.edges[0];
+    assert_eq!(relation_edges(&m).len(), 1, "{:?}", m.edges);
+    let e = relation_edges(&m)[0];
     assert_eq!(e.kind, EdgeKind::MovedFrom);
     assert_eq!((&e.from, &e.to), (&from[0].id, &to[0].id));
     assert_eq!(e.provenance, Provenance::Deterministic);
@@ -320,7 +348,7 @@ fn the_moved_items_fixture_has_the_edges_its_cases_name() {
     ] {
         let ids: Vec<&str> = hunks_of(&m, path).iter().map(|h| h.id.as_str()).collect();
         assert!(
-            m.edges
+            relation_edges(&m)
                 .iter()
                 .all(|e| !ids.contains(&e.from.as_str()) && !ids.contains(&e.to.as_str())),
             "{path} has an edge"
@@ -377,7 +405,7 @@ fn an_item_with_a_twin_in_a_t0_hunk_has_no_edge() {
     );
     let m = model_of(&s);
     assert_eq!(hunks_of(&m, "build.rs")[0].tier, Tier::T0);
-    assert!(m.edges.is_empty(), "{:?}", m.edges);
+    assert!(relation_edges(&m).is_empty(), "{:?}", m.edges);
     // The control: without the twin in `build.rs` the pair exists.
     let s = two_commits(
         &[
@@ -492,7 +520,7 @@ fn crlf_files_pair_by_trimmed_bytes_only_when_equal() {
         ],
     );
     let m = model_of(&s);
-    assert!(m.edges.is_empty(), "{:?}", m.edges);
+    assert!(relation_edges(&m).is_empty(), "{:?}", m.edges);
 }
 
 #[test]
@@ -511,7 +539,7 @@ fn items_that_look_moved_and_are_not_have_no_edge() {
             ("b.rs", Some(&format!("{keep_b}\n{one_line}"))),
         ],
     );
-    assert!(model_of(&s).edges.is_empty(), "one line");
+    assert!(relation_edges(&model_of(&s)).is_empty(), "one line");
     // A file that does not parse gives no items on either side.
     let broken = "fn broken( {\n";
     let s = two_commits(
@@ -524,7 +552,7 @@ fn items_that_look_moved_and_are_not_have_no_edge() {
             ("b.rs", Some(&join(&[&keep_b, &shift]))),
         ],
     );
-    assert!(model_of(&s).edges.is_empty(), "parse error");
+    assert!(relation_edges(&model_of(&s)).is_empty(), "parse error");
     // A twin in a `generated` file does not count (it is not parsed), so the
     // pair stays. The control without the generated file has the edge too.
     let config = "version = 1\ngenerated = ['gen/**']\n";
@@ -589,8 +617,10 @@ fn a_hundred_and_fifty_thousand_items_stop_at_the_cap() {
     );
     let (s, m) = m;
     assert_eq!(m.hunks.len(), 3);
-    assert_eq!(m.graph.incomplete, ["move_items"]);
-    assert!(m.edges.is_empty());
+    // The 150,000 removed functions are also 150,000 changed symbols, and the
+    // node cap cuts them (R77).
+    assert_eq!(m.graph.incomplete, ["move_items", "symbols_nodes"]);
+    assert!(relation_edges(&m).is_empty());
     assert_eq!(move_edges(&m), [], "no moved_from edge past the cap");
     let _ = s;
 }
@@ -609,7 +639,9 @@ fn exactly_the_cap_is_not_incomplete() {
         "100,000 items",
         move || model_of(&s),
     );
-    assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
+    // The 100,000 removed functions are changed symbols too: past 20,000 the
+    // node cap says so (R77), and no move was dropped.
+    assert_eq!(m.graph.incomplete, ["symbols_nodes"]);
 }
 
 // ---- governs (M1.5a Task 26, R72) ----
@@ -1582,7 +1614,7 @@ fn past_the_item_cap_no_moved_from_edge_is_emitted() {
         move || (model_of(&s), s),
     );
     let (m, s) = m;
-    assert_eq!(m.graph.incomplete, ["move_items"]);
+    assert_eq!(m.graph.incomplete, ["move_items", "symbols_nodes"]);
     assert_eq!(move_edges(&m), [], "{:?}", m.edges);
     // A model with `move_items` and no `moved_from` edge is honest (G3): the
     // verifier rebuilds it and agrees.
