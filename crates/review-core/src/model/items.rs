@@ -516,6 +516,14 @@ mod tests {
                 &[],
             ),
             case(
+                "an item that starts before the hunk and ends in it",
+                rust,
+                "use std::fmt;\n\nfn a() {\n    let x = 1;\n}\n".to_owned(),
+                "use std::fmt;\n\nfn a() {\n    let x = 1;\n} // done\n".to_owned(),
+                &[],
+                &[],
+            ),
+            case(
                 "a removed item next to an item that a later hunk cuts",
                 rust,
                 format!("{RS_A}\n{RS_B}"),
