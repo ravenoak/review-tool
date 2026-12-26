@@ -6,12 +6,14 @@
 //! as mechanical only if it passes the gate: at least 3 members, at least 16
 //! non-whitespace bytes per hunk, the two sides not equal after dropping ASCII
 //! whitespace, and not only punctuation. A hunk in no group that has the
-//! removed digest of a group is a deviant of the largest such group. A group owns
-//! deviants only if its removed side has at least `MIN_DEVIANT_REMOVED_CONTENT`
-//! non-whitespace bytes and is not only punctuation: a pure insertion (empty
-//! removed side), a blank line and `});` are the removed side of unrelated hunks
-//! all over a model, and each of them would be a deviant (F3 and G5 of the M1.4
-//! reviews). A group of pure deletions keeps its deviants.
+//! removed digest of a group is a deviant of the largest such group. If that
+//! removed side has fewer than `MIN_DEVIANT_REMOVED_CONTENT` non-whitespace
+//! bytes or is only punctuation (a blank line, `});`, `x = 1;`), unrelated hunks
+//! share it, so the hunk goes to `weak_deviants`, a low-priority bucket, and not
+//! to `deviants`. It is never dropped (P4). A group with an empty removed side
+//! (a pure insertion) has neither: every insertion shares that side (F3 and G5
+//! of the M1.4 reviews, and the security review that added `weak_deviants`). A
+//! group of pure deletions keeps its deviants.
 //!
 //! `meta` reads each side once. `groups` sorts the hunks by key, so the work is
 //! `O(n log n)` in the number of hunks, with no comparison between texts.
@@ -24,8 +26,9 @@ use sha2::{Digest, Sha256};
 const MIN_MEMBERS: usize = 3;
 /// The fewest non-whitespace bytes in one hunk (removed and added together).
 const MIN_CONTENT: u32 = 16;
-/// The fewest non-whitespace bytes in the removed side of a group that owns
-/// deviants. Review finding G5 added this guard. 8 is uncalibrated (issue #83).
+/// The fewest non-whitespace bytes in the removed side of a group whose
+/// deviants are not weak. Review finding G5 added this guard. 8 is uncalibrated
+/// (issue #83).
 const MIN_DEVIANT_REMOVED_CONTENT: u32 = 8;
 /// How much of a side is hashed and counted at a time.
 const CHUNK: usize = 8192;
@@ -61,7 +64,8 @@ pub(crate) struct Group {
     pub members: Vec<usize>,
     pub deviants: Vec<usize>,
     /// Hunks with the removed side of the group and another added side, when that
-    /// removed side is tiny, blank or only punctuation (ascending).
+    /// removed side is tiny, blank or only punctuation (ascending). Not in
+    /// `deviants`.
     pub weak_deviants: Vec<usize>,
     /// The number of distinct files among the members.
     pub files: u32,
@@ -179,17 +183,12 @@ pub(crate) fn groups(metas: &[Option<Meta>]) -> Vec<Group> {
 
     // The owner of a removed digest is its largest group. `out` is sorted by
     // key, and only a strictly larger group replaces an owner, so a tie keeps
-    // the smaller key.
+    // the smaller key. A group whose removed side is empty (a pure insertion)
+    // owns nothing: every insertion shares that side, so they would all deviate.
+    let empty = scan(&[], 0).0;
     let mut owner: BTreeMap<[u8; 32], usize> = BTreeMap::new();
-    // A group whose removed side is empty (a pure insertion), a blank line or
-    // only punctuation, or tiny, owns nothing: that removed side is shared by
-    // unrelated hunks, so they would all deviate. Every member of a group has the
-    // same removed side, so the first member says it.
     for (g, group) in out.iter().enumerate() {
-        let Some(first) = group.members.first().and_then(|&i| metas[i].as_ref()) else {
-            continue;
-        };
-        if first.removed_content < MIN_DEVIANT_REMOVED_CONTENT || first.removed_punct_only {
+        if group.removed == empty {
             continue;
         }
         let better = owner
@@ -199,13 +198,33 @@ pub(crate) fn groups(metas: &[Option<Meta>]) -> Vec<Group> {
             owner.insert(group.removed, g);
         }
     }
+    // A tiny, blank or punctuation-only removed side is shared by unrelated
+    // hunks too, so its deviants go to the low-priority bucket instead of being
+    // dropped (P4). Every member of a group has the same removed side, so the
+    // first member says which bucket.
+    let weak: Vec<bool> = out
+        .iter()
+        .map(|group| {
+            group
+                .members
+                .first()
+                .and_then(|&i| metas[i].as_ref())
+                .is_none_or(|first| {
+                    first.removed_content < MIN_DEVIANT_REMOVED_CONTENT || first.removed_punct_only
+                })
+        })
+        .collect();
     for (i, m) in metas.iter().enumerate() {
         let Some(m) = m else { continue };
         if in_group[i] {
             continue;
         }
         if let Some(&g) = owner.get(&m.removed) {
-            out[g].deviants.push(i);
+            if weak[g] {
+                out[g].weak_deviants.push(i);
+            } else {
+                out[g].deviants.push(i);
+            }
         }
     }
     out
