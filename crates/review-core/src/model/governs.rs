@@ -205,8 +205,10 @@ pub(crate) fn governs(
     let mut nearest: Vec<Option<usize>> = vec![None; count];
     // The doc of each `[[governs]]` entry, if it is a regular file in the tree.
     let mut entry_doc: Vec<Option<usize>> = vec![None; entries.len()];
-    // The entries the pass may still scan in all (F5). Not yet enforced.
-    let _budget = dir_entries_total();
+    // The entries the pass may still scan in all (F5): the directories are read
+    // in index order, parents first, so what is cut does not depend on the tree's
+    // own order.
+    let mut budget = dir_entries_total();
     let mut cut = false;
     // An entry of the rules tree lied about its object (R34).
     let mut bad = false;
@@ -217,28 +219,40 @@ pub(crate) fn governs(
             nearest[trie.parent[dir]]
         };
         let Some(id) = tree[dir] else { continue };
+        // The budget is spent: this directory is not read, and neither are the
+        // ones under it, whose trees only a read of this one would name.
+        if budget == 0 {
+            cut = true;
+            continue;
+        }
         let want = wanted.remove(&dir).unwrap_or_default();
         let mut found: Vec<(usize, Vec<u8>, gix::ObjectId)> = Vec::new();
         let mut hits: Vec<(&[u8], usize, gix::ObjectId)> = Vec::new();
         // The child directories are applied after a good scan: a tree that
         // fails half way has no entries at all.
         let mut children: Vec<(usize, gix::ObjectId)> = Vec::new();
-        let scanned = repo.scan_tree(id, MAX_DIR_ENTRIES, |name, kind, oid| match kind {
-            EntryKind::Tree => {
-                if let Some(&child) = trie.index.get(&(dir, name)) {
-                    children.push((child, oid));
+        let mut visited = 0usize;
+        let scanned = repo.scan_tree(id, MAX_DIR_ENTRIES.min(budget), |name, kind, oid| {
+            visited += 1;
+            match kind {
+                EntryKind::Tree => {
+                    if let Some(&child) = trie.index.get(&(dir, name)) {
+                        children.push((child, oid));
+                    }
                 }
+                EntryKind::Blob => {
+                    if let Some(rank) = doc_rank(name) {
+                        found.push((rank, name.to_vec(), oid));
+                    }
+                    if let Some((key, js)) = want.get_key_value(name) {
+                        hits.extend(js.iter().map(|&j| (*key, j, oid)));
+                    }
+                }
+                EntryKind::Link | EntryKind::Commit => {}
             }
-            EntryKind::Blob => {
-                if let Some(rank) = doc_rank(name) {
-                    found.push((rank, name.to_vec(), oid));
-                }
-                if let Some((key, js)) = want.get_key_value(name) {
-                    hits.extend(js.iter().map(|&j| (*key, j, oid)));
-                }
-            }
-            EntryKind::Link | EntryKind::Commit => {}
         });
+        // What the scan visited is spent, whether or not it succeeded.
+        budget = budget.saturating_sub(visited);
         match scanned {
             Ok(Some(more)) => cut |= more,
             // The entry that led here has a directory mode and names something
