@@ -2416,4 +2416,34 @@ mod tests {
         let exact = run(Some(12_000));
         assert_eq!((links(&exact), cut(&exact)), (12_000, false));
     }
+
+    /// A file whose only changed definition has a name over 256 bytes has no
+    /// symbol, and is still listed with the flag, so the graph can say why.
+    #[test]
+    fn a_file_with_a_skipped_name_is_listed_with_the_flag() {
+        let mut repo = RepoBuilder::new();
+        let text = |v: u8| format!("fn {}() {{\n    {v};\n}}\n", "n".repeat(300));
+        repo.write("long.rs", text(1).as_bytes());
+        repo.write("short.rs", b"fn a() {\n    1;\n}\n");
+        let base = repo.commit("base");
+        repo.write("long.rs", text(2).as_bytes());
+        repo.write("short.rs", b"fn a() {\n    2;\n}\n");
+        let head = repo.commit("head");
+        let (_, rel) = build_model_inner(
+            repo.path(),
+            &base,
+            &head,
+            None,
+            &Options::default(),
+            MAX_LOCK_BASELINE_BYTES,
+        )
+        .unwrap();
+        // long.rs is file 0 and short.rs file 1.
+        let got: Vec<(u32, usize, bool)> = rel
+            .changed
+            .iter()
+            .map(|f| (f.file, f.changes.changed.len(), f.changes.names_skipped))
+            .collect();
+        assert_eq!(got, [(0, 0, true), (1, 1, false)]);
+    }
 }
