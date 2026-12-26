@@ -1949,8 +1949,11 @@ mod tests {
 
     use super::{EXTRACTS, WALK_CAP, build_model_inner};
     use crate::model::ChangeKind;
+    use crate::model::changed::{SymState, Via};
     use crate::model::flags::MAX_LOCK_BASELINE_BYTES;
     use crate::model::language::Language;
+    use crate::model::moves::Side;
+    use std::rc::Rc;
 
     const COMPACT: &str = "fn total(items: &[u32]) -> u32 {\nlet mut sum = 0;\nfor item in items {\nsum += item;\n}\nsum\n}\n";
     const SPREAD: &str = "fn total(items: &[u32]) -> u32 {\n    let mut sum = 0;\n\n    for item in items {\n        sum += item;\n    }\n\n    sum\n}\n";
@@ -2216,5 +2219,59 @@ mod tests {
         };
         assert_eq!(route(&rel.moves[0]), ("a.rs".to_owned(), "d.rs".to_owned()));
         assert_eq!(route(&rel.moves[1]), ("b.rs".to_owned(), "c.rs".to_owned()));
+    }
+
+    /// Real pairs give changed symbols per file (R76): one entry for each file
+    /// that has any, with the file's index and the index of its first hunk, and a
+    /// pair seen under two paths shares one result. No node or edge is made yet.
+    #[test]
+    fn the_changed_symbols_of_real_pairs_are_kept_per_file() {
+        let mut repo = RepoBuilder::new();
+        let rs_old: &[u8] = b"fn alpha() {\n    one();\n}\nfn beta() {}\n";
+        repo.write("a.rs", rs_old);
+        repo.write(
+            "b.py",
+            b"def f():\n    return 1\n\nclass K:\n    def m(self):\n        pass\n",
+        );
+        repo.write("c.go", b"package main\nfunc g() {\n\tone()\n}\n");
+        repo.write("d.rs", rs_old);
+        let base = repo.commit("base");
+        let rs_new: &[u8] = b"fn alpha() {\n    uno();\n}\nfn beta() {}\n";
+        repo.write("a.rs", rs_new);
+        repo.write(
+            "b.py",
+            b"def f():\n    return 2\n\nclass K:\n    def m(self):\n        pass\n",
+        );
+        repo.write("c.go", b"package main\nfunc g() {\n\tuno()\n}\n");
+        repo.write("d.rs", rs_new);
+        let head = repo.commit("head");
+        let (m, rel) = build_model_inner(
+            repo.path(),
+            &base,
+            &head,
+            None,
+            &Options::default(),
+            MAX_LOCK_BASELINE_BYTES,
+        )
+        .unwrap();
+        assert_eq!(m.hunks.len(), 4);
+        // The files are a.rs, b.py, c.go and d.rs: the Go file has no symbols.
+        let got: Vec<(u32, u32, usize)> = rel
+            .changed
+            .iter()
+            .map(|f| (f.file, f.hunk_base, f.changes.changed.len()))
+            .collect();
+        assert_eq!(got, [(0, 0, 1), (1, 1, 1), (3, 3, 1)]);
+        let one = |i: usize| &rel.changed[i].changes.changed[0];
+        for i in 0..3 {
+            let c = one(i);
+            assert_eq!(
+                (c.def, c.side, c.state, c.hunks.clone()),
+                (0, Side::Added, SymState::Modified, vec![(0, Via::Overlap)])
+            );
+        }
+        assert!(Rc::ptr_eq(&rel.changed[0].changes, &rel.changed[2].changes));
+        // No node came from them: the repository has no docs.
+        assert!(m.nodes.is_empty(), "{:?}", m.nodes);
     }
 }

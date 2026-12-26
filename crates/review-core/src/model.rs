@@ -257,6 +257,7 @@ impl Model {
 pub const CONFIG_PATH: &str = ".review-tool/config.toml";
 
 mod builder;
+pub(crate) mod changed;
 pub(crate) mod classify;
 pub(crate) mod content;
 mod facts;
