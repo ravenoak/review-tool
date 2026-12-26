@@ -658,6 +658,43 @@ fn more_edges_than_max_hunks_times_64_is_refused_before_any_edge_is_read() {
     assert!(got.starts_with("graph_order ("), "{got}");
 }
 
+/// The most edges an honest model can have, worked out here and not taken from
+/// the code under test: one group edge and at most eight `governs` edges for
+/// each hunk, and one `moved_from` edge for each item pair, where an item has
+/// two lines or more and lies in the old range of one hunk.
+fn honest_edge_bound(m: &Model) -> usize {
+    let moves: usize = m.hunks.iter().map(|h| h.old_len / 2).sum();
+    m.hunks.len() * 9 + moves.min(50_000)
+}
+
+#[test]
+fn the_edge_cap_comes_from_the_hunks_of_the_model_and_not_from_max_hunks() {
+    // A flood: 11 edges for each hunk and one more. The first span of the first
+    // edge is bad too, so a check that walks the edges would say so, and the
+    // count is read first. `max_hunks` is no bigger than the hunks, as the
+    // engine's own limit says, so a cap taken from it is the smaller one: the
+    // honest case with `max_hunks` 1 is in `tests/graph.rs`.
+    for f in [group(), rich(), docs()] {
+        let mut m = f.m.clone();
+        let opts = Options {
+            max_hunks: m.hunks.len(),
+            ..Options::default()
+        };
+        let cap = honest_edge_bound(&m);
+        let n = m.hunks.len() * 11 + 1;
+        assert!(n > cap, "the forged list is over the bound");
+        let mut dup = m.edges[0].clone();
+        dup.evidence[0].file = usize::MAX;
+        m.edges = vec![dup; n];
+        let got = f.fails_with(&m, &opts, "graph_span");
+        assert_eq!(got, format!("graph_span ({n} edges, at most {cap})"));
+        // At the bound the count is fine: the failure is the order.
+        m.edges.truncate(cap);
+        let got = f.fails_with(&m, &opts, "graph_order");
+        assert!(got.starts_with("graph_order ("), "{got}");
+    }
+}
+
 #[test]
 fn a_huge_evidence_list_is_refused_by_its_length_before_any_span_is_read() {
     // The model has no JSON reader, so a list of 10,000,000 spans is not built:

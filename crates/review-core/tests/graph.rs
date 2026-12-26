@@ -1474,3 +1474,33 @@ fn a_corrupt_subtree_in_the_base_tree_degrades_governs_when_the_diff_never_reads
     assert_eq!(m.graph.incomplete, vec!["bad_object".to_owned()]);
     check_with(&s, &m);
 }
+
+// F3: the verifier's edge cap comes from the hunks of the model. `max_hunks`
+// counts line hunks only, and a file past it gets a hunk of no lines that can
+// have up to eight `governs` edges.
+
+#[test]
+fn forty_files_under_two_docs_with_max_hunks_one_pass_the_verifier() {
+    let mut repo = RepoBuilder::new();
+    repo.write("AGENTS.md", b"rules\n");
+    repo.write("CLAUDE.md", b"rules\n");
+    for i in 0..40 {
+        repo.write(format!("f{i:02}.txt"), b"one\n");
+    }
+    let base = repo.commit("base");
+    for i in 0..40 {
+        repo.write(format!("f{i:02}.txt"), b"one\ntwo\n");
+    }
+    let head = repo.commit("head");
+    let opts = Options {
+        max_hunks: 1,
+        ..Options::default()
+    };
+    let m = build_model(repo.path(), &base, &head, None, &opts)
+        .unwrap_or_else(|e| panic!("build_model: {e}"));
+    // The test is not vacuous: 80 `governs` edges, past `max_hunks * 64`.
+    assert_eq!(m.edges.len(), 80);
+    assert!(m.edges.len() > opts.max_hunks * 64);
+    check_conservation(repo.path(), &m, &opts)
+        .unwrap_or_else(|e| panic!("check_conservation: {e}"));
+}
