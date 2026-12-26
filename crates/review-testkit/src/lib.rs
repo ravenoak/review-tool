@@ -43,10 +43,10 @@ pub use scenarios::{
     lock_comment_blob, lock_pointer_blob, lockfile_and_generated, lockfile_baseline,
     lockfile_new_source, lockfile_unprovable, long_path, lying_commit_graph,
     lying_dir_modifications, many_renames, mechanical_group_with_deviant, mode_and_edit, mode_only,
-    mode_spellings, non_utf8, odd_modes, odd_paths, poisoned, poisoned_in, poisoned_paths,
-    raw_byte_path, reftable, rename_edit, rename_pure, replace_ref, rules_union, sha256, shallow,
-    shared_blob_pair, stack, submodule_added, symlink_added, unrelated, whitespace_changes,
-    with_alternates, with_grafts,
+    mode_spellings, non_utf8, odd_modes, odd_paths, parse_reasons, poisoned, poisoned_in,
+    poisoned_paths, raw_byte_path, reftable, rename_edit, rename_pure, replace_ref, rules_union,
+    sha256, shallow, shared_blob_pair, stack, submodule_added, symlink_added, unrelated,
+    whitespace_changes, with_alternates, with_grafts,
 };
 
 const AUTHOR_NAME: &str = "Fixture Author";
@@ -309,6 +309,7 @@ pub fn openable_scenarios() -> Vec<(&'static str, Scenario)> {
             "mechanical_group_with_deviant",
             mechanical_group_with_deviant(),
         ),
+        ("parse_reasons", parse_reasons()),
     ]
 }
 
@@ -405,6 +406,7 @@ pub fn git_safe_scenarios() -> Vec<(&'static str, Scenario)> {
             "mechanical_group_with_deviant",
             mechanical_group_with_deviant(),
         ),
+        ("parse_reasons", parse_reasons()),
     ]
 }
 

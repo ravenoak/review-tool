@@ -100,5 +100,24 @@ expression: redact(out.stdout_text())
       "flags": []
     }
   ],
-  "not_analyzed": []
+  "not_analyzed": [
+    {
+      "file": 0,
+      "path": "a\\x0ab",
+      "path_bytes_hex": "610a62",
+      "reason": "unsupported_language"
+    },
+    {
+      "file": 1,
+      "path": "bad\\xffn",
+      "path_bytes_hex": "626164ff6e",
+      "reason": "unsupported_language"
+    },
+    {
+      "file": 2,
+      "path": "esc\\x1bn",
+      "path_bytes_hex": "6573631b6e",
+      "reason": "unsupported_language"
+    }
+  ]
 }

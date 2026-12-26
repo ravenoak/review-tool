@@ -200,6 +200,7 @@ fn model_snapshots() {
             "lockfile_and_generated",
             review_testkit::lockfile_and_generated(),
         ),
+        ("parse_reasons", review_testkit::parse_reasons()),
     ] {
         let out = run(&cmd_args("model", &scenario, &[]));
         assert_eq!(out.code, Some(0), "{name}: {}", out.stderr_text());
@@ -207,6 +208,29 @@ fn model_snapshots() {
         assert_terminal_safe(name, &out.stdout);
         insta::assert_snapshot!(name, redact(out.stdout_text()));
     }
+}
+
+/// F5: the three parse reasons are notes in `raw` (R59): each file keeps its
+/// plain diff hunks and the output names the reason on a `# note:` line. A long
+/// line (the 64 KiB hostile file) is shown by its length, so the snapshot is
+/// readable.
+#[test]
+fn raw_snapshot_of_the_parse_reasons() {
+    let out = run(&cmd_args("raw", &review_testkit::parse_reasons(), &[]));
+    assert_eq!(out.code, Some(0), "{}", out.stderr_text());
+    assert_terminal_safe("raw parse_reasons", &out.stdout);
+    let text: String = out
+        .stdout_text()
+        .lines()
+        .map(|l| {
+            if l.len() > 200 {
+                format!("{}[line of {} bytes]\n", &l[..24], l.len())
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    insta::assert_snapshot!("raw_parse_reasons", text);
 }
 
 // ---- check ----

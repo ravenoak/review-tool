@@ -179,5 +179,12 @@ expression: redact(out.stdout_text())
       ]
     }
   ],
-  "not_analyzed": []
+  "not_analyzed": [
+    {
+      "file": 0,
+      "path": ".gitattributes",
+      "path_bytes_hex": "2e67697461747472696275746573",
+      "reason": "unsupported_language"
+    }
+  ]
 }

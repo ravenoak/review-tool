@@ -76,7 +76,7 @@ The JSON has no `units`, `cohorts`, `nodes` or `edges` yet. Order is by path and
 
 **Cohorts.** Connected components over hunk relations. Cycles condense into one node (SCC). Order is topological on defines to uses, with a deterministic tie-break.
 
-**Not analyzed.** `not_analyzed[]` entries have a file index, a path (escaped text and exact bytes) and a reason: unsupported_language, parse_error, too_large, binary, submodule, symlink, non_utf8, lfs_pointer, parse_budget_exceeded, rename_limit_exceeded, hunk_cap_exceeded, diff_budget_exceeded, bad_object, diff_work_exceeded. Tree-sitter budgets use the progress callback. Blob size is read from the object header before the blob.
+**Not analyzed.** `not_analyzed[]` entries have a file index, a path (escaped text and exact bytes) and a reason: unsupported_language, parse_error, too_large, binary, submodule, symlink, non_utf8, lfs_pointer, parse_budget_exceeded, rename_limit_exceeded, hunk_cap_exceeded, diff_budget_exceeded, bad_object, diff_work_exceeded. Tree-sitter parses are bounded by the recovery rule and counters (ADR 0022, R54), not by the progress callback alone. A file that does not parse, or has no grammar, keeps its line hunks. Blob size is read from the object header before the blob.
 
 ## CLI
 
@@ -132,7 +132,7 @@ Checked 2026-12-18. Each is explained in the PR that adds it.
 |---|---|---|
 | Git | `gix` 0.91, `gix-diff` (blob feature) | pre-1.0, monthly releases; the workspace `rust-version` is the pinned toolchain, 1.100 |
 | Parsing | `tree-sitter` 0.27 with python 0.25 and rust 0.24 grammars | grammars compile C at build time |
-| Markdown | `comrak` 1.4, default features off | the default `cli` and `syntect-onig` features pull C code |
+| Markdown | `comrak` 1.4, default features off. Deferred to the first part that reads a Markdown tree (ADR 0004, ADR 0022) | the default `cli` and `syntect-onig` features pull C code |
 | Sentences | `unicode-segmentation` | rule-based |
 | Graph | `petgraph` 0.8 | in memory only |
 | Store | `rusqlite` 0.44 bundled, `rusqlite_migration` 2.9 | M2 |

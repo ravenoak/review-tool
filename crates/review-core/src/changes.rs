@@ -230,6 +230,12 @@ pub(crate) fn validate(opts: &Options) -> Result<(), Error> {
             "max_glob_work must be above 0: a budget of 0 would trip on the first file".into(),
         ));
     }
+    if opts.max_total_parse_bytes == 0 {
+        return Err(Error::Usage(
+            "max_total_parse_bytes must be above 0: a budget of 0 would trip on the first file"
+                .into(),
+        ));
+    }
     if opts.max_changed_files == 0 {
         return Err(Error::Usage(
             "max_changed_files must be above 0: a limit of 0 would refuse every change".into(),

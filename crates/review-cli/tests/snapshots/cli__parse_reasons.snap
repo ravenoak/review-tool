@@ -1,0 +1,285 @@
+---
+source: crates/review-cli/tests/cli.rs
+expression: redact(out.stdout_text())
+---
+{
+  "schema_version": 0,
+  "analyzer_version": "[redacted]",
+  "revisions": {
+    "base": "e04d45e53d85aa9d32b4dbcb28c5add612522ed3",
+    "head": "e3d96a0dd88075ac0ecbf61d0b04d3c0121e3ac8",
+    "merge_base": "e04d45e53d85aa9d32b4dbcb28c5add612522ed3"
+  },
+  "rules": {
+    "explicit": false,
+    "oids": [
+      "e04d45e53d85aa9d32b4dbcb28c5add612522ed3"
+    ]
+  },
+  "config": {
+    "source": "builtin",
+    "path": ".review-tool/config.toml",
+    "oid": null
+  },
+  "files": [
+    {
+      "status": "modified",
+      "old_path": "Makefile",
+      "new_path": "Makefile",
+      "old_path_bytes_hex": "4d616b6566696c65",
+      "new_path_bytes_hex": "4d616b6566696c65",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "8a7cbb717e5777f01babd5df90a508f8ae7a6f02",
+      "new_oid": "234fb0ef004aa1fd788e6211fe73706c7c562b4b",
+      "similarity_percent": null
+    },
+    {
+      "status": "modified",
+      "old_path": "data/rows.json",
+      "new_path": "data/rows.json",
+      "old_path_bytes_hex": "646174612f726f77732e6a736f6e",
+      "new_path_bytes_hex": "646174612f726f77732e6a736f6e",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "0967ef424bce6791893e9a57bb952f80fd536e93",
+      "new_oid": "cb5b2f69babc53f9145b45ad20b9a075d48717ef",
+      "similarity_percent": null
+    },
+    {
+      "status": "modified",
+      "old_path": "docs/notes.md",
+      "new_path": "docs/notes.md",
+      "old_path_bytes_hex": "646f63732f6e6f7465732e6d64",
+      "new_path_bytes_hex": "646f63732f6e6f7465732e6d64",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "ab5aaf38a1f99b4f3b23a07f999eb5c3dc32fe9d",
+      "new_oid": "9ae2cee5f9a1da17624d59af92bdb5641899c25c",
+      "similarity_percent": null
+    },
+    {
+      "status": "modified",
+      "old_path": "src/bad.py",
+      "new_path": "src/bad.py",
+      "old_path_bytes_hex": "7372632f6261642e7079",
+      "new_path_bytes_hex": "7372632f6261642e7079",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "40aaa8c9a5f8f0eb8011dec0e02088a6da0e296e",
+      "new_oid": "808267668aed3a05493bb03a4abcef8149893d11",
+      "similarity_percent": null
+    },
+    {
+      "status": "modified",
+      "old_path": "src/bad.rs",
+      "new_path": "src/bad.rs",
+      "old_path_bytes_hex": "7372632f6261642e7273",
+      "new_path_bytes_hex": "7372632f6261642e7273",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "ca05282d78fc4edbdc73e5ec2ce1fe1e16725e42",
+      "new_oid": "1d1019a27b430a7496beffbf4a348e7aa476bdb9",
+      "similarity_percent": null
+    },
+    {
+      "status": "modified",
+      "old_path": "src/hostile.py",
+      "new_path": "src/hostile.py",
+      "old_path_bytes_hex": "7372632f686f7374696c652e7079",
+      "new_path_bytes_hex": "7372632f686f7374696c652e7079",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "7d4290a117a4ddcc11daae7ea675841033830c8f",
+      "new_oid": "dca76b9b520450503d3f31960a78ff31acc885b9",
+      "similarity_percent": null
+    },
+    {
+      "status": "modified",
+      "old_path": "src/ok.py",
+      "new_path": "src/ok.py",
+      "old_path_bytes_hex": "7372632f6f6b2e7079",
+      "new_path_bytes_hex": "7372632f6f6b2e7079",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "b1bfde2df873c68eb18a9b0954aaf23f71e981f2",
+      "new_oid": "125b34db03d0d9fef03130ebe696b947b40fb174",
+      "similarity_percent": null
+    },
+    {
+      "status": "modified",
+      "old_path": "src/ok.rs",
+      "new_path": "src/ok.rs",
+      "old_path_bytes_hex": "7372632f6f6b2e7273",
+      "new_path_bytes_hex": "7372632f6f6b2e7273",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "b94f347bb59bc3aa52660cd80c40392f12dbfbb2",
+      "new_oid": "77e25bb627d6bce0af8839b1b2ea3618150ad386",
+      "similarity_percent": null
+    },
+    {
+      "status": "modified",
+      "old_path": "tools/extra.go",
+      "new_path": "tools/extra.go",
+      "old_path_bytes_hex": "746f6f6c732f65787472612e676f",
+      "new_path_bytes_hex": "746f6f6c732f65787472612e676f",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "2a9e238d6d110a1cdb4a0ee768cdc2c8036b8ebe",
+      "new_oid": "689ccb5f7046cff963fc1f31e52d21d06aa718e0",
+      "similarity_percent": null
+    }
+  ],
+  "hunks": [
+    {
+      "id": "efee8c15fd1cb8370b32825cf37cbbd9afb5970d3206200ff71669637f1d598c",
+      "fingerprint": "c5e68c8e8e683c3245c69eb12f591cf3af6f68ceefc0d62d8afdd036901ed667",
+      "file": 0,
+      "old_start": 2,
+      "old_len": 0,
+      "new_start": 2,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code",
+      "tier": "t0",
+      "flags": []
+    },
+    {
+      "id": "aaa1b7e6f1600d52f3d9357331b8c2f4d43af530d69bfce424623776e19566d4",
+      "fingerprint": "3f945c4a62e1ed22eae438f0aa2a32defe7eb184f9a213d0480051dd2c7dd650",
+      "file": 1,
+      "old_start": 0,
+      "old_len": 1,
+      "new_start": 0,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "config",
+      "tier": "t2",
+      "flags": []
+    },
+    {
+      "id": "c0e612f6b48984774eca095bb5a29e750c873cb83f81d8fd136266a54947f364",
+      "fingerprint": "e05dfeb6eed68cef385ab352698a478bb2ad34db0e90b7c27b4d86b90a137c46",
+      "file": 2,
+      "old_start": 1,
+      "old_len": 0,
+      "new_start": 1,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "prose",
+      "tier": "t2",
+      "flags": []
+    },
+    {
+      "id": "8035b6d0f4cb4ab15baca009d6821aa0ce502e2944924469ebd7ae4de7606108",
+      "fingerprint": "ce6483d0bdc6722a16d7eed0b3bc636206d5c13e5ca36c34f609ae016b807cfe",
+      "file": 3,
+      "old_start": 0,
+      "old_len": 1,
+      "new_start": 0,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
+    },
+    {
+      "id": "0245ae92f2082675b2e2aafb1c856104d11a5465e6f3a98ec6ce902b08378b7a",
+      "fingerprint": "0bbf7933d90e91430a23aa701a51d50066590f352f947e55b497b0e71c9b35f3",
+      "file": 4,
+      "old_start": 0,
+      "old_len": 1,
+      "new_start": 0,
+      "new_len": 2,
+      "change_kind": "edit",
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
+    },
+    {
+      "id": "556675f50393401156391030d03f66c7fabde768b879cf1fdc6be0e0470235e1",
+      "fingerprint": "170c7079de9ab36f23c4e47795fd78bba49d005ed9280b3bf6cb1f7fb1fc1dc0",
+      "file": 5,
+      "old_start": 0,
+      "old_len": 1,
+      "new_start": 0,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
+    },
+    {
+      "id": "281e9a0e4846d3d9365a69b3dc2af3fd440eeef7f806a7e3fb1e52a6877f6c92",
+      "fingerprint": "096c722e9320e0d368ff71cf0020970288667c8dd72b9dd08506676514edeb2c",
+      "file": 6,
+      "old_start": 1,
+      "old_len": 1,
+      "new_start": 1,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
+    },
+    {
+      "id": "284a943474a79317a3b6f9994182bf44f0754930f1270e09f8c7b85bf538d126",
+      "fingerprint": "6757232ec5e96408b9ab51b8de14cad5bdbc20a78710d006dc85e8277eaa5564",
+      "file": 7,
+      "old_start": 1,
+      "old_len": 1,
+      "new_start": 1,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
+    },
+    {
+      "id": "200d3ed14388a4a2778cf224ba83358d7adfbb98616a8ab439f5da1002c9b299",
+      "fingerprint": "d6b199b265e4e4d97683d81e4f233b2d3397b405ccfb6d1c65d7851129168662",
+      "file": 8,
+      "old_start": 1,
+      "old_len": 0,
+      "new_start": 1,
+      "new_len": 2,
+      "change_kind": "edit",
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
+    }
+  ],
+  "not_analyzed": [
+    {
+      "file": 0,
+      "path": "Makefile",
+      "path_bytes_hex": "4d616b6566696c65",
+      "reason": "unsupported_language"
+    },
+    {
+      "file": 3,
+      "path": "src/bad.py",
+      "path_bytes_hex": "7372632f6261642e7079",
+      "reason": "parse_error"
+    },
+    {
+      "file": 4,
+      "path": "src/bad.rs",
+      "path_bytes_hex": "7372632f6261642e7273",
+      "reason": "parse_error"
+    },
+    {
+      "file": 5,
+      "path": "src/hostile.py",
+      "path_bytes_hex": "7372632f686f7374696c652e7079",
+      "reason": "parse_error"
+    },
+    {
+      "file": 8,
+      "path": "tools/extra.go",
+      "path_bytes_hex": "746f6f6c732f65787472612e676f",
+      "reason": "unsupported_language"
+    }
+  ]
+}

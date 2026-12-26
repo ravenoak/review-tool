@@ -10,13 +10,15 @@ use super::flags::{
     exact_into_lock, hunk_content_flags, is_cargo_lock, lock_baseline, lock_new_source,
     lock_not_compared, read_head_attrs,
 };
+use super::language::{Language, language_for_path, unsupported_language};
 use super::rules::read_rule_sources;
 use super::{
-    Model, ModelFile, ModelHunk, NotAnalyzed, Reason, Revisions, Rules, SCHEMA_VERSION,
-    analyzer_version, change_kind_of, is_binary, is_lfs_pointer,
+    ContentKind, Model, ModelFile, ModelHunk, NotAnalyzed, Reason, Revisions, Rules,
+    SCHEMA_VERSION, analyzer_version, change_kind_of, is_binary, is_lfs_pointer,
 };
 use crate::changes::{entry_lies, mode_kind, validate};
 use crate::linediff::LineHunk;
+use crate::parse::{MAX_PARSE_SIDE_BYTES, Parsers};
 use crate::{
     Error, FileChange, Options, Repo, Status, assign_ids, diff_lines, empty_hunk_file_identity,
     escape_text, file_changes, file_fingerprints, line_count, line_file_identity,
@@ -87,6 +89,11 @@ fn model_file(c: &FileChange) -> ModelFile {
 ///   of the three bounds is ever spent: once one is, nothing is diffed.
 /// * The result for a pair of blob ids is kept, so paths that point at the same
 ///   two blobs are read and diffed once, and counted once.
+/// * The bytes tree-sitter parses are counted against `max_total_parse_bytes`
+///   (for each side the larger of its length and the bytes tree-sitter served
+///   for it, once for each pair and language). After the first charge that
+///   would pass it, every file that has a parse to make degrades as
+///   `parse_budget_exceeded` (R56).
 #[derive(Default)]
 struct Work {
     hunks_used: usize,
@@ -95,13 +102,23 @@ struct Work {
     diff_spent: bool,
     diff_lines_used: u64,
     work_spent: bool,
-    pairs: HashMap<(Option<gix::ObjectId>, Option<gix::ObjectId>), Rc<Pair>>,
+    pairs: HashMap<PairKey, Rc<Pair>>,
     /// The `lockfile_new_source` answer of a blob renamed exactly into a
     /// `Cargo.lock` name, by blob id: it reads and parses the blob once.
     empty_baseline: HashMap<gix::ObjectId, bool>,
     /// The bytes parsed for those answers, against `MAX_LOCK_BASELINE_BYTES`.
     lock_budget: LockBaselineBudget,
+    parse_used: u64,
+    parse_spent: bool,
+    parsers: Parsers,
+    /// The parse reason of a pair in a language (`None`: it parsed), the first
+    /// answer, reused when the pair comes again (R56). Only looked up, never
+    /// walked, so its order reaches no output.
+    parsed: HashMap<(PairKey, Language), Option<Reason>>,
 }
+
+/// The blob ids of the two sides of a file, either of which may be absent.
+type PairKey = (Option<gix::ObjectId>, Option<gix::ObjectId>);
 
 /// What reading and diffing the two blobs of a pair gives. A function of the
 /// two ids only, so it is the same for every path that holds the pair.
@@ -393,6 +410,87 @@ fn analyze_unit(
     })
 }
 
+/// The parse reason of a file, if it has one (R55 to R58): `unsupported_language`
+/// for a `code` or `test` file with no grammar, else the verdict of parsing its
+/// old side and then its new side, which stops at the first side that is not
+/// clean. Only a file with line hunks, as UTF-8, is looked at, so a degraded
+/// file, a binary file, a pointer, a symlink and a non-UTF-8 file never are. A
+/// `generated` file and a lockfile are labels and are never parsed (R57). The
+/// language is by the new path, the old one for a deleted file.
+///
+/// Each side of a pair of blobs is charged the larger of its length and the
+/// bytes served for it, once for each language (R56). Before a side is parsed
+/// its length is checked against the budget that is left: if it does not fit,
+/// the file is `parse_budget_exceeded` (even if the side before it was clean) and
+/// so is every later file, and nothing more is parsed. After a side, the charge
+/// is topped up to the bytes served; if that passes the budget the side keeps its
+/// verdict and the budget is spent for the next side and every later file. So one
+/// file overshoots by at most one side's cap. The first answer of a pair in a
+/// language is reused.
+fn parse_reason(
+    c: &FileChange,
+    unit: &Unit,
+    kind: ContentKind,
+    opts: &Options,
+    work: &mut Work,
+) -> Option<Reason> {
+    if unit.hunks.is_empty() || unit.reasons.contains(&Reason::NonUtf8) {
+        return None;
+    }
+    let lang = language_for_path(display_path(c));
+    if unsupported_language(kind, lang, true) {
+        return Some(Reason::UnsupportedLanguage);
+    }
+    let lang = lang.filter(|_| !matches!(kind, ContentKind::Generated | ContentKind::Lockfile))?;
+    let key = ((c.old_oid, c.new_oid), lang);
+    if let Some(&done) = work.parsed.get(&key) {
+        return done;
+    }
+    let sides: Vec<&[u8]> = [(c.old_oid, &unit.old), (c.new_oid, &unit.new)]
+        .into_iter()
+        .filter_map(|(oid, bytes)| oid.map(|_| bytes.as_slice()))
+        .collect();
+    // The old side comes first (R55), and a side that is not clean ends the file.
+    // Before each side, its length is checked against what is left of the
+    // budget, so one file overshoots by at most one side's cap (F3). A side over
+    // the parse cap is never parsed and costs no charge (F4): the file is
+    // `parse_budget_exceeded` without that side counting against the budget,
+    // which is for work.
+    let mut answer = None;
+    for side in sides {
+        let len = side.len() as u64;
+        if side.len() > MAX_PARSE_SIDE_BYTES {
+            answer = Some(Reason::ParseBudgetExceeded);
+            break;
+        }
+        // A side with nothing in it costs nothing, and the file is refused only
+        // if the budget was spent before it.
+        if work.parse_spent || work.parse_used.saturating_add(len) > opts.max_total_parse_bytes {
+            work.parse_spent = true;
+            answer = Some(Reason::ParseBudgetExceeded);
+            break;
+        }
+        // The side is charged the larger of its length and the bytes the lexer
+        // served for it (R56): the length now, and the rest after the parse. If
+        // that passes the budget the side keeps its verdict, and the next side
+        // and every later file are refused.
+        work.parse_used += len;
+        let (verdict, counters) = work.parsers.check_counted(lang, side);
+        work.parse_used = work
+            .parse_used
+            .saturating_add(counters.served.saturating_sub(len));
+        if work.parse_used > opts.max_total_parse_bytes {
+            work.parse_spent = true;
+        }
+        if let Some(reason) = verdict.reason() {
+            answer = Some(reason);
+            break;
+        }
+    }
+    work.parsed.insert(key, answer);
+    answer
+}
+
 /// Builds the model of `base..head`: the diff from the merge base of the two
 /// to `head`, with the rules read from the commit `rules` names.
 ///
@@ -455,12 +553,23 @@ pub(crate) fn build_model_with_lock_cap(
     let mut hunks = Vec::new();
     let mut work = Work {
         lock_budget: LockBaselineBudget::new(lock_cap),
+        parsers: Parsers::new(),
         ..Work::default()
     };
     for (index, c) in changes.iter().enumerate() {
         let unit = analyze(&repo, c, opts, &mut work)?;
         for reason in &unit.reasons {
             not_analyzed.push((display_path(c).to_vec(), *reason, index));
+        }
+        // A note: the file keeps its line hunks (R59).
+        if let Some(reason) = parse_reason(
+            c,
+            &unit,
+            classified.files[index].content_kind,
+            opts,
+            &mut work,
+        ) {
+            not_analyzed.push((display_path(c).to_vec(), reason, index));
         }
         // The rename search was cut short: an added or deleted file may be the
         // other half of a rename that was not found.
@@ -845,5 +954,604 @@ mod tests {
     #[test]
     fn the_real_cap_is_sixteen_mebibytes() {
         assert_eq!(super::MAX_LOCK_BASELINE_BYTES, 16 * 1024 * 1024);
+    }
+
+    // ---- M1.3: which sides are parsed, and what a parse is charged (R56, R57) ----
+
+    use crate::model::Reason;
+    use crate::parse::{CALLBACKS_TOTAL, PARSED_BYTES, PARSES, SERVED_TOTAL};
+
+    fn reset_parses() {
+        for c in [&PARSED_BYTES, &SERVED_TOTAL, &CALLBACKS_TOTAL] {
+            c.with(|c| c.set(0));
+        }
+        PARSES.with(|c| c.set(0));
+    }
+
+    fn sides_parsed() -> usize {
+        PARSES.with(|c| c.get())
+    }
+
+    fn reasons_of(m: &Model, path: &str) -> Vec<Reason> {
+        let file = m
+            .files
+            .iter()
+            .position(|f| f.new_path.as_deref().or(f.old_path.as_deref()) == Some(path))
+            .unwrap_or_else(|| panic!("no file {path}"));
+        m.not_analyzed
+            .iter()
+            .filter(|n| n.file == file)
+            .map(|n| n.reason)
+            .collect()
+    }
+
+    fn py_text(n: usize, edit: bool) -> Vec<u8> {
+        (0..n)
+            .map(|i| {
+                let k = if edit && i == n / 2 { 1000 + i } else { i };
+                format!("def f{i}(x):\n    return x + {k}\n\n")
+            })
+            .collect::<String>()
+            .into_bytes()
+    }
+
+    /// An added file parses its new side only, a deleted file its old side only,
+    /// a modified file both (R57).
+    #[test]
+    fn added_and_deleted_files_parse_one_side() {
+        let mut repo = RepoBuilder::new();
+        repo.write("gone.py", &py_text(10, false));
+        repo.write("mod.py", &py_text(10, false));
+        let base = repo.commit("base");
+        repo.remove("gone.py");
+        // Not the same text as `gone.py`: that would be an exact rename.
+        repo.write("new.py", b"x = 1\ny = 2\n");
+        repo.write("mod.py", &py_text(10, true));
+        let head = repo.commit("head");
+        reset_parses();
+        let m = build_model(repo.path(), &base, &head, None, &Options::default()).unwrap();
+        assert_eq!(sides_parsed(), 1 + 1 + 2, "gone, new, mod (two sides)");
+        assert!(m.not_analyzed.is_empty(), "{:?}", m.not_analyzed);
+    }
+
+    /// R57: no parse, and no parse reason, for a generated file, a lockfile, a
+    /// binary file, a file that is not UTF-8, a blob over the cap, a symlink and
+    /// an LFS pointer. The generated file and the pointer would not parse, so a
+    /// parse would show.
+    #[test]
+    fn files_that_are_not_parsed() {
+        let broken: &[u8] = b"def a(:\n    pass\n";
+        let mut repo = RepoBuilder::new();
+        repo.write(
+            ".review-tool/config.toml",
+            b"version = 1\ngenerated = ['gen/**']\n",
+        );
+        let big = |tag: &str| format!("# {tag}\n{}", "x = 1\n".repeat(600)).into_bytes();
+        repo.write("gen/g.py", &py_text(5, false));
+        repo.write("Cargo.lock", b"# one\n");
+        repo.write("bin.py", b"x = 1\n\0\n");
+        repo.write("latin.py", b"x = '\xe9'\n");
+        repo.write("big.py", &big("old"));
+        repo.symlink("link.py", "target_a");
+        let pointer = |digit: char| {
+            format!(
+                "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 5\n",
+                digit.to_string().repeat(64)
+            )
+            .into_bytes()
+        };
+        repo.write("ptr.py", &pointer('a'));
+        let base = repo.commit("base");
+        repo.write("gen/g.py", broken);
+        repo.write("Cargo.lock", b"# two\n");
+        repo.write("bin.py", b"x = 2\n\0\n");
+        repo.write("latin.py", b"x = '\xe8'\n");
+        repo.write("big.py", &big("new"));
+        repo.remove("link.py");
+        repo.symlink("link.py", "target_b");
+        repo.write("ptr.py", &pointer('b'));
+        let head = repo.commit("head");
+        let opts = Options {
+            max_blob_bytes: 2000,
+            ..Options::default()
+        };
+        reset_parses();
+        let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        assert_eq!(sides_parsed(), 0, "nothing was parsed");
+        for (path, want) in [
+            ("gen/g.py", vec![]),
+            ("Cargo.lock", vec![]),
+            ("bin.py", vec![Reason::Binary]),
+            ("latin.py", vec![Reason::NonUtf8]),
+            ("big.py", vec![Reason::TooLarge]),
+            ("link.py", vec![Reason::Symlink]),
+            ("ptr.py", vec![Reason::LfsPointer]),
+        ] {
+            assert_eq!(reasons_of(&m, path), want, "{path}");
+        }
+    }
+
+    const BOTH: &[u8] = b"#![allow(dead_code)]\n";
+    const BOTH_EDITED: &[u8] = b"#![allow(dead_code)]\n#![allow(unused)]\n";
+
+    /// Text that parses as Python (a comment) and as Rust (an inner attribute),
+    /// at four paths: three Python names, and one Rust name.
+    fn same_pair_two_languages() -> (RepoBuilder, String, String) {
+        let names = ["x1.py", "x2.py", "x3.pyi", "y.rs"];
+        let mut repo = RepoBuilder::new();
+        for n in names {
+            repo.write(n, BOTH);
+        }
+        let base = repo.commit("base");
+        for n in names {
+            repo.write(n, BOTH_EDITED);
+        }
+        let head = repo.commit("head");
+        (repo, base, head)
+    }
+
+    /// R56: a pair is charged once per language. Three Python names for one pair
+    /// are parsed and charged once, and the Rust name of the same pair is a
+    /// second charge. A side is charged the larger of its length and its served
+    /// bytes, so the Python charge is worked out from the parse, not from the
+    /// lengths alone.
+    #[test]
+    fn a_pair_seen_again_is_parsed_and_charged_once() {
+        let (repo, base, head) = same_pair_two_languages();
+        let charge = |lang| -> u64 {
+            [BOTH, BOTH_EDITED]
+                .into_iter()
+                .map(|s| {
+                    let served = crate::parse::Parsers::new().check_counted(lang, s).1.served;
+                    served.max(s.len() as u64)
+                })
+                .sum()
+        };
+        let python = charge(crate::model::language::Language::Python);
+        let rust = charge(crate::model::language::Language::Rust);
+        // Room for the Python charge and the Rust charge.
+        let opts = Options {
+            max_total_parse_bytes: python + rust,
+            ..Options::default()
+        };
+        reset_parses();
+        let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        assert_eq!(sides_parsed(), 4, "Python twice, Rust twice, never a third");
+        assert!(m.not_analyzed.is_empty(), "{:?}", m.not_analyzed);
+        // One byte short of the Rust old side: the Rust pair is refused before
+        // it is parsed. Charging the Python name three times would have starved
+        // `x2.py` too.
+        let opts = Options {
+            max_total_parse_bytes: python + BOTH.len() as u64 - 1,
+            ..Options::default()
+        };
+        reset_parses();
+        let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        assert_eq!(sides_parsed(), 2, "the Rust pair is refused before parsing");
+        assert_eq!(reasons_of(&m, "x1.py"), []);
+        assert_eq!(reasons_of(&m, "x2.py"), []);
+        assert_eq!(reasons_of(&m, "x3.pyi"), []);
+        assert_eq!(reasons_of(&m, "y.rs"), [Reason::ParseBudgetExceeded]);
+    }
+
+    /// Review Focus 5: a repository of hostile files. The bytes parsed stay under
+    /// `max_total_parse_bytes`, later files degrade, and the work done is within
+    /// the bound of R54 for every side that was parsed.
+    #[test]
+    fn a_repo_of_hostile_files_stays_within_the_parse_budget() {
+        // The old side is valid, so the new (hostile) side is parsed too.
+        let valid = |i: usize, name: &str| {
+            if name.ends_with(".rs") {
+                format!("fn v{i}() {{}}\n")
+            } else {
+                format!("v{i} = 0\n")
+            }
+        };
+        let hostile = |i: usize, name: &str, unit: &str| {
+            let mut v = valid(i, name).into_bytes();
+            v.extend(unit.repeat(16 * 1024).bytes());
+            v
+        };
+        let mut repo = RepoBuilder::new();
+        let mut paths = Vec::new();
+        for i in 0..12 {
+            let (name, unit) = match i % 3 {
+                0 => (format!("h{i:02}.py"), "~in "),
+                1 => (format!("h{i:02}.py"), "\t=~"),
+                _ => (format!("h{i:02}.rs"), "r#\""),
+            };
+            repo.write(&name, valid(i, &name).as_bytes());
+            paths.push((name, unit));
+        }
+        let base = repo.commit("base");
+        let mut sides = 0u64;
+        for (i, (name, unit)) in paths.iter().enumerate() {
+            let bytes = hostile(i, name, unit);
+            sides += (valid(i, name).len() + bytes.len()) as u64;
+            repo.write(name, &bytes);
+        }
+        let head = repo.commit("head");
+        // Room for about a third of the files.
+        let budget = sides / 3;
+        let opts = Options {
+            max_total_parse_bytes: budget,
+            ..Options::default()
+        };
+        reset_parses();
+        let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        let parsed = PARSED_BYTES.with(|c| c.get());
+        assert!(parsed <= budget, "parsed {parsed} of {budget}");
+        assert!(parsed > 0, "some files were parsed");
+        let budgeted = m
+            .not_analyzed
+            .iter()
+            .filter(|n| n.reason == Reason::ParseBudgetExceeded)
+            .count();
+        assert!(budgeted > 0, "later files degrade");
+        // Some files were not parsed at all.
+        assert!(sides_parsed() < 2 * 12);
+        // The work is bounded by R54 for what was parsed: at most the cap of
+        // `8 * len + 4 MiB` plus one chunk for each side parsed.
+        let cap = 8 * parsed + (4 * 1024 * 1024 + 4096) * sides_parsed() as u64;
+        assert!(SERVED_TOTAL.with(|c| c.get()) <= cap);
+        assert!(CALLBACKS_TOTAL.with(|c| c.get()) <= parsed / 8 + 1025 * sides_parsed() as u64);
+        // Every file is listed, with its line hunks.
+        assert_eq!(m.files.len(), 12);
+        assert!(m.hunks.iter().all(|h| h.old_len + h.new_len > 0));
+    }
+
+    // ---- R56 amended: a side is charged the larger of its length and its served bytes ----
+
+    /// The bytes tree-sitter serves for the old and the new side of a file: what
+    /// the engine's own parse of it counts.
+    fn served_for(lang: crate::model::language::Language, sides: [&[u8]; 2]) -> u64 {
+        let mut parsers = crate::parse::Parsers::new();
+        sides
+            .into_iter()
+            .map(|s| parsers.check_counted(lang, s).1.served)
+            .sum()
+    }
+
+    /// The first text of R56 charged the input length only. A 4 KiB Rust file of
+    /// `r#"` makes the lexer serve about 20 times its length (85 KB measured), so
+    /// many small hostile files fit under a budget of input bytes and cost far
+    /// more. With the larger of length and served bytes as the charge, the total
+    /// served is at most the budget plus what the one file that passes it served:
+    /// before that file, the total charged was within the budget, and each side
+    /// is charged at least what it served. Later files are not parsed.
+    #[test]
+    fn many_small_hostile_files_are_bounded_by_the_bytes_served() {
+        use crate::model::language::Language::Rust;
+        let valid = |i: usize| format!("fn v{i}() {{}}\n");
+        let hostile = |i: usize| format!("{}{}", valid(i), "r#\"".repeat(1300));
+        let mut repo = RepoBuilder::new();
+        for i in 0..24 {
+            repo.write(format!("h{i:02}.rs"), valid(i).as_bytes());
+        }
+        let base = repo.commit("base");
+        let mut input = 0u64;
+        let mut one_file = 0u64;
+        for i in 0..24 {
+            repo.write(format!("h{i:02}.rs"), hostile(i).as_bytes());
+            input += (valid(i).len() + hostile(i).len()) as u64;
+            one_file = one_file.max(served_for(
+                Rust,
+                [valid(i).as_bytes(), hostile(i).as_bytes()],
+            ));
+        }
+        let head = repo.commit("head");
+        // Room for the input four times over: the length alone never trips it.
+        let budget = 4 * input;
+        assert!(
+            one_file > 10 * 3900,
+            "the fixture is dear: {one_file} served"
+        );
+        let opts = Options {
+            max_total_parse_bytes: budget,
+            ..Options::default()
+        };
+        reset_parses();
+        let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        let served = SERVED_TOTAL.with(|c| c.get());
+        assert!(
+            served <= budget + one_file,
+            "served {served}, budget {budget}, one file {one_file}"
+        );
+        let degraded = m
+            .not_analyzed
+            .iter()
+            .filter(|n| n.reason == Reason::ParseBudgetExceeded)
+            .count();
+        assert!(degraded >= 12, "later files degrade: {degraded} of 24");
+        // The first files are real verdicts, and the rest keep their hunks.
+        let errors = m
+            .not_analyzed
+            .iter()
+            .filter(|n| n.reason == Reason::ParseError)
+            .count();
+        assert!(
+            errors >= 1 && errors + degraded == 24,
+            "{errors} {degraded}"
+        );
+        assert_eq!(m.files.len(), 24);
+        assert!(m.hunks.iter().all(|h| h.old_len + h.new_len > 0));
+    }
+
+    /// The charge of a side is the larger of its length and the bytes served, and
+    /// a file that passes the budget while it is parsed keeps its verdict: the
+    /// next file is the first to degrade. Two valid pairs with a budget of exactly
+    /// their two lengths: the lexer serves a few bytes more than the length, so
+    /// the first file tips the budget and the second does not fit.
+    #[test]
+    fn a_side_is_charged_the_larger_of_its_length_and_its_served_bytes() {
+        use crate::model::language::Language::Python;
+        let pair = |n: usize| [py_text(n, false), py_text(n, true)];
+        let (a, b) = (pair(30), pair(31));
+        let lens = |p: &[Vec<u8>; 2]| (p[0].len() + p[1].len()) as u64;
+        assert!(
+            served_for(Python, [&a[0], &a[1]]) > lens(&a),
+            "served is larger"
+        );
+        let mut repo = RepoBuilder::new();
+        repo.write("a.py", &a[0]);
+        repo.write("b.py", &b[0]);
+        let base = repo.commit("base");
+        repo.write("a.py", &a[1]);
+        repo.write("b.py", &b[1]);
+        let head = repo.commit("head");
+        let opts = Options {
+            max_total_parse_bytes: lens(&a) + lens(&b),
+            ..Options::default()
+        };
+        reset_parses();
+        let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        assert_eq!(reasons_of(&m, "a.py"), [], "it keeps its verdict");
+        assert_eq!(reasons_of(&m, "b.py"), [Reason::ParseBudgetExceeded]);
+        // a.py has both sides parsed. b.py has its old side parsed, which fits,
+        // and its new side refused (R56, checked before each side).
+        assert_eq!(sides_parsed(), 3, "a.py twice, b.py's old side once");
+    }
+
+    /// The capacity of the default budget for honest source: valid Python and
+    /// Rust files serve at most twice their length (1.0 for a small file, about
+    /// 1.9 at 70 KB), so 8 MiB of budget holds about 4 MiB of source or more.
+    #[test]
+    fn honest_files_serve_at_most_twice_their_length() {
+        let rs = |n: usize, edit: bool| -> Vec<u8> {
+            (0..n)
+                .map(|i| {
+                    let k = if edit && i == n / 2 { 1000 + i } else { i };
+                    format!("fn f{i}(x: u32) -> u32 {{\n    x + {k}\n}}\n\n")
+                })
+                .collect::<String>()
+                .into_bytes()
+        };
+        let mut repo = RepoBuilder::new();
+        let sizes = [5, 30, 300, 2000];
+        for n in sizes {
+            repo.write(format!("m{n}.py"), &py_text(n, false));
+            repo.write(format!("m{n}.rs"), &rs(n, false));
+        }
+        let base = repo.commit("base");
+        for n in sizes {
+            repo.write(format!("m{n}.py"), &py_text(n, true));
+            repo.write(format!("m{n}.rs"), &rs(n, true));
+        }
+        let head = repo.commit("head");
+        reset_parses();
+        let m = build_model(repo.path(), &base, &head, None, &Options::default()).unwrap();
+        assert!(m.not_analyzed.is_empty(), "{:?}", m.not_analyzed);
+        let (len, served) = (
+            PARSED_BYTES.with(|c| c.get()),
+            SERVED_TOTAL.with(|c| c.get()),
+        );
+        assert!(
+            len > 0 && served <= 2 * len,
+            "served {served} for {len} bytes"
+        );
+    }
+
+    // ---- F4: a side over 1 MiB is never parsed ----
+
+    /// With the blob cap raised, a side of 1 MiB is parsed and one of 1 MiB and
+    /// a byte is `parse_budget_exceeded` with no parse and no charge: the next
+    /// file still has the whole budget.
+    #[test]
+    fn a_side_over_one_mebibyte_is_a_budget_reason_and_costs_no_charge() {
+        let mib = 1024 * 1024;
+        let line = "x  = 1 \n";
+        let exact = line.repeat(mib / 8).into_bytes();
+        let over = format!("{}\n", line.repeat(mib / 8)).into_bytes();
+        let mut repo = RepoBuilder::new();
+        repo.write("a_exact.py", b"x = 0\n");
+        repo.write("b_over_new.py", b"x = 0\n");
+        repo.write("c_over_old.py", &over);
+        repo.write("d_after.py", b"x = 0\n");
+        let base = repo.commit("base");
+        repo.write("a_exact.py", &exact);
+        repo.write("b_over_new.py", &over);
+        repo.write("c_over_old.py", b"x = 1\n");
+        repo.write("d_after.py", b"x = 1\n");
+        let head = repo.commit("head");
+        let opts = Options {
+            max_blob_bytes: 2 * mib as u64,
+            // Room for the exact file and the small ones, and not for an
+            // oversize side: if it were charged, `d_after.py` would be refused.
+            max_total_parse_bytes: 3 * mib as u64,
+            ..Options::default()
+        };
+        reset_parses();
+        let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        assert_eq!(reasons_of(&m, "a_exact.py"), []);
+        assert_eq!(
+            reasons_of(&m, "b_over_new.py"),
+            [Reason::ParseBudgetExceeded]
+        );
+        assert_eq!(
+            reasons_of(&m, "c_over_old.py"),
+            [Reason::ParseBudgetExceeded]
+        );
+        assert_eq!(reasons_of(&m, "d_after.py"), []);
+        // a: both sides. b: its old side (the new is over). c: none (the old is
+        // over, and the old side comes first). d: both sides.
+        assert_eq!(sides_parsed(), 2 + 1 + 2);
+        assert!(m.hunks.iter().all(|h| h.old_len + h.new_len > 0));
+    }
+
+    // ---- F3: the budget is checked before each side ----
+
+    /// A side 1 that is clean and tips the budget makes the file
+    /// `parse_budget_exceeded`, and side 2 is not parsed. The budget is exactly
+    /// the two lengths: the old side serves a few bytes more than its length, so
+    /// the new side no longer fits.
+    #[test]
+    fn a_clean_side_that_tips_the_budget_leaves_the_new_side_unparsed() {
+        let (old, new) = (py_text(30, false), py_text(30, true));
+        let mut repo = RepoBuilder::new();
+        repo.write("a.py", &old);
+        let base = repo.commit("base");
+        repo.write("a.py", &new);
+        let head = repo.commit("head");
+        let opts = Options {
+            max_total_parse_bytes: (old.len() + new.len()) as u64,
+            ..Options::default()
+        };
+        reset_parses();
+        let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        assert_eq!(reasons_of(&m, "a.py"), [Reason::ParseBudgetExceeded]);
+        assert_eq!(sides_parsed(), 1, "the old side only");
+        assert!(m.hunks.iter().all(|h| h.old_len + h.new_len > 0));
+        // With a little more room the same file is clean.
+        let opts = Options {
+            max_total_parse_bytes: (old.len() + new.len() + 64) as u64,
+            ..Options::default()
+        };
+        reset_parses();
+        let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        assert_eq!(reasons_of(&m, "a.py"), []);
+        assert_eq!(sides_parsed(), 2);
+    }
+
+    /// One file overshoots the budget by at most one side's cap. A clean old
+    /// side of 600 KB charges about 1 MB, which leaves no room for the 1 MiB
+    /// hostile new side that would serve 12.6 MB: it is not parsed. With the
+    /// whole-file check it was parsed, because the two lengths fit.
+    #[test]
+    fn a_file_cannot_overshoot_the_budget_by_two_sides() {
+        let rs = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|i| format!("fn f{i}(x: u32) -> u32 {{\n    x + {i}\n}}\n\n"))
+                .collect::<String>()
+                .into_bytes()
+        };
+        let old = rs(15_000);
+        let new = "r#\"".repeat(1024 * 1024 / 3).into_bytes();
+        assert!(old.len() < 700_000 && new.len() <= 1024 * 1024);
+        let mut repo = RepoBuilder::new();
+        repo.write("big.rs", &old);
+        let base = repo.commit("base");
+        repo.write("big.rs", &new);
+        let head = repo.commit("head");
+        let opts = Options {
+            max_total_parse_bytes: (old.len() + new.len() + 1) as u64,
+            ..Options::default()
+        };
+        reset_parses();
+        let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        assert_eq!(reasons_of(&m, "big.rs"), [Reason::ParseBudgetExceeded]);
+        assert_eq!(sides_parsed(), 1, "the hostile side was not parsed");
+        // The bytes served are the old side's, at most twice its length.
+        let served = SERVED_TOTAL.with(|c| c.get());
+        assert!(served <= 2 * old.len() as u64, "served {served}");
+    }
+
+    /// Two hostile 1 MiB sides with a budget of 2 MiB: the old side stops at the
+    /// served-bytes cap (`8 * len + 4 MiB`, 12 MiB) and ends the file. The total
+    /// served is at most the budget, one side's cap and the lengths. A check of
+    /// R54's cap in the engine, not of F3: the old side is not clean, so R55 ends
+    /// the file before the new side under the whole-file check too (the F3 tests
+    /// above are the ones that fail on it).
+    #[test]
+    fn hostile_mebibyte_sides_serve_at_most_one_sides_cap_over_the_budget() {
+        let hostile = |tag: &str| format!("{tag}{}", "r#\"".repeat(349_000)).into_bytes();
+        let (old, new) = (hostile("// a\n"), hostile("// b\n"));
+        let mut repo = RepoBuilder::new();
+        repo.write("h.rs", &old);
+        let base = repo.commit("base");
+        repo.write("h.rs", &new);
+        let head = repo.commit("head");
+        let budget = 2 * 1024 * 1024;
+        let opts = Options {
+            max_total_parse_bytes: budget,
+            ..Options::default()
+        };
+        reset_parses();
+        let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        assert_eq!(reasons_of(&m, "h.rs"), [Reason::ParseBudgetExceeded]);
+        let side_cap = 8 * old.len() as u64 + 4 * 1024 * 1024 + 4096;
+        let lengths = (old.len() + new.len()) as u64;
+        let served = SERVED_TOTAL.with(|c| c.get());
+        assert!(served <= budget + side_cap + lengths, "served {served}");
+    }
+
+    /// R56: once a side does not fit, the budget is spent for every later file,
+    /// even a smaller one that would fit on its own. Budget 100: `a.py` charges
+    /// about 50, `b.py` has a 60-byte side and is refused, and `c.py` has a
+    /// 10-byte side that fits in what is left but must still be refused (file
+    /// order, so the model does not depend on which file is small).
+    #[test]
+    fn a_refusal_stays_for_every_later_file_even_a_smaller_one() {
+        let comment = |n: usize| format!("#{}\n", "x".repeat(n - 2)).into_bytes();
+        let mut repo = RepoBuilder::new();
+        repo.write("keep.txt", b"base\n");
+        let base = repo.commit("base");
+        repo.write("a.py", &comment(50));
+        repo.write("b.py", &comment(60));
+        repo.write("c.py", &comment(10));
+        let head = repo.commit("head");
+        let opts = Options {
+            max_total_parse_bytes: 100,
+            ..Options::default()
+        };
+        reset_parses();
+        let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        assert_eq!(reasons_of(&m, "a.py"), []);
+        assert_eq!(reasons_of(&m, "b.py"), [Reason::ParseBudgetExceeded]);
+        assert_eq!(reasons_of(&m, "c.py"), [Reason::ParseBudgetExceeded]);
+        assert_eq!(sides_parsed(), 1, "only a.py was parsed");
+    }
+
+    /// R55: the old side is parsed first, and a side that is not clean ends the
+    /// file. An old side with a syntax error and a new side that parses: only the
+    /// old side is parsed. (The reverse, a clean old side and a broken new side,
+    /// parses both.)
+    #[test]
+    fn the_old_side_is_parsed_first_and_a_bad_one_ends_the_file() {
+        let mut repo = RepoBuilder::new();
+        repo.write("old_bad.py", b"def a(:\n    pass\n");
+        repo.write("new_bad.py", b"def a():\n    pass\n");
+        let base = repo.commit("base");
+        repo.write("old_bad.py", b"def a():\n    pass\n");
+        repo.write("new_bad.py", b"def a(:\n    pass\n");
+        let head = repo.commit("head");
+        let opts = Options::default();
+
+        reset_parses();
+        let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        assert_eq!(reasons_of(&m, "old_bad.py"), [Reason::ParseError]);
+        assert_eq!(reasons_of(&m, "new_bad.py"), [Reason::ParseError]);
+        // old_bad.py: its old side only. new_bad.py: both.
+        assert_eq!(sides_parsed(), 1 + 2);
+
+        // Alone, the file with the bad old side parses exactly one side.
+        let mut repo = RepoBuilder::new();
+        repo.write("a.py", b"def a(:\n    pass\n");
+        let base = repo.commit("base");
+        repo.write("a.py", b"def a():\n    pass\n");
+        let head = repo.commit("head");
+        reset_parses();
+        let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        assert_eq!(reasons_of(&m, "a.py"), [Reason::ParseError]);
+        assert_eq!(sides_parsed(), 1, "the new side was not parsed");
     }
 }

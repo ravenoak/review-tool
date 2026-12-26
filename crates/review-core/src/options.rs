@@ -53,6 +53,21 @@ pub struct Options {
     /// deterministic bound, so the model does not depend on the machine (I5).
     /// Must be above 0.
     pub max_glob_work: u64,
+    /// Most parse work in one model, in bytes (R56). For each side tree-sitter
+    /// parses, the charge is the larger of the side's length and the bytes the
+    /// parser served for it (a lexer that re-scans asks for the input again, so
+    /// the bytes served measure its work; a normal file serves 1.0 to 1.9 times
+    /// its length). Before each side is parsed its length is checked, and the rest
+    /// is added after it. A side that does not fit makes the file
+    /// `parse_budget_exceeded` (even when its first side was clean), and once the
+    /// total passes the limit every later file gets it too, with no parse, in
+    /// file order, like the diff budgets (R30, R36); a side that tipped it keeps
+    /// its verdict. The total ends past the limit by at most one side's cap. A
+    /// side over 1 MiB is never parsed and not charged.
+    /// A pair seen again in the same language is charged once. It bounds the
+    /// lexer work and, with the callback cap, the parse actions of the whole
+    /// model, with counters only: no clock (I5). Must be above 0.
+    pub max_total_parse_bytes: u64,
 }
 
 impl Default for Options {
@@ -67,6 +82,7 @@ impl Default for Options {
             max_changed_files: 250_000,
             max_tree_depth: 1024,
             max_glob_work: 1 << 33,
+            max_total_parse_bytes: 8 * 1024 * 1024,
         }
     }
 }

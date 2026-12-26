@@ -61,6 +61,9 @@ fn reason_name(reason: Reason) -> &'static str {
         Reason::DiffBudgetExceeded => "diff_budget_exceeded",
         Reason::BadObject => "bad_object",
         Reason::DiffWorkExceeded => "diff_work_exceeded",
+        Reason::UnsupportedLanguage => "unsupported_language",
+        Reason::ParseError => "parse_error",
+        Reason::ParseBudgetExceeded => "parse_budget_exceeded",
     }
 }
 
@@ -151,13 +154,23 @@ fn file_notes(file: &ModelFile) -> Vec<String> {
     notes
 }
 
-/// The reason that made a file one zero-line unit, if any. `NonUtf8` and
-/// `RenameLimitExceeded` are notes: those files keep their line hunks (R27).
+/// A reason that is a note: the file keeps its line hunks and the reason
+/// degrades nothing (R27, R59).
+fn is_note(reason: Reason) -> bool {
+    matches!(
+        reason,
+        Reason::NonUtf8
+            | Reason::RenameLimitExceeded
+            | Reason::UnsupportedLanguage
+            | Reason::ParseError
+            | Reason::ParseBudgetExceeded
+    )
+}
+
+/// The reason that made a file one zero-line unit, if any. The notes are not
+/// one: those files keep their line hunks.
 fn degraded(reasons: &[Reason]) -> Option<Reason> {
-    reasons
-        .iter()
-        .copied()
-        .find(|r| !matches!(r, Reason::NonUtf8 | Reason::RenameLimitExceeded))
+    reasons.iter().copied().find(|r| !is_note(*r))
 }
 
 /// The lines `start..start+len` of `lines`, or an error if the hunk does not
@@ -314,7 +327,11 @@ fn push_degraded(
             push(buf, &format!("# not analyzed: {name}"));
             return Ok(push_sizes(buf, repo, file));
         }
-        Reason::NonUtf8 | Reason::RenameLimitExceeded => return Ok(0),
+        Reason::NonUtf8
+        | Reason::RenameLimitExceeded
+        | Reason::UnsupportedLanguage
+        | Reason::ParseError
+        | Reason::ParseBudgetExceeded => return Ok(0),
         Reason::BadObject => {
             push(buf, &format!("# not analyzed: {name}"));
             for (side, oid) in [("old", &file.old_oid), ("new", &file.new_oid)] {
@@ -611,7 +628,7 @@ fn file_chunk(
         push(buf, &note);
     }
     for reason in reasons {
-        if matches!(reason, Reason::NonUtf8 | Reason::RenameLimitExceeded) {
+        if is_note(*reason) {
             push(buf, &format!("# note: {}", reason_name(*reason)));
         }
     }
@@ -1682,5 +1699,40 @@ mod tests {
         let model = model_of(&modified, &Options::default());
         let (text, _) = render_text(&modified, &model, &Options::default());
         assert!(text.contains("Binary files differ\n"), "{text}");
+    }
+
+    /// F5: the three parse reasons are notes (R59). Each file keeps its plain
+    /// diff hunks, and the reason is a `# note:` line, not `# not analyzed:`.
+    /// The budget is small, so that `parse_budget_exceeded` shows too (the
+    /// command line has no option for it).
+    #[test]
+    fn the_parse_reasons_are_notes_and_the_files_keep_their_hunks() {
+        let s = review_testkit::parse_reasons();
+        let opts = Options {
+            max_total_parse_bytes: 40_000,
+            ..Options::default()
+        };
+        let model = model_of(&s, &opts);
+        let (text, missing) = render_text(&s, &model, &opts);
+        assert_eq!(missing, 0, "{text}");
+        let chunk = |path: &str| -> String {
+            let start = text.find(&format!("+++ b/{path}\n")).expect(path);
+            let rest = &text[start..];
+            let end = rest.find("\n--- ").map_or(rest.len(), |i| i + 1);
+            rest[..end].to_owned()
+        };
+        for (path, reason) in [
+            ("src/bad.py", "parse_error"),
+            ("src/bad.rs", "parse_error"),
+            ("tools/extra.go", "unsupported_language"),
+            ("Makefile", "unsupported_language"),
+            ("src/hostile.py", "parse_budget_exceeded"),
+            ("src/ok.py", "parse_budget_exceeded"),
+        ] {
+            let c = chunk(path);
+            assert!(c.contains(&format!("# note: {reason}\n")), "{path}: {c}");
+            assert!(c.contains("@@ "), "{path} keeps its hunks: {c}");
+            assert!(!c.contains("# not analyzed"), "{path}: {c}");
+        }
     }
 }

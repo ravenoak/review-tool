@@ -39,6 +39,9 @@ Option 2. The checks run in this order, cheap ones first. Every failure is `Erro
 
 **The hunk cap (#4).** The cap cannot be derived from one file, because it depends on the files before it, so the claim `hunk_cap_exceeded` is read from the model. What the order of the files says about it is checked. The total of line hunks is within `max_hunks` (`hunk_count`, step 2). After the first file that claims the cap, no file has line hunks (`hunk_after_cap`), and every later changed text file with no line hunks claims the cap too, not the diff budget (`cap_missing`): the engine looks at the cap first. A tampered model is shown to fail each of these checks without the recompute (`independent_checks` in `verify.rs` runs steps 2 to 4 without it, for the tests).
 
+## Update
+Updated: 2026-12-25, M1.3 (ADR 0022). The verifier adds `parse_reason_mismatch`: an `unsupported_language` entry that the file's path, content kind and line hunks do not allow, decided from the model alone with the engine's own function (`unsupported_language`). It accepts the three parse reasons next to line hunks. It leaves `parse_error` and `parse_budget_exceeded` to the recompute, on purpose: they hide nothing (R59), and a wrong one changes no line, so only the rebuild can see it. A zero-line file that claims a parse reason still fails with `zero_line_changed`, because none of the three excuses missing hunks. Parsing runs twice in `check` (the engine and the recompute), each time bounded by R54 and R56.
+
 ## Known gaps
 - Which file spends the cap, and the byte and line counts of `diff_budget_exceeded` and `diff_work_exceeded`, need the line diff and the engine's ordered counts. They are checked by the recompute only.
 - The reasons of `not_analyzed` are vouched for only by the recompute (its file index and path bytes are checked on their own, #17). A recompute that shares a bug with the engine would pass.
