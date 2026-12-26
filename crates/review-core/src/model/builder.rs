@@ -1389,4 +1389,97 @@ mod tests {
         assert_eq!(sides_parsed(), 2 + 1 + 0 + 2);
         assert!(m.hunks.iter().all(|h| h.old_len + h.new_len > 0));
     }
+
+    // ---- F3: the budget is checked before each side ----
+
+    /// A side 1 that is clean and tips the budget makes the file
+    /// `parse_budget_exceeded`, and side 2 is not parsed. The budget is exactly
+    /// the two lengths: the old side serves a few bytes more than its length, so
+    /// the new side no longer fits.
+    #[test]
+    fn a_clean_side_that_tips_the_budget_leaves_the_new_side_unparsed() {
+        let (old, new) = (py_text(30, false), py_text(30, true));
+        let mut repo = RepoBuilder::new();
+        repo.write("a.py", &old);
+        let base = repo.commit("base");
+        repo.write("a.py", &new);
+        let head = repo.commit("head");
+        let opts = Options {
+            max_total_parse_bytes: (old.len() + new.len()) as u64,
+            ..Options::default()
+        };
+        reset_parses();
+        let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        assert_eq!(reasons_of(&m, "a.py"), [Reason::ParseBudgetExceeded]);
+        assert_eq!(sides_parsed(), 1, "the old side only");
+        assert!(m.hunks.iter().all(|h| h.old_len + h.new_len > 0));
+        // With a little more room the same file is clean.
+        let opts = Options {
+            max_total_parse_bytes: (old.len() + new.len() + 64) as u64,
+            ..Options::default()
+        };
+        reset_parses();
+        let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        assert_eq!(reasons_of(&m, "a.py"), []);
+        assert_eq!(sides_parsed(), 2);
+    }
+
+    /// One file overshoots the budget by at most one side's cap. A clean old
+    /// side of 600 KB charges about 1 MB, which leaves no room for the 1 MiB
+    /// hostile new side that would serve 12.6 MB: it is not parsed. With the
+    /// whole-file check it was parsed, because the two lengths fit.
+    #[test]
+    fn a_file_cannot_overshoot_the_budget_by_two_sides() {
+        let rs = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|i| format!("fn f{i}(x: u32) -> u32 {{\n    x + {i}\n}}\n\n"))
+                .collect::<String>()
+                .into_bytes()
+        };
+        let old = rs(15_000);
+        let new = "r#\"".repeat(1024 * 1024 / 3).into_bytes();
+        assert!(old.len() < 700_000 && new.len() <= 1024 * 1024);
+        let mut repo = RepoBuilder::new();
+        repo.write("big.rs", &old);
+        let base = repo.commit("base");
+        repo.write("big.rs", &new);
+        let head = repo.commit("head");
+        let opts = Options {
+            max_total_parse_bytes: (old.len() + new.len() + 1) as u64,
+            ..Options::default()
+        };
+        reset_parses();
+        let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        assert_eq!(reasons_of(&m, "big.rs"), [Reason::ParseBudgetExceeded]);
+        assert_eq!(sides_parsed(), 1, "the hostile side was not parsed");
+        // The bytes served are the old side's, at most twice its length.
+        let served = SERVED_TOTAL.with(|c| c.get());
+        assert!(served <= 2 * old.len() as u64, "served {served}");
+    }
+
+    /// Two hostile 1 MiB sides with a budget of 2 MiB: the old side stops at the
+    /// served-bytes cap (`8 * len + 4 MiB`, 12 MiB) and ends the file. The total
+    /// served is at most the budget, one side's cap and the lengths.
+    #[test]
+    fn two_hostile_mebibyte_sides_stay_within_one_sides_cap() {
+        let hostile = |tag: &str| format!("{tag}{}", "r#\"".repeat(349_000)).into_bytes();
+        let (old, new) = (hostile("// a\n"), hostile("// b\n"));
+        let mut repo = RepoBuilder::new();
+        repo.write("h.rs", &old);
+        let base = repo.commit("base");
+        repo.write("h.rs", &new);
+        let head = repo.commit("head");
+        let budget = 2 * 1024 * 1024;
+        let opts = Options {
+            max_total_parse_bytes: budget,
+            ..Options::default()
+        };
+        reset_parses();
+        let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        assert_eq!(reasons_of(&m, "h.rs"), [Reason::ParseBudgetExceeded]);
+        let side_cap = 8 * old.len() as u64 + 4 * 1024 * 1024 + 4096;
+        let lengths = (old.len() + new.len()) as u64;
+        let served = SERVED_TOTAL.with(|c| c.get());
+        assert!(served <= budget + side_cap + lengths, "served {served}");
+    }
 }
