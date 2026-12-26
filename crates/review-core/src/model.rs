@@ -227,6 +227,7 @@ mod builder;
 pub(crate) mod classify;
 pub(crate) mod content;
 pub(crate) mod flags;
+pub(crate) mod language;
 mod not_analyzed;
 pub(crate) mod rules;
 mod version;
