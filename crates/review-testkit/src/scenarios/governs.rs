@@ -362,3 +362,52 @@ pub fn many_directories(n: usize) -> Scenario {
     let head = commit_tree(&mut repo, &after, Some(&base), "head");
     Scenario { repo, base, head }
 }
+
+/// What every directory of `shared_rules` maps to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shared {
+    /// One tree of this many entries: `AGENTS.md` first, then blobs `f000000`
+    /// and up.
+    Wide(usize),
+    /// One tree object that does not decode.
+    Garbage,
+}
+
+/// An ordinary `base` and `head` that change `d000/x.txt` to `d{n-1}/x.txt`, and
+/// a rules commit (returned) whose root names each directory `d000` and up and
+/// maps all of them to ONE tree object, `shared` (a hostile rules commit, review
+/// F5). The root of the rules tree holds no doc.
+///
+/// Not git-safe (R17b): exported by name only. It runs no program, and git is
+/// not called after the last write.
+pub fn shared_rules(n: usize, shared: Shared) -> (Scenario, String) {
+    let mut repo = RepoBuilder::new();
+    let names: Vec<String> = (0..n).map(|i| format!("d{i:03}")).collect();
+    for name in &names {
+        repo.write(format!("{name}/x.txt"), b"one\n");
+    }
+    let base = repo.commit("base");
+    for name in &names {
+        repo.write(format!("{name}/x.txt"), b"one\ntwo\n");
+    }
+    let head = repo.commit("head");
+    let doc = hash_blob(&mut repo, b"rules\n");
+    let tree = match shared {
+        Shared::Garbage => garbage_tree(&mut repo),
+        Shared::Wide(entries) => {
+            let fillers: Vec<String> = (0..entries.saturating_sub(1))
+                .map(|i| format!("f{i:06}"))
+                .collect();
+            let mut list: Vec<(&str, &str, &str)> = vec![("100644", "AGENTS.md", &doc)];
+            list.extend(fillers.iter().map(|f| ("100644", f.as_str(), doc.as_str())));
+            literal_tree(&mut repo, &list)
+        }
+    };
+    let dirs: Vec<(&str, &str, &str)> = names
+        .iter()
+        .map(|name| ("40000", name.as_str(), tree.as_str()))
+        .collect();
+    let root = literal_tree(&mut repo, &dirs);
+    let rules = commit_tree(&mut repo, &root, None, "rules");
+    (Scenario { repo, base, head }, rules)
+}

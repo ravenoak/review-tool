@@ -458,9 +458,11 @@ pub(crate) fn governs(
 #[cfg(test)]
 mod tests {
     use super::{DIR_ENTRIES_TOTAL, MAX_DIR_ENTRIES_TOTAL};
+    use crate::model::{ModelFile, ModelHunk};
     use crate::repo::TREE_READS;
     use crate::{Options, build_model, check_conservation};
-    use review_testkit::{Scenario, TreeEnt, tree_scenario};
+    use crate::{RuleSet, repo::Repo};
+    use review_testkit::{Scenario, Shared, TreeEnt, shared_rules, tree_scenario};
 
     const RULES: TreeEnt = TreeEnt::File(b"rules\n");
 
@@ -665,5 +667,161 @@ mod tests {
         assert_eq!(m.hunks.len(), n);
         assert_eq!(m.edges.len(), n);
         assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
+    }
+
+    // F5, follow-up: when the budget runs out, the deepest directories are the
+    // ones not read, whatever the order of the changed files.
+
+    /// A doc at the root, one in `m` (depth 1) and one in `a/b/c/d/e` (depth 5).
+    /// `a/b/c/d/e/x.txt` sorts before `m/x.txt`, so a pass that follows the order
+    /// of the changed files reads the deep chain first.
+    fn shallow_and_deep() -> Scenario {
+        let file = TreeEnt::File(b"one\n");
+        tree_scenario(
+            &[
+                (b"AGENTS.md", RULES),
+                (b"m/AGENTS.md", RULES),
+                (b"m/x.txt", file),
+                (b"a/b/c/d/e/AGENTS.md", RULES),
+                (b"a/b/c/d/e/x.txt", file),
+            ],
+            &[
+                (b"m/x.txt", Some(TreeEnt::File(b"one\ntwo\n"))),
+                (b"a/b/c/d/e/x.txt", Some(TreeEnt::File(b"one\ntwo\n"))),
+            ],
+        )
+    }
+
+    /// The docs that govern the hunk of the file at `path`, by path.
+    fn docs_of(m: &crate::Model, path: &str) -> Vec<String> {
+        let file = m
+            .files
+            .iter()
+            .position(|f| f.new_path.as_deref() == Some(path))
+            .unwrap_or_else(|| panic!("no file {path}"));
+        let ids: Vec<&str> = m
+            .hunks
+            .iter()
+            .filter(|h| h.file == file)
+            .map(|h| h.id.as_str())
+            .collect();
+        let mut docs: Vec<String> = m
+            .edges
+            .iter()
+            .filter(|e| ids.contains(&e.to.as_str()))
+            .map(|e| {
+                let node = m.nodes.iter().find(|n| n.id == e.from).expect("a node");
+                node.path.clone()
+            })
+            .collect();
+        docs.sort();
+        docs
+    }
+
+    #[test]
+    fn a_budget_for_two_levels_keeps_the_root_and_depth_one_and_drops_depth_five() {
+        // The root has 3 entries, `m` 2 and `a` 1: 6 covers the root and the
+        // first level. Depth 5 is not read, though its file is listed first.
+        let s = shallow_and_deep();
+        let _total = Total::set(6);
+        let (_, m) = with_total(&s);
+        assert_eq!(docs_of(&m, "m/x.txt"), ["AGENTS.md", "m/AGENTS.md"]);
+        assert_eq!(docs_of(&m, "a/b/c/d/e/x.txt"), ["AGENTS.md"]);
+        assert_eq!(m.graph.incomplete, vec!["dir_entries".to_owned()]);
+    }
+
+    #[test]
+    fn the_pass_does_not_depend_on_the_order_of_the_changed_files() {
+        // The pass is run on the files and hunks of the model as they are and
+        // reversed, with the budget that cuts the deep chain: the same edges
+        // and nodes come out.
+        let s = shallow_and_deep();
+        let _total = Total::set(6);
+        let (_, m) = with_total(&s);
+        let repo = Repo::open(s.repo.path()).expect("open");
+        let rules = gix::ObjectId::from_hex(s.base.as_bytes()).expect("a commit id");
+        let run = |files: &[ModelFile], hunks: &[ModelHunk]| {
+            let paths: Vec<super::FilePaths> = files
+                .iter()
+                .map(|f| {
+                    (
+                        f.old_path.as_deref().map(str::as_bytes),
+                        f.new_path.as_deref().map(str::as_bytes),
+                    )
+                })
+                .collect();
+            let ok = vec![true; files.len()];
+            let g = super::governs(&repo, rules, RuleSet::builtin(), &paths, files, hunks, &ok)
+                .unwrap_or_else(|e| panic!("governs: {e}"));
+            let mut edges: Vec<(String, String)> = g
+                .edges
+                .iter()
+                .map(|e| (e.from.clone(), e.to.clone()))
+                .collect();
+            edges.sort();
+            let mut nodes: Vec<String> = g.nodes.iter().map(|n| n.id.clone()).collect();
+            nodes.sort();
+            (edges, nodes, g.incomplete)
+        };
+        let forward = run(&m.files, &m.hunks);
+        let last = m.files.len() - 1;
+        let files: Vec<ModelFile> = m.files.iter().rev().cloned().collect();
+        let hunks: Vec<ModelHunk> = m
+            .hunks
+            .iter()
+            .rev()
+            .map(|h| ModelHunk {
+                file: last - h.file,
+                ..h.clone()
+            })
+            .collect();
+        assert_eq!(run(&files, &hunks), forward);
+        assert_eq!(forward.0.len(), 3, "the root doc twice and the doc of m");
+    }
+
+    // F5, follow-up: a tree object that several directories name is scanned,
+    // read and charged once.
+
+    fn shared_model(n: usize, shared: Shared) -> (usize, crate::Model, Scenario) {
+        let (s, rules) = shared_rules(n, shared);
+        TREE_READS.with(|c| c.set(0));
+        let m = build_model(
+            s.repo.path(),
+            &s.base,
+            &s.head,
+            Some(&rules),
+            &Options::default(),
+        )
+        .unwrap_or_else(|e| panic!("build_model: {e}"));
+        let reads = TREE_READS.with(|c| c.get());
+        check_conservation(s.repo.path(), &m, &Options::default())
+            .unwrap_or_else(|e| panic!("check_conservation: {e}"));
+        (reads, m, s)
+    }
+
+    #[test]
+    fn a_thousand_directories_that_share_one_wide_tree_cost_one_scan() {
+        // The shared tree has 65,537 entries, one past the cap, so the scan is
+        // cut, and `AGENTS.md` (the first entry) is found for every directory.
+        // 1,000 scans would cost 65 million entries, past the total.
+        let (reads, m, _s) = shared_model(1_000, Shared::Wide(65_537));
+        assert_eq!(reads, 2, "the root, and the shared tree once");
+        assert_eq!(m.hunks.len(), 1_000);
+        assert_eq!(m.edges.len(), 1_000, "each directory has its doc");
+        assert_eq!(m.nodes.len(), 1_000, "one doc node for each path");
+        let paths: std::collections::BTreeSet<&str> =
+            m.nodes.iter().map(|n| n.path.as_str()).collect();
+        assert_eq!(paths.len(), 1_000);
+        assert!(paths.contains("d000/AGENTS.md") && paths.contains("d999/AGENTS.md"));
+        assert_eq!(m.graph.incomplete, vec!["dir_entries".to_owned()]);
+    }
+
+    #[test]
+    fn a_shared_tree_that_does_not_decode_is_read_once_and_says_bad_object() {
+        let (reads, m, _s) = shared_model(50, Shared::Garbage);
+        assert_eq!(reads, 2, "the root, and the shared tree once");
+        assert_eq!(m.hunks.len(), 50);
+        assert!(m.edges.is_empty());
+        assert_eq!(m.graph.incomplete, vec!["bad_object".to_owned()]);
     }
 }
