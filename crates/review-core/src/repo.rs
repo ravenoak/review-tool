@@ -199,6 +199,18 @@ thread_local! {
     pub(crate) static TREE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The kind of a tree entry, from its mode (the stored bits can lie about
+/// anything but the kind git reads from them).
+fn entry_kind(mode: gix::objs::tree::EntryMode) -> EntryKind {
+    use gix::objs::tree::EntryKind as Kind;
+    match mode.kind() {
+        Kind::Tree => EntryKind::Tree,
+        Kind::Blob | Kind::BlobExecutable => EntryKind::Blob,
+        Kind::Link => EntryKind::Link,
+        Kind::Commit => EntryKind::Commit,
+    }
+}
+
 /// A repository opened for reading only.
 #[derive(Debug)]
 pub struct Repo {
@@ -372,20 +384,97 @@ impl Repo {
         Ok(Found::Missing)
     }
 
+    /// The id of the root tree of `commit`.
+    pub(crate) fn tree_id_of(&self, commit: gix::ObjectId) -> Result<gix::ObjectId, Error> {
+        Ok(self
+            .repo
+            .find_commit(commit)
+            .map_err(git_error)?
+            .tree_id()
+            .map_err(git_error)?
+            .detach())
+    }
+
+    /// The bytes of tree `id`. The kind is read from the header first: an
+    /// entry with a directory mode can name a blob (R34), and that is an
+    /// `Error::Git`, never an empty directory.
+    fn load_tree(&self, id: gix::ObjectId) -> Result<Vec<u8>, Error> {
+        let header = self.repo.find_header(id).map_err(git_error)?;
+        if header.kind() != gix::object::Kind::Tree {
+            return Err(Error::Git(shown(
+                &format!("object {id} is a {}, not a tree", header.kind()),
+                CAUSE_CHARS,
+            )));
+        }
+        #[cfg(test)]
+        TREE_READS.with(|c| c.set(c.get() + 1));
+        Ok(self.repo.find_object(id).map_err(git_error)?.detach().data)
+    }
+
+    /// Calls `visit` with the name, kind and object id of each of the first
+    /// `max` entries of tree `id`, in tree order, and returns whether there were
+    /// more. The tree is never trusted to be sorted. The entries are decoded one
+    /// at a time and none is kept, so the work and the memory are bounded by
+    /// `max` and not by the size of the tree. A tree that does not decode is an
+    /// `Error::Git`.
+    pub(crate) fn scan_tree(
+        &self,
+        id: gix::ObjectId,
+        max: usize,
+        mut visit: impl FnMut(&[u8], EntryKind, gix::ObjectId),
+    ) -> Result<bool, Error> {
+        let data = self.load_tree(id)?;
+        let mut entries = gix::objs::TreeRefIter::from_bytes(&data, self.repo.object_hash());
+        let mut seen = 0usize;
+        loop {
+            let next = entries.next().transpose().map_err(git_error)?;
+            let Some(entry) = next else { return Ok(false) };
+            if seen == max {
+                return Ok(true);
+            }
+            seen += 1;
+            visit(entry.filename, entry_kind(entry.mode), entry.oid.to_owned());
+        }
+    }
+
     /// The entries of the directory `dir` (`/`-separated, empty for the root)
-    /// of `commit`'s tree, in tree order.
+    /// of `commit`'s tree, in tree order: at most `max_entries`, and
+    /// `truncated` if there were more. The scan stops at the cap, and so does
+    /// the memory (`entries` never holds more than `max_entries`).
     ///
-    /// STUB (M1.5a Task 26 RED): reads nothing.
+    /// A directory that is not there gives no entries: a missing name, a part
+    /// that is empty, a file, a symlink or a submodule at the path or on the way
+    /// to it. Nothing is followed. A directory entry that names an object that
+    /// is not a tree is an `Error::Git` (R34), as for `find_file`. Each part
+    /// must match a name exactly.
     pub fn read_dir_entries(
         &self,
-        _commit: gix::ObjectId,
-        _dir: &[u8],
-        _max_entries: usize,
+        commit: gix::ObjectId,
+        dir: &[u8],
+        max_entries: usize,
     ) -> Result<DirRead, Error> {
-        Ok(DirRead {
+        let none = DirRead {
             entries: Vec::new(),
             truncated: false,
-        })
+        };
+        let mut tree = self.tree_id_of(commit)?;
+        if !dir.is_empty() {
+            for part in dir.split(|&b| b == b'/') {
+                let data = self.load_tree(tree)?;
+                let found = gix::objs::TreeRefIter::from_bytes(&data, self.repo.object_hash())
+                    .filter_map(Result::ok)
+                    .find(|entry| entry.filename.as_ref() as &[u8] == part);
+                match found {
+                    Some(entry) if entry.mode.is_tree() => tree = entry.oid.to_owned(),
+                    _ => return Ok(none),
+                }
+            }
+        }
+        let mut entries = Vec::with_capacity(max_entries.min(1024));
+        let truncated = self.scan_tree(tree, max_entries, |name, kind, id| {
+            entries.push((name.to_vec(), kind, id));
+        })?;
+        Ok(DirRead { entries, truncated })
     }
 
     /// The kind of object `id` (blob, tree, commit or tag), from its header:

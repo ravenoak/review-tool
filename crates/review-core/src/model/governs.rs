@@ -1,17 +1,33 @@
 //! `governs` edges: the docs of the rules tree that govern a hunk (ADR 0024,
-//! R72).
+//! R72, spike S6 algorithm B2).
+//!
+//! The rules tree is the tree of the rules commit, never head or the work tree
+//! (I4). A *doc* is a regular-file entry named `AGENTS.md` or `CLAUDE.md`, ASCII
+//! case folded; a symlink, a submodule or a directory of that name is not one.
+//!
+//! The pass reads each distinct existing ancestor directory of the changed paths
+//! once, top down. The directories are the nodes of a trie whose names borrow
+//! from the paths the model already holds, so the memory is a few words for
+//! each directory and no path text is copied. A directory read scans its
+//! entries once: it finds the docs, the child directories the trie wants, and
+//! the files that `[[governs]]` entries name. No scan of a parent per child, no
+//! lookup from the root per path, and a tree is never trusted to be sorted.
 
-use super::ModelFile;
-use super::ModelHunk;
-use super::graph::{Edge, Node};
-use crate::{Error, Repo, RuleSet};
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::graph::{
+    DocState, Edge, EdgeKind, Node, NodeKind, Provenance, Scope, doc_id, hunk_span,
+};
+use super::{ModelFile, ModelHunk};
+use crate::{EntryKind, Error, Repo, RuleSet, escape_text};
 
 /// Most docs that govern one hunk (R72).
 pub(crate) const MAX_DOCS_PER_HUNK: usize = 8;
 /// Most entries of one directory that the pass reads (R72).
 pub(crate) const MAX_DIR_ENTRIES: usize = 65_536;
 
-const _: () = assert!(MAX_DOCS_PER_HUNK > 0 && MAX_DIR_ENTRIES > 0);
+/// The old and the new path of one file.
+pub(crate) type FilePaths<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
 
 /// What the pass found.
 pub(crate) struct Governs {
@@ -21,20 +37,341 @@ pub(crate) struct Governs {
     pub incomplete: Vec<&'static str>,
 }
 
-/// STUB (M1.5a Task 26 RED): finds nothing.
+/// The two doc names, in their order: `AGENTS.md` first.
+const DOC_NAMES: [&[u8]; 2] = [b"AGENTS.md", b"CLAUDE.md"];
+
+/// The rank of a name that is a doc name under ASCII case fold.
+fn doc_rank(name: &[u8]) -> Option<usize> {
+    DOC_NAMES.iter().position(|d| name.eq_ignore_ascii_case(d))
+}
+
+const NO_PARENT: usize = usize::MAX;
+
+/// The directories that matter: every ancestor directory of a changed path, and
+/// of a `[[governs]]` doc. Index 0 is the root. A directory is created after its
+/// parent, so a parent has the smaller index.
+struct Trie<'a> {
+    parent: Vec<usize>,
+    name: Vec<&'a [u8]>,
+    /// (parent, name) to the directory.
+    index: BTreeMap<(usize, &'a [u8]), usize>,
+}
+
+impl<'a> Trie<'a> {
+    fn new() -> Self {
+        Trie {
+            parent: vec![NO_PARENT],
+            name: vec![&[]],
+            index: BTreeMap::new(),
+        }
+    }
+
+    fn child(&mut self, parent: usize, name: &'a [u8]) -> usize {
+        if let Some(&id) = self.index.get(&(parent, name)) {
+            return id;
+        }
+        let id = self.parent.len();
+        self.parent.push(parent);
+        self.name.push(name);
+        self.index.insert((parent, name), id);
+        id
+    }
+
+    /// The directory that holds `path`, and the last part of it.
+    fn dir_of(&mut self, path: &'a [u8]) -> (usize, &'a [u8]) {
+        let mut dir = 0;
+        let mut parts = path.split(|&b| b == b'/').peekable();
+        let mut last = path;
+        while let Some(part) = parts.next() {
+            if parts.peek().is_none() {
+                last = part;
+                break;
+            }
+            dir = self.child(dir, part);
+        }
+        (dir, last)
+    }
+
+    /// The path of directory `dir`, `/`-separated, with no trailing `/`.
+    fn path_of(&self, dir: usize) -> Vec<u8> {
+        let mut parts = Vec::new();
+        let mut cur = dir;
+        while cur != 0 && cur != NO_PARENT {
+            parts.push(self.name[cur]);
+            cur = self.parent[cur];
+        }
+        parts.reverse();
+        parts.join(&b'/')
+    }
+}
+
+/// A doc found in the rules tree: its directory and the exact name bytes.
+struct Doc {
+    dir: usize,
+    name: Vec<u8>,
+}
+
+/// What the changed files say about one doc, read when the doc is first
+/// considered.
+struct DocFacts {
+    /// Files whose old or new path is the doc's path: their hunks are not
+    /// governed by it.
+    own: Vec<usize>,
+    state: DocState,
+}
+
+fn is_deleting(status: &str) -> bool {
+    matches!(status, "deleted" | "renamed")
+}
+
+/// The docs that govern each hunk of the model, as nodes and edges (R72).
+///
+/// `paths` is the old and new path of each file, in the order of `files`.
+/// `globs_ok` says for each file whether the glob meter had room for its
+/// `[[governs]]` globs (R44): when it did not, the file and every later one get
+/// no `glob` edge, and `config.error` already says `glob_work_exceeded`.
 pub(crate) fn governs(
-    _repo: &Repo,
-    _rules_commit: gix::ObjectId,
-    _rules: &RuleSet,
-    _paths: &[(Option<&[u8]>, Option<&[u8]>)],
-    _files: &[ModelFile],
-    _hunks: &[ModelHunk],
+    repo: &Repo,
+    rules_commit: gix::ObjectId,
+    rules: &RuleSet,
+    paths: &[FilePaths],
+    files: &[ModelFile],
+    hunks: &[ModelHunk],
+    globs_ok: &[bool],
 ) -> Result<Governs, Error> {
-    Ok(Governs {
+    let mut out = Governs {
         nodes: Vec::new(),
         edges: Vec::new(),
         incomplete: Vec::new(),
-    })
+    };
+    if hunks.is_empty() {
+        return Ok(out);
+    }
+
+    // The trie: the directory of each file's path (new, else old: R57), and of
+    // each `[[governs]]` doc.
+    let mut trie = Trie::new();
+    let file_dir: Vec<usize> = paths
+        .iter()
+        .map(|(old, new)| trie.dir_of(new.or(*old).unwrap_or_default()).0)
+        .collect();
+    let entries = rules.governs();
+    // The entries that name a file, by directory: (name, entry index).
+    let mut wanted: BTreeMap<usize, BTreeMap<&[u8], Vec<usize>>> = BTreeMap::new();
+    for (j, (doc, _)) in entries.iter().enumerate() {
+        let (dir, name) = trie.dir_of(doc.as_bytes());
+        wanted
+            .entry(dir)
+            .or_default()
+            .entry(name)
+            .or_default()
+            .push(j);
+    }
+
+    // One top-down pass, one read for each directory that exists in the rules
+    // tree. Ascending index is parents first.
+    let count = trie.parent.len();
+    let mut tree: Vec<Option<gix::ObjectId>> = vec![None; count];
+    tree[0] = Some(repo.tree_id_of(rules_commit)?);
+    // The docs of each directory, as a range of `docs`, and the nearest
+    // directory at or above it that holds a doc.
+    let mut docs: Vec<Doc> = Vec::new();
+    let mut doc_range: Vec<(usize, usize)> = vec![(0, 0); count];
+    let mut nearest: Vec<Option<usize>> = vec![None; count];
+    // The doc of each `[[governs]]` entry, if it is a regular file in the tree.
+    let mut entry_doc: Vec<Option<usize>> = vec![None; entries.len()];
+    let mut cut = false;
+    for dir in 0..count {
+        nearest[dir] = if dir == 0 {
+            None
+        } else {
+            nearest[trie.parent[dir]]
+        };
+        let Some(id) = tree[dir] else { continue };
+        let want = wanted.remove(&dir).unwrap_or_default();
+        let mut found: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut hits: Vec<(&[u8], usize)> = Vec::new();
+        cut |= repo.scan_tree(id, MAX_DIR_ENTRIES, |name, kind, oid| match kind {
+            EntryKind::Tree => {
+                if let Some(&child) = trie.index.get(&(dir, name))
+                    && tree[child].is_none()
+                {
+                    tree[child] = Some(oid);
+                }
+            }
+            EntryKind::Blob => {
+                if let Some(rank) = doc_rank(name) {
+                    found.push((rank, name.to_vec()));
+                }
+                if let Some((key, js)) = want.get_key_value(name) {
+                    hits.extend(js.iter().map(|&j| (*key, j)));
+                }
+            }
+            EntryKind::Link | EntryKind::Commit => {}
+        })?;
+        // By name, then by bytes, so the order does not depend on the tree's.
+        // One more than a hunk may take, so a hunk that lost a doc knows it.
+        found.sort();
+        found.dedup();
+        found.truncate(MAX_DOCS_PER_HUNK + 1);
+        let start = docs.len();
+        docs.extend(found.into_iter().map(|(_, name)| Doc { dir, name }));
+        doc_range[dir] = (start, docs.len());
+        if docs.len() > start {
+            nearest[dir] = Some(dir);
+        }
+        // The docs of this directory are contiguous, the extra ones of the
+        // entries (a name that is not `AGENTS.md` or `CLAUDE.md`) at the end.
+        let from = start;
+        for (name, j) in hits {
+            if entry_doc[j].is_some() {
+                continue;
+            }
+            let slot = (from..docs.len())
+                .find(|&s| docs[s].name == name)
+                .unwrap_or_else(|| {
+                    docs.push(Doc {
+                        dir,
+                        name: name.to_vec(),
+                    });
+                    docs.len() - 1
+                });
+            entry_doc[j] = Some(slot);
+        }
+    }
+    if cut {
+        out.incomplete.push("dir_entries");
+    }
+
+    // The files that may be a doc: by name, or named by a `[[governs]]` entry.
+    let governs_docs: BTreeSet<&[u8]> = entries.iter().map(|(d, _)| d.as_bytes()).collect();
+    let mut named: BTreeMap<&[u8], Vec<usize>> = BTreeMap::new();
+    for (i, (old, new)) in paths.iter().enumerate() {
+        let mut both = [*old, *new].into_iter().flatten().collect::<Vec<_>>();
+        both.dedup();
+        for p in both {
+            let base = p.rsplit(|&b| b == b'/').next().unwrap_or(p);
+            if doc_rank(base).is_some() || governs_docs.contains(p) {
+                named.entry(p).or_default().push(i);
+            }
+        }
+    }
+
+    let doc_path = |slot: usize, docs: &[Doc]| {
+        let mut path = trie.path_of(docs[slot].dir);
+        if !path.is_empty() {
+            path.push(b'/');
+        }
+        path.extend_from_slice(&docs[slot].name);
+        path
+    };
+    let mut facts: Vec<Option<DocFacts>> = (0..docs.len()).map(|_| None).collect();
+    let mut node_id: Vec<Option<String>> = vec![None; docs.len()];
+
+    let mut lost = false;
+    let mut last_file = usize::MAX;
+    let mut glob_slots: Vec<usize> = Vec::new();
+    for h in hunks {
+        let f = h.file;
+        if f >= file_dir.len() {
+            continue;
+        }
+        if f != last_file {
+            last_file = f;
+            glob_slots.clear();
+            let path = paths[f].1.or(paths[f].0).unwrap_or_default();
+            if globs_ok.get(f).copied().unwrap_or(false) {
+                for (j, slot) in entry_doc.iter().enumerate() {
+                    if let Some(slot) = slot
+                        && !glob_slots.contains(slot)
+                        && rules.governs_matches(j, path)
+                    {
+                        glob_slots.push(*slot);
+                    }
+                }
+            }
+        }
+        // The docs of this hunk, nearest directory first: the directory docs,
+        // then the glob docs that are not among them. Collecting stops once
+        // there are more than a hunk can take, even if the hunk's own file
+        // (at most two docs) is among them.
+        let mut candidates: Vec<(usize, Scope)> = Vec::new();
+        let mut dir = nearest[file_dir[f]];
+        while let Some(d) = dir {
+            let (from, to) = doc_range[d];
+            candidates.extend((from..to).map(|s| (s, Scope::Directory)));
+            if candidates.len() > MAX_DOCS_PER_HUNK + 2 {
+                break;
+            }
+            dir = if d == 0 {
+                None
+            } else {
+                nearest[trie.parent[d]]
+            };
+        }
+        candidates.extend(glob_slots.iter().map(|&s| (s, Scope::Glob)));
+        let mut chosen: Vec<(usize, Scope)> = Vec::new();
+        for (slot, scope) in candidates {
+            if scope == Scope::Glob && chosen.iter().any(|(s, _)| *s == slot) {
+                continue;
+            }
+            let info = facts[slot].get_or_insert_with(|| {
+                let path = doc_path(slot, &docs);
+                let mut state = DocState::Unchanged;
+                let mut own = Vec::new();
+                for &i in named.get(path.as_slice()).map_or(&[][..], Vec::as_slice) {
+                    own.push(i);
+                    if paths[i].0 == Some(path.as_slice()) {
+                        let deleting = files.get(i).is_some_and(|x| is_deleting(&x.status));
+                        state = if deleting || state == DocState::Deleted {
+                            DocState::Deleted
+                        } else {
+                            DocState::Modified
+                        };
+                    }
+                }
+                DocFacts { own, state }
+            });
+            if info.own.contains(&f) {
+                continue;
+            }
+            if chosen.len() == MAX_DOCS_PER_HUNK {
+                lost = true;
+                break;
+            }
+            chosen.push((slot, scope));
+        }
+        for (slot, scope) in chosen {
+            if node_id[slot].is_none() {
+                let path = doc_path(slot, &docs);
+                let id = doc_id(&path);
+                out.nodes.push(Node {
+                    kind: NodeKind::Doc,
+                    id: id.clone(),
+                    path: escape_text(&path),
+                    path_bytes_hex: path.iter().map(|b| format!("{b:02x}")).collect(),
+                    state: facts[slot]
+                        .as_ref()
+                        .map_or(DocState::Unchanged, |f| f.state),
+                });
+                node_id[slot] = Some(id);
+            }
+            let from = node_id[slot].clone().unwrap_or_default();
+            out.edges.extend(Edge::new(
+                EdgeKind::Governs,
+                from,
+                h.id.clone(),
+                Provenance::Deterministic,
+                vec![hunk_span(h)],
+                1,
+                Some(scope),
+            ));
+        }
+    }
+    if lost {
+        out.incomplete.push("docs_per_hunk");
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

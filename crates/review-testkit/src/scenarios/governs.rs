@@ -83,11 +83,6 @@ pub fn tree_scenario(base: &[(&[u8], TreeEnt)], head: &[(&[u8], Option<TreeEnt>)
     let mut blobs = BTreeMap::new();
     stage(&mut repo, base, &mut blobs);
     let base_id = commit_staged(&mut repo, "base");
-    let sets: Vec<(&[u8], TreeEnt)> = head
-        .iter()
-        .filter_map(|(p, e)| e.map(|e| (*p, e)))
-        .collect();
-    stage(&mut repo, &sets, &mut blobs);
     let removed: Vec<&[u8]> = head
         .iter()
         .filter(|(_, e)| e.is_none())
@@ -102,6 +97,11 @@ pub fn tree_scenario(base: &[(&[u8], TreeEnt)], head: &[(&[u8], Option<TreeEnt>)
         args.extend(chunk.iter().map(|p| OsStr::from_bytes(p)));
         repo.git(&args);
     }
+    let sets: Vec<(&[u8], TreeEnt)> = head
+        .iter()
+        .filter_map(|(p, e)| e.map(|e| (*p, e)))
+        .collect();
+    stage(&mut repo, &sets, &mut blobs);
     let head_id = commit_staged(&mut repo, "head");
     Scenario {
         repo,

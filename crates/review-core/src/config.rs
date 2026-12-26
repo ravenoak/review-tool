@@ -150,6 +150,11 @@ pub struct RuleSet {
     fold_factor: u64,
     generated: Vec<Pattern>,
     governs: Vec<(String, Vec<String>)>,
+    /// The compiled `paths` of each `governs` entry, in the order of `governs`.
+    governs_globs: Vec<Vec<Pattern>>,
+    /// The wildcards of every `governs` path plus one each: the factor of the
+    /// work units charged for the `[[governs]]` globs of one path (R44, R72).
+    governs_factor: u64,
     /// The work factor of the content kind rules of the config: the wildcards
     /// of each `generated` glob plus one, and one for each `[[governs]]` doc
     /// (R44, ADR 0021).
@@ -219,6 +224,8 @@ impl RuleSet {
         set.rules.extend(own.rules);
         set.generated = own.generated;
         set.governs = own.governs;
+        set.governs_globs = own.governs_globs;
+        set.governs_factor = own.governs_factor;
         set.kind_factor = own.kind_factor;
         Ok(set)
     }
@@ -277,6 +284,23 @@ impl RuleSet {
     pub fn generated_units(&self, path_len: usize) -> u64 {
         self.kind_factor
             .saturating_mul((path_len as u64).saturating_add(1))
+    }
+
+    /// The units charged for the `paths` globs of the `[[governs]]` entries
+    /// against the path that names a file (R44, R72): the wildcards of each glob
+    /// plus one, times `path_len + 1`, saturating. Zero for a rule set with none.
+    pub(crate) fn governs_units(&self, path_len: usize) -> u64 {
+        self.governs_factor
+            .saturating_mul((path_len as u64).saturating_add(1))
+    }
+
+    /// Whether a glob of `[[governs]]` entry `entry` (an index of `governs()`)
+    /// matches `path`. The match is case-sensitive, like a `generated` glob.
+    pub(crate) fn governs_matches(&self, entry: usize, path: &[u8]) -> bool {
+        let path = trim_leading_slashes(path);
+        self.governs_globs
+            .get(entry)
+            .is_some_and(|globs| globs.iter().any(|glob| matches(glob, path, false)))
     }
 
     /// The units `tier_of_metered` charges for `path`: `work_units` for the
@@ -492,6 +516,8 @@ fn read(bytes: &[u8], origin: Origin) -> Result<RuleSet, ConfigError> {
         .iter()
         .fold(0u64, |sum, t| sum.saturating_add(factor(t)));
     let mut governs = Vec::with_capacity(raw.governs.len());
+    let mut governs_globs = Vec::with_capacity(raw.governs.len());
+    let mut governs_factor = 0u64;
     for entry in raw.governs {
         // The doc is a repo-relative path: not absolute, no `..` (M1.5 reads it).
         if entry.doc.is_empty()
@@ -501,12 +527,15 @@ fn read(bytes: &[u8], origin: Origin) -> Result<RuleSet, ConfigError> {
         {
             return Err(ConfigError::InvalidGlob);
         }
+        let mut compiled = Vec::with_capacity(entry.paths.len());
         for path in &entry.paths {
             if has_dotdot_component(path) {
                 return Err(ConfigError::InvalidGlob);
             }
-            compile(path)?;
+            compiled.push(compile(path)?);
+            governs_factor = governs_factor.saturating_add(factor(path));
         }
+        governs_globs.push(compiled);
         governs.push((entry.doc, entry.paths));
     }
     let glob_factor = rules
@@ -523,6 +552,8 @@ fn read(bytes: &[u8], origin: Origin) -> Result<RuleSet, ConfigError> {
         fold_factor,
         generated,
         governs,
+        governs_globs,
+        governs_factor,
         kind_factor,
     })
 }

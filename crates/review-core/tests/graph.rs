@@ -751,13 +751,6 @@ fn governs_table() {
             "x.txt",
             vec![],
         ),
-        (
-            "a directory that is a file at base is no ancestor",
-            vec![("a", RULES), ("AGENTS.md", RULES)],
-            vec![("a", None), ("a/b/AGENTS.md", Some(RULES))],
-            "a/b/x.txt",
-            vec!["AGENTS.md"],
-        ),
     ];
     for (name, extra, head_extra, changed, expected) in cases {
         let s = governed(&extra, &head_extra, changed);
@@ -772,6 +765,28 @@ fn governs_table() {
         );
         check(&s, &m);
     }
+}
+
+#[test]
+fn a_directory_that_is_a_file_in_the_rules_tree_governs_nothing() {
+    let s = tree_scenario(
+        &[
+            (b"a", TreeEnt::File(b"a plain file, not a doc\n")),
+            (b"AGENTS.md", RULES),
+        ],
+        &[
+            (b"a", None),
+            (b"a/b/AGENTS.md", Some(RULES)),
+            (b"a/b/x.txt", Some(TreeEnt::File(b"one\n"))),
+        ],
+    );
+    let m = model_of(&s);
+    // Only the root doc: `a` is a file at base, and the doc under it is head's.
+    assert_eq!(governing(&m, "a/b/x.txt"), dir(&["AGENTS.md"]));
+    assert_eq!(governing(&m, "a/b/AGENTS.md"), dir(&["AGENTS.md"]));
+    assert_eq!(governing(&m, "a"), dir(&["AGENTS.md"]));
+    assert_eq!(m.nodes.len(), 1);
+    check(&s, &m);
 }
 
 #[test]
@@ -1089,6 +1104,33 @@ fn a_governs_entry_gives_a_glob_edge_and_directory_wins_a_tie() {
 }
 
 #[test]
+fn two_entries_for_one_doc_give_one_edge_and_the_doc_is_not_governed_by_itself() {
+    let config = b"version = 1\n\
+        [[governs]]\ndoc = \"docs/STYLE.md\"\npaths = [\"src/**\"]\n\
+        [[governs]]\ndoc = \"docs/STYLE.md\"\npaths = [\"**/*.md\", \"**/*.txt\"]\n";
+    let s = tree_scenario(
+        &[
+            (b".review-tool/config.toml", TreeEnt::File(config)),
+            (b"docs/STYLE.md", TreeEnt::File(b"style\n")),
+            (b"src/a.txt", TreeEnt::File(b"one\n")),
+        ],
+        &[
+            (b"docs/STYLE.md", Some(TreeEnt::File(b"style\nmore\n"))),
+            (b"src/a.txt", Some(TreeEnt::File(b"one\ntwo\n"))),
+        ],
+    );
+    let m = model_of(&s);
+    assert_eq!(
+        governing(&m, "src/a.txt"),
+        vec![("docs/STYLE.md".to_owned(), Scope::Glob)]
+    );
+    assert_eq!(governing(&m, "docs/STYLE.md"), vec![]);
+    assert_eq!(m.nodes.len(), 1);
+    assert_eq!(m.nodes[0].state, DocState::Modified);
+    check(&s, &m);
+}
+
+#[test]
 fn the_glob_meter_stops_glob_edges_for_later_paths() {
     let files: Vec<String> = (0..6).map(|n| format!("src/f{n}.txt")).collect();
     let config = b"version = 1\n[[governs]]\ndoc = \"docs/STYLE.md\"\npaths = [\"src/*.txt\"]\n";
@@ -1129,7 +1171,7 @@ fn the_glob_meter_stops_glob_edges_for_later_paths() {
     let all: Vec<usize> = (0..6).collect();
     assert_eq!(globbed(&model_with(full)), all);
     let mut last = 0;
-    for step in 0..=32 {
+    for step in 1..=32 {
         let m = model_with(full / 32 * step);
         let got = globbed(&m);
         // The files that got an edge are a prefix of the file order.
@@ -1142,7 +1184,8 @@ fn the_glob_meter_stops_glob_edges_for_later_paths() {
             assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
         }
     }
-    assert_eq!(globbed(&model_with(0)).len(), 0);
+    // The smallest budget is spent by the first file.
+    assert_eq!(globbed(&model_with(1)).len(), 0);
 }
 
 // ---- hostile and large trees ----

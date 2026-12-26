@@ -11,7 +11,7 @@ use super::flags::{
     exact_into_lock, hunk_content_flags, is_cargo_lock, lock_baseline, lock_new_source,
     lock_not_compared, read_head_attrs,
 };
-use super::governs::governs;
+use super::governs::{FilePaths, governs};
 use super::groups::{Meta, meta};
 use super::items::{Item, MAX_MOVE_ITEMS, items, move_edges, pair_items};
 use super::kinds::{self, Input, Relations};
@@ -927,11 +927,20 @@ pub(crate) fn build_model_inner(
     edges.extend(move_edges(&pair_items(&move_items), &hunks));
     drop(move_items);
     // Docs of the rules commit's tree govern hunks (R72, I4).
-    let paths: Vec<(Option<&[u8]>, Option<&[u8]>)> = changes
+    let paths: Vec<FilePaths> = changes
         .iter()
         .map(|c| (c.old_path.as_deref(), c.new_path.as_deref()))
         .collect();
-    let found = governs(&repo, rules_id, &sources.rules, &paths, &files, &hunks)?;
+    let globs_ok: Vec<bool> = classified.files.iter().map(|c| c.globs_ok).collect();
+    let found = governs(
+        &repo,
+        rules_id,
+        &sources.rules,
+        &paths,
+        &files,
+        &hunks,
+        &globs_ok,
+    )?;
     edges.extend(found.edges);
     let (nodes, edges) = super::graph::finish(found.nodes, edges);
     // Each code once, sorted (R68). A bound that cut the graph adds its code.

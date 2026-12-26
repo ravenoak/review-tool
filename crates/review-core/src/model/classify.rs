@@ -42,6 +42,10 @@ pub(crate) struct FileClass {
     pub content_kind: ContentKind,
     /// The head `.gitattributes` claims the new path is generated (R49).
     pub claims_generated: bool,
+    /// The glob meter had room for this file, `[[governs]]` globs included, so
+    /// they may be matched against its path (R44, R72). False for the file that
+    /// spent the meter and for every later one.
+    pub globs_ok: bool,
 }
 
 /// The result for a whole model.
@@ -119,6 +123,7 @@ fn classify_file(
         rules_changed,
         content_kind: file_kind(old, new, builtin_kind),
         claims_generated: false,
+        globs_ok: false,
     };
     let rules_changed = paths.into_iter().flatten().any(is_rules_path);
     let mut tier = Tier::T0;
@@ -148,8 +153,11 @@ fn classify_file(
         (Some(o), Some(n)) if o != n => rules.generated_units(o.len()),
         _ => 0,
     };
+    // The `paths` globs of the `[[governs]]` entries are matched against the
+    // path that names the kind, so they are charged for it, once (R72).
     let units = rules
         .generated_units(kind_path.len())
+        .saturating_add(rules.governs_units(kind_path.len()))
         .saturating_add(old_kind_units)
         .saturating_add(attrs_units);
     if !meter.charge(units) {
@@ -160,6 +168,7 @@ fn classify_file(
         rules_changed,
         content_kind: file_kind(old, new, |p| content_kind(rules, p)),
         claims_generated: new.is_some_and(|p| attrs.claims(p)),
+        globs_ok: true,
     }
 }
 

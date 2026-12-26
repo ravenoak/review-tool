@@ -205,7 +205,7 @@ pub fn finish(mut nodes: Vec<Node>, mut edges: Vec<Edge>) -> (Vec<Node>, Vec<Edg
 
 /// The span a hunk covers: the new side, or the old side for a hunk with no
 /// new lines.
-fn hunk_span(h: &ModelHunk) -> Span {
+pub(super) fn hunk_span(h: &ModelHunk) -> Span {
     if h.new_len > 0 {
         Span {
             file: h.file,
