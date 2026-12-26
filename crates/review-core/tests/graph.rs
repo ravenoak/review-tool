@@ -610,3 +610,609 @@ fn exactly_the_cap_is_not_incomplete() {
     );
     assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
 }
+
+// ---- governs (M1.5a Task 26, R72) ----
+
+use review_core::escape_text;
+use review_core::model::graph::{DocState, Scope};
+use review_testkit::{TreeEnt, WIDE_CHANGED, tree_scenario, unsorted_tree, wide_directory};
+
+const RULES: TreeEnt = TreeEnt::File(b"rules\n");
+
+/// A scenario with `extra` in both commits plus the file `changed`, which gains
+/// a line in `head`. `head_extra` applies on top of `head`.
+fn governed(
+    extra: &[(&str, TreeEnt)],
+    head_extra: &[(&str, Option<TreeEnt>)],
+    changed: &str,
+) -> Scenario {
+    let mut base: Vec<(&[u8], TreeEnt)> = extra.iter().map(|(p, e)| (p.as_bytes(), *e)).collect();
+    base.push((changed.as_bytes(), TreeEnt::File(b"one\n")));
+    let mut head: Vec<(&[u8], Option<TreeEnt>)> =
+        vec![(changed.as_bytes(), Some(TreeEnt::File(b"one\ntwo\n")))];
+    head.extend(head_extra.iter().map(|(p, e)| (p.as_bytes(), *e)));
+    tree_scenario(&base, &head)
+}
+
+/// The docs that govern the hunks of the file at `path` (new path, else old),
+/// as (doc path text, scope), sorted. One entry per edge.
+fn governing(m: &Model, path: &str) -> Vec<(String, Scope)> {
+    let index = file_index(m, path);
+    let ids: Vec<&str> = m
+        .hunks
+        .iter()
+        .filter(|h| h.file == index)
+        .map(|h| h.id.as_str())
+        .collect();
+    let mut found: Vec<(String, Scope)> = m
+        .edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::Governs && ids.contains(&e.to.as_str()))
+        .map(|e| {
+            let node = m
+                .nodes
+                .iter()
+                .find(|n| n.id == e.from)
+                .unwrap_or_else(|| panic!("an edge from {} has no node", e.from));
+            (
+                node.path.clone(),
+                e.scope.expect("a governs edge has a scope"),
+            )
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+fn dir(docs: &[&str]) -> Vec<(String, Scope)> {
+    docs.iter()
+        .map(|d| ((*d).to_owned(), Scope::Directory))
+        .collect()
+}
+
+#[test]
+fn governs_table() {
+    // (name, files in both commits, head edits, changed file, docs that govern it)
+    type Case<'a> = (
+        &'a str,
+        Vec<(&'a str, TreeEnt<'a>)>,
+        Vec<(&'a str, Option<TreeEnt<'a>>)>,
+        &'a str,
+        Vec<&'a str>,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            "nested docs, nearest first, both names",
+            vec![
+                ("AGENTS.md", RULES),
+                ("a/CLAUDE.md", RULES),
+                ("a/b/AGENTS.md", RULES),
+                ("a/b/CLAUDE.md", RULES),
+                ("a/other/AGENTS.md", RULES),
+            ],
+            vec![],
+            "a/b/c/x.txt",
+            vec!["AGENTS.md", "a/CLAUDE.md", "a/b/AGENTS.md", "a/b/CLAUDE.md"],
+        ),
+        (
+            "both names in one directory",
+            vec![("AGENTS.md", RULES), ("CLAUDE.md", RULES)],
+            vec![],
+            "x.txt",
+            vec!["AGENTS.md", "CLAUDE.md"],
+        ),
+        (
+            "a doc only at head does not govern",
+            vec![],
+            vec![("AGENTS.md", Some(RULES)), ("a/CLAUDE.md", Some(RULES))],
+            "a/x.txt",
+            vec![],
+        ),
+        (
+            "a symlink named AGENTS.md is no doc",
+            vec![
+                ("AGENTS.md", TreeEnt::Symlink("CLAUDE.md")),
+                ("CLAUDE.md", RULES),
+                ("a/AGENTS.md", TreeEnt::Symlink("../CLAUDE.md")),
+            ],
+            vec![],
+            "a/x.txt",
+            vec!["CLAUDE.md"],
+        ),
+        (
+            "a submodule named AGENTS.md is no doc",
+            vec![("AGENTS.md", TreeEnt::Gitlink), ("a/CLAUDE.md", RULES)],
+            vec![],
+            "a/x.txt",
+            vec!["a/CLAUDE.md"],
+        ),
+        (
+            "a directory named AGENTS.md is no doc",
+            vec![("AGENTS.md/note.txt", RULES), ("CLAUDE.md", RULES)],
+            vec![],
+            "a/x.txt",
+            vec!["CLAUDE.md"],
+        ),
+        (
+            "the names fold ASCII case and keep their bytes",
+            vec![("agents.md", RULES), ("a/Claude.MD", RULES)],
+            vec![],
+            "a/x.txt",
+            vec!["a/Claude.MD", "agents.md"],
+        ),
+        (
+            "other names are no doc",
+            vec![
+                ("AGENTS.md.bak", RULES),
+                ("AGENT.md", RULES),
+                ("claude.md.txt", RULES),
+            ],
+            vec![],
+            "x.txt",
+            vec![],
+        ),
+        (
+            "a directory that is a file at base is no ancestor",
+            vec![("a", RULES), ("AGENTS.md", RULES)],
+            vec![("a", None), ("a/b/AGENTS.md", Some(RULES))],
+            "a/b/x.txt",
+            vec!["AGENTS.md"],
+        ),
+    ];
+    for (name, extra, head_extra, changed, expected) in cases {
+        let s = governed(&extra, &head_extra, changed);
+        let m = model_of(&s);
+        assert_eq!(governing(&m, changed), dir(&expected), "{name}");
+        // A node exists only if an edge uses it.
+        assert_eq!(m.nodes.len(), expected.len(), "{name}");
+        assert!(
+            m.graph.incomplete.is_empty(),
+            "{name}: {:?}",
+            m.graph.incomplete
+        );
+        check(&s, &m);
+    }
+}
+
+#[test]
+fn a_node_keeps_the_exact_bytes_of_the_name_in_the_tree() {
+    let s = governed(
+        &[("agents.md", RULES), ("a/Claude.MD", RULES)],
+        &[],
+        "a/x.txt",
+    );
+    let m = model_of(&s);
+    let hex = |p: &str| p.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    let mut got: Vec<(String, String)> = m
+        .nodes
+        .iter()
+        .map(|n| (n.path.clone(), n.path_bytes_hex.clone()))
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            ("a/Claude.MD".to_owned(), hex("a/Claude.MD")),
+            ("agents.md".to_owned(), hex("agents.md")),
+        ]
+    );
+}
+
+#[test]
+fn a_chain_of_docs_keeps_the_nearest_eight_and_says_it_lost_some() {
+    // Docs at the root and in l0 .. l8 (ten docs). The changed file is in l8.
+    let dirs: Vec<String> = (0..9)
+        .map(|n| {
+            (0..=n)
+                .map(|i| format!("l{i}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .collect();
+    let mut docs: Vec<String> = vec!["AGENTS.md".to_owned()];
+    docs.extend(dirs.iter().map(|d| format!("{d}/AGENTS.md")));
+    let changed = format!("{}/x.txt", dirs[8]);
+    let extra: Vec<(&str, TreeEnt)> = docs.iter().map(|d| (d.as_str(), RULES)).collect();
+    let s = governed(&extra, &[], &changed);
+    let m = model_of(&s);
+    let want: Vec<&str> = docs[2..].iter().map(String::as_str).collect();
+    let mut want_sorted = want.clone();
+    want_sorted.sort();
+    assert_eq!(governing(&m, &changed), dir(&want_sorted));
+    assert_eq!(m.nodes.len(), 8, "only the docs that govern are nodes");
+    assert_eq!(m.graph.incomplete, vec!["docs_per_hunk".to_owned()]);
+    check(&s, &m);
+}
+
+#[test]
+fn exactly_eight_docs_lose_none() {
+    let dirs: Vec<String> = (0..7)
+        .map(|n| {
+            (0..=n)
+                .map(|i| format!("l{i}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .collect();
+    let mut docs: Vec<String> = vec!["AGENTS.md".to_owned()];
+    docs.extend(dirs.iter().map(|d| format!("{d}/AGENTS.md")));
+    let changed = format!("{}/x.txt", dirs[6]);
+    let extra: Vec<(&str, TreeEnt)> = docs.iter().map(|d| (d.as_str(), RULES)).collect();
+    let m = model_of(&governed(&extra, &[], &changed));
+    assert_eq!(m.nodes.len(), 8);
+    assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
+}
+
+#[test]
+fn nine_docs_in_one_directory_keep_eight() {
+    // Case variants of one name sit in one directory: the order is by name.
+    let names = [
+        "AGENTS.md",
+        "AGENTS.MD",
+        "Agents.md",
+        "aGENTS.md",
+        "agents.md",
+        "CLAUDE.md",
+        "Claude.md",
+        "claude.md",
+        "ClAuDe.md",
+    ];
+    let extra: Vec<(&str, TreeEnt)> = names.iter().map(|n| (*n, RULES)).collect();
+    let m = model_of(&governed(&extra, &[], "x.txt"));
+    assert_eq!(m.nodes.len(), 8);
+    assert_eq!(m.graph.incomplete, vec!["docs_per_hunk".to_owned()]);
+    // AGENTS before CLAUDE, then by bytes: the last CLAUDE spelling is dropped.
+    assert!(m.nodes.iter().all(|n| n.path != "claude.md"));
+}
+
+#[test]
+fn a_doc_state_follows_the_changed_files() {
+    let s = governed(
+        &[
+            ("AGENTS.md", TreeEnt::File(b"root\n")),
+            ("a/CLAUDE.md", TreeEnt::File(b"a\n")),
+            ("b/AGENTS.md", TreeEnt::File(b"b\n")),
+            ("c/AGENTS.md", TreeEnt::File(b"c, moved\n")),
+            ("a/x.txt", TreeEnt::File(b"x\n")),
+            ("b/y.txt", TreeEnt::File(b"y\n")),
+            ("c/z.txt", TreeEnt::File(b"z\n")),
+        ],
+        &[
+            ("a/CLAUDE.md", Some(TreeEnt::File(b"a, edited\n"))),
+            ("c/AGENTS.md", None),
+            ("moved/AGENTS.md", Some(TreeEnt::File(b"c, moved\n"))),
+            ("AGENTS.md", None),
+            ("a/x.txt", Some(TreeEnt::File(b"x\nmore\n"))),
+            ("b/y.txt", Some(TreeEnt::File(b"y\nmore\n"))),
+            ("c/z.txt", Some(TreeEnt::File(b"z\nmore\n"))),
+        ],
+        "d/w.txt",
+    );
+    let m = model_of(&s);
+    let state = |path: &str| {
+        m.nodes
+            .iter()
+            .find(|n| n.path == path)
+            .unwrap_or_else(|| panic!("no node {path}"))
+            .state
+    };
+    // Deleted at the root, modified in a, unchanged in b, renamed away from c.
+    assert_eq!(state("AGENTS.md"), DocState::Deleted);
+    assert_eq!(state("a/CLAUDE.md"), DocState::Modified);
+    assert_eq!(state("b/AGENTS.md"), DocState::Unchanged);
+    assert_eq!(state("c/AGENTS.md"), DocState::Deleted);
+    assert_eq!(governing(&m, "d/w.txt"), dir(&["AGENTS.md"]));
+    assert_eq!(governing(&m, "a/x.txt"), dir(&["AGENTS.md", "a/CLAUDE.md"]));
+    assert_eq!(governing(&m, "b/y.txt"), dir(&["AGENTS.md", "b/AGENTS.md"]));
+    assert_eq!(governing(&m, "c/z.txt"), dir(&["AGENTS.md", "c/AGENTS.md"]));
+    check(&s, &m);
+}
+
+#[test]
+fn a_hunk_of_the_docs_own_file_is_not_governed_by_it() {
+    let s = governed(
+        &[
+            ("AGENTS.md", TreeEnt::File(b"root\n")),
+            ("a/AGENTS.md", TreeEnt::File(b"a\n")),
+        ],
+        &[
+            ("AGENTS.md", Some(TreeEnt::File(b"root\nedited\n"))),
+            ("a/AGENTS.md", Some(TreeEnt::File(b"a\nedited\n"))),
+        ],
+        "a/x.txt",
+    );
+    let m = model_of(&s);
+    assert_eq!(governing(&m, "AGENTS.md"), vec![]);
+    assert_eq!(governing(&m, "a/AGENTS.md"), dir(&["AGENTS.md"]));
+    assert_eq!(governing(&m, "a/x.txt"), dir(&["AGENTS.md", "a/AGENTS.md"]));
+    check(&s, &m);
+}
+
+#[test]
+fn a_renamed_doc_does_not_govern_its_own_new_file() {
+    let s = governed(
+        &[(
+            "AGENTS.md",
+            TreeEnt::File(b"the root rules, long enough to pair\n"),
+        )],
+        &[
+            ("AGENTS.md", None),
+            (
+                "docs/AGENTS.md",
+                Some(TreeEnt::File(b"the root rules, long enough to pair\n")),
+            ),
+        ],
+        "src/x.txt",
+    );
+    let m = model_of(&s);
+    assert_eq!(governing(&m, "docs/AGENTS.md"), vec![]);
+    assert_eq!(governing(&m, "src/x.txt"), dir(&["AGENTS.md"]));
+    assert_eq!(m.nodes.len(), 1);
+    assert_eq!(m.nodes[0].state, DocState::Deleted);
+}
+
+#[test]
+fn each_hunk_gets_an_edge_with_its_own_span() {
+    let old: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+    let new = old
+        .replace("line 2\n", "line 2 edited\n")
+        .replace("line 25\n", "line 25 edited\n");
+    let s = tree_scenario(
+        &[
+            (b"AGENTS.md", RULES),
+            (b"a/long.txt", TreeEnt::File(old.as_bytes())),
+            (b"a/gone.txt", TreeEnt::File(b"one\ntwo\n")),
+        ],
+        &[
+            (b"a/long.txt", Some(TreeEnt::File(new.as_bytes()))),
+            (b"a/gone.txt", None),
+        ],
+    );
+    let m = model_of(&s);
+    let long = file_index(&m, "a/long.txt");
+    let hunks = hunks_of(&m, "a/long.txt");
+    assert_eq!(hunks.len(), 2);
+    for h in hunks {
+        let edge = m
+            .edges
+            .iter()
+            .find(|e| e.kind == EdgeKind::Governs && e.to == h.id)
+            .expect("an edge to each hunk");
+        assert_eq!(edge.provenance, Provenance::Deterministic);
+        assert_eq!(edge.scope, Some(Scope::Directory));
+        assert_eq!(edge.evidence_total, 1);
+        assert_eq!(
+            edge.evidence,
+            vec![span(long, SpanSide::New, h.new_start, h.new_len)]
+        );
+    }
+    // A deleted file has no new lines: its edge points at the old side.
+    let gone = file_index(&m, "a/gone.txt");
+    let h = hunks_of(&m, "a/gone.txt")[0];
+    let edge = m
+        .edges
+        .iter()
+        .find(|e| e.kind == EdgeKind::Governs && e.to == h.id)
+        .unwrap();
+    assert_eq!(
+        edge.evidence,
+        vec![span(gone, SpanSide::Old, h.old_start, h.old_len)]
+    );
+    check(&s, &m);
+}
+
+#[test]
+fn a_governs_edge_changes_no_hunk_field() {
+    let with = model_of(&governed(&[("AGENTS.md", RULES)], &[], "x.txt"));
+    let without = model_of(&governed(&[], &[], "x.txt"));
+    assert_eq!(with.edges.len(), 1);
+    assert_eq!(without.edges.len(), 0);
+    // The same hunks, down to the id, tier and flags: only the graph differs (P4).
+    assert_eq!(with.hunks, without.hunks);
+}
+
+#[test]
+fn a_non_utf8_directory_name_is_escaped_with_exact_bytes() {
+    let s = tree_scenario(
+        &[
+            (b"d\xff/AGENTS.md", RULES),
+            (b"d\xff/x.txt", TreeEnt::File(b"one\n")),
+        ],
+        &[(b"d\xff/x.txt", Some(TreeEnt::File(b"one\ntwo\n")))],
+    );
+    let m = model_of(&s);
+    assert_eq!(m.nodes.len(), 1);
+    let node = &m.nodes[0];
+    assert_eq!(node.path, escape_text(b"d\xff/AGENTS.md"));
+    assert!(node.path.is_ascii(), "{}", node.path);
+    assert_eq!(node.path_bytes_hex, "64ff2f4147454e54532e6d64");
+    assert_eq!(m.edges.len(), 1);
+    check(&s, &m);
+}
+
+#[test]
+fn an_unsorted_tree_still_finds_the_doc() {
+    let s = unsorted_tree();
+    let m = model_of(&s);
+    assert_eq!(
+        governing(&m, "src/code.rs"),
+        dir(&["AGENTS.md", "CLAUDE.md"])
+    );
+    assert!(m.graph.incomplete.is_empty());
+}
+
+// ---- [[governs]] entries ----
+
+const GLOB_CONFIG: &[u8] = b"version = 1\n\
+[[governs]]\ndoc = \"docs/STYLE.md\"\npaths = [\"src/**/*.txt\"]\n\
+[[governs]]\ndoc = \"docs/MISSING.md\"\npaths = [\"src/**\"]\n\
+[[governs]]\ndoc = \"docs/LINK.md\"\npaths = [\"src/**\"]\n\
+[[governs]]\ndoc = \"AGENTS.md\"\npaths = [\"**/*.txt\"]\n";
+
+fn glob_scenario() -> Scenario {
+    tree_scenario(
+        &[
+            (b".review-tool/config.toml", TreeEnt::File(GLOB_CONFIG)),
+            (b"docs/STYLE.md", RULES),
+            (b"docs/LINK.md", TreeEnt::Symlink("STYLE.md")),
+            (b"AGENTS.md", RULES),
+            (b"src/a/x.txt", TreeEnt::File(b"one\n")),
+            (b"other/y.txt", TreeEnt::File(b"one\n")),
+            (b"other/z.rs", TreeEnt::File(b"one\n")),
+        ],
+        &[
+            (b"src/a/x.txt", Some(TreeEnt::File(b"one\ntwo\n"))),
+            (b"other/y.txt", Some(TreeEnt::File(b"one\ntwo\n"))),
+            (b"other/z.rs", Some(TreeEnt::File(b"one\ntwo\n"))),
+        ],
+    )
+}
+
+#[test]
+fn a_governs_entry_gives_a_glob_edge_and_directory_wins_a_tie() {
+    let s = glob_scenario();
+    let m = model_of(&s);
+    assert_eq!(m.config.error, None);
+    // `AGENTS.md` governs by directory and by glob: one edge, `directory`.
+    assert_eq!(
+        governing(&m, "src/a/x.txt"),
+        vec![
+            ("AGENTS.md".to_owned(), Scope::Directory),
+            ("docs/STYLE.md".to_owned(), Scope::Glob),
+        ]
+    );
+    assert_eq!(governing(&m, "other/y.txt"), dir(&["AGENTS.md"]));
+    assert_eq!(governing(&m, "other/z.rs"), dir(&["AGENTS.md"]));
+    // The absent doc and the symlink doc are no node.
+    assert_eq!(m.nodes.len(), 2);
+    check(&s, &m);
+}
+
+#[test]
+fn the_glob_meter_stops_glob_edges_for_later_paths() {
+    let files: Vec<String> = (0..6).map(|n| format!("src/f{n}.txt")).collect();
+    let config = b"version = 1\n[[governs]]\ndoc = \"docs/STYLE.md\"\npaths = [\"src/*.txt\"]\n";
+    let base: Vec<(&[u8], TreeEnt)> =
+        std::iter::once((&b".review-tool/config.toml"[..], TreeEnt::File(config)))
+            .chain(std::iter::once((&b"docs/STYLE.md"[..], RULES)))
+            .chain(
+                files
+                    .iter()
+                    .map(|f| (f.as_bytes(), TreeEnt::File(b"one\n"))),
+            )
+            .collect();
+    let head: Vec<(&[u8], Option<TreeEnt>)> = files
+        .iter()
+        .map(|f| (f.as_bytes(), Some(TreeEnt::File(&b"one\ntwo\n"[..]))))
+        .collect();
+    let s = tree_scenario(&base, &head);
+    let model_with = |budget: u64| {
+        let opts = Options {
+            max_glob_work: budget,
+            ..Options::default()
+        };
+        build_model(s.repo.path(), &s.base, &s.head, None, &opts)
+            .unwrap_or_else(|e| panic!("build_model: {e}"))
+    };
+    let globbed = |m: &Model| -> Vec<usize> {
+        files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| !governing(m, f).is_empty())
+            .map(|(i, _)| i)
+            .collect()
+    };
+    let full: u64 = (1..40)
+        .map(|k| 1u64 << k)
+        .find(|b| model_with(*b).config.error.is_none())
+        .expect("some budget is enough");
+    let all: Vec<usize> = (0..6).collect();
+    assert_eq!(globbed(&model_with(full)), all);
+    let mut last = 0;
+    for step in 0..=32 {
+        let m = model_with(full / 32 * step);
+        let got = globbed(&m);
+        // The files that got an edge are a prefix of the file order.
+        assert_eq!(got, all[..got.len()].to_vec(), "budget step {step}");
+        assert!(got.len() >= last, "more budget never gives fewer edges");
+        last = got.len();
+        if got.len() < all.len() {
+            assert_eq!(m.config.error.as_deref(), Some("glob_work_exceeded"));
+            // No second reason: the graph does not name the meter.
+            assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
+        }
+    }
+    assert_eq!(globbed(&model_with(0)).len(), 0);
+}
+
+// ---- hostile and large trees ----
+
+#[test]
+fn a_directory_of_100000_entries_is_cut_at_65536_with_dir_entries() {
+    let s = review_testkit::with_timeout(
+        std::time::Duration::from_secs(60),
+        "build the wide directory",
+        || wide_directory(100_000, 65_535),
+    );
+    let m = model_of(&s);
+    // The 65,536th entry is `CLAUDE.md` and is read. The next is `AGENTS.md`
+    // and is not.
+    assert_eq!(governing(&m, WIDE_CHANGED), dir(&["big/CLAUDE.md"]));
+    assert_eq!(m.graph.incomplete, vec!["dir_entries".to_owned()]);
+}
+
+#[test]
+fn a_directory_of_exactly_the_cap_is_not_incomplete() {
+    let s = wide_directory(65_536, 65_534);
+    let m = model_of(&s);
+    assert_eq!(
+        governing(&m, WIDE_CHANGED),
+        dir(&["big/AGENTS.md", "big/CLAUDE.md"])
+    );
+    assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
+}
+
+// ---- I4: the rules commit, not head ----
+
+#[test]
+fn rules_come_from_the_rules_commit_not_head() {
+    let mut repo = RepoBuilder::new();
+    repo.write("src/a.txt", b"one\n");
+    repo.write("AGENTS.md", b"base doc\n");
+    let base = repo.commit("base");
+    // An unrelated commit with another doc set.
+    repo.git(&["checkout", "--quiet", "-b", "rules"]);
+    repo.remove("AGENTS.md");
+    repo.write("CLAUDE.md", b"rules doc\n");
+    repo.write("src/CLAUDE.md", b"src rules doc\n");
+    let rules = repo.commit("rules");
+    repo.git(&["checkout", "--quiet", "-b", "feature", &base]);
+    repo.write("src/a.txt", b"one\ntwo\n");
+    repo.write("CLAUDE.md", b"head only doc\n");
+    repo.write("src/AGENTS.md", b"head only doc\n");
+    let head = repo.commit("head");
+    let s = Scenario {
+        repo,
+        base: base.clone(),
+        head: head.clone(),
+    };
+
+    // Default: `base` is the rules commit. Docs at head do not govern.
+    let m = model_of(&s);
+    assert_eq!(governing(&m, "src/a.txt"), dir(&["AGENTS.md"]));
+    // Explicit: the rules commit's docs govern, and neither base's nor head's.
+    let m = build_model(
+        s.repo.path(),
+        &base,
+        &head,
+        Some(&rules),
+        &Options::default(),
+    )
+    .unwrap_or_else(|e| panic!("build_model: {e}"));
+    assert_eq!(
+        governing(&m, "src/a.txt"),
+        dir(&["CLAUDE.md", "src/CLAUDE.md"])
+    );
+    check_conservation(s.repo.path(), &m, &Options::default())
+        .unwrap_or_else(|e| panic!("check_conservation: {e}"));
+}

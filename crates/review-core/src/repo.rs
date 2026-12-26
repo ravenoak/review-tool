@@ -169,6 +169,36 @@ pub enum Found {
     File(gix::ObjectId),
 }
 
+/// What a directory entry is, from its mode (M1.5a, R72).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    /// A regular file, executable or not.
+    Blob,
+    /// A symlink. Its target is never read.
+    Link,
+    /// A directory.
+    Tree,
+    /// A submodule: its commit is not in the object store.
+    Commit,
+}
+
+/// The entries of one directory of a commit's tree, in tree order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirRead {
+    /// At most `max_entries` of them: name bytes, kind, object id.
+    pub entries: Vec<(Vec<u8>, EntryKind, gix::ObjectId)>,
+    /// The directory has more entries than `max_entries`.
+    pub truncated: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many tree objects `Repo` read for a directory listing, on this
+    /// thread. A test reads it to prove that the governs pass reads each
+    /// directory once.
+    pub(crate) static TREE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A repository opened for reading only.
 #[derive(Debug)]
 pub struct Repo {
@@ -340,6 +370,22 @@ impl Repo {
             }
         }
         Ok(Found::Missing)
+    }
+
+    /// The entries of the directory `dir` (`/`-separated, empty for the root)
+    /// of `commit`'s tree, in tree order.
+    ///
+    /// STUB (M1.5a Task 26 RED): reads nothing.
+    pub fn read_dir_entries(
+        &self,
+        _commit: gix::ObjectId,
+        _dir: &[u8],
+        _max_entries: usize,
+    ) -> Result<DirRead, Error> {
+        Ok(DirRead {
+            entries: Vec::new(),
+            truncated: false,
+        })
     }
 
     /// The kind of object `id` (blob, tree, commit or tag), from its header:

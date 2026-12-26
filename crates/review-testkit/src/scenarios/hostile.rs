@@ -465,7 +465,12 @@ fn config_tree(repo: &mut RepoBuilder, code: &str, lie: bool) -> String {
     )
 }
 
-fn commit_tree(repo: &mut RepoBuilder, tree: &str, parent: Option<&str>, msg: &str) -> String {
+pub(super) fn commit_tree(
+    repo: &mut RepoBuilder,
+    tree: &str,
+    parent: Option<&str>,
+    msg: &str,
+) -> String {
     let mut args = vec!["commit-tree", tree];
     if let Some(p) = parent {
         args.extend(["-p", p]);

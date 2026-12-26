@@ -1,0 +1,193 @@
+//! Scenarios for `governs` edges (M1.5a, R72). Builders only: the tests that use
+//! them live in `review-core`. Every name here is invented.
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+
+use super::hostile::{commit_tree, literal_tree};
+use super::{GITLINK_OID, hash_blob};
+use crate::{RepoBuilder, Scenario};
+
+/// What a path holds in a tree built by `tree_scenario`.
+#[derive(Debug, Clone, Copy)]
+pub enum TreeEnt<'a> {
+    /// A regular file with these bytes (mode 100644).
+    File(&'a [u8]),
+    /// An executable file with these bytes (mode 100755).
+    Exec(&'a [u8]),
+    /// A symlink to this target (mode 120000).
+    Symlink(&'a str),
+    /// A submodule (mode 160000) whose commit no object store holds.
+    Gitlink,
+}
+
+/// Entries to put in the index in one git call each: a path list can be long,
+/// and a command line has a limit.
+const BATCH: usize = 32;
+
+/// Stages `entries` with plumbing: no work tree file is needed, and a path may
+/// be any bytes except NUL, or longer than a file system allows.
+fn stage(
+    repo: &mut RepoBuilder,
+    entries: &[(&[u8], TreeEnt)],
+    blobs: &mut BTreeMap<Vec<u8>, String>,
+) {
+    let mut specs: Vec<Vec<u8>> = Vec::new();
+    for (path, ent) in entries {
+        let (mode, oid) = match ent {
+            TreeEnt::File(bytes) => ("100644", blob(repo, blobs, bytes)),
+            TreeEnt::Exec(bytes) => ("100755", blob(repo, blobs, bytes)),
+            TreeEnt::Symlink(target) => ("120000", blob(repo, blobs, target.as_bytes())),
+            TreeEnt::Gitlink => ("160000", GITLINK_OID.to_owned()),
+        };
+        let mut spec = format!("{mode},{oid},").into_bytes();
+        spec.extend_from_slice(path);
+        specs.push(spec);
+    }
+    for chunk in specs.chunks(BATCH) {
+        let mut args: Vec<&OsStr> = vec![OsStr::new("update-index"), OsStr::new("--add")];
+        for spec in chunk {
+            args.push(OsStr::new("--cacheinfo"));
+            args.push(OsStr::from_bytes(spec));
+        }
+        repo.git(&args);
+    }
+}
+
+fn blob(repo: &mut RepoBuilder, blobs: &mut BTreeMap<Vec<u8>, String>, bytes: &[u8]) -> String {
+    if let Some(oid) = blobs.get(bytes) {
+        return oid.clone();
+    }
+    let oid = hash_blob(repo, bytes);
+    blobs.insert(bytes.to_vec(), oid.clone());
+    oid
+}
+
+fn commit_staged(repo: &mut RepoBuilder, msg: &str) -> String {
+    super::commit_index(repo, msg)
+}
+
+/// Two commits made with plumbing, from lists of `(path bytes, entry)`.
+/// `base` holds `base` entries. `head` is `base` with the edits applied: an
+/// entry of `Some` sets the path, `None` removes it. A path may hold any bytes
+/// but NUL and `/` at the ends, and may be very deep.
+///
+/// Git-safe: the trees are ordinary ones (no run of a program of the reviewed
+/// repository). A symlink or a gitlink in it is data only.
+pub fn tree_scenario(base: &[(&[u8], TreeEnt)], head: &[(&[u8], Option<TreeEnt>)]) -> Scenario {
+    let mut repo = RepoBuilder::new();
+    // Names that differ only in case are different entries here, even on a
+    // case-insensitive file system.
+    repo.git(&["config", "core.ignorecase", "false"]);
+    let mut blobs = BTreeMap::new();
+    stage(&mut repo, base, &mut blobs);
+    let base_id = commit_staged(&mut repo, "base");
+    let sets: Vec<(&[u8], TreeEnt)> = head
+        .iter()
+        .filter_map(|(p, e)| e.map(|e| (*p, e)))
+        .collect();
+    stage(&mut repo, &sets, &mut blobs);
+    let removed: Vec<&[u8]> = head
+        .iter()
+        .filter(|(_, e)| e.is_none())
+        .map(|(p, _)| *p)
+        .collect();
+    for chunk in removed.chunks(BATCH) {
+        let mut args: Vec<&OsStr> = vec![
+            OsStr::new("update-index"),
+            OsStr::new("--force-remove"),
+            OsStr::new("--"),
+        ];
+        args.extend(chunk.iter().map(|p| OsStr::from_bytes(p)));
+        repo.git(&args);
+    }
+    let head_id = commit_staged(&mut repo, "head");
+    Scenario {
+        repo,
+        base: base_id,
+        head: head_id,
+    }
+}
+
+/// The directory that `wide_directory` fills.
+pub const WIDE_DIR: &str = "big";
+/// The file in it that changes between `base` and `head`.
+pub const WIDE_CHANGED: &str = "big/changed.txt";
+
+/// `big/` holds `total` entries in both commits, and only `big/changed.txt`
+/// (the first entry) changes. A `CLAUDE.md` is the entry at index `last` and an
+/// `AGENTS.md` the entry at index `last + 1`, so a scan that stops after
+/// `last + 1` entries sees the first and misses the second. The other entries
+/// are one blob. The tree is written with `hash-object --literally`, in the
+/// order described (not git's order), in one object.
+///
+/// Not git-safe, like the other hand-written trees (R17b): exported by name
+/// only. It runs no program, and git is not called after the last write.
+pub fn wide_directory(total: usize, last: usize) -> Scenario {
+    assert!(last >= 1 && last + 1 < total, "the doc names must fit");
+    let mut repo = RepoBuilder::new();
+    let filler = hash_blob(&mut repo, b"filler\n");
+    let one = hash_blob(&mut repo, b"one\n");
+    let two = hash_blob(&mut repo, b"two\n");
+    let doc = hash_blob(&mut repo, b"rules\n");
+    let wide = |repo: &mut RepoBuilder, changed: &str| {
+        let names: Vec<String> = (0..total)
+            .map(|i| match i {
+                0 => "changed.txt".to_owned(),
+                i if i == last => "CLAUDE.md".to_owned(),
+                i if i == last + 1 => "AGENTS.md".to_owned(),
+                i => format!("f{i:06}"),
+            })
+            .collect();
+        let entries: Vec<(&str, &str, &str)> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let id = match i {
+                    0 => changed,
+                    i if i == last || i == last + 1 => &doc,
+                    _ => &filler,
+                };
+                ("100644", name.as_str(), id)
+            })
+            .collect();
+        let dir = literal_tree(repo, &entries);
+        literal_tree(repo, &[("40000", WIDE_DIR, &dir)])
+    };
+    let before = wide(&mut repo, &one);
+    let after = wide(&mut repo, &two);
+    let base = commit_tree(&mut repo, &before, None, "base");
+    let head = commit_tree(&mut repo, &after, Some(&base), "head");
+    Scenario { repo, base, head }
+}
+
+/// A root tree whose entries are not in git's order: `zz.txt`, `src`,
+/// `CLAUDE.md`, `AGENTS.md`. `src/code.rs` changes. Both docs govern it.
+///
+/// Not git-safe (R17b): exported by name only. It runs no program, and git is
+/// not called after the last write.
+pub fn unsorted_tree() -> Scenario {
+    let mut repo = RepoBuilder::new();
+    let tail = hash_blob(&mut repo, b"tail\n");
+    let one = hash_blob(&mut repo, b"fn one() {}\n");
+    let two = hash_blob(&mut repo, b"fn one() {}\nfn two() {}\n");
+    let doc = hash_blob(&mut repo, b"rules\n");
+    let root = |repo: &mut RepoBuilder, code: &str| {
+        let src = literal_tree(repo, &[("100644", "code.rs", code)]);
+        literal_tree(
+            repo,
+            &[
+                ("100644", "zz.txt", &tail),
+                ("40000", "src", &src),
+                ("100644", "CLAUDE.md", &doc),
+                ("100644", "AGENTS.md", &doc),
+            ],
+        )
+    };
+    let before = root(&mut repo, &one);
+    let after = root(&mut repo, &two);
+    let base = commit_tree(&mut repo, &before, None, "base");
+    let head = commit_tree(&mut repo, &after, Some(&base), "head");
+    Scenario { repo, base, head }
+}
