@@ -12,8 +12,13 @@
 //! and bytes the hunk holds. Hunks of one side are disjoint, so a whole side
 //! costs `O(n + bytes)`.
 
-use super::facts::SideFacts;
+use std::collections::BTreeMap;
+
+use sha2::{Digest, Sha256};
+
+use super::facts::{Class, SideFacts};
 use super::language::Language;
+use super::whitespace::byte_range;
 use crate::linediff::LineHunk;
 
 /// Which blob a candidate was cut from.
@@ -36,24 +41,123 @@ pub(crate) struct Candidate {
     pub bytes: u32,
 }
 
+/// ASCII whitespace as R63 and R64 mean it.
+fn is_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
 /// R64: is `h` a candidate? `facts`, `src` and `starts` are those of the side the
 /// hunk is on (old for `Removed`, new for `Added`).
+///
+/// The work is `O(log n)` for the lookup, plus the children inside the hunk and
+/// the bytes it holds. It never scans the children outside it.
 pub(crate) fn candidate(
-    _lang: Language,
-    _side: Side,
-    _facts: &SideFacts,
-    _src: &[u8],
-    _starts: &[u32],
-    _h: &LineHunk,
+    lang: Language,
+    side: Side,
+    facts: &SideFacts,
+    src: &[u8],
+    starts: &[u32],
+    h: &LineHunk,
 ) -> Option<Candidate> {
-    None
+    let (first_line, count) = match side {
+        Side::Removed if h.old_len > 0 && h.new_len == 0 => (h.old_start, h.old_len),
+        Side::Added if h.new_len > 0 && h.old_len == 0 => (h.new_start, h.new_len),
+        _ => return None,
+    };
+    let range = byte_range(starts, src.len(), first_line, count);
+    let body = src.get(range.clone())?;
+    // Trim whitespace-only lines at both ends: the first and last byte that is
+    // not whitespace bound the item, and the key starts at the first line's start.
+    let lead = body.iter().position(|&b| !is_space(b))?;
+    let last = body.iter().rposition(|&b| !is_space(b))?;
+    let first = range.start.checked_add(lead)?;
+    let last_end = range.start.checked_add(last)?.checked_add(1)?;
+    let line_start = range.start
+        + body
+            .get(..lead)?
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |p| p + 1);
+    // At least 2 lines must remain: a newline between the first and last byte.
+    if !src.get(first..last_end)?.contains(&b'\n') {
+        return None;
+    }
+    // Tile: the children whose start is in `first..last_end`, found by two
+    // binary searches. The first must start at `first`, the last must end at
+    // `last_end` once the whitespace it carries is trimmed (a Rust `///` comment
+    // includes its line ending), and only whitespace may lie between neighbours.
+    let children = &facts.children;
+    let from = children.partition_point(|c| (c.start as usize) < first);
+    let to = children.partition_point(|c| (c.start as usize) < last_end);
+    let tile = children.get(from..to)?;
+    if tile.first()?.start as usize != first {
+        return None;
+    }
+    let tail = tile.last()?;
+    let tail_text = src.get(tail.start as usize..tail.end as usize)?;
+    let tail_end =
+        (tail.start as usize).checked_add(tail_text.iter().rposition(|&b| !is_space(b))?)? + 1;
+    if tail_end != last_end {
+        return None;
+    }
+    let mut has_definition = false;
+    let mut prev_end: Option<usize> = None;
+    for c in tile {
+        match c.class {
+            Class::Definition => has_definition = true,
+            Class::Decoration => {}
+            Class::Other => return None,
+        }
+        if let Some(end) = prev_end
+            && !src.get(end..c.start as usize)?.iter().all(|&b| is_space(b))
+        {
+            return None;
+        }
+        prev_end = Some(c.end as usize);
+    }
+    if !has_definition {
+        return None;
+    }
+    let trimmed = src.get(line_start..last_end)?;
+    Some(Candidate {
+        side,
+        lang,
+        key: Sha256::digest(trimmed).into(),
+        bytes: u32::try_from(trimmed.len()).ok()?,
+    })
+}
+
+/// How many candidates of a key are on each side, and the first index of each.
+#[derive(Default)]
+struct Slot {
+    removed: (u32, usize),
+    added: (u32, usize),
 }
 
 /// Pair removals with insertions that have the same (language, key), each exactly
 /// once on its side. `c` has one entry per hunk of the model, in model order.
 /// Returns `(removed_index, added_index)` sorted by `removed_index`.
-pub(crate) fn pair_moves(_c: &[Option<Candidate>]) -> Vec<(usize, usize)> {
-    Vec::new()
+pub(crate) fn pair_moves(c: &[Option<Candidate>]) -> Vec<(usize, usize)> {
+    let mut slots: BTreeMap<(Language, [u8; 32]), Slot> = BTreeMap::new();
+    for (i, cand) in c.iter().enumerate() {
+        let Some(cand) = cand else { continue };
+        let slot = slots.entry((cand.lang, cand.key)).or_default();
+        let side = match cand.side {
+            Side::Removed => &mut slot.removed,
+            Side::Added => &mut slot.added,
+        };
+        if side.0 == 0 {
+            side.1 = i;
+        }
+        side.0 = side.0.saturating_add(1);
+    }
+    let mut pairs: Vec<(usize, usize)> = slots
+        .values()
+        .filter(|s| s.removed.0 == 1 && s.added.0 == 1)
+        .map(|s| (s.removed.1, s.added.1))
+        .collect();
+    pairs.sort_unstable();
+    pairs
 }
 
 #[cfg(test)]
@@ -195,16 +299,24 @@ mod tests {
 
     #[test]
     fn a_moved_pair_of_adjacent_items_is_paired() {
-        for (name, lang, a, b, c) in [
-            ("rust", Language::Rust, RS_A, RS_B, RS_C),
-            ("python", Language::Python, PY_A, PY_B, PY_C),
+        let rs_d = "fn d() {\n    let w = 4;\n}\n";
+        let rs_e = "fn e() {\n    let v = 5;\n}\n";
+        let py_d = "def d():\n    w = 4\n    return w\n";
+        let py_e = "def e():\n    v = 5\n    return v\n";
+        for (name, lang, [a, b, c, d, e]) in [
+            ("rust", Language::Rust, [RS_A, RS_B, RS_C, rs_d, rs_e]),
+            ("python", Language::Python, [PY_A, PY_B, PY_C, py_d, py_e]),
         ] {
-            // `a` and `b` move together after `c`.
-            let old = format!("{a}\n{b}\n{c}");
-            let new = format!("{c}\n{a}\n{b}");
+            // `a` and `b` move together from before `c`, `d` and `e` to after them.
+            let old = format!("{a}\n{b}\n{c}\n{d}\n{e}");
+            let new = format!("{c}\n{d}\n{e}\n{a}\n{b}");
             let cs = per_hunk(lang, &old, &new);
             assert_eq!(cs.len(), 2, "{name}");
             assert_eq!(pairs_of(&cs), vec![(0, 1)], "{name}: {cs:?}");
+            // The key is the two items with the blank line between them.
+            let both = format!("{a}\n{b}");
+            let want = sha(both.trim_end().as_bytes());
+            assert_eq!(cs[0].as_ref().map(|c| c.key), Some(want), "{name}");
         }
     }
 
@@ -589,7 +701,7 @@ mod tests {
         assert_eq!(pair_moves(&[r, a]), vec![]);
         // The trailing `\r\n` of the last line is trimmed, the inner one is kept.
         assert_eq!(ac.key, sha(b"fn a() {\r\n    let x = 1;\r\n}"));
-        assert_eq!(ac.bytes, 26);
+        assert_eq!(ac.bytes, 27);
         // CRLF on both sides pairs.
         let b = whole_file(Language::Rust, Side::Removed, crlf);
         assert_eq!(pair_moves(&[b, Some(ac)]), vec![(0, 1)]);
@@ -617,7 +729,18 @@ mod tests {
         );
         assert!(old.len() <= crate::parse::MAX_PARSE_SIDE_BYTES);
         assert_eq!(o.facts.children.len(), N);
-        let hunks = diff_lines(old.as_bytes(), new.as_bytes());
+        // The hunks the line diff would give (item `i` is lines `2i` and `2i + 1`),
+        // built by hand: the debug-build diff of 120,000 lines takes half a minute
+        // and is not what this test is about.
+        let hunks: Vec<LineHunk> = (0..N)
+            .filter(|i| i % 2 == 1)
+            .map(|i| LineHunk {
+                old_start: 2 * i,
+                old_len: 2,
+                new_start: i,
+                new_len: 0,
+            })
+            .collect();
         assert_eq!(hunks.len(), N / 2);
         let mut all = Vec::with_capacity(hunks.len());
         for h in &hunks {
@@ -633,11 +756,19 @@ mod tests {
         let got = cand(Language::Rust, Side::Removed, &o, mid)
             .unwrap_or_else(|| panic!("the middle hunk"));
         assert_eq!(got.key, sha(text.as_bytes()));
-        // Added side: the removed items inserted into the other file pair up.
-        let inserted = diff_lines(new.as_bytes(), old.as_bytes());
-        let adds: Vec<Option<Candidate>> = inserted
+        // Added side: the same items inserted into another file (here `old` is
+        // that file's new blob) pair up one for one.
+        let adds: Vec<Option<Candidate>> = hunks
             .iter()
-            .map(|h| cand(Language::Rust, Side::Added, &o, h))
+            .map(|h| {
+                let ins = LineHunk {
+                    old_start: 0,
+                    old_len: 0,
+                    new_start: h.old_start,
+                    new_len: h.old_len,
+                };
+                cand(Language::Rust, Side::Added, &o, &ins)
+            })
             .collect();
         assert_eq!(adds.len(), N / 2);
         assert!(adds.iter().all(Option::is_some));
