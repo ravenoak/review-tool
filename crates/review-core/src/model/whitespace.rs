@@ -421,9 +421,10 @@ mod tests {
     ///   touch). The space must never give `whitespace_only`. The answer is
     ///   `Some(false)` (both parse, the bytes differ) or `None` (the grammar
     ///   refuses the spaced text, so no label).
-    /// * `tolerant`: rustc lexes the parts as separate tokens (checked against
-    ///   rustc 1.100.1 with `--emit=metadata`, which accepts each spaced text).
-    ///   The adjacency bit is set for every token (G1 to G4 of the M1.4
+    /// * `tolerant`: rustc accepts the spaced text (checked against rustc 1.100.1
+    ///   with `--emit=metadata`). Its lexer glues adjacent punctuation such as
+    ///   `>>`, `&&` and `||` and its parser splits them again, so both spellings
+    ///   compile. The adjacency bit is set for every token (G1 to G4 of the M1.4
     ///   re-review), so the space changes the bits and the answer is
     ///   `Some(false)`: a miss, which errs toward more attention. Before that
     ///   rule the answer was `Some(true)` where the grammar parsed both texts to
@@ -558,7 +559,7 @@ mod tests {
                 "macro_rules ! m {\n    () => {};\n}\n",
                 None,
             ),
-            // ---- tolerant: separate tokens in rustc ----
+            // ---- tolerant: rustc accepts the spaced text ----
             (
                 "attribute_item",
                 TOLERANT,

@@ -147,9 +147,10 @@ fn classify(lang: Language, node: &Node) -> Class {
 /// A node that is one token however it is built inside. `lifetime` and `label`
 /// are a quote and an identifier in the grammar, and rustc reads `'a` as one
 /// token, so a space between them is not layout (F1 of the M1.4 review). The
-/// other multi-leaf nodes were swept against the grammar, and rustc reads their
-/// parts as separate tokens (see
-/// `every_multi_leaf_lexical_node_is_atomic_or_whitespace_tolerant`).
+/// other multi-leaf nodes were swept against the grammar, and rustc accepts the
+/// spaced text of each (see
+/// `every_multi_leaf_lexical_node_is_atomic_or_whitespace_tolerant`). The
+/// adjacency bit still tells the spaced text from the unspaced one.
 fn is_atomic(kind: &str) -> bool {
     matches!(
         kind,
