@@ -1700,4 +1700,39 @@ mod tests {
         let (text, _) = render_text(&modified, &model, &Options::default());
         assert!(text.contains("Binary files differ\n"), "{text}");
     }
+
+    /// F5: the three parse reasons are notes (R59). Each file keeps its plain
+    /// diff hunks, and the reason is a `# note:` line, not `# not analyzed:`.
+    /// The budget is small, so that `parse_budget_exceeded` shows too (the
+    /// command line has no option for it).
+    #[test]
+    fn the_parse_reasons_are_notes_and_the_files_keep_their_hunks() {
+        let s = review_testkit::parse_reasons();
+        let opts = Options {
+            max_total_parse_bytes: 40_000,
+            ..Options::default()
+        };
+        let model = model_of(&s, &opts);
+        let (text, missing) = render_text(&s, &model, &opts);
+        assert_eq!(missing, 0, "{text}");
+        let chunk = |path: &str| -> String {
+            let start = text.find(&format!("+++ b/{path}\n")).expect(path);
+            let rest = &text[start..];
+            let end = rest.find("\n--- ").map_or(rest.len(), |i| i + 1);
+            rest[..end].to_owned()
+        };
+        for (path, reason) in [
+            ("src/bad.py", "parse_error"),
+            ("src/bad.rs", "parse_error"),
+            ("tools/extra.go", "unsupported_language"),
+            ("Makefile", "unsupported_language"),
+            ("src/hostile.py", "parse_budget_exceeded"),
+            ("src/ok.py", "parse_budget_exceeded"),
+        ] {
+            let c = chunk(path);
+            assert!(c.contains(&format!("# note: {reason}\n")), "{path}: {c}");
+            assert!(c.contains("@@ "), "{path} keeps its hunks: {c}");
+            assert!(!c.contains("# not analyzed"), "{path}: {c}");
+        }
+    }
 }

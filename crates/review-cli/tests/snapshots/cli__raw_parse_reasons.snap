@@ -1,0 +1,54 @@
+---
+source: crates/review-cli/tests/cli.rs
+expression: text
+---
+--- a/Makefile
++++ b/Makefile
+# note: unsupported_language
+@@ -2,0 +3,1 @@
++\x09true
+--- a/data/rows.json
++++ b/data/rows.json
+@@ -1,1 +1,1 @@
+-{}
++{"a": 1}
+--- a/docs/notes.md
++++ b/docs/notes.md
+@@ -1,0 +2,1 @@
++more
+--- a/src/bad.py
++++ b/src/bad.py
+# note: parse_error
+@@ -1,1 +1,1 @@
+-def b():
++def b(:
+--- a/src/bad.rs
++++ b/src/bad.rs
+# note: parse_error
+@@ -1,1 +1,2 @@
+-fn a() {}
++fn a( {
++fn c() {}
+--- a/src/hostile.py
++++ b/src/hostile.py
+# note: parse_error
+@@ -1,1 +1,1 @@
+-x = 1
++~in ~in ~in ~in ~in ~in[line of 65537 bytes]
+\ No newline at end of file
+--- a/src/ok.py
++++ b/src/ok.py
+@@ -2,1 +2,1 @@
+-    return 1
++    return 2
+--- a/src/ok.rs
++++ b/src/ok.rs
+@@ -2,1 +2,1 @@
+-    1
++    2
+--- a/tools/extra.go
++++ b/tools/extra.go
+# note: unsupported_language
+@@ -1,0 +2,2 @@
++
++var X = 1
