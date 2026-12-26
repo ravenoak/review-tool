@@ -7,6 +7,10 @@
 //! provenance that its kind allows: `Edge::new` is the only way in.
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+/// The domain tag of a `doc` node id.
+const DOC_DOMAIN: &[u8] = b"gov1";
 
 /// The kind of a node other than a hunk. M1.5a has `doc` only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -126,8 +130,18 @@ pub struct Graph {
 
 /// The one table of which provenance a kind may claim (R69), shared by the
 /// engine and the verifier.
-pub fn provenance_allowed(_kind: EdgeKind, _provenance: Provenance) -> bool {
-    false
+pub fn provenance_allowed(kind: EdgeKind, provenance: Provenance) -> bool {
+    match kind {
+        EdgeKind::MovedFrom | EdgeKind::SameEditAs | EdgeKind::Governs => {
+            provenance == Provenance::Deterministic
+        }
+        EdgeKind::DeviatesFrom => {
+            matches!(
+                provenance,
+                Provenance::Deterministic | Provenance::Approximate
+            )
+        }
+    }
 }
 
 impl Edge {
@@ -135,29 +149,55 @@ impl Edge {
     /// equals `to`, the provenance is not allowed for the kind, or `scope` is
     /// present on a kind other than `governs` (or absent on it).
     pub fn new(
-        _kind: EdgeKind,
-        _from: String,
-        _to: String,
-        _provenance: Provenance,
-        _evidence: Vec<Span>,
-        _evidence_total: usize,
-        _scope: Option<Scope>,
+        kind: EdgeKind,
+        from: String,
+        to: String,
+        provenance: Provenance,
+        evidence: Vec<Span>,
+        evidence_total: usize,
+        scope: Option<Scope>,
     ) -> Option<Edge> {
-        None
+        if from == to
+            || !provenance_allowed(kind, provenance)
+            || scope.is_some() != (kind == EdgeKind::Governs)
+        {
+            return None;
+        }
+        Some(Edge {
+            kind,
+            from,
+            to,
+            provenance,
+            evidence,
+            evidence_total,
+            scope,
+            sealed: (),
+        })
     }
 }
 
 /// The id of a `doc` node: lowercase hex SHA-256 over the domain `gov1`, then
 /// the path bytes, each part framed by its length as `u64` little-endian
 /// (ADR 0013).
-pub fn doc_id(_path: &[u8]) -> String {
-    String::new()
+pub fn doc_id(path: &[u8]) -> String {
+    let mut sha = Sha256::new();
+    for part in [DOC_DOMAIN, path] {
+        sha.update((part.len() as u64).to_le_bytes());
+        sha.update(part);
+    }
+    sha.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Sorts nodes by (kind rank, id) and edges by (kind rank, `from`, `to`), and
 /// drops exact duplicates (R68).
-pub fn finish(_nodes: Vec<Node>, _edges: Vec<Edge>) -> (Vec<Node>, Vec<Edge>) {
-    (Vec::new(), Vec::new())
+pub fn finish(mut nodes: Vec<Node>, mut edges: Vec<Edge>) -> (Vec<Node>, Vec<Edge>) {
+    // The derived orders put (kind, id) and (kind, from, to) first and then the
+    // other fields, so an exact duplicate is adjacent after the sort.
+    nodes.sort();
+    nodes.dedup();
+    edges.sort();
+    edges.dedup();
+    (nodes, edges)
 }
 
 #[cfg(test)]

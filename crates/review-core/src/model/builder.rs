@@ -866,6 +866,9 @@ pub(crate) fn build_model_inner(
         config,
         files,
         hunks,
+        nodes: Vec::new(),
+        edges: Vec::new(),
+        graph: super::graph::Graph::default(),
         not_analyzed,
     };
     Ok((model, relations))

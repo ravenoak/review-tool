@@ -179,6 +179,11 @@ expression: redact(out.stdout_text())
       ]
     }
   ],
+  "nodes": [],
+  "edges": [],
+  "graph": {
+    "incomplete": []
+  },
   "not_analyzed": [
     {
       "file": 0,

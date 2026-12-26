@@ -232,6 +232,13 @@ pub struct Model {
     pub files: Vec<ModelFile>,
     /// Sorted by (file, old_start). Every file has at least one.
     pub hunks: Vec<ModelHunk>,
+    /// The nodes that are not hunks (R68), sorted by (kind, id). Empty when
+    /// nothing relates.
+    pub nodes: Vec<graph::Node>,
+    /// The edges (R68, R69), sorted by (kind rank, from, to).
+    pub edges: Vec<graph::Edge>,
+    /// What the graph did not finish (R73).
+    pub graph: graph::Graph,
     pub not_analyzed: Vec<NotAnalyzed>,
 }
 
