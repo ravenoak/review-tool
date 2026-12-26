@@ -1,11 +1,35 @@
 //! Symbol facts read from the tree of a clean parse (R75, ADR 0025).
 //!
-//! RED stubs: `collect_counted` finds nothing and `class_of` says `NoEdge`, so
-//! every test below fails until the walk is written.
+//! `collect` runs inside the closure of `Parsers::parse_with`, next to
+//! `facts::extract`, so the tree is walked inside the one parse of the side
+//! (R62) and what it finds is copied out as plain data:
+//!
+//! * the definitions (R75): functions, types, constants, macros, modules and
+//!   classes, each with its name range, its lines and the lines of its header;
+//! * an index of every identifier leaf of at most `MAX_NAME_BYTES` bytes: a
+//!   16-byte record with a hash that only filters, the byte offset, the
+//!   enclosing definition and a class (R78) that says what kind of mention it
+//!   is. The names themselves are not copied.
+//!
+//! The walk is a `TreeCursor` loop and never recurses: a 1 MiB file reaches
+//! depth 524,289 (R60). It never asks a node for its parent or a sibling: those
+//! climb from the root, so one call costs the depth of the tree and 30,000
+//! nested modules followed by 30,000 uses take 900 million steps (U1 of the
+//! spike). Two stacks stand in for them:
+//!
+//! * the open definitions, `(end byte, ordinal)`, popped when `end <= start of
+//!   the node visited`, give the enclosing definition of every leaf;
+//! * the open ancestors, `(kind id, field id)`, give the class of a leaf from
+//!   its parent's kind and field and its grandparent's kind.
+//!
+//! The walk counts the nodes it visits against the same `walk_cap` as the facts.
+//! A side over it has no symbols (`symbols_walk`). The kind ids of a node are
+//! valid only for the pinned grammar and are never stored.
 use std::ops::Range;
 
 use tree_sitter::Tree;
 
+use super::facts::visit;
 use super::language::Language;
 
 /// The longest name, in bytes, that a definition or a record may have (R75). A
@@ -64,11 +88,14 @@ pub(crate) enum Class {
     Other,
 }
 
-/// One identifier leaf (R75). 16 bytes. The hash is only a filter.
+/// One identifier leaf (R75). 16 bytes. The hash is FNV-1a over the name and
+/// only a filter: a hit is compared byte for byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Ident {
     pub hash: u32,
+    /// The byte offset of the name, after a Rust `r#`.
     pub start: u32,
+    /// The ordinal of the innermost open definition, or `NO_ENCLOSING`.
     pub enclosing: u32,
     /// At most `MAX_NAME_BYTES`: a longer identifier gets no record.
     pub len: u16,
@@ -78,36 +105,434 @@ pub(crate) struct Ident {
 /// The symbols of one side of a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Symbols {
+    /// In the order the walk meets them: an outer definition before its inner ones.
     pub defs: Vec<Def>,
+    /// In the order the walk meets them.
     pub idents: Vec<Ident>,
-    /// A definition had no name or a name over `MAX_NAME_BYTES`.
+    /// A definition had no name, or a name over `MAX_NAME_BYTES`: `symbols_names`.
     pub names_skipped: bool,
 }
 
 /// Where an identifier leaf sits, by the grammar's names (R78).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Site<'a> {
+    /// The leaf's kind.
     pub leaf: &'a str,
+    /// The leaf's field in its parent, or `""`.
     pub field: &'a str,
     pub parent: &'a str,
+    /// The parent's field in the grandparent, or `""`.
     pub parent_field: &'a str,
     pub grand: &'a str,
 }
 
-/// The class of an identifier leaf (R78).
-pub(crate) fn class_of(_lang: Language, _site: &Site) -> Class {
-    Class::NoEdge
+/// One row of the class table (R78). An empty list matches anything. The first
+/// row that matches decides, so a row with an exception comes before the row it
+/// is an exception to.
+struct Rule {
+    leaf: &'static [&'static str],
+    field: &'static [&'static str],
+    parent: &'static [&'static str],
+    parent_field: &'static [&'static str],
+    grand: &'static [&'static str],
+    class: Class,
 }
 
-/// The kind names and field names the class table names, for the test that pins
-/// them against the grammars.
+const ANY: &[&str] = &[];
+
+/// A row with the leaf, field and parent set, for the many rows that name nothing
+/// else.
+const fn row(
+    field: &'static [&'static str],
+    parent: &'static [&'static str],
+    class: Class,
+) -> Rule {
+    Rule {
+        leaf: ANY,
+        field,
+        parent,
+        parent_field: ANY,
+        grand: ANY,
+        class,
+    }
+}
+
+impl Rule {
+    fn matches(&self, s: &Site) -> bool {
+        let has = |set: &[&str], x: &str| set.is_empty() || set.contains(&x);
+        has(self.field, s.field)
+            && has(self.leaf, s.leaf)
+            && has(self.parent_field, s.parent_field)
+            && has(self.grand, s.grand)
+            && has(self.parent, s.parent)
+    }
+
+    /// Every kind name and field name the row uses.
+    #[cfg(test)]
+    fn names(
+        &self,
+    ) -> (
+        impl Iterator<Item = &'static str>,
+        impl Iterator<Item = &'static str>,
+    ) {
+        let kinds = [self.leaf, self.parent, self.grand].into_iter().flatten();
+        let fields = [self.field, self.parent_field].into_iter().flatten();
+        (kinds.copied(), fields.copied())
+    }
+}
+
+use Class::{Member, NoEdge, Other, Path};
+
+/// Parents whose `name` field is the name being defined. A `scoped_identifier`
+/// has a `name` field too, and that one is a use.
+const RUST_DECLS: &[&str] = &[
+    "function_item",
+    "function_signature_item",
+    "struct_item",
+    "enum_item",
+    "union_item",
+    "trait_item",
+    "type_item",
+    "const_item",
+    "static_item",
+    "macro_definition",
+    "mod_item",
+    "associated_type",
+    "enum_variant",
+    "field_declaration",
+    "const_parameter",
+    "type_parameter",
+    "type_binding",
+    "extern_crate_declaration",
+];
+
+/// Parents of a pattern leaf: it binds a name, or names a field. A constant or a
+/// unit variant in a pattern (`None =>`) looks the same and is a binding here.
+const RUST_PATTERNS: &[&str] = &[
+    "closure_parameters",
+    "tuple_pattern",
+    "slice_pattern",
+    "mut_pattern",
+    "ref_pattern",
+    "reference_pattern",
+    "or_pattern",
+    "captured_pattern",
+    "field_pattern",
+    "shorthand_field_initializer",
+];
+
+/// Parents whose children are the segments of a path or the names of an import.
+const RUST_PATHS: &[&str] = &[
+    "scoped_identifier",
+    "scoped_type_identifier",
+    "scoped_use_list",
+    "use_list",
+    "use_wildcard",
+    "use_declaration",
+    "use_as_clause",
+    "macro_invocation",
+    "attribute",
+];
+
+/// The class table of Rust (R78), by tree-sitter-rust 0.24.2.
+const RUST_RULES: &[Rule] = &[
+    // A field is a field: not a mention of a name, unless it is called.
+    Rule {
+        leaf: &["field_identifier"],
+        field: ANY,
+        parent: &["field_expression"],
+        parent_field: &["function"],
+        grand: &["call_expression", "generic_function"],
+        class: Member,
+    },
+    row(ANY, ANY, NoEdge).leaf_of(&["field_identifier", "shorthand_field_identifier"]),
+    // A name being defined or bound.
+    row(&["name"], RUST_DECLS, NoEdge),
+    row(ANY, &["lifetime", "label"], NoEdge),
+    row(&["alias"], &["use_as_clause"], NoEdge),
+    row(ANY, RUST_PATTERNS, NoEdge),
+    row(
+        &["pattern"],
+        &[
+            "parameter",
+            "let_declaration",
+            "for_expression",
+            "let_condition",
+        ],
+        NoEdge,
+    ),
+    row(&["condition"], &["match_pattern"], Other),
+    row(ANY, &["match_pattern"], NoEdge),
+    row(&["type"], &["tuple_struct_pattern"], Path),
+    row(ANY, &["tuple_struct_pattern"], NoEdge),
+    // A type position, a path, an import, a call, a macro call.
+    row(ANY, ANY, Path).leaf_of(&["type_identifier"]),
+    row(ANY, RUST_PATHS, Path),
+    row(
+        &["function"],
+        &["call_expression", "generic_function"],
+        Path,
+    ),
+];
+
+/// Grandparents of the names in an import.
+const PY_IMPORTS: &[&str] = &[
+    "import_statement",
+    "import_from_statement",
+    "future_import_statement",
+    "aliased_import",
+    "relative_import",
+];
+
+/// The class table of Python (R78), by tree-sitter-python 0.25.0.
+const PY_RULES: &[Rule] = &[
+    row(
+        &["name"],
+        &[
+            "function_definition",
+            "class_definition",
+            "keyword_argument",
+            "default_parameter",
+            "typed_default_parameter",
+            "named_expression",
+        ],
+        NoEdge,
+    ),
+    row(
+        ANY,
+        &[
+            "parameters",
+            "lambda_parameters",
+            "typed_parameter",
+            "list_splat_pattern",
+            "dictionary_splat_pattern",
+            "splat_pattern",
+            "tuple_pattern",
+            "list_pattern",
+            "pattern_list",
+            "as_pattern_target",
+            "global_statement",
+            "nonlocal_statement",
+        ],
+        NoEdge,
+    ),
+    row(
+        &["left"],
+        &[
+            "assignment",
+            "augmented_assignment",
+            "for_statement",
+            "for_in_clause",
+        ],
+        NoEdge,
+    ),
+    row(&["alias"], &["aliased_import"], NoEdge),
+    // `a.b()` calls `b`; `@a.b` names `b`; any other `a.b` reads a field.
+    Rule {
+        leaf: ANY,
+        field: &["attribute"],
+        parent: &["attribute"],
+        parent_field: &["function"],
+        grand: &["call"],
+        class: Member,
+    },
+    Rule {
+        leaf: ANY,
+        field: &["attribute"],
+        parent: &["attribute"],
+        parent_field: ANY,
+        grand: &["decorator"],
+        class: Path,
+    },
+    row(&["attribute"], &["attribute"], NoEdge),
+    row(&["function"], &["call"], Path),
+    row(ANY, &["decorator", "type", "generic_type"], Path),
+    Rule {
+        leaf: ANY,
+        field: ANY,
+        parent: &["dotted_name"],
+        parent_field: ANY,
+        grand: PY_IMPORTS,
+        class: Path,
+    },
+    Rule {
+        leaf: ANY,
+        field: ANY,
+        parent: &["argument_list"],
+        parent_field: ANY,
+        grand: &["class_definition"],
+        class: Path,
+    },
+];
+
+impl Rule {
+    /// The same row, for the leaf kinds in `leaf` only.
+    const fn leaf_of(mut self, leaf: &'static [&'static str]) -> Rule {
+        self.leaf = leaf;
+        self
+    }
+}
+
+/// The class of an identifier leaf (R78): the first row of the language's table
+/// that matches, else `Other`. The tests pin each row against real source and
+/// every name against the grammar.
+pub(crate) fn class_of(lang: Language, site: &Site) -> Class {
+    let rules = match lang {
+        Language::Rust => RUST_RULES,
+        Language::Python => PY_RULES,
+    };
+    rules
+        .iter()
+        .find(|r| r.matches(site))
+        .map_or(Other, |r| r.class)
+}
+
+/// The definition kinds of a language, by the grammar's kind name.
+fn def_kinds(lang: Language) -> &'static [(&'static str, SymKind)] {
+    match lang {
+        Language::Rust => &[
+            ("function_item", SymKind::Function),
+            ("struct_item", SymKind::Struct),
+            ("enum_item", SymKind::Enum),
+            ("union_item", SymKind::Union),
+            ("trait_item", SymKind::Trait),
+            ("type_item", SymKind::Type),
+            ("const_item", SymKind::Const),
+            ("static_item", SymKind::Static),
+            ("macro_definition", SymKind::Macro),
+            ("mod_item", SymKind::Module),
+        ],
+        Language::Python => &[
+            ("function_definition", SymKind::Function),
+            ("class_definition", SymKind::Class),
+        ],
+    }
+}
+
+/// The kinds of the leaves that are identifiers.
+fn ident_kinds(lang: Language) -> &'static [&'static str] {
+    match lang {
+        Language::Rust => &[
+            "identifier",
+            "type_identifier",
+            "field_identifier",
+            "shorthand_field_identifier",
+        ],
+        Language::Python => &["identifier"],
+    }
+}
+
+/// The kind names and field names the walk and the class table use, for the
+/// test that pins them against the grammars.
 #[cfg(test)]
-fn table_names(_lang: Language) -> (&'static [&'static str], &'static [&'static str]) {
-    (&[], &[])
+fn table_names(lang: Language) -> (Vec<&'static str>, Vec<&'static str>) {
+    let rules = match lang {
+        Language::Rust => RUST_RULES,
+        Language::Python => PY_RULES,
+    };
+    let mut kinds: Vec<&'static str> = def_kinds(lang).iter().map(|d| d.0).collect();
+    kinds.extend(ident_kinds(lang));
+    let mut fields = vec!["name", "body"];
+    for r in rules {
+        let (k, f) = r.names();
+        kinds.extend(k);
+        fields.extend(f);
+    }
+    (kinds, fields)
 }
 
-/// The symbols of a clean tree, and whether the index was cut at `max_idents`,
-/// or `None` when the walk passes `cap` nodes or finds too many definitions.
+/// What a kind id is to the walk.
+#[derive(Debug, Clone, Copy)]
+enum Role {
+    Nothing,
+    Def(SymKind),
+    Ident,
+}
+
+/// The names and roles of the kind ids of one grammar, built once for a walk.
+struct Table<'l> {
+    roles: Vec<Role>,
+    kinds: Vec<&'l str>,
+    /// Indexed by field id; index 0 is no field.
+    fields: Vec<&'l str>,
+}
+
+impl<'l> Table<'l> {
+    fn new(lang: Language, language: &'l tree_sitter::Language) -> Table<'l> {
+        let (defs, idents) = (def_kinds(lang), ident_kinds(lang));
+        let count = language.node_kind_count();
+        let mut roles = Vec::with_capacity(count);
+        let mut kinds = Vec::with_capacity(count);
+        for id in 0..count {
+            let name = u16::try_from(id)
+                .ok()
+                .and_then(|id| language.node_kind_for_id(id).map(|n| (id, n)))
+                .filter(|&(id, _)| language.node_kind_is_named(id))
+                .map_or("", |(_, n)| n);
+            kinds.push(name);
+            roles.push(
+                if let Some(&(_, k)) = defs.iter().find(|(n, _)| *n == name) {
+                    Role::Def(k)
+                } else if idents.contains(&name) {
+                    Role::Ident
+                } else {
+                    Role::Nothing
+                },
+            );
+        }
+        let mut fields = vec![""];
+        for id in 1..=language.field_count() {
+            let name = u16::try_from(id)
+                .ok()
+                .and_then(|id| language.field_name_for_id(id))
+                .unwrap_or("");
+            fields.push(name);
+        }
+        Table {
+            roles,
+            kinds,
+            fields,
+        }
+    }
+
+    fn role(&self, kind: u16) -> Role {
+        self.roles
+            .get(usize::from(kind))
+            .copied()
+            .unwrap_or(Role::Nothing)
+    }
+
+    fn kind(&self, kind: u16) -> &'l str {
+        self.kinds.get(usize::from(kind)).copied().unwrap_or("")
+    }
+
+    fn field(&self, field: u16) -> &'l str {
+        self.fields.get(usize::from(field)).copied().unwrap_or("")
+    }
+}
+
+/// FNV-1a over the bytes of a name.
+fn fnv1a(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0x811c_9dc5u32, |h, &b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    })
+}
+
+/// The bytes of a name and where they start, without a Rust `r#` prefix. `None`
+/// if the range is not in the source.
+fn name_bytes(lang: Language, src: &[u8], start: usize, end: usize) -> Option<(usize, &[u8])> {
+    let bytes = src.get(start..end)?;
+    match bytes.strip_prefix(b"r#") {
+        Some(rest) if lang == Language::Rust && !rest.is_empty() => {
+            Some((start.saturating_add(2), rest))
+        }
+        _ => Some((start, bytes)),
+    }
+}
+
+/// The symbols of a clean tree, and whether the index was cut at `max_idents`
+/// records, or `None` when the walk passes `cap` nodes or finds more than
+/// `MAX_DEFS_PER_FILE` definitions.
 pub(crate) fn collect(
     lang: Language,
     tree: &Tree,
@@ -119,14 +544,169 @@ pub(crate) fn collect(
 }
 
 /// `collect`, and the number of nodes visited, so a test can hold it to the cap.
+/// The count never passes `cap`.
 pub(crate) fn collect_counted(
-    _lang: Language,
-    _tree: &Tree,
-    _src: &[u8],
-    _cap: u64,
-    _max_idents: usize,
+    lang: Language,
+    tree: &Tree,
+    src: &[u8],
+    cap: u64,
+    max_idents: usize,
 ) -> (Option<(Symbols, bool)>, u64) {
-    (None, 0)
+    let mut nodes = 0u64;
+    let got = walk(lang, tree, src, cap, max_idents, &mut nodes);
+    (got, nodes)
+}
+
+/// The iterative walk.
+fn walk(
+    lang: Language,
+    tree: &Tree,
+    src: &[u8],
+    cap: u64,
+    max_idents: usize,
+    nodes: &mut u64,
+) -> Option<(Symbols, bool)> {
+    let language = tree.language();
+    let table = Table::new(lang, &language);
+    let name_field = language.field_id_for_name("name")?.get();
+    let body_field = language.field_id_for_name("body")?.get();
+    let mut out = Symbols {
+        defs: Vec::new(),
+        idents: Vec::new(),
+        names_skipped: false,
+    };
+    let mut cut = false;
+    // The open definitions, `(end byte, ordinal)`, innermost last.
+    let mut open: Vec<(u32, u32)> = Vec::new();
+    // The ancestors of the node being visited, `(kind id, field id)`, the root
+    // first. Never empty.
+    let mut path: Vec<(u16, u16)> = vec![(tree.root_node().kind_id(), 0)];
+    visit(nodes, cap)?;
+    let mut cursor = tree.walk();
+    if !cursor.goto_first_child() {
+        return Some((out, cut));
+    }
+    'walk: loop {
+        let node = cursor.node();
+        visit(nodes, cap)?;
+        let start = node.start_byte();
+        // A definition ends before any node that starts at or after its end.
+        while open.last().is_some_and(|&(end, _)| end as usize <= start) {
+            open.pop();
+        }
+        let kind = node.kind_id();
+        let field = cursor.field_id().map_or(0, std::num::NonZero::get);
+        match table.role(kind) {
+            Role::Nothing => {}
+            Role::Def(sym) => {
+                let body = node.child_by_field_id(body_field);
+                // `mod m;` only names a file.
+                if !(sym == SymKind::Module && body.is_none()) {
+                    let name = node
+                        .child_by_field_id(name_field)
+                        .and_then(|n| name_bytes(lang, src, n.start_byte(), n.end_byte()))
+                        .filter(|(_, b)| b.len() <= MAX_NAME_BYTES);
+                    if let Some((name_start, name)) = name {
+                        if out.defs.len() >= MAX_DEFS_PER_FILE {
+                            return None;
+                        }
+                        let first = node.start_position();
+                        let end = node.end_position();
+                        // A node that ends at the start of a line holds the line
+                        // break, not the line after it.
+                        let last_row = if end.column == 0 && end.row > first.row {
+                            end.row - 1
+                        } else {
+                            end.row
+                        };
+                        let header_last = match (&body, lang) {
+                            (None, _) => last_row,
+                            (Some(b), Language::Rust) => b.start_position().row,
+                            (Some(b), Language::Python) => colon_row(&node, b),
+                        };
+                        let ordinal = u32::try_from(out.defs.len()).ok()?;
+                        let end_byte = u32::try_from(node.end_byte()).ok()?;
+                        out.defs.push(Def {
+                            kind: sym,
+                            name: u32::try_from(name_start).ok()?
+                                ..u32::try_from(name_start + name.len()).ok()?,
+                            start_byte: u32::try_from(start).ok()?,
+                            end_byte,
+                            first_row: u32::try_from(first.row).ok()?,
+                            last_row: u32::try_from(last_row).ok()?,
+                            header_rows: u32::try_from(
+                                header_last.clamp(first.row, last_row) - first.row + 1,
+                            )
+                            .ok()?,
+                        });
+                        open.push((end_byte, ordinal));
+                    } else {
+                        out.names_skipped = true;
+                    }
+                }
+            }
+            Role::Ident => {
+                let (at, name) = name_bytes(lang, src, start, node.end_byte())?;
+                // A longer name is never a changed name: no record.
+                if name.len() <= MAX_NAME_BYTES {
+                    if out.idents.len() >= max_idents {
+                        cut = true;
+                    } else {
+                        let (parent, parent_field) = path.last().copied().unwrap_or((0, 0));
+                        let grand = path
+                            .len()
+                            .checked_sub(2)
+                            .and_then(|i| path.get(i))
+                            .map_or(0, |p| p.0);
+                        let class = class_of(
+                            lang,
+                            &Site {
+                                leaf: table.kind(kind),
+                                field: table.field(field),
+                                parent: table.kind(parent),
+                                parent_field: table.field(parent_field),
+                                grand: table.kind(grand),
+                            },
+                        );
+                        out.idents.push(Ident {
+                            hash: fnv1a(name),
+                            start: u32::try_from(at).ok()?,
+                            enclosing: open.last().map_or(NO_ENCLOSING, |&(_, o)| o),
+                            len: u16::try_from(name.len()).ok()?,
+                            class,
+                        });
+                    }
+                }
+            }
+        }
+        if cursor.goto_first_child() {
+            path.push((kind, field));
+            continue;
+        }
+        // The next node: a sibling, or the next sibling of an ancestor.
+        while !cursor.goto_next_sibling() {
+            if path.len() <= 1 || !cursor.goto_parent() {
+                break 'walk;
+            }
+            path.pop();
+        }
+    }
+    Some((out, cut))
+}
+
+/// The row of the colon before the body of a Python definition: the end of the
+/// child that comes just before the body. A definition has a handful of
+/// children, and this uses no parent or sibling call.
+fn colon_row(def: &tree_sitter::Node, body: &tree_sitter::Node) -> usize {
+    let mut before = body.start_position().row;
+    for i in 0..def.child_count() {
+        match def.child(i) {
+            Some(c) if c.id() == body.id() => break,
+            Some(c) => before = c.end_position().row,
+            None => break,
+        }
+    }
+    before
 }
 
 #[cfg(test)]
@@ -666,6 +1246,17 @@ async def coro(): pass
         review_testkit::with_timeout(Duration::from_secs(60), what, f)
     }
 
+    /// `(what, language, source, definitions, `f` identifiers, kind of the
+    /// definition around each `f`)`.
+    type Deep = (
+        &'static str,
+        Language,
+        String,
+        usize,
+        usize,
+        Option<SymKind>,
+    );
+
     /// Deep nesting followed by many flat uses is linear: the node count is at
     /// most `walk_cap`, the stack of open definitions is popped as it goes, and
     /// the call returns inside a time limit. A walk that climbed with `parent`
@@ -695,9 +1286,7 @@ async def coro(): pass
             ")".repeat(20_000)
         );
         let py_calls = format!("{}{}\n", "f(".repeat(20_000), ")".repeat(20_000));
-        // (what, language, source, definitions, `f` identifiers, kind of the
-        // definition around each `f`)
-        let cases: Vec<(&str, Language, String, usize, usize, Option<SymKind>)> = vec![
+        let cases: Vec<Deep> = vec![
             (
                 "rs mods",
                 Language::Rust,

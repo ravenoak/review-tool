@@ -59,11 +59,15 @@ thread_local! {
     /// A walk cap that replaces `facts::walk_cap` while it is `Some`, so a test
     /// can force `extract` to give up on a side.
     pub(crate) static WALK_CAP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-    /// One entry for each side `symbols::collect` ran on, on this thread: the
-    /// room it was given, and `(definitions, records, cut)` when it found symbols.
-    pub(crate) static COLLECTED: std::cell::RefCell<Vec<(usize, Option<(usize, usize, bool)>)>> =
+    /// One entry for each side `symbols::collect` ran on, on this thread.
+    pub(crate) static COLLECTED: std::cell::RefCell<Vec<Collected>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
+
+/// What `symbols::collect` was given and found for one side: the room for
+/// records, and `(definitions, records, cut)` when it found symbols.
+#[cfg(test)]
+pub(crate) type Collected = (usize, Option<(usize, usize, bool)>);
 
 /// The most nodes a walk of a side of `len` bytes may visit (R62). Tests can
 /// replace it.
@@ -176,12 +180,16 @@ struct Parsed {
     /// The symbols of each side that parsed clean and whose walk finished (R75),
     /// from the same parse as the facts (R62). Read by the changed-symbol stage
     /// (Task 30).
+    #[allow(dead_code)]
     old_symbols: Option<Rc<Symbols>>,
+    #[allow(dead_code)]
     new_symbols: Option<Rc<Symbols>>,
     /// A side that parsed clean has no symbols because its walk passed the cap:
-    /// `graph.incomplete` gets `symbols_walk` (Task 31).
+    /// `graph.incomplete` gets `symbols_walk` (read in Task 31).
+    #[allow(dead_code)]
     symbols_walk: bool,
-    /// An index was cut at the record cap: `uses_records` (Task 32).
+    /// An index was cut at the record cap: `uses_records` (read in Task 32).
+    #[allow(dead_code)]
     idents_cut: bool,
 }
 
@@ -2009,10 +2017,7 @@ mod tests {
 
     use super::COLLECTED;
 
-    /// `(room, Some((definitions, records, cut)))` for each side collected.
-    type Seen = Vec<(usize, Option<(usize, usize, bool)>)>;
-
-    fn collected_after<T>(f: impl FnOnce() -> T) -> (T, Seen) {
+    fn collected_after<T>(f: impl FnOnce() -> T) -> (T, Vec<super::Collected>) {
         COLLECTED.with(|c| c.borrow_mut().clear());
         let out = f();
         (out, COLLECTED.with(|c| c.borrow().clone()))
