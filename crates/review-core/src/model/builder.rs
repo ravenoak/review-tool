@@ -419,11 +419,13 @@ fn analyze_unit(
 /// language is by the new path, the old one for a deleted file.
 ///
 /// Each side of a pair of blobs is charged the larger of its length and the
-/// bytes served for it, once for each language (R56): the lengths before the
-/// parse, and the rest after each side. When the lengths would pass the budget,
-/// this file and every later file that needs a parse is `parse_budget_exceeded`
-/// and nothing is parsed. When the served bytes pass it, this file keeps its
-/// verdict and every later file is refused. The first answer of a pair in a
+/// bytes served for it, once for each language (R56). Before a side is parsed
+/// its length is checked against the budget that is left: if it does not fit,
+/// the file is `parse_budget_exceeded` (even if the side before it was clean) and
+/// so is every later file, and nothing more is parsed. After a side, the charge
+/// is topped up to the bytes served; if that passes the budget the side keeps its
+/// verdict and the budget is spent for the next side and every later file. So one
+/// file overshoots by at most one side's cap. The first answer of a pair in a
 /// language is reused.
 fn parse_reason(
     c: &FileChange,
@@ -448,40 +450,43 @@ fn parse_reason(
         .into_iter()
         .filter_map(|(oid, bytes)| oid.map(|_| bytes.as_slice()))
         .collect();
-    // A side over the parse cap is never parsed and costs no charge (F4): the
-    // file is `parse_budget_exceeded` without that side counting against the
-    // budget, which is for work. The sides before it are parsed as usual (the
-    // old side comes first, so an oversize old side hides the new one).
-    let over = sides.iter().position(|s| s.len() > MAX_PARSE_SIDE_BYTES);
-    let sides = &sides[..over.unwrap_or(sides.len())];
-    // The lengths are checked before anything is parsed.
-    let bytes = sides.iter().map(|s| s.len() as u64).sum::<u64>();
-    let answer =
-        if work.parse_spent || work.parse_used.saturating_add(bytes) > opts.max_total_parse_bytes {
+    // The old side comes first (R55), and a side that is not clean ends the file.
+    // Before each side, its length is checked against what is left of the
+    // budget, so one file overshoots by at most one side's cap (F3). A side over
+    // the parse cap is never parsed and costs no charge (F4): the file is
+    // `parse_budget_exceeded` without that side counting against the budget,
+    // which is for work.
+    let mut answer = None;
+    for side in sides {
+        let len = side.len() as u64;
+        if side.len() > MAX_PARSE_SIDE_BYTES {
+            answer = Some(Reason::ParseBudgetExceeded);
+            break;
+        }
+        // A side with nothing in it costs nothing, and the file is refused only
+        // if the budget was spent before it.
+        if work.parse_spent || work.parse_used.saturating_add(len) > opts.max_total_parse_bytes {
             work.parse_spent = true;
-            Some(Reason::ParseBudgetExceeded)
-        } else {
-            // Each side is charged the larger of its length and the bytes the lexer
-            // served for it (R56): the length now, and the rest after the parse. The
-            // file that passes the budget while it is parsed keeps its verdict, and
-            // every later file is refused. Both sides are parsed, up to the first
-            // that is not clean, as one file.
-            work.parse_used += bytes;
-            let mut answer = None;
-            for side in sides {
-                let (verdict, counters) = work.parsers.check_counted(lang, side);
-                let extra = counters.served.saturating_sub(side.len() as u64);
-                work.parse_used = work.parse_used.saturating_add(extra);
-                if work.parse_used > opts.max_total_parse_bytes {
-                    work.parse_spent = true;
-                }
-                if let Some(reason) = verdict.reason() {
-                    answer = Some(reason);
-                    break;
-                }
-            }
-            answer.or(over.map(|_| Reason::ParseBudgetExceeded))
-        };
+            answer = Some(Reason::ParseBudgetExceeded);
+            break;
+        }
+        // The side is charged the larger of its length and the bytes the lexer
+        // served for it (R56): the length now, and the rest after the parse. If
+        // that passes the budget the side keeps its verdict, and the next side
+        // and every later file are refused.
+        work.parse_used += len;
+        let (verdict, counters) = work.parsers.check_counted(lang, side);
+        work.parse_used = work
+            .parse_used
+            .saturating_add(counters.served.saturating_sub(len));
+        if work.parse_used > opts.max_total_parse_bytes {
+            work.parse_spent = true;
+        }
+        if let Some(reason) = verdict.reason() {
+            answer = Some(reason);
+            break;
+        }
+    }
     work.parsed.insert(key, answer);
     answer
 }
@@ -1093,30 +1098,31 @@ mod tests {
     #[test]
     fn a_pair_seen_again_is_parsed_and_charged_once() {
         let (repo, base, head) = same_pair_two_languages();
-        let lens = (BOTH.len() + BOTH_EDITED.len()) as u64;
-        let python: u64 = [BOTH, BOTH_EDITED]
-            .into_iter()
-            .map(|s| {
-                let served = crate::parse::Parsers::new()
-                    .check_counted(crate::model::language::Language::Python, s)
-                    .1
-                    .served;
-                served.max(s.len() as u64)
-            })
-            .sum();
-        // Room for the Python charge and the lengths of the Rust pair.
+        let charge = |lang| -> u64 {
+            [BOTH, BOTH_EDITED]
+                .into_iter()
+                .map(|s| {
+                    let served = crate::parse::Parsers::new().check_counted(lang, s).1.served;
+                    served.max(s.len() as u64)
+                })
+                .sum()
+        };
+        let python = charge(crate::model::language::Language::Python);
+        let rust = charge(crate::model::language::Language::Rust);
+        // Room for the Python charge and the Rust charge.
         let opts = Options {
-            max_total_parse_bytes: python + lens,
+            max_total_parse_bytes: python + rust,
             ..Options::default()
         };
         reset_parses();
         let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
         assert_eq!(sides_parsed(), 4, "Python twice, Rust twice, never a third");
         assert!(m.not_analyzed.is_empty(), "{:?}", m.not_analyzed);
-        // One byte short: the Rust pair is refused before it is parsed. Charging
-        // the Python name three times would have starved `x2.py` too.
+        // One byte short of the Rust old side: the Rust pair is refused before
+        // it is parsed. Charging the Python name three times would have starved
+        // `x2.py` too.
         let opts = Options {
-            max_total_parse_bytes: python + lens - 1,
+            max_total_parse_bytes: python + BOTH.len() as u64 - 1,
             ..Options::default()
         };
         reset_parses();
@@ -1301,7 +1307,9 @@ mod tests {
         let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
         assert_eq!(reasons_of(&m, "a.py"), [], "it keeps its verdict");
         assert_eq!(reasons_of(&m, "b.py"), [Reason::ParseBudgetExceeded]);
-        assert_eq!(sides_parsed(), 2, "only a.py was parsed");
+        // a.py has both sides parsed. b.py has its old side parsed, which fits,
+        // and its new side refused (R56, checked before each side).
+        assert_eq!(sides_parsed(), 3, "a.py twice, b.py's old side once");
     }
 
     /// The capacity of the default budget for honest source: valid Python and

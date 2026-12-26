@@ -57,10 +57,13 @@ pub struct Options {
     /// parses, the charge is the larger of the side's length and the bytes the
     /// parser served for it (a lexer that re-scans asks for the input again, so
     /// the bytes served measure its work; a normal file serves 1.0 to 1.9 times
-    /// its length). The lengths are checked before a pair is parsed and the rest
-    /// is added after each side. Once the total would pass it or does, every
-    /// later file gets `parse_budget_exceeded` and no parse, in file order, like
-    /// the diff budgets (R30, R36); the file that tipped it keeps its verdict.
+    /// its length). Before each side is parsed its length is checked, and the rest
+    /// is added after it. A side that does not fit makes the file
+    /// `parse_budget_exceeded` (even when its first side was clean), and once the
+    /// total passes the limit every later file gets it too, with no parse, in
+    /// file order, like the diff budgets (R30, R36); a side that tipped it keeps
+    /// its verdict. The total ends past the limit by at most one side's cap. A
+    /// side over 1 MiB is never parsed and not charged.
     /// A pair seen again in the same language is charged once. It bounds the
     /// lexer work and, with the callback cap, the parse actions of the whole
     /// model, with counters only: no clock (I5). Must be above 0.
