@@ -1,0 +1,179 @@
+---
+source: crates/review-cli/tests/cli.rs
+expression: redact(out.stdout_text())
+---
+{
+  "schema_version": 0,
+  "analyzer_version": "[redacted]",
+  "revisions": {
+    "base": "9bc116e3d07d547c0b0d2371c87f3e6fdaf53415",
+    "head": "512f9f38f892b40f1cbc65a70ebe7a09edb253bc",
+    "merge_base": "9bc116e3d07d547c0b0d2371c87f3e6fdaf53415"
+  },
+  "rules": {
+    "explicit": false,
+    "oids": [
+      "9bc116e3d07d547c0b0d2371c87f3e6fdaf53415"
+    ]
+  },
+  "config": {
+    "source": "builtin",
+    "path": ".review-tool/config.toml",
+    "oid": null
+  },
+  "files": [
+    {
+      "status": "modified",
+      "old_path": "src/endings.txt",
+      "new_path": "src/endings.txt",
+      "old_path_bytes_hex": "7372632f656e64696e67732e747874",
+      "new_path_bytes_hex": "7372632f656e64696e67732e747874",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "85c30401ce288f253613cb07ee32e62128089caa",
+      "new_oid": "b4ec4d1f30d56e5f6c7f71191766764535a9b2e2",
+      "similarity_percent": null
+    },
+    {
+      "status": "modified",
+      "old_path": "src/indent.py",
+      "new_path": "src/indent.py",
+      "old_path_bytes_hex": "7372632f696e64656e742e7079",
+      "new_path_bytes_hex": "7372632f696e64656e742e7079",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "9b4765cd7a2fcafda427a8d6566084dfd0024214",
+      "new_oid": "65acad315ccca25416c165374a8356d5c0bbe9da",
+      "similarity_percent": null
+    },
+    {
+      "status": "modified",
+      "old_path": "src/joined.rs",
+      "new_path": "src/joined.rs",
+      "old_path_bytes_hex": "7372632f6a6f696e65642e7273",
+      "new_path_bytes_hex": "7372632f6a6f696e65642e7273",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "59949b5df74cc6bae3888e54ae5fce6c57f190de",
+      "new_oid": "2195ea2fc63b5932de4ee4302753500fd77190ac",
+      "similarity_percent": null
+    },
+    {
+      "status": "modified",
+      "old_path": "src/layout.rs",
+      "new_path": "src/layout.rs",
+      "old_path_bytes_hex": "7372632f6c61796f75742e7273",
+      "new_path_bytes_hex": "7372632f6c61796f75742e7273",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "27a28c2b7bad62db282862d5ab89e476ae66e570",
+      "new_oid": "e447c1fbe1bd592324882c1a923cdc411c570766",
+      "similarity_percent": null
+    },
+    {
+      "status": "modified",
+      "old_path": "src/trailing.txt",
+      "new_path": "src/trailing.txt",
+      "old_path_bytes_hex": "7372632f747261696c696e672e747874",
+      "new_path_bytes_hex": "7372632f747261696c696e672e747874",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "85c30401ce288f253613cb07ee32e62128089caa",
+      "new_oid": "5fdeaaa89af4870f7e091de17d4efa353c7a9ac3",
+      "similarity_percent": null
+    },
+    {
+      "status": "modified",
+      "old_path": "src/value.rs",
+      "new_path": "src/value.rs",
+      "old_path_bytes_hex": "7372632f76616c75652e7273",
+      "new_path_bytes_hex": "7372632f76616c75652e7273",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "27a28c2b7bad62db282862d5ab89e476ae66e570",
+      "new_oid": "59c30db5223d5caf756e8761acfc9ae2c8caf6ac",
+      "similarity_percent": null
+    }
+  ],
+  "hunks": [
+    {
+      "id": "0ed87af747813b922da492a049004914e200d454915888cdf1350fd3449f736b",
+      "fingerprint": "7cb97a7b5887c570261dbd0a9f2b0c0b63a652ebf77d8aa4b45e7fae4dc4f513",
+      "file": 0,
+      "old_start": 0,
+      "old_len": 3,
+      "new_start": 0,
+      "new_len": 3,
+      "change_kind": "edit",
+      "content_kind": "prose",
+      "tier": "t2",
+      "flags": []
+    },
+    {
+      "id": "9876c6e3a268c40dd4b1a3a5b25cbb73f18eefaf62b649376c3678cc5df5e4cc",
+      "fingerprint": "860dd0a68f39d3505fdc3646d24516aa5b2751b2db99d3a45dd8fd12879b4c91",
+      "file": 1,
+      "old_start": 3,
+      "old_len": 1,
+      "new_start": 3,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
+    },
+    {
+      "id": "d9fc49e2246fbb251b4a95c7d8c5fb1e8caef84b1883b863975f87a6319b1306",
+      "fingerprint": "a3b42abc98e62684111e43d42a561a1f3d64601cb695c09c84b448453f3a6e17",
+      "file": 2,
+      "old_start": 0,
+      "old_len": 1,
+      "new_start": 0,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
+    },
+    {
+      "id": "1d1a1ca4c59b2dc6076f82fa20e91aa922b7e45dc46e978ab8ad57c5a13b7732",
+      "fingerprint": "a1e671f10ff17b71ef83b8153b73f36caf34f78255f2f3b171ca4e28a9c5f89c",
+      "file": 3,
+      "old_start": 1,
+      "old_len": 5,
+      "new_start": 1,
+      "new_len": 7,
+      "change_kind": "whitespace_only",
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
+    },
+    {
+      "id": "03d76d1844c89dca704ba87a770266caf61569fcd1633e3f34496a510d6616aa",
+      "fingerprint": "86e1213e7ad2dd28334d47af73d54e88a1cfcf1dead7355dbacba0af5bd3c969",
+      "file": 4,
+      "old_start": 1,
+      "old_len": 1,
+      "new_start": 1,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "prose",
+      "tier": "t2",
+      "flags": []
+    },
+    {
+      "id": "bd9e9e2c4d149b6d37164dd996870c2b088b80cdde90aadac4b60fcb11c80cf8",
+      "fingerprint": "fcdca24d559680b4dfda203e6997c1db092d36b44392e032a96b0440a6242158",
+      "file": 5,
+      "old_start": 1,
+      "old_len": 5,
+      "new_start": 1,
+      "new_len": 7,
+      "change_kind": "edit",
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
+    }
+  ],
+  "not_analyzed": []
+}

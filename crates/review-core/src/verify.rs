@@ -17,9 +17,12 @@ use crate::model::flags::{
     exact_into_lock, hunk_content_flags, is_cargo_lock, lock_baseline, lock_new_source,
     lock_not_compared, read_head_attrs,
 };
+use crate::model::kinds::kind_allowed;
 use crate::model::language::{language_for_path, unsupported_language};
 use crate::model::rules::read_rule_sources;
-use crate::model::{ModelFile, ModelHunk, Reason, change_kind_of, is_binary, is_lfs_pointer};
+use crate::model::{
+    ChangeKind, ModelFile, ModelHunk, Reason, change_kind_of, is_binary, is_lfs_pointer,
+};
 use crate::repo::is_full_oid_hex;
 use crate::{Error, Model, Options, Repo, apply_hunks, build_model, validate_hunks};
 
@@ -48,7 +51,7 @@ fn is_zero(h: &ModelHunk) -> bool {
 }
 
 /// Lowercase hex to bytes, or `None` if it is not that.
-fn unhex(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) {
         return None;
     }
@@ -112,7 +115,8 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 /// 5. The rule sources, `config.error`, and the tier and flags of each hunk,
 ///    recomputed from the model's own paths with the function the engine uses
 ///    (R40 to R46): `rules_oids`, `config_error_mismatch`, `tier_mismatch`,
-///    `change_kind_mismatch`, `content_kind_mismatch`, `flags_mismatch`.
+///    `change_kind_mismatch`, `confidence_mismatch`, `content_kind_mismatch`,
+///    `flags_mismatch`.
 /// 6. `recompute`: `build_model` over the revisions the model records (not
 ///    ref names) must give a model equal to this one. This catches everything
 ///    the checks above cannot see: fingerprints, ids, modes, oids of files
@@ -161,9 +165,15 @@ fn independent_checks_with_lock_cap(
 /// `glob_work_exceeded` if the meter, run over the model's files in their
 /// order, is spent. Codes: `rules_oids` (the list is not the one the commits
 /// and `--rules` give), `config_error_mismatch`, `tier_mismatch`,
-/// `change_kind_mismatch` (ADR 0011: from the model's own file fields),
-/// `content_kind_mismatch` (the kind of the path that names the file, R46) and
-/// `flags_mismatch`.
+/// `change_kind_mismatch` (ADR 0011, R67: `edit` and `renamed` must equal what
+/// the model's own file fields give; `moved`, `whitespace_only` and `mechanical`
+/// need an eligible hunk with lines, `whitespace_only` a Rust path and `moved` a
+/// Rust or Python path, by the new path, else the old one; `whitespace_only` and
+/// `moved` also need a hunk that is not `generated` or `lockfile` in a file with no
+/// note in `not_analyzed` but `rename_limit_exceeded`), `confidence_mismatch`
+/// (`confidence_milli` is present exactly on `mechanical` hunks and is at most
+/// 1000), `content_kind_mismatch` (the kind of the path that names the file,
+/// R46) and `flags_mismatch`.
 ///
 /// The commits are resolved from the recorded revisions and the merge base is
 /// computed again, not read from the model. Linear in the files and hunks of the
@@ -215,6 +225,9 @@ fn check_classification(
             format!("expected {}", config.error.as_deref().unwrap_or("none")),
         ));
     }
+    // A file whose note stops the proofs takes no `whitespace_only` and no `moved`
+    // (R67). `rename_limit_exceeded` keeps the proofs.
+    let unproven = claimed(model, |r| r != Reason::RenameLimitExceeded);
     for (i, h) in model.hunks.iter().enumerate() {
         // `hunk_file_range` was checked with the structure.
         let Some(file) = classified.files.get(h.file) else {
@@ -231,8 +244,32 @@ fn check_classification(
             .files
             .get(h.file)
             .ok_or_else(|| fail("hunk_file_range", format!("hunk {i}")))?;
-        if h.change_kind != change_kind_of(model_file, is_zero(h)) {
+        // `edit` and `renamed` come from the file's fields. The three labels are
+        // allowed only where R61 and R67 say; whether one is true is the
+        // recompute's to decide.
+        let kind_ok = match h.change_kind {
+            ChangeKind::Edit | ChangeKind::Renamed => {
+                h.change_kind == change_kind_of(model_file, is_zero(h))
+            }
+            kind => kind_allowed(
+                kind,
+                h,
+                model_file,
+                is_zero(h),
+                unproven.get(h.file).copied().unwrap_or(true),
+            ),
+        };
+        if !kind_ok {
             return Err(fail("change_kind_mismatch", format!("hunk {i}")));
+        }
+        // A confidence belongs to `mechanical` hunks only, from 0 to 1000.
+        let confidence_ok = match (h.change_kind, h.confidence_milli) {
+            (ChangeKind::Mechanical, Some(c)) => c <= 1000,
+            (ChangeKind::Mechanical, None) => false,
+            (_, c) => c.is_none(),
+        };
+        if !confidence_ok {
+            return Err(fail("confidence_mismatch", format!("hunk {i}")));
         }
         if h.content_kind != file.content_kind {
             return Err(fail("content_kind_mismatch", format!("hunk {i}")));
@@ -2075,6 +2112,428 @@ mod tests {
                 code_of(check_conservation(s.repo.path(), &m, &opts)),
                 "recompute",
                 "{name}"
+            );
+        }
+    }
+
+    // ---- M1.4: the change kinds (R61, R67, ADR 0023) ----
+
+    /// A repo with one hunk of each case: an eligible Rust file (`src/value.rs`),
+    /// a Python file, a Go file and a text file, a governance file (`t0`), a
+    /// Rust file with a flagged line, a file whose mode changes with an edit, and
+    /// an exact rename (a zero-line hunk). The model is the honest one: every
+    /// hunk is `edit` or `renamed`, and `confidence_milli` is absent.
+    fn kinds_scenario() -> (review_testkit::Scenario, crate::Model) {
+        let mut repo = RepoBuilder::new();
+        let rust = |n: u32| format!("fn v() -> u32 {{\n    {n}\n}}\n").into_bytes();
+        repo.write("src/value.rs", &rust(1));
+        repo.write("src/tool.py", b"def f():\n    return 1\n");
+        repo.write("src/main.go", b"package main\n\nvar x = 1\n");
+        repo.write("notes.txt", b"one\n");
+        repo.write(".github/workflows/ci.yml", b"name: ci\non: push\n");
+        repo.write("src/flag.rs", b"fn g() {}\n");
+        repo.write("run.sh", b"echo one\n");
+        repo.write("old.txt", b"the same text, moved to a new name\n");
+        let base = repo.commit("base");
+        repo.write("src/value.rs", &rust(2));
+        repo.write("src/tool.py", b"def f():\n    return 2\n");
+        repo.write("src/main.go", b"package main\n\nvar x = 2\n");
+        repo.write("notes.txt", b"two\n");
+        repo.write(".github/workflows/ci.yml", b"name: ci\non: pull_request\n");
+        repo.write("src/flag.rs", "fn g() {}\n// \u{202e}x\n".as_bytes());
+        repo.write("run.sh", b"echo two\n");
+        repo.chmod_x("run.sh");
+        repo.remove("old.txt");
+        repo.write("new.txt", b"the same text, moved to a new name\n");
+        let head = repo.commit("head");
+        let s = review_testkit::Scenario { repo, base, head };
+        let m = build_model(s.repo.path(), &s.base, &s.head, None, &Options::default()).unwrap();
+        (s, m)
+    }
+
+    /// Set the kind of the hunks of `path`. `Mechanical` also gets a confidence,
+    /// so that the label is the only thing wrong.
+    fn forge(m: &mut crate::Model, path: &str, kind: crate::ChangeKind) {
+        let file = index_of(m, path);
+        let mut n = 0;
+        for h in m.hunks.iter_mut().filter(|h| h.file == file) {
+            h.change_kind = kind;
+            h.confidence_milli = (kind == crate::ChangeKind::Mechanical).then_some(500);
+            n += 1;
+        }
+        assert!(n > 0, "no hunk for {path}");
+    }
+
+    const NEW_KINDS: [crate::ChangeKind; 3] = [
+        crate::ChangeKind::Moved,
+        crate::ChangeKind::WhitespaceOnly,
+        crate::ChangeKind::Mechanical,
+    ];
+
+    /// `independent_checks` on a copy of the honest model with `path` forged.
+    fn forged(
+        s: &review_testkit::Scenario,
+        honest: &crate::Model,
+        path: &str,
+        kind: crate::ChangeKind,
+    ) -> Result<(), Error> {
+        let mut m = honest.clone();
+        forge(&mut m, path, kind);
+        independent(&s.repo, &m, &Options::default())
+    }
+
+    #[test]
+    fn the_kinds_scenario_is_what_the_tests_below_assume() {
+        let (s, m) = kinds_scenario();
+        independent(&s.repo, &m, &Options::default()).expect("independent checks");
+        check_conservation(s.repo.path(), &m, &Options::default()).expect("check");
+        let hunk_of = |path: &str| {
+            let file = index_of(&m, path);
+            m.hunks.iter().find(|h| h.file == file).unwrap()
+        };
+        assert_eq!(hunk_of("src/value.rs").tier, crate::Tier::T2);
+        assert!(hunk_of("src/value.rs").flags.is_empty());
+        assert_eq!(hunk_of(".github/workflows/ci.yml").tier, crate::Tier::T0);
+        assert_eq!(hunk_of("src/flag.rs").flags, [crate::Flag::Bidi]);
+        assert_eq!(hunk_of("run.sh").change_kind, crate::ChangeKind::Edit);
+        assert_eq!(
+            m.files[index_of(&m, "run.sh")].old_mode.as_deref(),
+            Some("100644")
+        );
+        assert_eq!(
+            m.files[index_of(&m, "run.sh")].new_mode.as_deref(),
+            Some("100755")
+        );
+        let renamed = hunk_of("new.txt");
+        assert_eq!(renamed.change_kind, crate::ChangeKind::Renamed);
+        assert!(is_zero(renamed));
+    }
+
+    /// The verifier accepts each of the three kinds on an eligible Rust hunk, so
+    /// the failures below come from the check and not from a blanket refusal.
+    /// Python takes `moved` and `mechanical`, and a Go or text file only
+    /// `mechanical` (R67).
+    #[test]
+    fn the_verifier_accepts_a_kind_where_the_language_allows_it() {
+        use crate::ChangeKind::{Mechanical, Moved, WhitespaceOnly};
+        let (s, m) = kinds_scenario();
+        let table = [
+            ("src/value.rs", [true, true, true]),
+            ("src/tool.py", [true, false, true]),
+            ("src/main.go", [false, false, true]),
+            ("notes.txt", [false, false, true]),
+        ];
+        for (path, want) in table {
+            for (kind, ok) in [Moved, WhitespaceOnly, Mechanical].into_iter().zip(want) {
+                let got = forged(&s, &m, path, kind);
+                if ok {
+                    got.unwrap_or_else(|e| panic!("{path} {kind:?}: {e}"));
+                } else {
+                    assert_eq!(code_of(got), "change_kind_mismatch", "{path} {kind:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_forged_label_on_a_t0_hunk_fails_change_kind_mismatch() {
+        let (s, m) = kinds_scenario();
+        forged(&s, &m, "src/value.rs", crate::ChangeKind::WhitespaceOnly).expect("control");
+        for kind in NEW_KINDS {
+            assert_eq!(
+                code_of(forged(&s, &m, ".github/workflows/ci.yml", kind)),
+                "change_kind_mismatch",
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_forged_whitespace_only_on_a_python_hunk_fails() {
+        let (s, m) = kinds_scenario();
+        forged(&s, &m, "src/value.rs", crate::ChangeKind::WhitespaceOnly).expect("rust is fine");
+        assert_eq!(
+            code_of(forged(
+                &s,
+                &m,
+                "src/tool.py",
+                crate::ChangeKind::WhitespaceOnly
+            )),
+            "change_kind_mismatch"
+        );
+    }
+
+    #[test]
+    fn a_forged_moved_on_a_go_or_text_file_fails() {
+        let (s, m) = kinds_scenario();
+        forged(&s, &m, "src/value.rs", crate::ChangeKind::Moved).expect("rust is fine");
+        forged(&s, &m, "src/tool.py", crate::ChangeKind::Moved).expect("python is fine");
+        for path in ["src/main.go", "notes.txt"] {
+            assert_eq!(
+                code_of(forged(&s, &m, path, crate::ChangeKind::Moved)),
+                "change_kind_mismatch",
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_forged_label_on_a_flagged_hunk_fails() {
+        let (s, m) = kinds_scenario();
+        for kind in NEW_KINDS {
+            assert_eq!(
+                code_of(forged(&s, &m, "src/flag.rs", kind)),
+                "change_kind_mismatch",
+                "{kind:?}"
+            );
+        }
+        forged(&s, &m, "src/value.rs", crate::ChangeKind::Mechanical).expect("control");
+    }
+
+    #[test]
+    fn a_forged_label_on_a_mode_change_file_fails() {
+        let (s, m) = kinds_scenario();
+        for kind in NEW_KINDS {
+            assert_eq!(
+                code_of(forged(&s, &m, "run.sh", kind)),
+                "change_kind_mismatch",
+                "{kind:?}"
+            );
+        }
+        forged(&s, &m, "notes.txt", crate::ChangeKind::Mechanical).expect("control");
+    }
+
+    #[test]
+    fn a_forged_label_on_a_zero_line_hunk_fails() {
+        let (s, m) = kinds_scenario();
+        forged(&s, &m, "src/value.rs", crate::ChangeKind::Moved).expect("control");
+        for kind in NEW_KINDS {
+            assert_eq!(
+                code_of(forged(&s, &m, "new.txt", kind)),
+                "change_kind_mismatch",
+                "{kind:?}"
+            );
+        }
+        // `edit` on the exact rename is the old failure, still.
+        assert_eq!(
+            code_of(forged(&s, &m, "new.txt", crate::ChangeKind::Edit)),
+            "change_kind_mismatch"
+        );
+        // `renamed` on a hunk with lines is the old failure, still.
+        assert_eq!(
+            code_of(forged(&s, &m, "src/value.rs", crate::ChangeKind::Renamed)),
+            "change_kind_mismatch"
+        );
+    }
+
+    /// A repo for the labels that the engine can never produce (F6 of the M1.4
+    /// review): a generated Rust file (`gen/g.rs`, by the config of the base
+    /// commit), a lockfile, a Rust file whose new side does not parse
+    /// (`src/broken.rs`, so `parse_error` is in `not_analyzed`), and a clean one
+    /// (`src/ok.rs`). The model is the honest one.
+    fn unproven_scenario() -> (review_testkit::Scenario, crate::Model) {
+        let mut repo = RepoBuilder::new();
+        let rust = |n: u32| format!("fn v() -> u32 {{\n    {n}\n}}\n").into_bytes();
+        repo.write(
+            ".review-tool/config.toml",
+            b"version = 1\ngenerated = ['gen/**']\n",
+        );
+        repo.write("gen/g.rs", &rust(1));
+        repo.write("src/ok.rs", &rust(1));
+        repo.write("src/broken.rs", &rust(1));
+        repo.write("Cargo.lock", b"# one\n");
+        let base = repo.commit("base");
+        repo.write("gen/g.rs", &rust(2));
+        repo.write("src/ok.rs", &rust(2));
+        repo.write("src/broken.rs", b"fn v() -> u32 {\n    (\n}\n");
+        repo.write("Cargo.lock", b"# two\n");
+        let head = repo.commit("head");
+        let s = review_testkit::Scenario { repo, base, head };
+        let m = build_model(s.repo.path(), &s.base, &s.head, None, &Options::default()).unwrap();
+        (s, m)
+    }
+
+    #[test]
+    fn the_unproven_scenario_is_what_the_tests_below_assume() {
+        use crate::ContentKind;
+        let (s, m) = unproven_scenario();
+        independent(&s.repo, &m, &Options::default()).expect("independent checks");
+        check_conservation(s.repo.path(), &m, &Options::default()).expect("check");
+        let hunk_of = |path: &str| {
+            let file = index_of(&m, path);
+            m.hunks.iter().find(|h| h.file == file).unwrap()
+        };
+        assert_eq!(hunk_of("gen/g.rs").content_kind, ContentKind::Generated);
+        assert_eq!(hunk_of("Cargo.lock").content_kind, ContentKind::Lockfile);
+        assert_eq!(hunk_of("src/ok.rs").content_kind, ContentKind::Code);
+        let broken = index_of(&m, "src/broken.rs");
+        let reasons: Vec<Reason> = m
+            .not_analyzed
+            .iter()
+            .filter(|n| n.file == broken)
+            .map(|n| n.reason)
+            .collect();
+        assert_eq!(reasons, [Reason::ParseError]);
+        assert!(m.not_analyzed.iter().all(|n| n.file == broken));
+    }
+
+    /// The engine sets no proof on a generated file (R57), so a model that says
+    /// `whitespace_only` or `moved` there is forged. `mechanical` is a text
+    /// match, and the engine groups any text file.
+    #[test]
+    fn a_forged_whitespace_only_on_a_generated_hunk_fails() {
+        use crate::ChangeKind::{Mechanical, Moved, WhitespaceOnly};
+        let (s, m) = unproven_scenario();
+        forged(&s, &m, "src/ok.rs", WhitespaceOnly).expect("control: a clean Rust file");
+        forged(&s, &m, "src/ok.rs", Moved).expect("control: a clean Rust file");
+        forged(&s, &m, "gen/g.rs", Mechanical).expect("control: mechanical is allowed");
+        for kind in [WhitespaceOnly, Moved] {
+            assert_eq!(
+                code_of(forged(&s, &m, "gen/g.rs", kind)),
+                "change_kind_mismatch",
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_forged_moved_on_a_lockfile_hunk_fails() {
+        use crate::ChangeKind::{Mechanical, Moved, WhitespaceOnly};
+        use crate::ContentKind::Lockfile;
+        let (s, m) = unproven_scenario();
+        forged(&s, &m, "Cargo.lock", Mechanical).expect("control: mechanical is allowed");
+        for kind in [WhitespaceOnly, Moved] {
+            assert_eq!(
+                code_of(forged(&s, &m, "Cargo.lock", kind)),
+                "change_kind_mismatch",
+                "lockfile {kind:?}"
+            );
+        }
+        // No lockfile name has a grammar, so the line above is refused by the
+        // path already. A model that gives a Rust path the lockfile content kind
+        // is refused by the label, ahead of `content_kind_mismatch`.
+        for kind in [WhitespaceOnly, Moved] {
+            let mut forged = m.clone();
+            let file = index_of(&forged, "src/ok.rs");
+            for h in forged.hunks.iter_mut().filter(|h| h.file == file) {
+                h.change_kind = kind;
+                h.content_kind = Lockfile;
+            }
+            assert_eq!(
+                code_of(independent(&s.repo, &forged, &Options::default())),
+                "change_kind_mismatch",
+                "rust path with the lockfile kind {kind:?}"
+            );
+        }
+    }
+
+    /// A file with a note in `not_analyzed` that stops the proofs (here
+    /// `parse_error`) takes no `whitespace_only` and no `moved`.
+    #[test]
+    fn a_forged_label_in_a_not_analyzed_file_fails() {
+        use crate::ChangeKind::{Mechanical, Moved, WhitespaceOnly};
+        let (s, m) = unproven_scenario();
+        forged(&s, &m, "src/ok.rs", WhitespaceOnly).expect("control: a clean Rust file");
+        forged(&s, &m, "src/broken.rs", Mechanical).expect("control: mechanical is allowed");
+        for kind in [WhitespaceOnly, Moved] {
+            assert_eq!(
+                code_of(forged(&s, &m, "src/broken.rs", kind)),
+                "change_kind_mismatch",
+                "{kind:?}"
+            );
+        }
+    }
+
+    /// `rename_limit_exceeded` is a note that the engine proves a label under
+    /// (the file is parsed and keeps its proofs), so it must not reject one.
+    #[test]
+    fn a_rename_limit_note_does_not_reject_a_label() {
+        use crate::ChangeKind::{Moved, WhitespaceOnly};
+        let (s, m) = unproven_scenario();
+        for kind in [WhitespaceOnly, Moved] {
+            let mut forged = m.clone();
+            claim(&mut forged, "src/ok.rs", Reason::RenameLimitExceeded);
+            let file = index_of(&forged, "src/ok.rs");
+            for h in forged.hunks.iter_mut().filter(|h| h.file == file) {
+                h.change_kind = kind;
+            }
+            // Only the independent checks run, so the claim itself is not
+            // judged here: the check that matters is that no label code fires.
+            match independent(&s.repo, &forged, &Options::default()) {
+                Ok(()) => {}
+                Err(e) => assert_ne!(code_of(Err(e)), "change_kind_mismatch", "{kind:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn confidence_is_present_exactly_on_mechanical_hunks() {
+        use crate::ChangeKind::{Edit, Mechanical, Renamed};
+        let (s, honest) = kinds_scenario();
+        let run = |path: &str, kind, confidence: Option<u16>| {
+            let mut m = honest.clone();
+            let file = index_of(&m, path);
+            for h in m.hunks.iter_mut().filter(|h| h.file == file) {
+                h.change_kind = kind;
+                h.confidence_milli = confidence;
+            }
+            independent(&s.repo, &m, &Options::default())
+        };
+        // The honest cases pass: no number on `edit` and `renamed`, and a number
+        // from 0 to 1000 on `mechanical`.
+        run("src/value.rs", Edit, None).expect("edit without");
+        run("new.txt", Renamed, None).expect("renamed without");
+        for c in [0, 1, 500, 1000] {
+            run("src/value.rs", Mechanical, Some(c)).unwrap_or_else(|e| panic!("{c}: {e}"));
+        }
+        // A number on any other kind, and none on `mechanical`.
+        for (path, kind) in [("src/value.rs", Edit), ("new.txt", Renamed)] {
+            assert_eq!(
+                code_of(run(path, kind, Some(500))),
+                "confidence_mismatch",
+                "{kind:?}"
+            );
+        }
+        for kind in [crate::ChangeKind::Moved, crate::ChangeKind::WhitespaceOnly] {
+            assert_eq!(
+                code_of(run("src/value.rs", kind, Some(500))),
+                "confidence_mismatch",
+                "{kind:?}"
+            );
+            run("src/value.rs", kind, None).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        }
+        assert_eq!(
+            code_of(run("src/value.rs", Mechanical, None)),
+            "confidence_mismatch",
+            "mechanical without"
+        );
+        // Over 1000, up to the largest value.
+        for c in [1001, 2000, u16::MAX] {
+            assert_eq!(
+                code_of(run("src/value.rs", Mechanical, Some(c))),
+                "confidence_mismatch",
+                "{c}"
+            );
+        }
+    }
+
+    /// A label on an eligible hunk is a statement about bytes. The independent
+    /// checks cannot tell a true one from a false one (R67), so they pass, and the
+    /// recompute, which builds the labels itself, refuses.
+    #[test]
+    fn a_forged_label_on_an_eligible_hunk_is_caught_by_the_recompute() {
+        let (s, honest) = kinds_scenario();
+        let opts = Options::default();
+        check_conservation(s.repo.path(), &honest, &opts).expect("honest model");
+        // `src/value.rs` changes `1` to `2`: no label is true for it.
+        for kind in NEW_KINDS {
+            let mut m = honest.clone();
+            forge(&mut m, "src/value.rs", kind);
+            independent(&s.repo, &m, &opts).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+            assert_eq!(
+                code_of(check_conservation(s.repo.path(), &m, &opts)),
+                "recompute",
+                "{kind:?}"
             );
         }
     }

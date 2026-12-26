@@ -45,3 +45,6 @@ Risks:
 
 ## Undo
 Drop the three reasons and the three crates, and keep the R54 rule as the design for a later try. The spec line "Tree-sitter budgets use the progress callback" is replaced by the recovery rule in this ADR.
+
+## Update
+Updated: 2026-12-25, M1.4 (ADR 0023, R62). R60 is read as: a tree is visible only inside the `parse_with` closure, which runs on a clean tree and drops it. `parse.rs` still returns no tree. The type of `R` stops a closure from returning a node, but `tree_sitter::Tree` is `Clone`, so `|t| t.clone()` compiles. The engine's closures return plain data only, and review and the type of `R` at the one engine caller keep that so, not the compiler. Every walk inside the closure is iterative and stops at `3 * len + 4096` nodes. `check_with` is `parse_with` with an empty closure, so the verdict, the served bytes and the callbacks are the same, and R56 charges once.

@@ -926,6 +926,7 @@ fn make_zero_line(m: &mut Model, path: &str) {
             content_kind,
             tier,
             flags,
+            confidence_milli: None,
         },
     );
 }
