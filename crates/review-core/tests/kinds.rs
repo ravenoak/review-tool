@@ -166,6 +166,33 @@ fn a_markdown_or_txt_file_is_never_moved_or_whitespace_only() {
     check(&s, &m);
 }
 
+/// A generated file is a label and is never parsed (R57), so no proof is made
+/// for it: the same re-indent in a file of the `generated` glob stays `edit`.
+#[test]
+fn a_generated_file_is_not_labeled() {
+    let mut repo = RepoBuilder::new();
+    repo.write(
+        ".review-tool/config.toml",
+        b"version = 1\ngenerated = ['gen/**']\n",
+    );
+    repo.write("gen/layout.rs", COMPACT.as_bytes());
+    repo.write("src/layout.rs", COMPACT.as_bytes());
+    let base = repo.commit("base");
+    repo.write("gen/layout.rs", SPREAD.as_bytes());
+    repo.write("src/layout.rs", SPREAD.as_bytes());
+    let head = repo.commit("re-indent both");
+    let s = Scenario { repo, base, head };
+    let m = build(&s);
+    assert_eq!(
+        hunks_of(&m, "gen/layout.rs")[0].content_kind,
+        review_core::ContentKind::Generated
+    );
+    assert!(all_are(&m, "gen/layout.rs", ChangeKind::Edit));
+    // The control: the same change outside the glob is labeled.
+    assert!(all_are(&m, "src/layout.rs", ChangeKind::WhitespaceOnly));
+    check(&s, &m);
+}
+
 // ---- moved ----
 
 const FN_A: &str = "fn alpha(x: u32) -> u32 {\n    x + 1\n}\n";
