@@ -84,6 +84,9 @@ pub(crate) struct Changes {
     /// The cap on (hunk, definition) links was reached and later links were
     /// dropped.
     pub cut: bool,
+    /// A definition of either side had no name or a name over `MAX_NAME_BYTES`
+    /// and was skipped (`symbols_names`): a change to it is not in `changed`.
+    pub names_skipped: bool,
 }
 
 /// The changed symbols of one file of the model, kept for the node stage.
@@ -126,7 +129,10 @@ pub(crate) fn changed_symbols(
     old_src: &[u8],
     new_src: &[u8],
     hunks: &[HunkRange],
+    room: usize,
 ) -> Changes {
+    // RED: `room` is not used yet.
+    let _ = room;
     changed_symbols_capped(lang, old, new, old_src, new_src, hunks, MAX_LINKS)
 }
 
@@ -573,6 +579,18 @@ mod tests {
     use crate::model::facts::walk_cap;
     use crate::model::symbols::{self, Def, SymKind};
     use crate::parse::{Limits, Parsers, Verdict};
+
+    /// `changed_symbols` with all the room of one file.
+    fn changed_symbols(
+        lang: Language,
+        old: Option<&Symbols>,
+        new: Option<&Symbols>,
+        old_src: &[u8],
+        new_src: &[u8],
+        hunks: &[HunkRange],
+    ) -> Changes {
+        super::changed_symbols(lang, old, new, old_src, new_src, hunks, MAX_LINKS)
+    }
 
     const RS: Language = Language::Rust;
     const PY: Language = Language::Python;
@@ -1125,6 +1143,143 @@ mod tests {
         // No symbols and no source at all.
         let none = changed_symbols(RS, None, None, b"", b"", &ranges(weird));
         assert_eq!(none, Changes::default());
+    }
+
+    /// A skipped name (over 256 bytes) cannot be a symbol, so a change to it is
+    /// not in the result, and the result says that something was skipped.
+    #[test]
+    fn a_skipped_name_is_reported() {
+        let long = format!("fn {}() {{\n    x();\n}}\n", "n".repeat(300));
+        let (o, n) = (
+            parse(RS, &long).unwrap(),
+            parse(RS, &long.replace("x()", "y()")).unwrap(),
+        );
+        assert!(o.names_skipped && n.names_skipped);
+        let got = changed_symbols(
+            RS,
+            Some(&o),
+            Some(&n),
+            long.as_bytes(),
+            long.replace("x()", "y()").as_bytes(),
+            &ranges(&[(1, 1, 1, 1)]),
+        );
+        assert_eq!(got.changed, []);
+        assert!(got.names_skipped);
+        // One side is enough.
+        let short = "fn a() {\n    x();\n}\n";
+        let got = changed_symbols(
+            RS,
+            Some(&o),
+            parse(RS, short).as_ref(),
+            long.as_bytes(),
+            short.as_bytes(),
+            &ranges(&[(0, 4, 0, 3)]),
+        );
+        assert!(got.names_skipped);
+        // The same file with a short name has none.
+        let ok = "fn a() {\n    x();\n}\n";
+        let (o, n) = (
+            parse(RS, ok).unwrap(),
+            parse(RS, &ok.replace("x()", "y()")).unwrap(),
+        );
+        let got = changed_symbols(
+            RS,
+            Some(&o),
+            Some(&n),
+            ok.as_bytes(),
+            ok.replace("x()", "y()").as_bytes(),
+            &ranges(&[(1, 1, 1, 1)]),
+        );
+        assert_eq!(got.changed.len(), 1);
+        assert!(!got.names_skipped);
+    }
+
+    /// The text rule for decoration follows the grammar closely enough that code
+    /// which only looks like a comment or an attribute is not decoration: a
+    /// dereference, a product or a matrix product that starts a line. Real
+    /// comments, attributes and decorators still are.
+    #[test]
+    fn text_that_only_looks_like_decoration_is_not() {
+        for (line, edited) in [("*p += 1;", "*p += 2;"), ("* y;", "* z;")] {
+            let old = format!("fn a() {{}}\n{line}\nfn b() {{}}\n");
+            let new = old.replace(line, edited);
+            assert!(parse(RS, &old).is_some(), "{old}");
+            assert_eq!(
+                table(RS, &old, &new, &[(1, 1, 1, 1)]),
+                Vec::<String>::new(),
+                "{line}"
+            );
+        }
+        let old = "x = (a\n    @ b)\ndef f(): pass\n";
+        let new = old.replace("@ b", "@ c");
+        assert!(parse(PY, old).is_some());
+        assert_eq!(table(PY, old, &new, &[(1, 1, 1, 1)]), Vec::<String>::new());
+        // Still decoration.
+        let old = "def a(): pass\n@decorator\ndef b(): pass\n";
+        let new = old.replace("@decorator", "@decorator2");
+        assert_eq!(
+            table(PY, old, &new, &[(1, 1, 1, 1)]),
+            ["new Function b Modified 0:Decoration"]
+        );
+        let old = "def a(): pass\n@_d\ndef b(): pass\n";
+        let new = old.replace("@_d", "@_e");
+        assert_eq!(
+            table(PY, old, &new, &[(1, 1, 1, 1)]),
+            ["new Function b Modified 0:Decoration"]
+        );
+        let old = "fn a() {}\n// c\nfn b() {}\n";
+        let new = old.replace("// c", "// d");
+        assert_eq!(
+            table(RS, old, &new, &[(1, 1, 1, 1)]),
+            ["new Function b Modified 0:Decoration"]
+        );
+        // The last line of a block comment.
+        let old = "fn a() {}\n/* c\n*/\nfn b() {}\n";
+        let new = old.replace("*/\n", "*/ \n");
+        assert_eq!(
+            table(RS, old, &new, &[(2, 1, 2, 1)]),
+            ["new Function b Modified 0:Decoration"]
+        );
+    }
+
+    /// The room a caller gives bounds the links of the file, and running out of
+    /// it is reported as a cut.
+    #[test]
+    fn the_room_given_bounds_the_links() {
+        let depth = 1_000u32;
+        let rows = 2 * depth;
+        let defs: Vec<Def> = (0..depth)
+            .map(|i| Def {
+                kind: SymKind::Const,
+                name: 0..1,
+                start_byte: i,
+                end_byte: rows - i,
+                first_row: i,
+                last_row: rows - 1 - i,
+                header_rows: rows - 2 * i,
+            })
+            .collect();
+        let syms = Symbols {
+            defs,
+            idents: Vec::new(),
+            names_skipped: false,
+        };
+        let hunk = ranges(&[(depth, 1, depth, 1)]);
+        let run =
+            |room| super::changed_symbols(RS, Some(&syms), Some(&syms), b"x", b"x", &hunk, room);
+        let links = |c: &Changes| c.changed.iter().map(|c| c.hunks.len()).sum::<usize>();
+        let all = run(usize::MAX);
+        assert_eq!(
+            (links(&all), all.cut),
+            (usize::try_from(depth).unwrap(), false)
+        );
+        let some = run(300);
+        assert_eq!((links(&some), some.cut), (300, true));
+        let none = run(0);
+        assert_eq!((links(&none), none.cut), (0, true));
+        // Enough room to the exact link is not a cut.
+        let exact = run(usize::try_from(depth).unwrap());
+        assert!(!exact.cut);
     }
 
     /// Runs the closure on a worker with a time limit.

@@ -60,6 +60,9 @@ thread_local! {
     /// A walk cap that replaces `facts::walk_cap` while it is `Some`, so a test
     /// can force `extract` to give up on a side.
     pub(crate) static WALK_CAP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// A room for the changed-symbol links of a model that replaces
+    /// `MAX_MODEL_LINKS` while it is `Some`, so a test can run it out.
+    pub(crate) static MODEL_LINKS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// One entry for each side `symbols::collect` ran on, on this thread.
     pub(crate) static COLLECTED: std::cell::RefCell<Vec<Collected>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -684,6 +687,7 @@ fn parse_reason(
             &unit.old,
             &unit.new,
             &hunk_ranges(unit),
+            usize::MAX,
         ))
     });
     let parsed = Parsed {
@@ -2321,5 +2325,78 @@ mod tests {
         assert!(Rc::ptr_eq(&rel.changed[0].changes, &rel.changed[2].changes));
         // No node came from them: the repository has no docs.
         assert!(m.nodes.is_empty(), "{:?}", m.nodes);
+    }
+
+    /// `n` Rust files `f0.rs`, ... each a chain of 100 nested constants (a
+    /// constant has no body, so its whole extent is its header) with 20 hunks
+    /// at the innermost level: 2,000 links for each file.
+    fn header_chain_repo(n: usize) -> (RepoBuilder, String, String) {
+        let file = |tag: &str, edit: bool| {
+            let mut s = String::new();
+            for i in 0..100 {
+                s.push_str(&format!("const {tag}{i}: u8 = {{\n"));
+            }
+            for j in 0..40 {
+                let v = if edit && j % 2 == 0 { 2 } else { 1 };
+                s.push_str(&format!("    {v};\n"));
+            }
+            s.push_str("    0\n");
+            for _ in 0..100 {
+                s.push_str("};\n");
+            }
+            s
+        };
+        let mut repo = RepoBuilder::new();
+        for k in 0..n {
+            repo.write(
+                format!("f{k}.rs"),
+                file(&format!("C{k}_"), false).as_bytes(),
+            );
+        }
+        let base = repo.commit("base");
+        for k in 0..n {
+            repo.write(format!("f{k}.rs"), file(&format!("C{k}_"), true).as_bytes());
+        }
+        let head = repo.commit("head");
+        (repo, base, head)
+    }
+
+    /// The links of the whole model are bounded, not only those of each file:
+    /// past the room, a file gets none and says it was cut.
+    #[test]
+    fn the_links_of_a_model_are_bounded() {
+        use super::MODEL_LINKS;
+        let (repo, base, head) = header_chain_repo(6);
+        let run = |room: Option<usize>| {
+            MODEL_LINKS.with(|c| c.set(room));
+            let got = build_model_inner(
+                repo.path(),
+                &base,
+                &head,
+                None,
+                &Options::default(),
+                MAX_LOCK_BASELINE_BYTES,
+            )
+            .unwrap()
+            .1;
+            MODEL_LINKS.with(|c| c.set(None));
+            got
+        };
+        let links = |rel: &super::Relations| -> usize {
+            rel.changed
+                .iter()
+                .flat_map(|f| &f.changes.changed)
+                .map(|c| c.hunks.len())
+                .sum()
+        };
+        let cut = |rel: &super::Relations| rel.changed.iter().any(|f| f.changes.cut);
+        let free = run(None);
+        assert_eq!((links(&free), cut(&free)), (6 * 2_000, false));
+        let tight = run(Some(5_000));
+        assert_eq!((links(&tight), cut(&tight)), (5_000, true));
+        // The files after the one that ran out are still listed, with the cut.
+        assert_eq!(tight.changed.len(), 6);
+        let exact = run(Some(12_000));
+        assert_eq!((links(&exact), cut(&exact)), (12_000, false));
     }
 }
