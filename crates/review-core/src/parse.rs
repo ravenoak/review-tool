@@ -195,8 +195,18 @@ fn next_chunk(rest: &[u8]) -> &[u8] {
 /// `next_chunk` with the size given, so a test can use a size below the length
 /// of a character.
 fn chunk_of(rest: &[u8], max: usize) -> &[u8] {
-    // RED: the old chunking, which ignores character boundaries.
-    rest.get(..max).unwrap_or(rest)
+    let is_inside = |i: usize| rest.get(i).is_some_and(|b| b & 0xC0 == 0x80);
+    let mut end = rest.len().min(max);
+    while end > 0 && is_inside(end) {
+        end -= 1;
+    }
+    if end == 0 && !rest.is_empty() {
+        end = 1;
+        while is_inside(end) {
+            end += 1;
+        }
+    }
+    rest.get(..end).unwrap_or_default()
 }
 
 /// One tree-sitter parser with the flag its logger sets.
@@ -271,6 +281,12 @@ impl Parsers {
             root_end_byte: 0,
             recovery_seen: false,
         };
+        // The reader serves whole characters, and says so only for UTF-8: a
+        // source that is not never reaches it. The engine checks first
+        // (`non_utf8`); this is the guarantee that does not rest on the caller.
+        if std::str::from_utf8(src).is_err() {
+            return (Verdict::Error(ErrorKind::Internal), none);
+        }
         let Some(entry) = self.entry(lang) else {
             return (Verdict::Error(ErrorKind::Internal), none);
         };
