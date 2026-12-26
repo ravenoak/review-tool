@@ -88,10 +88,6 @@ pub(crate) struct Relations {
 
 /// What the engine proved about one hunk, one entry per hunk of the model.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the engine in Task 21b")
-)]
 pub(crate) struct Input {
     /// `eligible(tier, flags, file)` for this hunk (R61).
     pub eligible: bool,
@@ -108,10 +104,6 @@ pub(crate) struct Input {
 /// Set the three kinds and `confidence_milli` (R61 to R66). `inputs` has one
 /// entry per hunk. If the lengths differ nothing changes and the relations are
 /// empty.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the engine in Task 21b")
-)]
 pub(crate) fn label(hunks: &mut [ModelHunk], inputs: &[Input]) -> Relations {
     if hunks.len() != inputs.len() {
         return Relations::default();

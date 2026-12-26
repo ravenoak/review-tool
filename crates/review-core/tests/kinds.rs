@@ -171,6 +171,7 @@ fn a_markdown_or_txt_file_is_never_moved_or_whitespace_only() {
 const FN_A: &str = "fn alpha(x: u32) -> u32 {\n    x + 1\n}\n";
 const FN_B: &str = "fn beta(x: u32) -> u32 {\n    x * 2\n}\n";
 const FN_C: &str = "fn gamma(x: u32) -> u32 {\n    x - 3\n}\n";
+const FN_D: &str = "fn delta(x: u32) -> u32 {\n    x / 4\n}\n";
 const PY_A: &str = "def alpha(x):\n    return x + 1\n";
 const PY_B: &str = "def beta(x):\n    return x * 2\n";
 const PY_C: &str = "def gamma(x):\n    return x - 3\n";
@@ -249,14 +250,14 @@ fn a_hunk_in_t0_stays_edit() {
         &[
             ("build.rs", COMPACT),
             (".github/workflows/ci.yml", "a:\n  b: 1\n"),
-            ("policy/m.rs", &format!("{FN_A}\n{FN_B}\n{FN_C}")),
+            ("policy/m.rs", &format!("{FN_A}\n{FN_D}\n{FN_C}")),
             ("src/layout.rs", COMPACT),
             ("src/m.rs", &format!("{FN_A}\n{FN_B}\n{FN_C}")),
         ],
         &[
             ("build.rs", Some(SPREAD)),
             (".github/workflows/ci.yml", Some("a:\n    b: 1\n")),
-            ("policy/m.rs", Some(&format!("{FN_A}\n{FN_C}\n{FN_B}"))),
+            ("policy/m.rs", Some(&format!("{FN_A}\n{FN_C}\n{FN_D}"))),
             ("src/layout.rs", Some(SPREAD)),
             ("src/m.rs", Some(&format!("{FN_A}\n{FN_C}\n{FN_B}"))),
         ],

@@ -274,10 +274,12 @@ impl Parsers {
         self.check_counted(lang, src).0
     }
 
+    #[cfg(test)]
     pub(crate) fn check_counted(&mut self, lang: Language, src: &[u8]) -> (Verdict, Counters) {
         self.check_with(lang, src, Limits::DEFAULT)
     }
 
+    #[cfg(test)]
     pub(crate) fn check_with(
         &mut self,
         lang: Language,

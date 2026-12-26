@@ -5,21 +5,25 @@ use std::path::Path;
 use std::rc::Rc;
 
 use super::classify::{Flag, classify_files, finish_config, hunk_flags, with_content_flags};
+use super::facts::{self, SideFacts};
 use super::flags::{
     LockBaselineBudget, MAX_LOCK_BASELINE_BYTES, baseline_is_old, empty_baseline_flag,
     exact_into_lock, hunk_content_flags, is_cargo_lock, lock_baseline, lock_new_source,
     lock_not_compared, read_head_attrs,
 };
-use super::kinds::Relations;
+use super::groups::{Meta, meta};
+use super::kinds::{self, Input, Relations};
 use super::language::{Language, language_for_path, unsupported_language};
+use super::moves::{Candidate, Side, candidate};
 use super::rules::read_rule_sources;
+use super::whitespace::{byte_range, line_starts, whitespace_only};
 use super::{
     ContentKind, Model, ModelFile, ModelHunk, NotAnalyzed, Reason, Revisions, Rules,
     SCHEMA_VERSION, analyzer_version, change_kind_of, is_binary, is_lfs_pointer,
 };
 use crate::changes::{entry_lies, mode_kind, validate};
 use crate::linediff::LineHunk;
-use crate::parse::{MAX_PARSE_SIDE_BYTES, Parsers};
+use crate::parse::{Limits, MAX_PARSE_SIDE_BYTES, Parsers};
 use crate::{
     Error, FileChange, Options, Repo, Status, assign_ids, diff_lines, empty_hunk_file_identity,
     escape_text, file_changes, file_fingerprints, line_count, line_file_identity,
@@ -52,6 +56,16 @@ thread_local! {
     /// A walk cap that replaces `facts::walk_cap` while it is `Some`, so a test
     /// can force `extract` to give up on a side.
     pub(crate) static WALK_CAP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The most nodes a walk of a side of `len` bytes may visit (R62). Tests can
+/// replace it.
+fn side_walk_cap(len: usize) -> u64 {
+    #[cfg(test)]
+    if let Some(cap) = WALK_CAP.with(|c| c.get()) {
+        return cap;
+    }
+    facts::walk_cap(len)
 }
 
 /// The path that names a change: the new path, else the old one.
@@ -125,7 +139,25 @@ struct Work {
     /// The parse reason of a pair in a language (`None`: it parsed), the first
     /// answer, reused when the pair comes again (R56). Only looked up, never
     /// walked, so its order reaches no output.
-    parsed: HashMap<(PairKey, Language), Option<Reason>>,
+    parsed: HashMap<(PairKey, Language), Parsed>,
+}
+
+/// What the parse of a pair in a language gave: its reason (`None`: both sides
+/// parsed) and, when every side parsed clean and had facts, what the facts prove
+/// about each line hunk of the pair (R62). The proofs are a function of the pair
+/// and the language, so every path that holds the pair shares them.
+#[derive(Clone, Default)]
+struct Parsed {
+    reason: Option<Reason>,
+    proofs: Option<Rc<Vec<Proof>>>,
+}
+
+/// What the facts proved about one line hunk of a pair.
+struct Proof {
+    /// R63: the tokens on both sides are equal. Rust only.
+    ws: bool,
+    /// R64: the hunk is a move candidate.
+    cand: Option<Candidate>,
 }
 
 /// The blob ids of the two sides of a file, either of which may be absent.
@@ -154,6 +186,32 @@ struct Diffed {
     /// worked out once for each baseline: `[0]` is none (the old path is not a
     /// `Cargo.lock` name), `[1]` is the old blob.
     lock_new_source: [std::cell::OnceCell<bool>; 2],
+    /// The group facts (R65) of each hunk, worked out when a path first has an
+    /// eligible hunk. The `file` of each is 0: a path sets its own. Hashing is
+    /// then done once for a pair seen under many paths.
+    metas: std::cell::OnceCell<Vec<Meta>>,
+}
+
+impl Diffed {
+    fn metas(&self) -> &[Meta] {
+        self.metas.get_or_init(|| {
+            let (old_starts, new_starts) = (line_starts(&self.old), line_starts(&self.new));
+            self.hunks
+                .iter()
+                .map(|h| {
+                    let removed = byte_range(&old_starts, self.old.len(), h.old_start, h.old_len);
+                    let added = byte_range(&new_starts, self.new.len(), h.new_start, h.new_len);
+                    meta(
+                        self.old.get(removed).unwrap_or_default(),
+                        h.old_len,
+                        self.new.get(added).unwrap_or_default(),
+                        h.new_len,
+                        0,
+                    )
+                })
+                .collect()
+        })
+    }
 }
 
 /// What the engine knows about one file: its bytes (when diffed), its line
@@ -168,6 +226,9 @@ struct Unit {
     /// The new `Cargo.lock` has a source the old lacks: every hunk gets the
     /// flag.
     lock_new_source: bool,
+    /// The pair this unit was cut from, when it has line hunks: it holds the
+    /// group facts that the pair shares across paths.
+    pair: Option<Rc<Pair>>,
 }
 
 impl Unit {
@@ -179,6 +240,7 @@ impl Unit {
             reasons: vec![reason],
             flags: Vec::new(),
             lock_new_source: false,
+            pair: None,
         }
     }
 }
@@ -259,6 +321,7 @@ fn pair_for(
                     hunks,
                     flags,
                     lock_new_source: Default::default(),
+                    metas: Default::default(),
                 });
             }
         }
@@ -349,6 +412,7 @@ fn analyze_unit(
         reasons: Vec::new(),
         flags: Vec::new(),
         lock_new_source: false,
+        pair: None,
     };
     let pair = pair_for(repo, c, opts, work)?;
     if let Some(reason) = pair.skip {
@@ -418,6 +482,7 @@ fn analyze_unit(
         reasons,
         flags: diffed.flags.clone(),
         lock_new_source,
+        pair: Some(Rc::clone(&pair)),
     })
 }
 
@@ -438,28 +503,43 @@ fn analyze_unit(
 /// verdict and the budget is spent for the next side and every later file. So one
 /// file overshoots by at most one side's cap. The first answer of a pair in a
 /// language is reused.
+///
+/// The facts of each side are read inside the same parse (R62), so the charge is
+/// the same with them. The old side's facts are kept while the new side is
+/// parsed. If every side that exists parsed clean and has facts, the proofs of
+/// each line hunk are worked out (R63, R64) and the facts and line starts are
+/// dropped when this returns. A side whose walk passed the cap has no facts: the
+/// file has no proofs, and no reason.
 fn parse_reason(
     c: &FileChange,
     unit: &Unit,
     kind: ContentKind,
     opts: &Options,
     work: &mut Work,
-) -> Option<Reason> {
+) -> Parsed {
     if unit.hunks.is_empty() || unit.reasons.contains(&Reason::NonUtf8) {
-        return None;
+        return Parsed::default();
     }
     let lang = language_for_path(display_path(c));
     if unsupported_language(kind, lang, true) {
-        return Some(Reason::UnsupportedLanguage);
+        return Parsed {
+            reason: Some(Reason::UnsupportedLanguage),
+            proofs: None,
+        };
     }
-    let lang = lang.filter(|_| !matches!(kind, ContentKind::Generated | ContentKind::Lockfile))?;
+    let Some(lang) =
+        lang.filter(|_| !matches!(kind, ContentKind::Generated | ContentKind::Lockfile))
+    else {
+        return Parsed::default();
+    };
     let key = ((c.old_oid, c.new_oid), lang);
-    if let Some(&done) = work.parsed.get(&key) {
-        return done;
+    if let Some(done) = work.parsed.get(&key) {
+        return done.clone();
     }
-    let sides: Vec<&[u8]> = [(c.old_oid, &unit.old), (c.new_oid, &unit.new)]
+    // `(is the old side, its bytes)`. The old side comes first.
+    let sides: Vec<(bool, &[u8])> = [(c.old_oid, true, &unit.old), (c.new_oid, false, &unit.new)]
         .into_iter()
-        .filter_map(|(oid, bytes)| oid.map(|_| bytes.as_slice()))
+        .filter_map(|(oid, old, bytes)| oid.map(|_| (old, bytes.as_slice())))
         .collect();
     // The old side comes first (R55), and a side that is not clean ends the file.
     // Before each side, its length is checked against what is left of the
@@ -468,7 +548,9 @@ fn parse_reason(
     // `parse_budget_exceeded` without that side counting against the budget,
     // which is for work.
     let mut answer = None;
-    for side in sides {
+    let (mut old_facts, mut new_facts): (Option<SideFacts>, Option<SideFacts>) = (None, None);
+    let mut all_facts = true;
+    for (is_old, side) in sides {
         let len = side.len() as u64;
         if side.len() > MAX_PARSE_SIDE_BYTES {
             answer = Some(Reason::ParseBudgetExceeded);
@@ -486,7 +568,13 @@ fn parse_reason(
         // that passes the budget the side keeps its verdict, and the next side
         // and every later file are refused.
         work.parse_used += len;
-        let (verdict, counters) = work.parsers.check_counted(lang, side);
+        let (verdict, counters, got) =
+            work.parsers
+                .parse_with(lang, side, Limits::DEFAULT, |tree| {
+                    #[cfg(test)]
+                    EXTRACTS.with(|c| c.set(c.get() + 1));
+                    facts::extract(lang, tree, side, side_walk_cap(side.len()))
+                });
         work.parse_used = work
             .parse_used
             .saturating_add(counters.served.saturating_sub(len));
@@ -497,9 +585,65 @@ fn parse_reason(
             answer = Some(reason);
             break;
         }
+        let got = got.flatten();
+        all_facts &= got.is_some();
+        if is_old {
+            old_facts = got;
+        } else {
+            new_facts = got;
+        }
     }
-    work.parsed.insert(key, answer);
-    answer
+    let proofs = if answer.is_none() && all_facts {
+        Some(Rc::new(prove(
+            lang,
+            unit,
+            old_facts.as_ref(),
+            new_facts.as_ref(),
+        )))
+    } else {
+        None
+    };
+    let parsed = Parsed {
+        reason: answer,
+        proofs,
+    };
+    work.parsed.insert(key, parsed.clone());
+    parsed
+}
+
+/// What the facts of the sides prove about each line hunk of `unit` (R63, R64).
+/// `old` and `new` are the facts of the sides that exist. `whitespace_only` needs
+/// both sides and Rust; a candidate needs the side the hunk is on. The line
+/// starts live only for this call.
+fn prove(
+    lang: Language,
+    unit: &Unit,
+    old: Option<&SideFacts>,
+    new: Option<&SideFacts>,
+) -> Vec<Proof> {
+    let old_starts = old.map(|_| line_starts(&unit.old));
+    let new_starts = new.map(|_| line_starts(&unit.new));
+    unit.hunks
+        .iter()
+        .map(|h| {
+            let ws = lang == Language::Rust
+                && matches!(
+                    (old, &old_starts, new, &new_starts),
+                    (Some(o), Some(os), Some(n), Some(ns))
+                        if whitespace_only(o, &unit.old, os, n, &unit.new, ns, h)
+                );
+            let cand = if h.old_len > 0 && h.new_len == 0 {
+                old.zip(old_starts.as_deref())
+                    .and_then(|(f, starts)| candidate(lang, Side::Removed, f, &unit.old, starts, h))
+            } else if h.new_len > 0 && h.old_len == 0 {
+                new.zip(new_starts.as_deref())
+                    .and_then(|(f, starts)| candidate(lang, Side::Added, f, &unit.new, starts, h))
+            } else {
+                None
+            };
+            Proof { ws, cand }
+        })
+        .collect()
 }
 
 /// Builds the model of `base..head`: the diff from the merge base of the two
@@ -575,6 +719,8 @@ pub(crate) fn build_model_inner(
     let config_error = finish_config(&mut config, classified.work_exceeded);
     let mut files = Vec::with_capacity(changes.len());
     let mut hunks = Vec::new();
+    // What the engine proved about each hunk, in the order of `hunks` (R61 to R66).
+    let mut inputs: Vec<Input> = Vec::new();
     let mut work = Work {
         lock_budget: LockBaselineBudget::new(lock_cap),
         parsers: Parsers::new(),
@@ -586,13 +732,14 @@ pub(crate) fn build_model_inner(
             not_analyzed.push((display_path(c).to_vec(), *reason, index));
         }
         // A note: the file keeps its line hunks (R59).
-        if let Some(reason) = parse_reason(
+        let parsed = parse_reason(
             c,
             &unit,
             classified.files[index].content_kind,
             opts,
             &mut work,
-        ) {
+        );
+        if let Some(reason) = parsed.reason {
             not_analyzed.push((display_path(c).to_vec(), reason, index));
         }
         // The rename search was cut short: an added or deleted file may be the
@@ -607,6 +754,7 @@ pub(crate) fn build_model_inner(
         let lock_flag = unit.lock_new_source
             || (zero_line && lock_not_compared(c.new_path.as_deref(), &c.old_oid, &c.new_oid));
         let content_flags = unit.flags;
+        let pair = unit.pair;
         let modes = (c.old_mode.map(u32::from), c.new_mode.map(u32::from));
         let (line_hunks, identity, old, new) = if zero_line {
             // No lines: the oids tell the versions apart (R5), and the
@@ -643,6 +791,32 @@ pub(crate) fn build_model_inner(
             if lock_flag {
                 extra.push(Flag::LockfileNewSource);
             }
+            let flags =
+                with_content_flags(hunk_flags(&classified.files[index], config_error), &extra);
+            // A hunk of no lines has no proof and no group facts (R61).
+            let has_lines = !zero_line;
+            let eligible = kinds::eligible(classified.files[index].tier, &flags, &file);
+            let proof = parsed
+                .proofs
+                .as_ref()
+                .and_then(|p| p.get(j))
+                .filter(|_| has_lines);
+            let meta = pair
+                .as_ref()
+                .and_then(|p| p.diffed.as_ref())
+                .filter(|_| has_lines && eligible)
+                .and_then(|d| d.metas().get(j))
+                .map(|m| Meta {
+                    file: u32::try_from(index).unwrap_or(u32::MAX),
+                    ..m.clone()
+                });
+            inputs.push(Input {
+                eligible,
+                has_lines,
+                ws: proof.is_some_and(|p| p.ws),
+                cand: proof.and_then(|p| p.cand.clone()),
+                meta,
+            });
             hunks.push(ModelHunk {
                 id,
                 fingerprint,
@@ -654,10 +828,7 @@ pub(crate) fn build_model_inner(
                 change_kind: change_kind_of(&file, zero_line),
                 content_kind: classified.files[index].content_kind,
                 tier: classified.files[index].tier,
-                flags: with_content_flags(
-                    hunk_flags(&classified.files[index], config_error),
-                    &extra,
-                ),
+                flags,
                 confidence_milli: None,
             });
         }
@@ -678,6 +849,8 @@ pub(crate) fn build_model_inner(
         })
         .collect();
 
+    // The labels come last: a move needs every hunk of the model (R64).
+    let relations = kinds::label(&mut hunks, &inputs);
     let model = Model {
         schema_version: SCHEMA_VERSION,
         analyzer_version: analyzer_version(opts),
@@ -695,8 +868,7 @@ pub(crate) fn build_model_inner(
         hunks,
         not_analyzed,
     };
-    // The RED stub: nothing is labeled yet.
-    Ok((model, Relations::default()))
+    Ok((model, relations))
 }
 
 #[cfg(test)]
@@ -1702,7 +1874,10 @@ mod tests {
         }
         // The tight budget is a real bound: the second file is refused.
         let (m, parses, _, _) = run(None, lens);
-        assert_eq!(parses, 2, "the second file is not parsed");
+        assert_eq!(
+            parses, 3,
+            "a.rs parses both sides, b.rs only its old side: the new side is refused"
+        );
         assert_eq!(reasons_of(&m, "b.rs"), [Reason::ParseBudgetExceeded]);
     }
 
