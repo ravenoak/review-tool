@@ -561,8 +561,10 @@ fn two_line_fns(tag: &str, n: usize) -> String {
 fn a_hundred_and_fifty_thousand_items_stop_at_the_cap() {
     // Three files of 50,000 two-line functions are deleted: 150,000 removed
     // items. The engine keeps the first 100,000 in file order and says so. Each
-    // file is under the 1 MiB blob cap. The test ran in about N s in a debug
-    // build; the limit is generous so a busy runner does not fail it.
+    // file is under the 1 MiB blob cap. The test takes about 4 s in a debug
+    // build on an Apple M-series laptop, the same order as the M1.4 hostile test
+    // `many_identical_hunks_group_and_stay_bounded` (2.7 s); the limit is 15 times
+    // that so a busy runner does not fail it.
     let per_file = 50_000;
     let tags = ["a", "b", "c"];
     let texts: Vec<String> = tags.iter().map(|t| two_line_fns(t, per_file)).collect();
@@ -578,7 +580,7 @@ fn a_hundred_and_fifty_thousand_items_stop_at_the_cap() {
     let head = repo.commit("head");
     let s = Scenario { repo, base, head };
     let m = review_testkit::with_timeout(
-        std::time::Duration::from_secs(120),
+        std::time::Duration::from_secs(60),
         "150,000 items",
         move || {
             let m = model_of(&s);
@@ -602,7 +604,7 @@ fn exactly_the_cap_is_not_incomplete() {
         &[("a.rs", None), ("b.rs", None)],
     );
     let m = review_testkit::with_timeout(
-        std::time::Duration::from_secs(120),
+        std::time::Duration::from_secs(60),
         "100,000 items",
         move || model_of(&s),
     );

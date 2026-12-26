@@ -12,6 +12,7 @@ use super::flags::{
     lock_not_compared, read_head_attrs,
 };
 use super::groups::{Meta, meta};
+use super::items::{Item, MAX_MOVE_ITEMS, items, move_edges, pair_items};
 use super::kinds::{self, Input, Relations};
 use super::language::{Language, language_for_path, unsupported_language};
 use super::moves::{Candidate, Side, candidate};
@@ -140,6 +141,10 @@ struct Work {
     /// answer, reused when the pair comes again (R56). Only looked up, never
     /// walked, so its order reaches no output.
     parsed: HashMap<(PairKey, Language), Parsed>,
+    /// How many move items the model has kept so far, against `MAX_MOVE_ITEMS`
+    /// (R71), and whether any was dropped.
+    items_used: usize,
+    items_dropped: bool,
 }
 
 /// What the parse of a pair in a language gave: its reason (`None`: both sides
@@ -150,6 +155,13 @@ struct Work {
 struct Parsed {
     reason: Option<Reason>,
     proofs: Option<Rc<Vec<Proof>>>,
+    /// The move items of the pair (R71), found in the same facts as the proofs.
+    /// Their `file` is 0 and their `hunk` is the index in the pair's own hunks:
+    /// a path sets both. At most the room the model had left when the pair was
+    /// first parsed.
+    items: Option<Rc<Vec<Item>>>,
+    /// Items of the pair were dropped to fit that room.
+    items_cut: bool,
 }
 
 /// What the facts proved about one line hunk of a pair.
@@ -524,7 +536,7 @@ fn parse_reason(
     if unsupported_language(kind, lang, true) {
         return Parsed {
             reason: Some(Reason::UnsupportedLanguage),
-            proofs: None,
+            ..Parsed::default()
         };
     }
     let Some(lang) =
@@ -593,37 +605,74 @@ fn parse_reason(
             new_facts = got;
         }
     }
-    let proofs = if answer.is_none() && all_facts {
-        Some(Rc::new(prove(
-            lang,
-            unit,
-            old_facts.as_ref(),
-            new_facts.as_ref(),
-        )))
+    let (proofs, items, items_cut) = if answer.is_none() && all_facts {
+        let (proofs, mut items) = prove(lang, unit, old_facts.as_ref(), new_facts.as_ref());
+        // Keep no more than the model has room for: the rest is never read.
+        let room = MAX_MOVE_ITEMS.saturating_sub(work.items_used);
+        let cut = items.len() > room;
+        items.truncate(room);
+        (Some(Rc::new(proofs)), Some(Rc::new(items)), cut)
     } else {
-        None
+        (None, None, false)
     };
     let parsed = Parsed {
         reason: answer,
         proofs,
+        items,
+        items_cut,
     };
     work.parsed.insert(key, parsed.clone());
     parsed
 }
 
-/// What the facts of the sides prove about each line hunk of `unit` (R63, R64).
-/// `old` and `new` are the facts of the sides that exist. `whitespace_only` needs
-/// both sides and Rust; a candidate needs the side the hunk is on. The line
-/// starts live only for this call.
+/// The `(hunk, first line, line count)` of each hunk of `unit` that has lines on
+/// a side, for `items`.
+fn side_ranges(unit: &Unit, old: bool) -> Vec<(u32, u32, u32)> {
+    unit.hunks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| {
+            let (start, len) = if old {
+                (h.old_start, h.old_len)
+            } else {
+                (h.new_start, h.new_len)
+            };
+            if len == 0 {
+                return None;
+            }
+            Some((
+                u32::try_from(i).ok()?,
+                u32::try_from(start).ok()?,
+                u32::try_from(len).ok()?,
+            ))
+        })
+        .collect()
+}
+
+/// What the facts of the sides prove about each line hunk of `unit` (R63, R64),
+/// and the move items of both sides (R71), read from the same facts. `old` and
+/// `new` are the facts of the sides that exist. `whitespace_only` needs both sides
+/// and Rust; a candidate needs the side the hunk is on. The line starts live only
+/// for this call.
 fn prove(
     lang: Language,
     unit: &Unit,
     old: Option<&SideFacts>,
     new: Option<&SideFacts>,
-) -> Vec<Proof> {
+) -> (Vec<Proof>, Vec<Item>) {
     let old_starts = old.map(|_| line_starts(&unit.old));
     let new_starts = new.map(|_| line_starts(&unit.new));
-    unit.hunks
+    let mut found = Vec::new();
+    if let Some((f, starts)) = old.zip(old_starts.as_deref()) {
+        let ranges = side_ranges(unit, true);
+        found.extend(items(lang, Side::Removed, f, &unit.old, starts, 0, &ranges));
+    }
+    if let Some((f, starts)) = new.zip(new_starts.as_deref()) {
+        let ranges = side_ranges(unit, false);
+        found.extend(items(lang, Side::Added, f, &unit.new, starts, 0, &ranges));
+    }
+    let proofs = unit
+        .hunks
         .iter()
         .map(|h| {
             let ws = lang == Language::Rust
@@ -643,7 +692,8 @@ fn prove(
             };
             Proof { ws, cand }
         })
-        .collect()
+        .collect();
+    (proofs, found)
 }
 
 /// Builds the model of `base..head`: the diff from the merge base of the two
@@ -721,6 +771,8 @@ pub(crate) fn build_model_inner(
     let mut hunks = Vec::new();
     // What the engine proved about each hunk, in the order of `hunks` (R61 to R66).
     let mut inputs: Vec<Input> = Vec::new();
+    // The removed and added items of every parsed file, for `moved_from` (R71).
+    let mut move_items: Vec<Item> = Vec::new();
     let mut work = Work {
         lock_budget: LockBaselineBudget::new(lock_cap),
         parsers: Parsers::new(),
@@ -785,6 +837,25 @@ pub(crate) fn build_model_inner(
             &identity,
         );
         let ids = assign_ids(&fingerprints);
+        // The move items of the file (R71), in file order: their hunk numbers
+        // become model-wide and their file the index. A file that is not parsed
+        // clean has none. Past `MAX_MOVE_ITEMS` the rest are dropped and the
+        // graph says so.
+        if let Some(found) = parsed.items.as_ref().filter(|_| !zero_line) {
+            let room = MAX_MOVE_ITEMS.saturating_sub(work.items_used);
+            let take = found.len().min(room);
+            work.items_dropped |= parsed.items_cut || take < found.len();
+            work.items_used += take;
+            let (file_index, hunk_base) = (
+                u32::try_from(index).unwrap_or(u32::MAX),
+                u32::try_from(hunks.len()).unwrap_or(u32::MAX),
+            );
+            move_items.extend(found.iter().take(take).map(|it| Item {
+                file: file_index,
+                hunk: it.hunk.saturating_add(hunk_base),
+                ..*it
+            }));
+        }
         for (j, ((h, fingerprint), id)) in line_hunks.iter().zip(fingerprints).zip(ids).enumerate()
         {
             let mut extra = content_flags.get(j).cloned().unwrap_or_default();
@@ -851,10 +922,17 @@ pub(crate) fn build_model_inner(
 
     // The labels come last: a move needs every hunk of the model (R64).
     let relations = kinds::label(&mut hunks, &inputs);
-    let (nodes, edges) = super::graph::finish(
-        Vec::new(),
-        super::graph::group_edges(&relations.groups, &hunks),
-    );
+    let mut edges = super::graph::group_edges(&relations.groups, &hunks);
+    edges.extend(move_edges(&pair_items(&move_items), &hunks));
+    drop(move_items);
+    let (nodes, edges) = super::graph::finish(Vec::new(), edges);
+    // Each code once, sorted (R68). A bound that cut the graph adds its code.
+    let mut incomplete: Vec<String> = Vec::new();
+    if work.items_dropped {
+        incomplete.push("move_items".to_owned());
+    }
+    incomplete.sort();
+    incomplete.dedup();
     let model = Model {
         schema_version: SCHEMA_VERSION,
         analyzer_version: analyzer_version(opts),
@@ -872,7 +950,7 @@ pub(crate) fn build_model_inner(
         hunks,
         nodes,
         edges,
-        graph: super::graph::Graph::default(),
+        graph: super::graph::Graph { incomplete },
         not_analyzed,
     };
     Ok((model, relations))

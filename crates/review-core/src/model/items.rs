@@ -8,12 +8,23 @@
 //! bytes with ASCII whitespace trimmed at both ends) occurs exactly once among
 //! all removed items of the model and exactly once among all added ones. One
 //! edge joins the two hunks of a pair, with the item pairs as evidence.
+//!
+//! `items` looks a hunk's range up by binary search and reads only the children
+//! inside it, so one side costs `O(log n)` for each hunk plus the children and
+//! bytes the hunks hold. The two scans that check whole lines stop at the first
+//! byte that is not white space, and no two items share a line, so they read each
+//! byte at most twice over a side. No walk recurses (R60).
+
+use std::collections::BTreeMap;
+
+use sha2::{Digest, Sha256};
 
 use super::ModelHunk;
-use super::facts::SideFacts;
-use super::graph::Edge;
+use super::facts::{Class, SideFacts};
+use super::graph::{Edge, EdgeKind, Provenance, Span, SpanSide};
 use super::language::Language;
 use super::moves::Side;
+use super::whitespace::byte_range;
 
 /// The most items the engine keeps for one model, in file order (R71). Past it
 /// the model says `move_items` in `graph.incomplete`.
@@ -47,31 +58,213 @@ pub(crate) struct ItemPair {
     pub added: Item,
 }
 
-/// The items of one side (R71). `ranges` is `(hunk, first line, line count)` of
-/// each hunk that has lines on this side, sorted by first line. Stub: no items.
-pub(crate) fn items(
-    _lang: Language,
-    _side: Side,
-    _facts: &SideFacts,
-    _src: &[u8],
-    _starts: &[u32],
-    _file: u32,
-    _ranges: &[(u32, u32, u32)],
-) -> Vec<Item> {
-    Vec::new()
+/// ASCII white space as R71 means it.
+fn is_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
 }
 
-/// The pairs of removed and added items whose key is exactly once on each side,
-/// sorted by (removed file, removed first line). Stub: no pairs.
-pub(crate) fn pair_items(_items: &[Item]) -> Vec<ItemPair> {
-    Vec::new()
+/// The 0-based line that holds the byte at `pos`.
+fn line_of(starts: &[u32], pos: usize) -> usize {
+    starts
+        .partition_point(|&s| s as usize <= pos)
+        .saturating_sub(1)
+}
+
+/// The items of one side (R71). `ranges` is `(hunk, first line, line count)` of
+/// each hunk that has lines on this side, sorted by first line. `file` and the
+/// hunk numbers are copied into the items as given.
+pub(crate) fn items(
+    lang: Language,
+    side: Side,
+    facts: &SideFacts,
+    src: &[u8],
+    starts: &[u32],
+    file: u32,
+    ranges: &[(u32, u32, u32)],
+) -> Vec<Item> {
+    let children = &facts.children;
+    let mut out = Vec::new();
+    for &(hunk, first, count) in ranges {
+        let (Ok(first_us), Ok(count_us)) = (usize::try_from(first), usize::try_from(count)) else {
+            continue;
+        };
+        let range = byte_range(starts, src.len(), first_us, count_us);
+        let inside = |i: usize| {
+            children
+                .get(i)
+                .is_some_and(|c| (c.start as usize) < range.end)
+        };
+        let mut i = children.partition_point(|c| (c.start as usize) < range.start);
+        // A run that began before the hunk cannot lie inside it: skip to its end.
+        if i > 0
+            && children
+                .get(i - 1)
+                .is_some_and(|c| c.class == Class::Decoration)
+        {
+            while inside(i) && children[i].class == Class::Decoration {
+                i += 1;
+            }
+            i += 1;
+        }
+        while inside(i) {
+            // `i` starts a run: decorations, then the child that ends it.
+            let mut j = i;
+            while inside(j) && children[j].class == Class::Decoration {
+                j += 1;
+            }
+            let (Some(head), Some(tail)) = (children.get(i), children.get(j)) else {
+                break;
+            };
+            if !inside(j) {
+                break;
+            }
+            i = j + 1;
+            if tail.class != Class::Definition {
+                continue;
+            }
+            let start = head.start as usize;
+            let Some(text) = src.get(tail.start as usize..tail.end as usize) else {
+                continue;
+            };
+            let Some(last) = text.iter().rposition(|&b| !is_space(b)) else {
+                continue;
+            };
+            let end = tail.start as usize + last + 1;
+            let (first_line, last_line) = (line_of(starts, start), line_of(starts, end - 1));
+            // At least 2 lines, all inside the hunk.
+            if last_line <= first_line
+                || first_line < first_us
+                || last_line >= first_us.saturating_add(count_us)
+            {
+                continue;
+            }
+            // Whole lines: only white space before it on its first line and
+            // after it on its last.
+            let before = src.get(..start).unwrap_or_default();
+            let after = src.get(end..).unwrap_or_default();
+            if !before
+                .iter()
+                .rev()
+                .take_while(|&&b| b != b'\n')
+                .all(|&b| is_space(b))
+                || !after
+                    .iter()
+                    .take_while(|&&b| b != b'\n')
+                    .all(|&b| is_space(b))
+            {
+                continue;
+            }
+            let (Ok(first_line), Ok(lines), Some(bytes)) = (
+                u32::try_from(first_line),
+                u32::try_from(last_line - first_line + 1),
+                src.get(start..end),
+            ) else {
+                continue;
+            };
+            out.push(Item {
+                side,
+                lang,
+                key: Sha256::digest(bytes).into(),
+                hunk,
+                first_line,
+                lines,
+                file,
+            });
+        }
+    }
+    out
+}
+
+/// How many items of a key are on each side, and the first index of each.
+#[derive(Default)]
+struct Slot {
+    removed: (u32, usize),
+    added: (u32, usize),
+}
+
+/// The pairs of removed and added items whose (language, key) is exactly once
+/// among the removed items and exactly once among the added ones, whatever the
+/// hunk or file (R71). Sorted by (removed file, removed first line). The work is
+/// `O(n log n)` in the number of items.
+pub(crate) fn pair_items(items: &[Item]) -> Vec<ItemPair> {
+    let mut slots: BTreeMap<(Language, [u8; 32]), Slot> = BTreeMap::new();
+    for (i, item) in items.iter().enumerate() {
+        let slot = slots.entry((item.lang, item.key)).or_default();
+        let side = match item.side {
+            Side::Removed => &mut slot.removed,
+            Side::Added => &mut slot.added,
+        };
+        if side.0 == 0 {
+            side.1 = i;
+        }
+        side.0 = side.0.saturating_add(1);
+    }
+    let mut pairs: Vec<ItemPair> = slots
+        .values()
+        .filter(|s| s.removed.0 == 1 && s.added.0 == 1)
+        .filter_map(|s| {
+            Some(ItemPair {
+                removed: *items.get(s.removed.1)?,
+                added: *items.get(s.added.1)?,
+            })
+        })
+        .collect();
+    pairs.sort_unstable_by_key(|p| {
+        (
+            p.removed.file,
+            p.removed.first_line,
+            p.added.file,
+            p.added.first_line,
+        )
+    });
+    pairs
+}
+
+/// The span of an item.
+fn span_of(item: &Item, side: SpanSide) -> Span {
+    Span {
+        file: item.file as usize,
+        side,
+        start: item.first_line as usize,
+        len: item.lines as usize,
+    }
 }
 
 /// One `moved_from` edge for each ordered (from-hunk, to-hunk) pair of item
-/// pairs, `from` the hunk of the removed items. `pairs` is in the order
-/// `pair_items` gives. Stub: no edges.
-pub(crate) fn move_edges(_pairs: &[ItemPair], _hunks: &[ModelHunk]) -> Vec<Edge> {
-    Vec::new()
+/// pairs, `from` the hunk of the removed items (R71). `pairs` is in the order
+/// `pair_items` gives. The evidence is the old span then the new span of each of
+/// the first `MAX_EVIDENCE_ITEMS` item pairs, and `evidence_total` counts them
+/// all. A pair inside one hunk, or with a hunk the list lacks, gives no edge.
+pub(crate) fn move_edges(pairs: &[ItemPair], hunks: &[ModelHunk]) -> Vec<Edge> {
+    let mut groups: BTreeMap<(u32, u32), (usize, Vec<Span>)> = BTreeMap::new();
+    for p in pairs {
+        let key = (p.removed.hunk, p.added.hunk);
+        if key.0 == key.1 {
+            continue;
+        }
+        let group = groups.entry(key).or_default();
+        group.0 += 1;
+        if group.0 <= MAX_EVIDENCE_ITEMS {
+            group.1.push(span_of(&p.removed, SpanSide::Old));
+            group.1.push(span_of(&p.added, SpanSide::New));
+        }
+    }
+    groups
+        .into_iter()
+        .filter_map(|((from, to), (total, evidence))| {
+            let from = hunks.get(usize::try_from(from).ok()?)?;
+            let to = hunks.get(usize::try_from(to).ok()?)?;
+            Edge::new(
+                EdgeKind::MovedFrom,
+                from.id.clone(),
+                to.id.clone(),
+                Provenance::Deterministic,
+                evidence,
+                total,
+                None,
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -333,7 +526,7 @@ mod tests {
             case(
                 "decorations with no definition after them",
                 rust,
-                format!("use std::fmt;\n\n#[inline]\n// trailing note\n"),
+                "use std::fmt;\n\n#[inline]\n// trailing note\n".to_owned(),
                 "use std::fmt;\n\n".to_owned(),
                 &[],
                 &[],
@@ -420,8 +613,11 @@ mod tests {
         item(Side::Added, Language::Rust, key, file, hunk, first)
     }
 
-    /// The pairs as `(removed (file, first line), added (file, first line))`.
-    fn pairs(items: &[Item]) -> Vec<((u32, u32), (u32, u32))> {
+    /// `(file, first line)` of a removed item and of its added item.
+    type PairAt = ((u32, u32), (u32, u32));
+
+    /// The pairs of `items`, by position.
+    fn pairs(items: &[Item]) -> Vec<PairAt> {
         pair_items(items)
             .iter()
             .map(|p| {
@@ -436,7 +632,7 @@ mod tests {
     #[test]
     fn pairing_table() {
         let py = |key, side, file, first| item(side, Language::Python, key, file, 0, first);
-        let cases: Vec<(&str, Vec<Item>, Vec<((u32, u32), (u32, u32))>)> = vec![
+        let cases: Vec<(&str, Vec<Item>, Vec<PairAt>)> = vec![
             (
                 "once on each side pairs",
                 vec![rm(1, 0, 0, 5), ad(1, 1, 1, 7)],
