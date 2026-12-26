@@ -27,6 +27,27 @@ pub(crate) const MAX_DOCS_PER_HUNK: usize = 8;
 /// Most entries of one directory that the pass reads (R72).
 pub(crate) const MAX_DIR_ENTRIES: usize = 65_536;
 
+/// Most entries the pass scans in the directories of one model (F5): a hostile
+/// rules commit can map each of 250,000 directories to one shared tree of
+/// `MAX_DIR_ENTRIES` entries, and the cap of one directory bounds nothing in all.
+pub(crate) const MAX_DIR_ENTRIES_TOTAL: usize = 4_194_304;
+
+#[cfg(test)]
+thread_local! {
+    /// The total a test runs the pass with, on this thread, in place of
+    /// `MAX_DIR_ENTRIES_TOTAL`: a test cannot build millions of entries.
+    pub(crate) static DIR_ENTRIES_TOTAL: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(MAX_DIR_ENTRIES_TOTAL) };
+}
+
+/// The total of entries the pass may scan in one model.
+fn dir_entries_total() -> usize {
+    #[cfg(test)]
+    return DIR_ENTRIES_TOTAL.with(|c| c.get());
+    #[cfg(not(test))]
+    MAX_DIR_ENTRIES_TOTAL
+}
+
 /// The old and the new path of one file.
 pub(crate) type FilePaths<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
 
@@ -184,6 +205,8 @@ pub(crate) fn governs(
     let mut nearest: Vec<Option<usize>> = vec![None; count];
     // The doc of each `[[governs]]` entry, if it is a regular file in the tree.
     let mut entry_doc: Vec<Option<usize>> = vec![None; entries.len()];
+    // The entries the pass may still scan in all (F5). Not yet enforced.
+    let _budget = dir_entries_total();
     let mut cut = false;
     // An entry of the rules tree lied about its object (R34).
     let mut bad = false;
@@ -420,8 +443,9 @@ pub(crate) fn governs(
 
 #[cfg(test)]
 mod tests {
+    use super::{DIR_ENTRIES_TOTAL, MAX_DIR_ENTRIES_TOTAL};
     use crate::repo::TREE_READS;
-    use crate::{Options, build_model};
+    use crate::{Options, build_model, check_conservation};
     use review_testkit::{Scenario, TreeEnt, tree_scenario};
 
     const RULES: TreeEnt = TreeEnt::File(b"rules\n");
@@ -487,5 +511,97 @@ mod tests {
         let (reads, m) = reads_of(&s);
         assert_eq!(reads, 1, "only the root exists at base");
         assert_eq!(m.edges.len(), 1, "the root doc governs the new file");
+    }
+
+    /// Sets the total of scanned entries for this thread, and puts the constant
+    /// back when it drops.
+    struct Total;
+
+    impl Total {
+        fn set(n: usize) -> Total {
+            DIR_ENTRIES_TOTAL.with(|c| c.set(n));
+            Total
+        }
+    }
+
+    impl Drop for Total {
+        fn drop(&mut self) {
+            DIR_ENTRIES_TOTAL.with(|c| c.set(MAX_DIR_ENTRIES_TOTAL));
+        }
+    }
+
+    /// Ten directories `d00` to `d09`, each with an `AGENTS.md` and an `x.txt`,
+    /// and `x.txt` changes in each. The root has ten entries, so a pass that
+    /// reads everything scans 10 + 10 * 2 = 30 entries.
+    fn ten_directories() -> Scenario {
+        let names: Vec<Vec<u8>> = (0..10)
+            .flat_map(|i| {
+                [
+                    format!("d{i:02}/AGENTS.md").into_bytes(),
+                    format!("d{i:02}/x.txt").into_bytes(),
+                ]
+            })
+            .collect();
+        let base: Vec<(&[u8], TreeEnt)> = names
+            .iter()
+            .map(|n| {
+                let ent = if n.ends_with(b"AGENTS.md") {
+                    RULES
+                } else {
+                    TreeEnt::File(b"one\n")
+                };
+                (n.as_slice(), ent)
+            })
+            .collect();
+        let head: Vec<(&[u8], Option<TreeEnt>)> = names
+            .iter()
+            .filter(|n| n.ends_with(b"x.txt"))
+            .map(|n| (n.as_slice(), Some(TreeEnt::File(b"one\ntwo\n"))))
+            .collect();
+        tree_scenario(&base, &head)
+    }
+
+    /// The model of `s`, its tree reads, and the verifier's verdict.
+    fn with_total(s: &Scenario) -> (usize, crate::Model) {
+        let (reads, m) = reads_of(s);
+        check_conservation(s.repo.path(), &m, &Options::default())
+            .unwrap_or_else(|e| panic!("check_conservation: {e}"));
+        (reads, m)
+    }
+
+    #[test]
+    fn the_whole_budget_reads_every_directory_and_is_not_incomplete() {
+        let s = ten_directories();
+        let _total = Total::set(30);
+        let (reads, m) = with_total(&s);
+        assert_eq!(reads, 11, "the root and ten directories");
+        assert_eq!(m.edges.len(), 10);
+        assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
+    }
+
+    #[test]
+    fn a_spent_budget_stops_the_directories_that_come_after_it() {
+        // The root costs 10 and `d00` 2, so 12 is the whole budget: `d01` to
+        // `d09` are never read, their hunks get no edge from them, and the model
+        // says `dir_entries`.
+        let s = ten_directories();
+        let _total = Total::set(12);
+        let (reads, m) = with_total(&s);
+        assert_eq!(reads, 2, "the root and d00 only");
+        assert_eq!(m.edges.len(), 1);
+        assert_eq!(m.hunks.len(), 10, "no hunk is dropped");
+        assert_eq!(m.graph.incomplete, vec!["dir_entries".to_owned()]);
+    }
+
+    #[test]
+    fn a_budget_that_ends_inside_a_directory_cuts_its_scan() {
+        // 29: the last directory has one entry of budget, `AGENTS.md` comes
+        // first in tree order, and the scan stops before `x.txt`.
+        let s = ten_directories();
+        let _total = Total::set(29);
+        let (reads, m) = with_total(&s);
+        assert_eq!(reads, 11);
+        assert_eq!(m.edges.len(), 10);
+        assert_eq!(m.graph.incomplete, vec!["dir_entries".to_owned()]);
     }
 }
