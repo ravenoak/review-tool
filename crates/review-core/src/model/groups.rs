@@ -1,6 +1,26 @@
 //! Mechanical groups and their deviants (ADR 0023, R65 and R66).
 //!
-//! RED stub: `meta` has zero digests and false flags, and `groups` finds none.
+//! A hunk's key (K1) is the pair of digests of its removed and added text. Each
+//! digest is a SHA-256 over (line count, byte length, bytes), so the key has no
+//! path and no context. A group is every eligible hunk with one key. It counts
+//! as mechanical only if it passes the gate: at least 3 members, at least 16
+//! non-whitespace bytes per hunk, the two sides not equal after dropping ASCII
+//! whitespace, and not only punctuation. A hunk in no group that has the
+//! removed digest of a group is a deviant of the largest such group.
+//!
+//! `meta` reads each side once. `groups` sorts the hunks by key, so the work is
+//! `O(n log n)` in the number of hunks, with no comparison between texts.
+
+use std::collections::BTreeMap;
+
+use sha2::{Digest, Sha256};
+
+/// The smallest mechanical group.
+const MIN_MEMBERS: usize = 3;
+/// The fewest non-whitespace bytes in one hunk (removed and added together).
+const MIN_CONTENT: u32 = 16;
+/// How much of a side is hashed and counted at a time.
+const CHUNK: usize = 8192;
 
 /// What the group pass needs to know about one hunk (R65).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,18 +40,54 @@ pub(crate) struct Meta {
 }
 
 /// One mechanical group and the hunks that deviate from it (indexes into the
-/// slice given to `groups`).
+/// slice given to `groups`, ascending).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Group {
     pub removed: [u8; 32],
     pub added: [u8; 32],
     pub members: Vec<usize>,
     pub deviants: Vec<usize>,
+    /// The number of distinct files among the members.
     pub files: u32,
     pub confidence_milli: u16,
 }
 
-/// The facts of one hunk, from one pass over each side.
+/// ASCII whitespace as R63 to R65 mean it.
+fn is_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+fn is_punct(b: u8) -> bool {
+    matches!(b, b'{' | b'}' | b'(' | b')' | b'[' | b']' | b';' | b',')
+}
+
+/// The bytes of a side that are not ASCII whitespace.
+fn non_space(s: &[u8]) -> impl Iterator<Item = u8> + '_ {
+    s.iter().copied().filter(|&b| !is_space(b))
+}
+
+/// One side: its digest, its non-whitespace byte count, and whether all of
+/// those bytes are punctuation.
+fn scan(bytes: &[u8], lines: usize) -> ([u8; 32], usize, bool) {
+    let mut h = Sha256::new();
+    h.update(u64::try_from(lines).unwrap_or(u64::MAX).to_le_bytes());
+    h.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+    let (mut content, mut punct_only) = (0usize, true);
+    for chunk in bytes.chunks(CHUNK) {
+        h.update(chunk);
+        for &b in chunk {
+            if !is_space(b) {
+                content = content.saturating_add(1);
+                punct_only &= is_punct(b);
+            }
+        }
+    }
+    (h.finalize().into(), content, punct_only)
+}
+
+/// The facts of one hunk, from one pass over each side. The sides are equal
+/// after dropping whitespace only if they hold the same number of other bytes,
+/// which is checked before the bytes are compared.
 pub(crate) fn meta(
     removed: &[u8],
     removed_lines: usize,
@@ -39,21 +95,91 @@ pub(crate) fn meta(
     added_lines: usize,
     file: u32,
 ) -> Meta {
-    let _ = (removed, removed_lines, added, added_lines);
+    let (removed_digest, rc, rp) = scan(removed, removed_lines);
+    let (added_digest, ac, ap) = scan(added, added_lines);
     Meta {
-        removed: [0; 32],
-        added: [0; 32],
-        content: 0,
-        ws_equal: false,
-        punct_only: false,
+        removed: removed_digest,
+        added: added_digest,
+        content: u32::try_from(rc.saturating_add(ac)).unwrap_or(u32::MAX),
+        ws_equal: rc == ac && non_space(removed).eq(non_space(added)),
+        punct_only: rp && ap,
         file,
     }
 }
 
-/// The mechanical groups of a model. `None` is a hunk that is not eligible.
+/// `size_pts * content_pts * (4 + file_pts) * 1000 / 392` (R65). The largest
+/// value is 7 * 8 * 7 * 1000 / 392 = 1000.
+fn confidence(members: usize, content: u32, files: u32) -> u16 {
+    let size_pts = u64::try_from(members.min(8).saturating_sub(1)).unwrap_or(0);
+    let content_pts = u64::from((content / 8).min(8));
+    let file_pts = u64::from(files.min(4).saturating_sub(1));
+    let milli = size_pts * content_pts * (4 + file_pts) * 1000 / 392;
+    u16::try_from(milli.min(1000)).unwrap_or(1000)
+}
+
+/// The mechanical groups of a model, sorted by (removed, added), with their
+/// deviants. `None` is a hunk that is not eligible or has no lines.
 pub(crate) fn groups(metas: &[Option<Meta>]) -> Vec<Group> {
-    let _ = metas;
-    Vec::new()
+    let mut order: Vec<(&Meta, usize)> = metas
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| m.as_ref().map(|m| (m, i)))
+        .collect();
+    order.sort_unstable_by(|(a, i), (b, j)| {
+        (&a.removed, &a.added, i).cmp(&(&b.removed, &b.added, j))
+    });
+
+    let mut out: Vec<Group> = Vec::new();
+    let mut in_group = vec![false; metas.len()];
+    for run in order.chunk_by(|(a, _), (b, _)| a.removed == b.removed && a.added == b.added) {
+        let first = run[0].0;
+        if run.len() < MIN_MEMBERS
+            || first.content < MIN_CONTENT
+            || first.ws_equal
+            || first.punct_only
+        {
+            continue;
+        }
+        let mut files: Vec<u32> = run.iter().map(|(m, _)| m.file).collect();
+        files.sort_unstable();
+        files.dedup();
+        let files = u32::try_from(files.len()).unwrap_or(u32::MAX);
+        let members: Vec<usize> = run.iter().map(|&(_, i)| i).collect();
+        for &i in &members {
+            in_group[i] = true;
+        }
+        out.push(Group {
+            removed: first.removed,
+            added: first.added,
+            members,
+            deviants: Vec::new(),
+            files,
+            confidence_milli: confidence(run.len(), first.content, files),
+        });
+    }
+
+    // The owner of a removed digest is its largest group. `out` is sorted by
+    // key, and only a strictly larger group replaces an owner, so a tie keeps
+    // the smaller key.
+    let mut owner: BTreeMap<[u8; 32], usize> = BTreeMap::new();
+    for (g, group) in out.iter().enumerate() {
+        let better = owner
+            .get(&group.removed)
+            .is_none_or(|&o| group.members.len() > out[o].members.len());
+        if better {
+            owner.insert(group.removed, g);
+        }
+    }
+    for (i, m) in metas.iter().enumerate() {
+        let Some(m) = m else { continue };
+        if in_group[i] {
+            continue;
+        }
+        if let Some(&g) = owner.get(&m.removed) {
+            out[g].deviants.push(i);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -302,7 +428,7 @@ mod tests {
             // Vertical tab and form feed are not whitespace here.
             ("a\x0bb", "ab", 5, false, false),
             ("a\x0cb", "a b", 5, false, false),
-            ("[1, 2];", "[1,2];", 11, true, false),
+            ("[1, 2];", "[1,2];", 12, true, false),
         ];
         for (r, a, content, ws, punct) in cases {
             let m = mk(r, a, 0);
@@ -352,7 +478,8 @@ mod tests {
         assert_eq!(g[0].members, (0..5000).collect::<Vec<usize>>());
         assert!(g[0].deviants.is_empty());
         assert_eq!(g[0].files, 7);
-        assert_eq!(g[0].confidence_milli, 1000);
+        // n 8, c 40 (5 points), files 7 (cap 4): 7 * 5 * 7 * 1000 / 392.
+        assert_eq!(g[0].confidence_milli, 625);
 
         // Distinct keys: no group, and no deviant, since there is no group.
         let distinct: Vec<_> = (0..5000)
