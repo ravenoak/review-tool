@@ -851,6 +851,10 @@ pub(crate) fn build_model_inner(
 
     // The labels come last: a move needs every hunk of the model (R64).
     let relations = kinds::label(&mut hunks, &inputs);
+    let (nodes, edges) = super::graph::finish(
+        Vec::new(),
+        super::graph::group_edges(&relations.groups, &hunks),
+    );
     let model = Model {
         schema_version: SCHEMA_VERSION,
         analyzer_version: analyzer_version(opts),
@@ -866,8 +870,8 @@ pub(crate) fn build_model_inner(
         config,
         files,
         hunks,
-        nodes: Vec::new(),
-        edges: Vec::new(),
+        nodes,
+        edges,
         graph: super::graph::Graph::default(),
         not_analyzed,
     };

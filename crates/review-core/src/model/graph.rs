@@ -9,6 +9,9 @@
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use super::ModelHunk;
+use super::kinds::EditGroup;
+
 /// The domain tag of a `doc` node id.
 const DOC_DOMAIN: &[u8] = b"gov1";
 
@@ -198,9 +201,17 @@ pub fn finish(mut nodes: Vec<Node>, mut edges: Vec<Edge>) -> (Vec<Node>, Vec<Edg
     (nodes, edges)
 }
 
+/// The edges of the mechanical groups (R70). RED stub: returns none.
+pub(crate) fn group_edges(_groups: &[EditGroup], _hunks: &[ModelHunk]) -> Vec<Edge> {
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Tier;
+    use crate::model::kinds::HunkRef;
+    use crate::model::{ChangeKind, ContentKind};
     use sha2::{Digest, Sha256};
 
     const KINDS: [EdgeKind; 4] = [
@@ -437,5 +448,282 @@ mod tests {
             serde_json::to_string(&Graph::default()).expect("json"),
             r#"{"incomplete":[]}"#
         );
+    }
+
+    // ---- group_edges (R70) ----
+
+    /// A hunk of file `file` with the id `id`, new lines 10..14 and old lines
+    /// 20..23.
+    fn hunk(id: &str, file: usize) -> ModelHunk {
+        ModelHunk {
+            id: id.to_owned(),
+            fingerprint: String::new(),
+            file,
+            old_start: 20,
+            old_len: 3,
+            new_start: 10,
+            new_len: 4,
+            change_kind: ChangeKind::Mechanical,
+            content_kind: ContentKind::Code,
+            tier: Tier::T2,
+            flags: Vec::new(),
+            confidence_milli: None,
+        }
+    }
+
+    fn at(hunk: usize, file: usize) -> HunkRef {
+        HunkRef {
+            file: u32::try_from(file).expect("file"),
+            hunk: u32::try_from(hunk).expect("hunk"),
+        }
+    }
+
+    fn group(members: &[usize], deviants: &[usize], weak: &[usize]) -> EditGroup {
+        let r = |i: &usize| at(*i, *i);
+        EditGroup {
+            key: ([0; 32], [0; 32]),
+            members: members.iter().map(r).collect(),
+            deviants: deviants.iter().map(r).collect(),
+            weak_deviants: weak.iter().map(r).collect(),
+            files: 1,
+            content_bytes: 1,
+            confidence_milli: 600,
+        }
+    }
+
+    /// Hunks `0..n` where the id of hunk `i` is `ids[i]`, each in its own file.
+    fn hunks_with(ids: &[&str]) -> Vec<ModelHunk> {
+        ids.iter().enumerate().map(|(i, id)| hunk(id, i)).collect()
+    }
+
+    /// (kind, from, to, provenance) of each edge, sorted.
+    fn shape(edges: &[Edge]) -> Vec<(EdgeKind, String, String, Provenance)> {
+        let mut v: Vec<_> = edges
+            .iter()
+            .map(|e| (e.kind, e.from.clone(), e.to.clone(), e.provenance))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_group_of_twelve_has_eleven_same_edit_as_edges_to_the_smallest_id() {
+        // The smallest id, "h00", is at index 1, not 0 and not last.
+        let ids: Vec<String> = (0..12)
+            .map(|i| format!("h{:02}", (i * 7 + 5) % 12))
+            .collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        assert_eq!(ids[1], "h00");
+        let hunks = hunks_with(&ids);
+        let members: Vec<usize> = (0..12).collect();
+        let edges = group_edges(&[group(&members, &[], &[])], &hunks);
+        assert_eq!(edges.len(), 11);
+        let mut froms = Vec::new();
+        for e in &edges {
+            assert_eq!(e.kind, EdgeKind::SameEditAs);
+            assert_eq!(e.to, "h00");
+            assert_eq!(e.provenance, Provenance::Deterministic);
+            assert_eq!(e.scope, None);
+            froms.push(e.from.clone());
+        }
+        froms.sort();
+        let want: Vec<String> = (1..12).map(|i| format!("h{i:02}")).collect();
+        assert_eq!(froms, want);
+    }
+
+    #[test]
+    fn the_representative_is_chosen_by_the_bytes_of_the_id() {
+        // As bytes "h10" < "h9"; as numbers 9 < 10.
+        let hunks = hunks_with(&["h9", "h10", "h8x"]);
+        let edges = group_edges(&[group(&[0, 1, 2], &[], &[])], &hunks);
+        assert_eq!(
+            shape(&edges),
+            [
+                (
+                    EdgeKind::SameEditAs,
+                    "h8x".to_owned(),
+                    "h10".to_owned(),
+                    Provenance::Deterministic
+                ),
+                (
+                    EdgeKind::SameEditAs,
+                    "h9".to_owned(),
+                    "h10".to_owned(),
+                    Provenance::Deterministic
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_deviant_has_one_deviates_from_edge_and_no_same_edit_as() {
+        let hunks = hunks_with(&["b", "a", "c", "z"]);
+        let edges = group_edges(&[group(&[0, 1, 2], &[3], &[])], &hunks);
+        assert_eq!(edges.len(), 3, "two members and one deviant");
+        let from_z: Vec<_> = edges.iter().filter(|e| e.from == "z").collect();
+        assert_eq!(from_z.len(), 1);
+        assert_eq!(from_z[0].kind, EdgeKind::DeviatesFrom);
+        assert_eq!(from_z[0].to, "a");
+        assert_eq!(from_z[0].provenance, Provenance::Deterministic);
+        assert!(
+            edges
+                .iter()
+                .filter(|e| e.kind == EdgeKind::SameEditAs)
+                .all(|e| e.from != "z" && e.to != "z")
+        );
+    }
+
+    #[test]
+    fn a_weak_deviant_edge_is_approximate() {
+        let hunks = hunks_with(&["b", "a", "z", "y"]);
+        let edges = group_edges(&[group(&[0, 1], &[2], &[3])], &hunks);
+        assert_eq!(
+            shape(&edges),
+            [
+                (
+                    EdgeKind::SameEditAs,
+                    "b".to_owned(),
+                    "a".to_owned(),
+                    Provenance::Deterministic
+                ),
+                (
+                    EdgeKind::DeviatesFrom,
+                    "y".to_owned(),
+                    "a".to_owned(),
+                    Provenance::Approximate
+                ),
+                (
+                    EdgeKind::DeviatesFrom,
+                    "z".to_owned(),
+                    "a".to_owned(),
+                    Provenance::Deterministic
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn two_groups_do_not_link() {
+        let hunks = hunks_with(&["a1", "a2", "a3", "b1", "b2", "bd", "ad"]);
+        let groups = [group(&[0, 1, 2], &[6], &[]), group(&[3, 4], &[5], &[])];
+        let edges = group_edges(&groups, &hunks);
+        assert_eq!(edges.len(), 2 + 1 + 1 + 1);
+        for e in &edges {
+            let side = |id: &str| id.chars().next();
+            assert_eq!(side(&e.from), side(&e.to), "{} to {}", e.from, e.to);
+        }
+        let to_a1 = edges.iter().filter(|e| e.to == "a1").count();
+        let to_b1 = edges.iter().filter(|e| e.to == "b1").count();
+        assert_eq!((to_a1, to_b1), (3, 2));
+    }
+
+    #[test]
+    fn a_group_of_one_member_has_no_same_edit_as_but_its_deviants_point_at_it() {
+        let hunks = hunks_with(&["m", "d1", "d2"]);
+        let edges = group_edges(&[group(&[0], &[1], &[2])], &hunks);
+        assert_eq!(
+            shape(&edges),
+            [
+                (
+                    EdgeKind::DeviatesFrom,
+                    "d1".to_owned(),
+                    "m".to_owned(),
+                    Provenance::Deterministic
+                ),
+                (
+                    EdgeKind::DeviatesFrom,
+                    "d2".to_owned(),
+                    "m".to_owned(),
+                    Provenance::Approximate
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_evidence_is_the_two_hunk_spans() {
+        let mut hunks = hunks_with(&["a", "b", "c", "d"]);
+        // Hunk 2 has no new lines: its span is on the old side.
+        hunks[2].new_len = 0;
+        hunks[2].new_start = 0;
+        let edges = group_edges(&[group(&[0, 1, 2], &[3], &[])], &hunks);
+        let by_from = |id: &str| {
+            edges
+                .iter()
+                .find(|e| e.from == id)
+                .unwrap_or_else(|| panic!("no edge from {id}"))
+        };
+        let new_span = |file: usize| Span {
+            file,
+            side: SpanSide::New,
+            start: 10,
+            len: 4,
+        };
+        for (id, file) in [("b", 1), ("d", 3)] {
+            let e = by_from(id);
+            assert_eq!(e.evidence, [new_span(file), new_span(0)], "{id}");
+            assert_eq!(e.evidence_total, 2, "{id}");
+        }
+        let e = by_from("c");
+        assert_eq!(
+            e.evidence,
+            [
+                Span {
+                    file: 2,
+                    side: SpanSide::Old,
+                    start: 20,
+                    len: 3
+                },
+                new_span(0)
+            ]
+        );
+        assert_eq!(e.evidence_total, 2);
+    }
+
+    #[test]
+    fn a_hunk_in_two_roles_is_emitted_once_and_never_to_itself() {
+        // Hunk 1 is a member, a deviant and a weak deviant; hunk 2 is a deviant
+        // and a weak deviant; hunk 0 (the representative) is listed as a deviant
+        // too; hunk 3 is listed twice as a member.
+        let hunks = hunks_with(&["a", "b", "c", "d"]);
+        let g = group(&[0, 1, 3, 3], &[1, 2, 0], &[1, 2]);
+        let edges = group_edges(&[g], &hunks);
+        for e in &edges {
+            assert_ne!(e.from, e.to);
+        }
+        assert_eq!(
+            shape(&edges),
+            [
+                (
+                    EdgeKind::SameEditAs,
+                    "b".to_owned(),
+                    "a".to_owned(),
+                    Provenance::Deterministic
+                ),
+                (
+                    EdgeKind::SameEditAs,
+                    "d".to_owned(),
+                    "a".to_owned(),
+                    Provenance::Deterministic
+                ),
+                (
+                    EdgeKind::DeviatesFrom,
+                    "c".to_owned(),
+                    "a".to_owned(),
+                    Provenance::Deterministic
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_group_without_members_has_no_edges_and_a_bad_index_is_skipped() {
+        let hunks = hunks_with(&["a", "b"]);
+        assert!(group_edges(&[group(&[], &[1], &[])], &hunks).is_empty());
+        assert!(group_edges(&[], &hunks).is_empty());
+        // An index past the end names no hunk: no panic, no edge for it.
+        let edges = group_edges(&[group(&[0, 1, 7], &[9], &[])], &hunks);
+        assert_eq!(edges.len(), 1);
+        assert_eq!((edges[0].from.as_str(), edges[0].to.as_str()), ("b", "a"));
     }
 }
