@@ -254,6 +254,7 @@ pub(crate) mod classify;
 pub(crate) mod content;
 mod facts;
 pub(crate) mod flags;
+pub mod graph;
 mod groups;
 pub(crate) mod kinds;
 pub(crate) mod language;
