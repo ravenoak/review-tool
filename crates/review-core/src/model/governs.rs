@@ -13,6 +13,7 @@
 //! the files that `[[governs]]` entries name. No scan of a parent per child, no
 //! lookup from the root per path, and a tree is never trusted to be sorted.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::graph::{
@@ -149,6 +150,99 @@ fn is_deleting(status: &str) -> bool {
     matches!(status, "deleted" | "renamed")
 }
 
+/// What one scan of a tree object kept (F5). Nothing here depends on the
+/// directory that named the tree, so every directory that names it reuses it.
+struct TreeScan {
+    /// The entries the scan visited.
+    visited: usize,
+    /// The tree was not a tree, did not decode or could not be read (R34).
+    failed: bool,
+    /// An entry with a file mode named no blob, or the tree failed:
+    /// `bad_object`.
+    bad: bool,
+    /// The tree has more entries than the scan could take: `dir_entries`.
+    cut: bool,
+    /// The child trees whose names some directory of the trie has: first one
+    /// wins, as in tree order.
+    kids: BTreeMap<Vec<u8>, gix::ObjectId>,
+    /// The blobs of the names a `[[governs]]` entry wants, in tree order.
+    blobs: BTreeMap<Vec<u8>, Vec<gix::ObjectId>>,
+    /// The names of the docs, sorted, without repeats, at most one more than a
+    /// hunk may take.
+    kept: Vec<Vec<u8>>,
+}
+
+/// Scans tree `id` for at most `max` entries and keeps what any directory may
+/// want of it.
+fn scan_once(
+    repo: &Repo,
+    id: gix::ObjectId,
+    max: usize,
+    child_names: &BTreeSet<&[u8]>,
+    wanted_names: &BTreeSet<&[u8]>,
+) -> TreeScan {
+    let mut scan = TreeScan {
+        visited: 0,
+        failed: false,
+        bad: false,
+        cut: false,
+        kids: BTreeMap::new(),
+        blobs: BTreeMap::new(),
+        kept: Vec::new(),
+    };
+    let mut found: Vec<(usize, Vec<u8>, gix::ObjectId)> = Vec::new();
+    let scanned = repo.scan_tree(id, max, |name, kind, oid| {
+        scan.visited += 1;
+        match kind {
+            EntryKind::Tree => {
+                if child_names.contains(name) {
+                    scan.kids.entry(name.to_vec()).or_insert(oid);
+                }
+            }
+            EntryKind::Blob => {
+                if let Some(rank) = doc_rank(name) {
+                    found.push((rank, name.to_vec(), oid));
+                }
+                if wanted_names.contains(name) {
+                    scan.blobs.entry(name.to_vec()).or_default().push(oid);
+                }
+            }
+            EntryKind::Link | EntryKind::Commit => {}
+        }
+    });
+    match scanned {
+        Ok(Some(more)) => scan.cut = more,
+        // The entry that led here has a directory mode and names something that
+        // is not a tree, or the tree does not decode, or the object cannot be
+        // read: no entries and no docs, and the model says so (R34). The rules
+        // tree may be hostile, and the diff never read this directory, so the
+        // model is built without it. Only the path to the rules config fails
+        // closed.
+        Ok(None) | Err(_) => {
+            scan.failed = true;
+            scan.bad = true;
+            return scan;
+        }
+    }
+    // By name, then by bytes, so the order does not depend on the tree's. One
+    // more than a hunk may take, so a hunk that lost a doc knows it.
+    found.sort();
+    found.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+    // An entry with a file mode must name a blob: one that names anything else is
+    // no doc (R34).
+    for (_, name, oid) in found {
+        if scan.kept.len() > MAX_DOCS_PER_HUNK {
+            break;
+        }
+        if repo.is_blob(oid) {
+            scan.kept.push(name);
+        } else {
+            scan.bad = true;
+        }
+    }
+    scan
+}
+
 /// The docs that govern each hunk of the model, as nodes and edges (R72).
 ///
 /// `paths` is the old and new path of each file, in the order of `files`.
@@ -221,6 +315,8 @@ pub(crate) fn governs(
         .values()
         .flat_map(|names| names.keys().copied())
         .collect();
+    // What each distinct tree object gave on its one scan, whatever its depth.
+    let mut scans: BTreeMap<gix::ObjectId, TreeScan> = BTreeMap::new();
     let mut by_depth: Vec<Vec<usize>> = Vec::new();
     let mut depth = vec![0usize; count];
     for dir in 0..count {
@@ -252,123 +348,76 @@ pub(crate) fn governs(
                 nearest[trie.parent[dir]]
             };
         }
-        // The directories of this level that name one tree object, in the order
-        // of the first of them: that tree is scanned once (F5).
-        let mut groups: Vec<(gix::ObjectId, Vec<usize>)> = Vec::new();
-        let mut at: BTreeMap<gix::ObjectId, usize> = BTreeMap::new();
         for &dir in &level {
             let Some(id) = tree[dir] else { continue };
-            let slot = *at.entry(id).or_insert_with(|| {
-                groups.push((id, Vec::new()));
-                groups.len() - 1
-            });
-            groups[slot].1.push(dir);
-        }
-        for (id, dirs) in groups {
-            // The budget is spent: these directories are not read, and neither
-            // are the ones under them, whose trees only a read of them would name.
-            if budget == 0 {
-                cut = true;
-                continue;
-            }
-            // What the scan keeps, for every directory of the group: the doc
-            // names (a doc path is per directory, never per tree), the child
-            // trees the trie wants, and the blobs a `[[governs]]` entry names.
-            let mut found: Vec<(usize, Vec<u8>, gix::ObjectId)> = Vec::new();
-            let mut kids: BTreeMap<Vec<u8>, gix::ObjectId> = BTreeMap::new();
-            let mut blobs: BTreeMap<Vec<u8>, Vec<gix::ObjectId>> = BTreeMap::new();
-            let mut visited = 0usize;
-            let scanned = repo.scan_tree(id, MAX_DIR_ENTRIES.min(budget), |name, kind, oid| {
-                visited += 1;
-                match kind {
-                    EntryKind::Tree => {
-                        if child_names.contains(name) {
-                            kids.entry(name.to_vec()).or_insert(oid);
-                        }
-                    }
-                    EntryKind::Blob => {
-                        if let Some(rank) = doc_rank(name) {
-                            found.push((rank, name.to_vec(), oid));
-                        }
-                        if wanted_names.contains(name) {
-                            blobs.entry(name.to_vec()).or_default().push(oid);
-                        }
-                    }
-                    EntryKind::Link | EntryKind::Commit => {}
-                }
-            });
-            // What the scan visited is spent, whether or not it succeeded.
-            budget = budget.saturating_sub(visited);
-            match scanned {
-                Ok(Some(more)) => cut |= more,
-                // The entry that led here has a directory mode and names
-                // something that is not a tree, or the tree does not decode, or
-                // the object cannot be read: no entries and no docs, and the
-                // model says so (R34). The rules tree may be hostile, and the
-                // diff never read this directory, so the model is built without
-                // it. Only the path to the rules config fails closed.
-                Ok(None) | Err(_) => {
-                    bad = true;
+            // A tree object that was scanned before, at any depth, is not read or
+            // charged again: its kept names are reused, and the reasons it gave
+            // (`bad`, `cut`) are already in the pass. A doc path is per
+            // directory, so only names are shared (F5).
+            if let Entry::Vacant(slot) = scans.entry(id) {
+                // The budget is spent: this directory is not read, and neither
+                // are the ones under it, whose trees only a read of it would
+                // name.
+                if budget == 0 {
+                    cut = true;
                     continue;
                 }
+                let scan = scan_once(
+                    repo,
+                    id,
+                    MAX_DIR_ENTRIES.min(budget),
+                    &child_names,
+                    &wanted_names,
+                );
+                // What the scan visited is spent, whether or not it succeeded.
+                budget = budget.saturating_sub(scan.visited);
+                bad |= scan.bad;
+                cut |= scan.cut;
+                slot.insert(scan);
             }
-            // By name, then by bytes, so the order does not depend on the tree's.
-            // One more than a hunk may take, so a hunk that lost a doc knows it.
-            found.sort();
-            found.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
-            // An entry with a file mode must name a blob: one that names anything
-            // else is no doc (R34).
-            let mut kept: Vec<Vec<u8>> = Vec::new();
-            for (_, name, oid) in found {
-                if kept.len() > MAX_DOCS_PER_HUNK {
-                    break;
-                }
-                if repo.is_blob(oid) {
-                    kept.push(name);
-                } else {
-                    bad = true;
+            let Some(scan) = scans.get(&id) else { continue };
+            // A tree that was not a tree, did not decode or could not be read has
+            // no entries and no docs (R34).
+            if scan.failed {
+                continue;
+            }
+            for (&(_, name), &child) in trie.index.range((dir, &[][..])..(dir + 1, &[][..])) {
+                if let Some(&oid) = scan.kids.get(name) {
+                    tree[child] = Some(oid);
                 }
             }
-            for dir in dirs {
-                for (&(_, name), &child) in trie.index.range((dir, &[][..])..(dir + 1, &[][..])) {
-                    if let Some(&oid) = kids.get(name) {
-                        tree[child] = Some(oid);
-                    }
-                }
-                let start = docs.len();
-                docs.extend(kept.iter().map(|name| Doc {
-                    dir,
-                    name: name.clone(),
-                }));
-                doc_range[dir] = (start, docs.len());
-                if docs.len() > start {
-                    nearest[dir] = Some(dir);
-                }
-                // The docs of this directory are contiguous, the extra ones of
-                // the entries (a name that is not `AGENTS.md` or `CLAUDE.md`) at
-                // the end.
-                let want = wanted.remove(&dir).unwrap_or_default();
-                for (&name, js) in &want {
-                    for &oid in blobs.get(name).map_or(&[][..], Vec::as_slice) {
-                        for &j in js {
-                            if entry_doc[j].is_some() {
-                                continue;
-                            }
-                            if !repo.is_blob(oid) {
-                                bad = true;
-                                continue;
-                            }
-                            let slot = (start..docs.len())
-                                .find(|&s| docs[s].name == name)
-                                .unwrap_or_else(|| {
-                                    docs.push(Doc {
-                                        dir,
-                                        name: name.to_vec(),
-                                    });
-                                    docs.len() - 1
-                                });
-                            entry_doc[j] = Some(slot);
+            let start = docs.len();
+            docs.extend(scan.kept.iter().map(|name| Doc {
+                dir,
+                name: name.clone(),
+            }));
+            doc_range[dir] = (start, docs.len());
+            if docs.len() > start {
+                nearest[dir] = Some(dir);
+            }
+            // The docs of this directory are contiguous, the extra ones of the
+            // entries (a name that is not `AGENTS.md` or `CLAUDE.md`) at the end.
+            let want = wanted.remove(&dir).unwrap_or_default();
+            for (&name, js) in &want {
+                for &oid in scan.blobs.get(name).map_or(&[][..], Vec::as_slice) {
+                    for &j in js {
+                        if entry_doc[j].is_some() {
+                            continue;
                         }
+                        if !repo.is_blob(oid) {
+                            bad = true;
+                            continue;
+                        }
+                        let slot = (start..docs.len())
+                            .find(|&s| docs[s].name == name)
+                            .unwrap_or_else(|| {
+                                docs.push(Doc {
+                                    dir,
+                                    name: name.to_vec(),
+                                });
+                                docs.len() - 1
+                            });
+                        entry_doc[j] = Some(slot);
                     }
                 }
             }
