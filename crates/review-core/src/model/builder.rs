@@ -90,9 +90,10 @@ fn model_file(c: &FileChange) -> ModelFile {
 /// * The result for a pair of blob ids is kept, so paths that point at the same
 ///   two blobs are read and diffed once, and counted once.
 /// * The bytes tree-sitter parses are counted against `max_total_parse_bytes`
-///   (old plus new, for the sides to parse, charged before parsing and once for
-///   each pair and language). After the first charge that would pass it, every
-///   file that has a parse to make degrades as `parse_budget_exceeded` (R56).
+///   (for each side the larger of its length and the bytes tree-sitter served
+///   for it, once for each pair and language). After the first charge that
+///   would pass it, every file that has a parse to make degrades as
+///   `parse_budget_exceeded` (R56).
 #[derive(Default)]
 struct Work {
     hunks_used: usize,
@@ -417,11 +418,13 @@ fn analyze_unit(
 /// `generated` file and a lockfile are labels and are never parsed (R57). The
 /// language is by the new path, the old one for a deleted file.
 ///
-/// A pair of blobs is charged old plus new for the sides that exist, once for
-/// each language, before it is parsed (R56). When the charge would pass the
-/// budget, this file and every later file that needs a parse is
-/// `parse_budget_exceeded` and nothing is parsed. The first answer of a pair in
-/// a language is reused.
+/// Each side of a pair of blobs is charged the larger of its length and the
+/// bytes served for it, once for each language (R56): the lengths before the
+/// parse, and the rest after each side. When the lengths would pass the budget,
+/// this file and every later file that needs a parse is `parse_budget_exceeded`
+/// and nothing is parsed. When the served bytes pass it, this file keeps its
+/// verdict and every later file is refused. The first answer of a pair in a
+/// language is reused.
 fn parse_reason(
     c: &FileChange,
     unit: &Unit,
@@ -445,16 +448,33 @@ fn parse_reason(
         .into_iter()
         .filter_map(|(oid, bytes)| oid.map(|_| bytes.as_slice()))
         .collect();
+    // The lengths are checked before anything is parsed.
     let bytes = sides.iter().map(|s| s.len() as u64).sum::<u64>();
     let answer =
         if work.parse_spent || work.parse_used.saturating_add(bytes) > opts.max_total_parse_bytes {
             work.parse_spent = true;
             Some(Reason::ParseBudgetExceeded)
         } else {
+            // Each side is charged the larger of its length and the bytes the lexer
+            // served for it (R56): the length now, and the rest after the parse. The
+            // file that passes the budget while it is parsed keeps its verdict, and
+            // every later file is refused. Both sides are parsed, up to the first
+            // that is not clean, as one file.
             work.parse_used += bytes;
-            sides
-                .into_iter()
-                .find_map(|side| work.parsers.check(lang, side).reason())
+            let mut answer = None;
+            for side in sides {
+                let (verdict, counters) = work.parsers.check_counted(lang, side);
+                let extra = counters.served.saturating_sub(side.len() as u64);
+                work.parse_used = work.parse_used.saturating_add(extra);
+                if work.parse_used > opts.max_total_parse_bytes {
+                    work.parse_spent = true;
+                }
+                if let Some(reason) = verdict.reason() {
+                    answer = Some(reason);
+                    break;
+                }
+            }
+            answer
         };
     work.parsed.insert(key, answer);
     answer
@@ -1060,25 +1080,37 @@ mod tests {
     }
 
     /// R56: a pair is charged once per language. Three Python names for one pair
-    /// are parsed and charged once (two sides, 63 bytes), and the Rust name of
-    /// the same pair is a second charge.
+    /// are parsed and charged once, and the Rust name of the same pair is a
+    /// second charge. A side is charged the larger of its length and its served
+    /// bytes, so the Python charge is worked out from the parse, not from the
+    /// lengths alone.
     #[test]
     fn a_pair_seen_again_is_parsed_and_charged_once() {
         let (repo, base, head) = same_pair_two_languages();
-        let pair = (BOTH.len() + BOTH_EDITED.len()) as u64;
-        // Room for the Python charge and the Rust charge.
+        let lens = (BOTH.len() + BOTH_EDITED.len()) as u64;
+        let python: u64 = [BOTH, BOTH_EDITED]
+            .into_iter()
+            .map(|s| {
+                let served = crate::parse::Parsers::new()
+                    .check_counted(crate::model::language::Language::Python, s)
+                    .1
+                    .served;
+                served.max(s.len() as u64)
+            })
+            .sum();
+        // Room for the Python charge and the lengths of the Rust pair.
         let opts = Options {
-            max_total_parse_bytes: 2 * pair,
+            max_total_parse_bytes: python + lens,
             ..Options::default()
         };
         reset_parses();
         let m = build_model(repo.path(), &base, &head, None, &opts).unwrap();
         assert_eq!(sides_parsed(), 4, "Python twice, Rust twice, never a third");
         assert!(m.not_analyzed.is_empty(), "{:?}", m.not_analyzed);
-        // Room for the Python charge and one byte short of the Rust one: charging
-        // the Python name three times would starve the second name too.
+        // One byte short: the Rust pair is refused before it is parsed. Charging
+        // the Python name three times would have starved `x2.py` too.
         let opts = Options {
-            max_total_parse_bytes: 2 * pair - 1,
+            max_total_parse_bytes: python + lens - 1,
             ..Options::default()
         };
         reset_parses();

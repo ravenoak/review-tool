@@ -229,6 +229,7 @@ impl Parsers {
     }
 
     /// The verdict for `src`, which the caller has checked is UTF-8.
+    #[cfg(test)]
     pub(crate) fn check(&mut self, lang: Language, src: &[u8]) -> Verdict {
         self.check_counted(lang, src).0
     }

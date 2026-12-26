@@ -232,8 +232,12 @@ fn the_aggregate_budget_degrades_later_files_in_file_order() {
         let (a, b) = (py(30 + tag, false), py(30 + tag, true));
         (a.len() + b.len()) as u64
     };
-    // Six pairs of nearly equal size. `f1` and `f2` fit; the third would not.
-    let budget = pair_bytes(1) + pair_bytes(2) + 10;
+    // Six pairs of nearly equal size. A side is charged the larger of its length
+    // and its served bytes (R56), which is a few bytes more than its length for
+    // a file this size. A budget one byte short of the three lengths together
+    // takes `f1` and `f2` and refuses `f3` whatever the exact charges are:
+    // the charge of the first two is at least their lengths.
+    let budget = pair_bytes(1) + pair_bytes(2) + pair_bytes(3) - 1;
     let mut base: Vec<(String, Vec<u8>)> = Vec::new();
     let mut head: Vec<(String, Vec<u8>)> = Vec::new();
     for i in 1..=6 {

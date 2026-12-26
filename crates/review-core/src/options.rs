@@ -53,13 +53,17 @@ pub struct Options {
     /// deterministic bound, so the model does not depend on the machine (I5).
     /// Must be above 0.
     pub max_glob_work: u64,
-    /// Most bytes tree-sitter may parse in one model (R56): the old plus new
-    /// bytes of the sides to parse, charged before parsing, once for each blob
-    /// pair and language (a pair seen again reuses its answer). When a charge
-    /// would pass it, that file and every later file get
-    /// `parse_budget_exceeded` and no parse, in file order, like the diff
-    /// budgets (R30, R36). A deterministic bound on parse time: no clock (I5).
-    /// Must be above 0.
+    /// Most parse work in one model, in bytes (R56). For each side tree-sitter
+    /// parses, the charge is the larger of the side's length and the bytes the
+    /// parser served for it (a lexer that re-scans asks for the input again, so
+    /// the bytes served measure its work; a normal file serves 1.0 to 1.9 times
+    /// its length). The lengths are checked before a pair is parsed and the rest
+    /// is added after each side. Once the total would pass it or does, every
+    /// later file gets `parse_budget_exceeded` and no parse, in file order, like
+    /// the diff budgets (R30, R36); the file that tipped it keeps its verdict.
+    /// A pair seen again in the same language is charged once. It bounds the
+    /// lexer work and, with the callback cap, the parse actions of the whole
+    /// model, with counters only: no clock (I5). Must be above 0.
     pub max_total_parse_bytes: u64,
 }
 
