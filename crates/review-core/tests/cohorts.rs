@@ -1,7 +1,8 @@
 //! Cohorts (M1.6 Task 42, R88 to R90). Fixtures are synthetic, with invented
-//! names. The verifier does not check cohorts until Task 43 (R92): here a model
-//! with cohorts passes `check` because the recompute rebuilds them equal, and a
-//! changed list is caught by the recompute alone.
+//! names. The verifier checks the cohorts from Task 43 (R92); the forged-model
+//! tests for that are in `review-core/src/verify/graph_tests.rs`. Here a model
+//! with cohorts passes `check`, and a list that is well formed but not the
+//! engine's is caught by the recompute.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -733,7 +734,7 @@ fn output_does_not_depend_on_the_order_of_edges() {
 
 #[test]
 fn a_model_with_cohorts_passes_check() {
-    // `check` does not read the cohorts before Task 43. It rebuilds the model,
+    // `check` reads the cohorts (`graph_cohort`, R92), and it rebuilds the model,
     // so the cohorts are rebuilt and compared whole.
     let m = checked(&review_testkit::cohorts());
     assert!(!m.cohorts.is_empty());
@@ -750,7 +751,8 @@ fn a_model_with_cohorts_passes_check() {
 
 #[test]
 fn the_recompute_names_a_changed_cohort_list() {
-    // Until Task 43 the recompute alone catches it, and says which part.
+    // A reversed list is well formed for `graph_cohort` (it does not read the
+    // order), so the recompute catches it, and says which part.
     let s = review_testkit::cohorts();
     let mut m = model_of(&s);
     assert!(m.cohorts.len() > 1, "the fixture has cohorts");
