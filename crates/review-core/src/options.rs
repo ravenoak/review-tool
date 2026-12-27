@@ -76,6 +76,18 @@ pub struct Options {
     /// (`uses_records`). A count, so the model does not depend on the machine
     /// (I5). 0 keeps no records.
     pub max_index_records: usize,
+    /// Most unchanged files the `uses` scan counts in one model (R79): each
+    /// candidate path it visits, in path order, is one, whether or not it is
+    /// read. Past it the scan stops and the graph says `uses_files`. 0 reads
+    /// none. A count, so the model does not depend on the machine (I5).
+    pub max_graph_read_files: usize,
+    /// Most bytes the `uses` scan reads in one model (R79), counted from each
+    /// blob's header before it is read, once for a blob that sits at many
+    /// paths. A blob over `max_blob_bytes` is never read. Past it the scan stops
+    /// reading and the graph says `uses_bytes`. Bytes read are never parsed
+    /// unless the prefilter finds a name in them, and a parse is charged to
+    /// `max_total_parse_bytes`. 0 reads none.
+    pub max_graph_read_bytes: u64,
 }
 
 impl Default for Options {
@@ -92,6 +104,8 @@ impl Default for Options {
             max_glob_work: 1 << 33,
             max_total_parse_bytes: 8 * 1024 * 1024,
             max_index_records: 2_000_000,
+            max_graph_read_files: 1_024,
+            max_graph_read_bytes: 64 * 1024 * 1024,
         }
     }
 }
