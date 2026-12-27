@@ -47,9 +47,9 @@ pub use scenarios::{
     mechanical_group_with_deviant, mode_and_edit, mode_only, mode_spellings, moved_items, non_utf8,
     odd_modes, odd_paths, parse_reasons, poisoned, poisoned_in, poisoned_paths, raw_byte_path,
     reftable, rename_edit, rename_pure, replace_ref, rules_union, sha256, shallow,
-    shared_blob_pair, shared_rules, siblings_in_order, stack, submodule_added, symlink_added,
-    tree_scenario, unrelated, unsorted_tree, whitespace_changes, wide_directory, wide_siblings,
-    with_alternates, with_grafts,
+    shared_blob_pair, shared_rules, shared_sibling_dirs, siblings_in_order, stack, submodule_added,
+    symlink_added, tree_scenario, unrelated, unsorted_tree, whitespace_changes, wide_directory,
+    wide_siblings, with_alternates, with_grafts,
 };
 
 const AUTHOR_NAME: &str = "Fixture Author";

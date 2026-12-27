@@ -144,3 +144,45 @@ pub fn lying_siblings(old: &[u8], new: &[u8], caller: &[u8]) -> Scenario {
     let (base, head) = commit_siblings(&mut repo, &entries, &old, &new, false);
     Scenario { repo, base, head }
 }
+
+/// `dirs` directories `d000`, `d001` and so on, each holding `lib.rs` (which
+/// changes from `old` to `new`) and `files` files `fNNNNN.rs` that all hold
+/// `sibling`. The directories of one commit name ONE tree object, so a model
+/// with 500 directories of 498 files each (249,000 entries) costs two trees.
+///
+/// Not git-safe (R17b), like `wide_siblings`.
+pub fn shared_sibling_dirs(
+    dirs: usize,
+    files: usize,
+    old: &[u8],
+    new: &[u8],
+    sibling: &[u8],
+) -> Scenario {
+    let mut repo = RepoBuilder::new();
+    let mut blobs = BTreeMap::new();
+    let (old, new) = (
+        blob_of(&mut repo, &mut blobs, old),
+        blob_of(&mut repo, &mut blobs, new),
+    );
+    let one = blob_of(&mut repo, &mut blobs, sibling);
+    let names: Vec<String> = (0..files).map(|i| format!("f{i:05}.rs")).collect();
+    let dir_names: Vec<String> = (0..dirs).map(|i| format!("d{i:03}")).collect();
+    let root = |repo: &mut RepoBuilder, lib: &str| {
+        let mut entries: Vec<(&str, &str, &str)> = names
+            .iter()
+            .map(|n| ("100644", n.as_str(), one.as_str()))
+            .collect();
+        entries.push(("100644", "lib.rs", lib));
+        entries.sort_by(|a, b| a.1.as_bytes().cmp(b.1.as_bytes()));
+        let dir = literal_tree(repo, &entries);
+        let rows: Vec<(&str, &str, &str)> = dir_names
+            .iter()
+            .map(|n| ("40000", n.as_str(), dir.as_str()))
+            .collect();
+        literal_tree(repo, &rows)
+    };
+    let (before, after) = (root(&mut repo, &old), root(&mut repo, &new));
+    let base = commit_tree(&mut repo, &before, None, "base");
+    let head = commit_tree(&mut repo, &after, Some(&base), "head");
+    Scenario { repo, base, head }
+}

@@ -1,16 +1,53 @@
 //! The scan of unchanged files for `uses` (R79, ADR 0025).
 //!
-//! RED stubs: `prefilter` finds nothing and `scan_unchanged` reads nothing, so
-//! every test of the scan fails until the next commit.
+//! A change to a function can break a caller that the diff does not touch. The
+//! scan reads the unchanged Rust and Python files in the directories of the
+//! changed files, at the head, and hands the ones that mention a changed name to
+//! the `uses` stage (R78) as files with no evidence span: no `files` entry names
+//! them. The stage then finds the uses, and the definitions of the changed names
+//! in them count for the `approximate` test.
+//!
+//! The scan only reads. It reads the head tree through gix: never the work tree,
+//! never a shell, never the network. The files are data that gets parsed, never
+//! run (I2).
+//!
+//! * Directories. The parent directories, in the head tree, of the new path of
+//!   each changed file that has one. The pass is the one of `governs`: a trie of
+//!   the directories, one top-down walk, one scan for each tree object whatever
+//!   directories name it, the shallowest first, and a total of entries
+//!   (`MAX_SCAN_ENTRIES_TOTAL`) that the deepest directories go without when it
+//!   runs out. A directory is scanned for at most `MAX_DIR_ENTRIES` entries. A
+//!   tree is never trusted to be sorted, and a lying or corrupt one gives no
+//!   entries and `bad_object`. The model is built either way.
+//! * Candidates. A regular blob (never a symlink, a submodule or a tree) whose
+//!   name has the extension of Rust or Python and whose path is not a changed
+//!   path. Only the first `max_graph_read_files + 1` in path order are kept while
+//!   the directories are scanned, so the memory is bounded by that and not by
+//!   the directories.
+//! * Reads. For each candidate in path order: count it against
+//!   `max_graph_read_files`, read its header size and skip a blob over
+//!   `max_blob_bytes` without reading it, count the bytes against
+//!   `max_graph_read_bytes`, read it and run the prefilter. A file with no hit
+//!   is dropped. A blob that sits at many paths is read, prefiltered and parsed
+//!   once; the file count is per path.
+//! * Parses. The files with a hit, the densest first (hits per byte, compared
+//!   exactly with integers, then by path), each parsed with the policy of the
+//!   changed files and charged to the model's parse budget. The output is in
+//!   path order. The output is a pure function of the head tree, N and the
+//!   options (I5): nothing here depends on the order of the entries of a tree,
+//!   and no clock is read.
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use super::governs::FilePaths;
-use super::language::Language;
-use super::symbols::Symbols;
+use super::facts::walk_cap;
+use super::governs::{FilePaths, MAX_DIR_ENTRIES, Trie};
+use super::language::{Language, language_for_path};
+use super::symbols::{Class, NO_ENCLOSING, Symbols, collect};
 use super::uses::Names;
 use crate::Options;
-use crate::parse::Parsers;
-use crate::repo::Repo;
+use crate::parse::{Limits, MAX_PARSE_SIDE_BYTES, Parsers, Verdict};
+use crate::repo::{EntryKind, MAX_TREE_BYTES, Repo};
 
 #[cfg(test)]
 thread_local! {
@@ -28,8 +65,24 @@ thread_local! {
         const { std::cell::Cell::new(MAX_SCAN_ENTRIES_TOTAL) };
 }
 
-/// The most directory entries the scan lists in one model (R79).
+/// The most directory entries the scan lists in one model (R79): 16 directories
+/// of the cap of one. The retained names of the candidates are bounded by it
+/// (about 70 bytes an entry, 70 MB). A round bound, not a measured limit.
 pub(crate) const MAX_SCAN_ENTRIES_TOTAL: usize = 1_048_576;
+
+fn entries_total() -> usize {
+    #[cfg(test)]
+    return SCAN_ENTRIES_TOTAL.with(|c| c.get());
+    #[cfg(not(test))]
+    MAX_SCAN_ENTRIES_TOTAL
+}
+
+/// Steps of the descent that a search for non-ASCII names may take, for each
+/// byte of the file and in all. Past it the prefilter says "a hit": a file kept
+/// for nothing costs a parse that the budget bounds, and a file dropped for
+/// nothing loses an edge (R79).
+const WIDE_STEPS_PER_BYTE: u64 = 4;
+const WIDE_STEPS_BASE: u64 = 1_024;
 
 /// The counters of the model the scan spends from: the parse parsers and the
 /// charge against `max_total_parse_bytes`, and the identifier records against
@@ -41,7 +94,9 @@ pub(crate) struct Meters<'a> {
     pub idents_used: &'a mut usize,
 }
 
-/// An unchanged file that was read, had a name of N in it and parsed clean.
+/// An unchanged file that was read, had a name of N in it and parsed clean. Its
+/// `symbols` keep only the identifiers that name something in N, and every
+/// definition (the enclosing definitions and the catalog need them).
 pub(crate) struct ScanFile {
     pub path: Vec<u8>,
     pub lang: Language,
@@ -57,21 +112,626 @@ pub(crate) struct ScanOut {
     pub incomplete: Vec<&'static str>,
 }
 
-/// The number of tokens of `src` that name something in N (R79).
-pub(crate) fn prefilter(_src: &[u8], _names: &Names) -> u32 {
-    0
+/// Whether `b` can be part of an ASCII identifier.
+fn is_ident(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// The unchanged files of the directories of the changed files, at the head.
+/// The result of the search of one position for a name with a non-ASCII byte.
+enum Wide {
+    Hit,
+    Miss,
+    Spent,
+}
+
+/// Whether a name of `wide` (sorted) is a prefix of `tail`. It narrows the range
+/// of names byte by byte, so a miss ends where the bytes stop agreeing, and it
+/// spends one of `steps` for each byte that agrees.
+fn wide_match(wide: &[Box<[u8]>], tail: &[u8], steps: &mut u64) -> Wide {
+    let (mut lo, mut hi) = (0usize, wide.len());
+    let mut d = 0usize;
+    loop {
+        let range = wide.get(lo..hi).unwrap_or_default();
+        let Some(first) = range.first() else {
+            return Wide::Miss;
+        };
+        // In a range of names that share `d` bytes the shortest comes first: if
+        // it has `d` bytes it is the prefix of `tail` itself.
+        if first.len() == d {
+            return Wide::Hit;
+        }
+        let Some(&b) = tail.get(d) else {
+            return Wide::Miss;
+        };
+        if *steps == 0 {
+            return Wide::Spent;
+        }
+        *steps -= 1;
+        let from = range.partition_point(|n| n.get(d).is_none_or(|&x| x < b));
+        let to = range.partition_point(|n| n.get(d).is_none_or(|&x| x <= b));
+        hi = lo.saturating_add(to);
+        lo = lo.saturating_add(from);
+        d += 1;
+    }
+}
+
+/// The number of tokens of `src` that name something in N (R79). A token is a
+/// maximal run of ASCII letters, digits and `_`, compared with N by binary
+/// search; a non-ASCII byte ends it. A name with a non-ASCII byte is searched
+/// as bytes, from a position that is not inside an ASCII identifier or in the
+/// middle of a character. Exact bytes: no normalization. A name in a comment or
+/// a string is a hit too, and costs only time. The count is 0 only when no
+/// occurrence of any name can exist in the file, so a file with 0 is dropped
+/// without a parse.
+pub(crate) fn prefilter(src: &[u8], names: &Names) -> u32 {
+    if names.is_empty() {
+        return 0;
+    }
+    let mut hits = 0u32;
+    for run in src.split(|&b| !is_ident(b)) {
+        if !run.is_empty() && names.lookup(run).is_some() {
+            hits = hits.saturating_add(1);
+        }
+    }
+    if names.wide().is_empty() {
+        return hits;
+    }
+    let mut steps = u64::try_from(src.len())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(WIDE_STEPS_PER_BYTE)
+        .saturating_add(WIDE_STEPS_BASE);
+    let mut after_ident = false;
+    for (at, &b) in src.iter().enumerate() {
+        // A name starts at a character, and not inside an ASCII identifier.
+        let can_start = !after_ident && !(0x80..0xC0).contains(&b);
+        after_ident = is_ident(b);
+        if !can_start || !names.wide_starts_with(b) {
+            continue;
+        }
+        match wide_match(names.wide(), src.get(at..).unwrap_or_default(), &mut steps) {
+            Wide::Hit => hits = hits.saturating_add(1),
+            Wide::Miss => {}
+            // The bound ran out: a file is never dropped for it.
+            Wide::Spent => return hits.max(1),
+        }
+    }
+    hits
+}
+
+/// A candidate: an entry of a directory, with the directory's path shared.
+struct Cand {
+    dir: Rc<[u8]>,
+    name: Vec<u8>,
+    oid: gix::ObjectId,
+    lang: Language,
+}
+
+/// The parts of the path `dir/name` (just `name` for the root), so that two
+/// paths are compared without building either.
+fn pieces<'a>(dir: &'a [u8], name: &'a [u8]) -> [&'a [u8]; 3] {
+    if dir.is_empty() {
+        [&[], &[], name]
+    } else {
+        [dir, b"/", name]
+    }
+}
+
+/// The order of the paths `a.0/a.1` and `b.0/b.1` as byte strings.
+fn cmp_paths(a: (&[u8], &[u8]), b: (&[u8], &[u8])) -> Ordering {
+    let (pa, pb) = (pieces(a.0, a.1), pieces(b.0, b.1));
+    let (mut i, mut j, mut x, mut y) = (0usize, 0usize, 0usize, 0usize);
+    loop {
+        while pa.get(i).is_some_and(|p| x >= p.len()) {
+            i += 1;
+            x = 0;
+        }
+        while pb.get(j).is_some_and(|p| y >= p.len()) {
+            j += 1;
+            y = 0;
+        }
+        let (Some(ra), Some(rb)) = (pa.get(i), pb.get(j)) else {
+            return pa.get(i).is_some().cmp(&pb.get(j).is_some());
+        };
+        let (ra, rb) = (
+            ra.get(x..).unwrap_or_default(),
+            rb.get(y..).unwrap_or_default(),
+        );
+        let n = ra.len().min(rb.len());
+        match ra
+            .get(..n)
+            .unwrap_or_default()
+            .cmp(rb.get(..n).unwrap_or_default())
+        {
+            Ordering::Equal => {
+                x += n;
+                y += n;
+            }
+            other => return other,
+        }
+    }
+}
+
+impl Cand {
+    fn path(&self) -> Vec<u8> {
+        pieces(&self.dir, &self.name).concat()
+    }
+}
+
+impl PartialEq for Cand {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Cand {}
+
+impl PartialOrd for Cand {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Cand {
+    fn cmp(&self, other: &Self) -> Ordering {
+        cmp_paths((&self.dir, &self.name), (&other.dir, &other.name))
+            .then_with(|| self.oid.cmp(&other.oid))
+    }
+}
+
+/// What one scan of a tree object kept. Nothing here depends on the directory
+/// that named the tree, so every directory that names it reuses it.
+struct TreeScan {
+    /// What the scan costs the budget: the entries it visited, at least 1, and
+    /// the size of the tree over 64 bytes (a tree that decodes nothing is not
+    /// free).
+    charge: usize,
+    /// The tree was not a tree, did not decode or could not be read.
+    failed: bool,
+    /// The tree failed, or an entry's object cannot be a tree: `bad_object`.
+    bad: bool,
+    /// The tree has more entries than the scan could take: `dir_entries`.
+    cut: bool,
+    /// The candidates were collected.
+    has_files: bool,
+    /// The child trees whose names some directory of the trie has. A name that
+    /// occurs twice keeps the smallest object id, so the answer does not depend
+    /// on the order of the entries.
+    kids: BTreeMap<Vec<u8>, gix::ObjectId>,
+    /// The regular blobs of a Rust or Python name, by name, a name once.
+    cands: Vec<(Vec<u8>, gix::ObjectId, Language)>,
+}
+
+/// Scans tree `id` for at most `max` entries. It keeps the child trees that
+/// `child_names` names and, if `want_files`, the candidate blobs.
+fn scan_tree_once(
+    repo: &Repo,
+    id: gix::ObjectId,
+    max: usize,
+    child_names: &BTreeSet<&[u8]>,
+    want_files: bool,
+) -> TreeScan {
+    #[cfg(test)]
+    LISTINGS.with(|c| c.set(c.get() + 1));
+    let mut scan = TreeScan {
+        charge: 1,
+        failed: false,
+        bad: false,
+        cut: false,
+        has_files: want_files,
+        kids: BTreeMap::new(),
+        cands: Vec::new(),
+    };
+    // The size is read from the header, before the tree is loaded.
+    let Some(size) = repo.tree_size(id) else {
+        scan.failed = true;
+        scan.bad = true;
+        return scan;
+    };
+    if size > MAX_TREE_BYTES {
+        // Too big to load: a cut directory, with no entries.
+        scan.failed = true;
+        scan.cut = true;
+        return scan;
+    }
+    let by_size = usize::try_from(size.div_ceil(64)).unwrap_or(usize::MAX);
+    let mut visited = 0usize;
+    let scanned = repo.scan_tree(id, max, |name, kind, oid| {
+        visited += 1;
+        match kind {
+            EntryKind::Tree => {
+                if child_names.contains(name) {
+                    scan.kids
+                        .entry(name.to_vec())
+                        .and_modify(|o| *o = (*o).min(oid))
+                        .or_insert(oid);
+                }
+            }
+            // A symlink is never read and a submodule's commit is not in the
+            // object store: neither is a candidate.
+            EntryKind::Blob => {
+                if want_files && let Some(lang) = language_for_path(name) {
+                    scan.cands.push((name.to_vec(), oid, lang));
+                }
+            }
+            EntryKind::Link | EntryKind::Commit => {}
+        }
+    });
+    scan.charge = visited.max(by_size).max(1);
+    match scanned {
+        Ok(Some(more)) => scan.cut = more,
+        // A directory mode that names no tree, or a tree that does not decode:
+        // no entries, and the model says so (R34).
+        Ok(None) | Err(_) => {
+            scan.failed = true;
+            scan.bad = true;
+            scan.kids.clear();
+            scan.cands.clear();
+            return scan;
+        }
+    }
+    // By name, then by object id, and the first of a repeated name: the order of
+    // the tree's entries is not an input (I5).
+    scan.cands
+        .sort_unstable_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    scan.cands.dedup_by(|b, a| a.0 == b.0);
+    scan
+}
+
+/// The directories in the order of the pass: shallowest first, and inside a
+/// depth by the order of the parent and then by name, so the order depends only
+/// on the paths, never on the order of the changed files or of a tree.
+fn pass_order(trie: &Trie<'_>) -> Vec<usize> {
+    let count = trie.parent.len();
+    let mut depth = vec![0usize; count];
+    let mut levels: Vec<Vec<usize>> = Vec::new();
+    for dir in 0..count {
+        let d = if dir == 0 {
+            0
+        } else {
+            trie.parent
+                .get(dir)
+                .and_then(|&p| depth.get(p))
+                .map_or(0, |&p| p + 1)
+        };
+        if let Some(slot) = depth.get_mut(dir) {
+            *slot = d;
+        }
+        if levels.len() <= d {
+            levels.resize_with(d + 1, Vec::new);
+        }
+        if let Some(level) = levels.get_mut(d) {
+            level.push(dir);
+        }
+    }
+    let mut rank = vec![0usize; count];
+    let mut order = Vec::with_capacity(count);
+    for mut level in levels {
+        level.sort_by(|&a, &b| {
+            let key = |x: usize| {
+                (
+                    trie.parent
+                        .get(x)
+                        .and_then(|&p| rank.get(p))
+                        .copied()
+                        .unwrap_or(0),
+                    trie.name.get(x).copied().unwrap_or_default(),
+                )
+            };
+            key(a).cmp(&key(b))
+        });
+        for &dir in &level {
+            if let Some(r) = rank.get_mut(dir) {
+                *r = order.len();
+            }
+            order.push(dir);
+        }
+    }
+    order
+}
+
+/// What the read of one blob gave, by blob id.
+enum Probe {
+    /// Not read, unreadable, or no name in it.
+    Skip,
+    /// Read, and a name of N occurs.
+    Hit { src: Rc<Vec<u8>>, hits: u32 },
+}
+
+/// A candidate that hit, for the order of the parses.
+struct Kept<'a> {
+    cand: &'a Cand,
+    src: Rc<Vec<u8>>,
+    hits: u32,
+}
+
+/// The unchanged files of the directories of the changed files, at the head
+/// (R79). With no name in N nothing is listed or read.
 pub(crate) fn scan_unchanged(
-    _repo: &Repo,
-    _head: gix::ObjectId,
-    _paths: &[FilePaths<'_>],
-    _names: &Names,
-    _opts: &Options,
-    _meters: &mut Meters<'_>,
+    repo: &Repo,
+    head: gix::ObjectId,
+    paths: &[FilePaths<'_>],
+    names: &Names,
+    opts: &Options,
+    meters: &mut Meters<'_>,
 ) -> ScanOut {
-    ScanOut::default()
+    let mut out = ScanOut::default();
+    if names.is_empty() {
+        return out;
+    }
+    let mut flags: BTreeSet<&'static str> = BTreeSet::new();
+
+    // The trie of the directories, from the new path of each file that has one,
+    // and the names of the changed files in each (they are not candidates).
+    let mut trie = Trie::new();
+    let mut changed: BTreeMap<usize, BTreeSet<&[u8]>> = BTreeMap::new();
+    for new in paths.iter().filter_map(|(_, new)| *new) {
+        let (dir, last) = trie.dir_of(new);
+        changed.entry(dir).or_default().insert(last);
+    }
+    if changed.is_empty() {
+        return out;
+    }
+    let count = trie.parent.len();
+    let child_names: BTreeSet<&[u8]> = trie.name.iter().skip(1).copied().collect();
+    let Ok(root) = repo.tree_id_of(head) else {
+        out.incomplete.push("bad_object");
+        return out;
+    };
+
+    // One top-down pass. A tree object that was scanned before, at any depth, is
+    // not read or charged again.
+    let mut tree: Vec<Option<gix::ObjectId>> = vec![None; count];
+    if let Some(slot) = tree.first_mut() {
+        *slot = Some(root);
+    }
+    let mut budget = entries_total();
+    let mut scans: BTreeMap<gix::ObjectId, TreeScan> = BTreeMap::new();
+    // The first `max_graph_read_files + 1` paths of all the candidates, in path
+    // order: one more than is read, so that a further file is known.
+    let limit = opts.max_graph_read_files.saturating_add(1);
+    let mut top: BTreeSet<Cand> = BTreeSet::new();
+    for dir in pass_order(&trie) {
+        let Some(id) = tree.get(dir).copied().flatten() else {
+            continue;
+        };
+        let want = changed.contains_key(&dir);
+        let usable = scans.get(&id).is_some_and(|s| !want || s.has_files);
+        if !usable {
+            // The budget is spent: this directory is not read, and neither are
+            // the ones under it, whose trees only a read of it would name.
+            if budget == 0 {
+                flags.insert("dir_entries");
+                continue;
+            }
+            let scan = scan_tree_once(repo, id, MAX_DIR_ENTRIES.min(budget), &child_names, want);
+            // What the scan visited is spent, whether or not it succeeded.
+            budget = budget.saturating_sub(scan.charge);
+            if scan.bad {
+                flags.insert("bad_object");
+            }
+            if scan.cut {
+                flags.insert("dir_entries");
+            }
+            scans.insert(id, scan);
+        }
+        let Some(scan) = scans.get(&id) else { continue };
+        if scan.failed {
+            continue;
+        }
+        for (&(_, name), &child) in trie.index.range((dir, &[][..])..(dir + 1, &[][..])) {
+            if let (Some(&oid), Some(slot)) = (scan.kids.get(name), tree.get_mut(child)) {
+                *slot = Some(oid);
+            }
+        }
+        if !want || scan.cands.is_empty() {
+            continue;
+        }
+        let dir_path: Rc<[u8]> = Rc::from(trie.path_of(dir));
+        let skip = changed.get(&dir);
+        for (name, oid, lang) in &scan.cands {
+            if skip.is_some_and(|s| s.contains(name.as_slice())) {
+                continue;
+            }
+            // The names of a directory ascend, and so do its paths: once one is
+            // past the last kept path, so are the rest.
+            if top.len() >= limit
+                && top.last().is_some_and(|last| {
+                    cmp_paths((&dir_path, name), (&last.dir, &last.name)) != Ordering::Less
+                })
+            {
+                break;
+            }
+            top.insert(Cand {
+                dir: Rc::clone(&dir_path),
+                name: name.clone(),
+                oid: *oid,
+                lang: *lang,
+            });
+            if top.len() > limit {
+                top.pop_last();
+            }
+        }
+    }
+    drop(scans);
+
+    // Each candidate in path order: count it, size it, read it, prefilter it.
+    let mut probes: BTreeMap<gix::ObjectId, Probe> = BTreeMap::new();
+    let (mut files_used, mut bytes_used) = (0usize, 0u64);
+    let mut kept: Vec<Kept<'_>> = Vec::new();
+    for cand in &top {
+        if files_used >= opts.max_graph_read_files {
+            flags.insert("uses_files");
+            break;
+        }
+        files_used += 1;
+        if !probes.contains_key(&cand.oid) {
+            // The size comes from the header: a blob over the cap is never read.
+            let size = match repo.blob_size(cand.oid) {
+                Ok(size) => size,
+                Err(_) => {
+                    flags.insert("bad_object");
+                    probes.insert(cand.oid, Probe::Skip);
+                    continue;
+                }
+            };
+            if size > opts.max_blob_bytes {
+                flags.insert("uses_bytes");
+                probes.insert(cand.oid, Probe::Skip);
+                continue;
+            }
+            if bytes_used.saturating_add(size) > opts.max_graph_read_bytes {
+                flags.insert("uses_bytes");
+                break;
+            }
+            bytes_used = bytes_used.saturating_add(size);
+            let src = match repo.read_blob(cand.oid) {
+                Ok(src) => src,
+                Err(_) => {
+                    flags.insert("bad_object");
+                    probes.insert(cand.oid, Probe::Skip);
+                    continue;
+                }
+            };
+            #[cfg(test)]
+            BLOB_READS.with(|c| c.set(c.get() + 1));
+            // A header that lied about the size: the bytes are not trusted.
+            let len = u64::try_from(src.len()).unwrap_or(u64::MAX);
+            if len > opts.max_blob_bytes {
+                flags.insert("bad_object");
+                probes.insert(cand.oid, Probe::Skip);
+                continue;
+            }
+            bytes_used = bytes_used.saturating_add(len.saturating_sub(size));
+            #[cfg(test)]
+            PREFILTERS.with(|c| c.set(c.get() + 1));
+            let hits = prefilter(&src, names);
+            probes.insert(
+                cand.oid,
+                if hits == 0 {
+                    Probe::Skip
+                } else {
+                    Probe::Hit {
+                        src: Rc::new(src),
+                        hits,
+                    }
+                },
+            );
+        }
+        if let Some(Probe::Hit { src, hits }) = probes.get(&cand.oid) {
+            kept.push(Kept {
+                cand,
+                src: Rc::clone(src),
+                hits: *hits,
+            });
+        }
+    }
+    drop(probes);
+
+    // The densest first: hits per byte, compared exactly (a hit file is not
+    // empty), then by path. A path with a blob that was parsed before reuses it.
+    kept.sort_by(|a, b| {
+        let (la, lb) = (a.src.len() as u128, b.src.len() as u128);
+        (u128::from(b.hits) * la)
+            .cmp(&(u128::from(a.hits) * lb))
+            .then_with(|| a.cand.cmp(b.cand))
+    });
+    let mut parsed: BTreeMap<(gix::ObjectId, Language), Option<Rc<Symbols>>> = BTreeMap::new();
+    for k in kept {
+        let key = (k.cand.oid, k.cand.lang);
+        let symbols = match parsed.get(&key) {
+            Some(done) => done.clone(),
+            None => {
+                let got = parse_one(k.cand.lang, &k.src, names, opts, meters, &mut flags);
+                parsed.insert(key, got.clone());
+                got
+            }
+        };
+        if let Some(symbols) = symbols {
+            out.files.push(ScanFile {
+                path: k.cand.path(),
+                lang: k.cand.lang,
+                symbols,
+                src: k.src,
+            });
+        }
+    }
+    out.files.sort_by(|a, b| a.path.cmp(&b.path));
+    out.incomplete = flags.into_iter().collect();
+    out
+}
+
+/// Parses one hit file with the policy of the changed files (R56) and returns
+/// its symbols, or `None` and the code that says why not.
+fn parse_one(
+    lang: Language,
+    src: &[u8],
+    names: &Names,
+    opts: &Options,
+    meters: &mut Meters<'_>,
+    flags: &mut BTreeSet<&'static str>,
+) -> Option<Rc<Symbols>> {
+    let len = u64::try_from(src.len()).unwrap_or(u64::MAX);
+    // A side over the parse cap is never parsed and costs no charge.
+    if src.len() > MAX_PARSE_SIDE_BYTES {
+        flags.insert("uses_parse_budget");
+        return None;
+    }
+    // The parser takes UTF-8 only, and a file that is not is not parsed.
+    if std::str::from_utf8(src).is_err() {
+        flags.insert("uses_unparsed");
+        return None;
+    }
+    if *meters.parse_spent || meters.parse_used.saturating_add(len) > opts.max_total_parse_bytes {
+        *meters.parse_spent = true;
+        flags.insert("uses_parse_budget");
+        return None;
+    }
+    // The length now, and the bytes the lexer served beyond it after the parse.
+    *meters.parse_used = meters.parse_used.saturating_add(len);
+    let room = opts.max_index_records.saturating_sub(*meters.idents_used);
+    #[cfg(test)]
+    PARSES.with(|c| c.set(c.get() + 1));
+    let (verdict, counters, got) = meters
+        .parsers
+        .parse_with(lang, src, Limits::DEFAULT, |tree| {
+            collect(lang, tree, src, walk_cap(src.len()), room)
+        });
+    *meters.parse_used = meters
+        .parse_used
+        .saturating_add(counters.served.saturating_sub(len));
+    if *meters.parse_used > opts.max_total_parse_bytes {
+        *meters.parse_spent = true;
+    }
+    match verdict {
+        Verdict::Clean => {}
+        Verdict::Budget(_) => {
+            flags.insert("uses_parse_budget");
+            return None;
+        }
+        Verdict::Error(_) => {
+            flags.insert("uses_unparsed");
+            return None;
+        }
+    }
+    let Some((mut symbols, cut)) = got.flatten() else {
+        flags.insert("symbols_walk");
+        return None;
+    };
+    *meters.idents_used = meters.idents_used.saturating_add(symbols.idents.len());
+    if cut {
+        flags.insert("uses_records");
+    }
+    // Keep the records that name something in N: the stage reads no other.
+    symbols.idents.retain(|i| {
+        let end = (i.start as usize).saturating_add(usize::from(i.len));
+        i.class != Class::NoEdge
+            && i.enclosing != NO_ENCLOSING
+            && src
+                .get(i.start as usize..end)
+                .is_some_and(|b| names.lookup(b).is_some())
+    });
+    symbols.idents.shrink_to_fit();
+    Some(Rc::new(symbols))
 }
 
 #[cfg(test)]
@@ -79,8 +739,8 @@ mod tests {
     use std::time::Duration;
 
     use review_testkit::{
-        RepoBuilder, SIBLINGS_CHANGED, Scenario, TreeEnt, lying_siblings, siblings_in_order,
-        tree_scenario, wide_siblings, with_timeout,
+        RepoBuilder, SIBLINGS_CHANGED, Scenario, TreeEnt, lying_siblings, shared_sibling_dirs,
+        siblings_in_order, tree_scenario, wide_siblings, with_timeout,
     };
 
     use super::*;
@@ -344,6 +1004,17 @@ mod tests {
         m
     }
 
+    /// Builds the model, reads the counters of that build, and then checks it
+    /// (`check` builds a second time, which counts again).
+    fn counted(s: &Scenario, opts: &Options) -> (Model, (usize, usize, usize, usize)) {
+        reset();
+        let m = build(s, opts);
+        let seen = counts();
+        check_conservation(s.repo.path(), &m, opts)
+            .unwrap_or_else(|e| panic!("check_conservation: {e}"));
+        (m, seen)
+    }
+
     fn affected(m: &Model) -> Vec<&Node> {
         m.nodes
             .iter()
@@ -380,8 +1051,7 @@ mod tests {
             ("src/notes.txt", "tgt\n"),
             ("src/main.go", "func tgt() {}\n"),
         ]);
-        reset();
-        let m = checked(&s, &Options::default());
+        let (m, seen) = counted(&s, &Options::default());
         let nodes = affected(&m);
         assert_eq!(nodes.len(), 1, "{nodes:?}");
         let n = nodes[0];
@@ -406,7 +1076,7 @@ mod tests {
             .expect("the target is a changed symbol");
         assert_eq!(target.name, "tgt");
         // The changed file is not an unchanged candidate: one blob was read.
-        let (listings, reads, parses, _) = counts();
+        let (listings, reads, parses, _) = seen;
         assert_eq!((reads, parses), (1, 1));
         assert!(listings >= 1);
         assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
@@ -437,17 +1107,14 @@ mod tests {
             max_blob_bytes: 300,
             ..Options::default()
         };
-        reset();
-        let m = checked(&s, &opts);
-        let (_, reads, parses, _) = counts();
+        let (m, (_, reads, parses, _)) = counted(&s, &opts);
         // Only the small caller was read: the header of `big.rs` said no.
         assert_eq!((reads, parses), (1, 1));
         assert_eq!(affected_paths(&m), ["src/caller.rs"]);
         assert!(incomplete(&m, "uses_bytes"));
         // With a roomy cap both are read.
-        reset();
-        let m = checked(&s, &Options::default());
-        assert_eq!(counts().1, 2);
+        let (m, seen) = counted(&s, &Options::default());
+        assert_eq!(seen.1, 2);
         assert_eq!(affected_paths(&m), ["src/big.rs", "src/caller.rs"]);
         assert!(!incomplete(&m, "uses_bytes"));
     }
@@ -464,9 +1131,7 @@ mod tests {
             ],
             &[(b"src/lib.rs", Some(TreeEnt::File(NEW.as_bytes())))],
         );
-        reset();
-        let m = checked(&s, &Options::default());
-        let (_, reads, parses, _) = counts();
+        let (m, (_, reads, parses, _)) = counted(&s, &Options::default());
         assert_eq!((reads, parses), (1, 1), "only caller.rs is a regular blob");
         assert_eq!(affected_paths(&m), ["src/caller.rs"]);
         assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
@@ -479,9 +1144,7 @@ mod tests {
             ("src/quieter.py", "def quieter():\n    pass\n"),
             ("src/caller.rs", CALLER),
         ]);
-        reset();
-        let m = checked(&s, &Options::default());
-        let (_, reads, parses, prefilters) = counts();
+        let (m, (_, reads, parses, prefilters)) = counted(&s, &Options::default());
         assert_eq!(reads, 3);
         assert_eq!(prefilters, 3);
         assert_eq!(parses, 1, "the two files with no hit are not parsed");
@@ -498,10 +1161,9 @@ mod tests {
         repo.write("src/lib.rs", b"pub fn user() {\n    tgt();\n}\n// two\n");
         let head = repo.commit("head");
         let s = Scenario { repo, base, head };
-        reset();
-        let m = checked(&s, &Options::default());
+        let (m, seen) = counted(&s, &Options::default());
         assert!(m.nodes.is_empty());
-        assert_eq!(counts(), (0, 0, 0, 0));
+        assert_eq!(seen, (0, 0, 0, 0));
     }
 
     #[test]
@@ -543,9 +1205,7 @@ mod tests {
             ("src/b.rs", CALLER),
             ("src/c.rs", CALLER),
         ]);
-        reset();
-        let m = checked(&s, &Options::default());
-        let (_, reads, parses, prefilters) = counts();
+        let (m, (_, reads, parses, prefilters)) = counted(&s, &Options::default());
         assert_eq!((reads, parses, prefilters), (1, 1, 1));
         assert_eq!(affected_paths(&m), ["src/a.rs", "src/b.rs", "src/c.rs"]);
         assert_eq!(uses(&m).len(), 3);
@@ -620,9 +1280,7 @@ mod tests {
         }
         let head = repo.commit("head");
         let s = Scenario { repo, base, head };
-        reset();
-        let m = checked(&s, &Options::default());
-        let (listings, reads, _, _) = counts();
+        let (m, (listings, reads, _, _)) = counted(&s, &Options::default());
         // The root, to find `src`, and `src` itself, once for 1,000 files.
         assert_eq!(listings, 2);
         assert_eq!(reads, 1, "the 1,000 changed files are not candidates");
@@ -647,6 +1305,50 @@ mod tests {
         assert_eq!(sorted, again, "two runs");
         assert_eq!(sorted, unsorted, "two orders of the entries of one tree");
         assert!(sorted.contains("affected_symbol"));
+    }
+
+    /// 500 directories of 498 files each (249,000 entries) name one tree object.
+    /// The tree is listed once, its candidates are the first paths, and the
+    /// directories after the kept ones cost one comparison each.
+    #[test]
+    fn a_tree_that_500_directories_name_is_listed_once() {
+        let s = shared_sibling_dirs(500, 498, OLD.as_bytes(), NEW.as_bytes(), CALLER.as_bytes());
+        // Measured: a few seconds in a debug build; the limit is 5 times that.
+        let (m, seen) = with_timeout(Duration::from_secs(300), "249,000 entries", move || {
+            counted(&s, &Options::default())
+        });
+        let (listings, reads, parses, _) = seen;
+        // The root, and the one tree of the 500 directories (twice over: the
+        // first directory needs its candidates, the others reuse the scan).
+        assert_eq!(listings, 2);
+        assert_eq!((reads, parses), (1, 1), "one blob at 249,000 paths");
+        assert!(incomplete(&m, "uses_files"));
+        // The first 1,024 paths: all of d000 and d001, and 28 of d002.
+        let kept = affected_paths(&m);
+        assert!(
+            !kept.is_empty() && kept.iter().all(|p| *p < "d002/f00028.rs"),
+            "{kept:?}"
+        );
+        assert!(!incomplete(&m, "dir_entries"));
+    }
+
+    #[test]
+    fn a_one_mebibyte_identifier_is_dropped_and_a_one_mebibyte_definition_is_harmless() {
+        let ident = "a".repeat(1_048_576);
+        // A file that is one identifier holds no name of N: read, dropped.
+        let s = repo_of(&[("src/ident.rs", &ident), ("src/caller.rs", CALLER)]);
+        let (m, (_, reads, parses, _)) = counted(&s, &Options::default());
+        assert_eq!((reads, parses), (2, 1));
+        assert_eq!(affected_paths(&m), ["src/caller.rs"]);
+        // A function whose name is that identifier, and a use of `tgt` in it: the
+        // file hits and parses, its definition has no name to keep, so no node.
+        let name = "b".repeat(1_048_000);
+        let big = format!("pub fn {name}() {{ tgt(); }}\n");
+        let s = repo_of(&[("src/big.rs", &big), ("src/caller.rs", CALLER)]);
+        let m = with_timeout(Duration::from_secs(120), "1 MiB name", move || {
+            checked(&s, &Options::default())
+        });
+        assert_eq!(affected_paths(&m), ["src/caller.rs"]);
     }
 
     #[test]
@@ -797,14 +1499,19 @@ mod tests {
 
     const FRESH: (u64, bool, usize) = (0, false, 0);
 
+    /// A caller of `tgt` with a name of its own, of the same length for each
+    /// letter.
+    fn caller(c: char) -> String {
+        format!("pub fn user_{c}() {{\n    let _ = tgt();\n}}\n")
+    }
+
     fn five_callers() -> Scenario {
-        repo_of(&[
-            ("src/e.rs", CALLER),
-            ("src/b.rs", CALLER),
-            ("src/d.rs", CALLER),
-            ("src/a.rs", CALLER),
-            ("src/c.rs", CALLER),
-        ])
+        let all: Vec<(String, String)> = ['e', 'b', 'd', 'a', 'c']
+            .iter()
+            .map(|&c| (format!("src/{c}.rs"), caller(c)))
+            .collect();
+        let refs: Vec<(&str, &str)> = all.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+        repo_of(&refs)
     }
 
     #[test]
@@ -836,7 +1543,7 @@ mod tests {
     #[test]
     fn the_read_byte_cap_sets_uses_bytes() {
         let s = five_callers();
-        let size = CALLER.len() as u64;
+        let size = caller('a').len() as u64;
         let cap = |bytes| Options {
             max_graph_read_bytes: bytes,
             ..Options::default()

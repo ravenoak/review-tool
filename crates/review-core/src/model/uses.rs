@@ -113,6 +113,11 @@ pub(crate) struct Names {
     first: [u64; 4],
     /// A bit for each length of a name, 0 to `MAX_NAME_BYTES`.
     lens: [u64; 5],
+    /// The names with a byte of 0x80 or more, sorted: the prefilter of the
+    /// unchanged-file scan searches them as bytes (R79).
+    wide: Vec<Box<[u8]>>,
+    /// A bit for each first byte of a name in `wide`.
+    wide_first: [u64; 4],
 }
 
 fn bit(set: &[u64], i: usize) -> bool {
@@ -143,10 +148,30 @@ impl Names {
         for n in &out.sorted {
             if let Some(&b) = n.first() {
                 set_bit(&mut out.first, usize::from(b));
+                if !n.is_ascii() {
+                    set_bit(&mut out.wide_first, usize::from(b));
+                }
             }
             set_bit(&mut out.lens, n.len());
         }
+        // `sorted` is in byte order, so the names taken from it are too.
+        out.wide = out
+            .sorted
+            .iter()
+            .filter(|n| !n.is_ascii())
+            .cloned()
+            .collect();
         out
+    }
+
+    /// The names with a non-ASCII byte, sorted.
+    pub(crate) fn wide(&self) -> &[Box<[u8]>] {
+        &self.wide
+    }
+
+    /// Whether a name of `wide` starts with byte `b`.
+    pub(crate) fn wide_starts_with(&self, b: u8) -> bool {
+        bit(&self.wide_first, usize::from(b))
     }
 
     pub(crate) fn len(&self) -> usize {
