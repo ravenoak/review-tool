@@ -542,6 +542,23 @@ fn deeply_nested_input_is_refused_and_does_not_overflow_the_stack() {
     }
 }
 
+#[test]
+fn a_balanced_deep_value_in_late_find_is_refused_without_overflowing_a_2_mib_stack() {
+    // `late_find` takes a bool or a text, and serde buffers an untagged value
+    // before it chooses: a deep array there must not recurse without a limit.
+    for depth in [200, 5_000, 100_000, 400_000] {
+        let value = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+        let text = valid().replace("late_find = false", &format!("late_find = {value}"));
+        let outcome = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || parse_manifest(&text).map_err(|e| e.class()))
+            .unwrap()
+            .join()
+            .expect("the parser must not overflow its stack");
+        assert_eq!(outcome, Err("invalid"), "depth {depth}");
+    }
+}
+
 // ---- the failure codes ----
 
 #[test]
