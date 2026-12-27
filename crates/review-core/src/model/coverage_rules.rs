@@ -72,8 +72,20 @@ thread_local! {
     pub(crate) static COUNTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The directory part (`None` for a path with no `/`) and the file name of a
+/// path. It reads from the end as far as the last `/` and no further: the cost
+/// is the length of the name, never the depth of the path.
+fn split_last(path: &[u8]) -> (Option<&[u8]>, &[u8]) {
+    match path.iter().rposition(|&b| b == b'/') {
+        Some(i) => (Some(&path[..i]), &path[i + 1..]),
+        None => (None, path),
+    }
+}
+
 /// The directory part and the file name of a path, and how many directory
-/// components the path has (see the module comment).
+/// components the path has (see the module comment). It counts every `/` of the
+/// directory part, so it is for the list of candidates and the list of
+/// components, which are as long as the path; the shortcuts use `split_last`.
 fn split_path(path: &[u8]) -> (&[u8], &[u8], usize) {
     match path.iter().rposition(|&b| b == b'/') {
         Some(i) => {
@@ -551,41 +563,41 @@ fn reaches<'a>(import: &[u8], mut from_end: impl Iterator<Item = &'a [u8]>) -> b
 }
 
 /// The last component of the module a Python file is: the same answer as
-/// `module_components(path)` and its `last`, without building the list, so a
-/// path 1,024 deep costs no allocation for each component (R85).
+/// `module_components(path)` and its `last`, without building the list or
+/// counting the components of the path, so a path 1,024 deep costs no more than
+/// its name (R85).
 pub(crate) fn module_last(path: &[u8]) -> Option<&[u8]> {
     if language_for_path(path) != Some(Language::Python) {
         return None;
     }
-    let (dir, name, directories) = split_path(path);
+    let (dir, name) = split_last(path);
     let stem = stem_of(name)?;
     if stem != b"__init__" {
         return Some(stem);
     }
     // A package is its directory; the root has none.
-    (directories > 0).then(|| dir.rsplit(|&b| b == b'/').next().unwrap_or_default())
+    dir.map(|d| d.rsplit(|&b| b == b'/').next().unwrap_or_default())
 }
 
 /// `import_reaches(import, &module_components(path)?)` without building the
-/// list: the same answer for every input (R85). It reads at most as many
-/// components of the path as the name has parts.
+/// list: the same answer for every input (R85). It reads the path from its end,
+/// one component for each part of the name at most, and never counts the
+/// components of the whole path: the work is the name's parts and the length of
+/// the file name, not the depth of the path.
 pub(crate) fn path_reached_by(import: &[u8], path: &[u8]) -> bool {
     if language_for_path(path) != Some(Language::Python) {
         return false;
     }
-    let (dir, name, directories) = split_path(path);
+    let (dir, name) = split_last(path);
     let Some(stem) = stem_of(name) else {
         return false;
     };
     let package = stem == b"__init__";
-    if package && directories == 0 {
+    if package && dir.is_none() {
         return false;
     }
     let own = (!package).then_some(stem);
-    let above = (directories > 0)
-        .then(|| dir.rsplit(|&b| b == b'/'))
-        .into_iter()
-        .flatten();
+    let above = dir.into_iter().flat_map(|d| d.rsplit(|&b| b == b'/'));
     reaches(import, own.into_iter().chain(above))
 }
 
@@ -1557,7 +1569,7 @@ mod tests {
         );
         // The counter works: the list of components does count them.
         let _ = module_components(&long);
-        assert_eq!(COUNTED.with(std::cell::Cell::get), start + 4_003);
+        assert_eq!(COUNTED.with(std::cell::Cell::get), start + 3_999);
         // And the answers are the right ones for these paths.
         assert_eq!(module_last(&long), Some(&b"m"[..]));
         assert_eq!(module_last(&deep_package), Some(&b"d"[..]));
