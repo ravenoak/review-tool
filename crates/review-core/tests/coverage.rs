@@ -1254,3 +1254,127 @@ fn a_model_with_import_links_passes_check() {
             .all(|e| m.hunks.iter().any(|h| h.id == e.to && h.file < 2))
     );
 }
+
+// ---- the M1.5c fixtures (Task 40) ----
+
+/// Each new fixture is in both registries, so the loops that open every
+/// scenario, run `check` and compare with the I1 oracle cover it.
+#[test]
+fn the_m1_5c_fixtures_are_in_the_registries() {
+    for name in ["coverage", "coverage_py"] {
+        assert!(
+            review_testkit::openable_scenarios()
+                .iter()
+                .any(|(n, _)| *n == name),
+            "{name} is not openable"
+        );
+        assert!(
+            review_testkit::git_safe_scenarios()
+                .iter()
+                .any(|(n, _)| *n == name),
+            "{name} is not git safe"
+        );
+    }
+}
+
+/// The model of each fixture passes `check`, with the files, test nodes and
+/// edges that the fixture says it has.
+#[test]
+fn the_m1_5c_fixtures_model_and_pass_check() {
+    for (name, s, files) in [
+        ("coverage", review_testkit::coverage(), 4),
+        ("coverage_py", review_testkit::coverage_py(), 3),
+    ] {
+        let m = checked(&s);
+        assert_eq!(m.files.len(), files, "{name}");
+        assert_eq!(m.config.error, None, "{name}");
+        assert!(!tests(&m).is_empty(), "{name}: no test node");
+        assert!(!covers(&m).is_empty(), "{name}: no likely_covers edge");
+        assert!(
+            m.files.iter().any(|f| f.coverage.is_some()),
+            "{name}: no coverage"
+        );
+        assert!(m.graph.incomplete.is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn the_coverage_fixture_links_what_its_comment_says() {
+    let m = checked(&review_testkit::coverage());
+    // A name match, an in-file node, and the changed test file as a modified node.
+    assert_eq!(
+        tests(&m),
+        [
+            ("src/a.rs".to_owned(), DocState::Modified),
+            ("tests/a.rs".to_owned(), DocState::Unchanged),
+            ("tests/b.rs".to_owned(), DocState::Modified),
+        ]
+    );
+    let by_test = |name: &str| -> Vec<String> {
+        links(&m)
+            .into_iter()
+            .filter(|(t, ..)| t == name)
+            .map(|(_, src, _)| src)
+            .collect()
+    };
+    // `tests/a.rs` links the three hunks of `src/a.rs`, the in-file node the two
+    // outside the test module, and `tests/b.rs` the one hunk of `src/b.rs`.
+    assert_eq!(by_test("tests/a.rs"), ["src/a.rs"; 3]);
+    assert_eq!(by_test("src/a.rs"), ["src/a.rs"; 2]);
+    assert_eq!(by_test("tests/b.rs"), ["src/b.rs"]);
+    let c = |p: &str| coverage_of(&m, p).clone();
+    assert_eq!((c("src/a.rs").links, c("src/b.rs").links), (2, 1));
+    // `lib.rs` has no name match, and no test module.
+    assert_eq!(c("src/lib.rs").links, 0);
+    for p in ["src/a.rs", "src/b.rs", "src/lib.rs"] {
+        assert_eq!(strs(&c(p).checked), ["in_file", "name"], "{p}");
+        assert_eq!(strs(&c(p).incomplete), ["import_unsupported"], "{p}");
+    }
+    // A test file has no coverage of its own.
+    assert!(file(&m, "tests/b.rs").coverage.is_none());
+    for e in covers(&m) {
+        assert_eq!(e.provenance, Provenance::Approximate);
+    }
+}
+
+#[test]
+fn the_coverage_py_fixture_links_what_its_comment_says() {
+    let m = checked(&review_testkit::coverage_py());
+    assert_eq!(
+        paths(&tests(&m)),
+        [
+            "pantry/inner/tests/test_deep.py",
+            "tests/test_rates.py",
+            "tests/test_stock.py",
+        ]
+    );
+    let by_test = |name: &str| -> Vec<String> {
+        links(&m)
+            .into_iter()
+            .filter(|(t, ..)| t == name)
+            .map(|(_, src, _)| src)
+            .collect()
+    };
+    assert_eq!(
+        by_test("pantry/inner/tests/test_deep.py"),
+        ["pantry/inner/deep.py"]
+    );
+    assert_eq!(by_test("tests/test_rates.py"), ["pantry/rates.py"]);
+    // The import is the only link of `items.py`: the relative import and the
+    // symlink named `test_items.py` give none.
+    assert_eq!(by_test("tests/test_stock.py"), ["pantry/items.py"]);
+    assert_eq!(
+        provenance_of(&m, "tests/test_stock.py"),
+        [Provenance::Inferred]
+    );
+    assert_eq!(
+        provenance_of(&m, "tests/test_rates.py"),
+        [Provenance::Approximate]
+    );
+    for p in ["pantry/rates.py", "pantry/items.py", "pantry/inner/deep.py"] {
+        let c = coverage_of(&m, p);
+        assert_eq!(strs(&c.checked), ["import", "name"], "{p}");
+        assert!(c.incomplete.is_empty(), "{p}: {:?}", c.incomplete);
+        assert_eq!(c.links, 1, "{p}");
+    }
+}
