@@ -21,7 +21,8 @@
 //!   entries and `bad_object`. The model is built either way.
 //! * Candidates. A regular blob (never a symlink, a submodule or a tree) whose
 //!   name has the extension of Rust or Python and whose path is not a changed
-//!   path. Only the first `max_graph_read_files + 1` in path order are kept while
+//!   path and is at most `MAX_PATH_BYTES` long, as a changed path is. Only the
+//!   first `max_graph_read_files + 1` in path order are kept while
 //!   the directories are scanned, so the memory is bounded by that and not by
 //!   the directories.
 //! * Reads. For each candidate in path order: count it against
@@ -46,6 +47,7 @@ use super::language::{Language, language_for_path};
 use super::symbols::{Class, NO_ENCLOSING, Symbols, collect};
 use super::uses::Names;
 use crate::Options;
+use crate::changes::MAX_PATH_BYTES;
 use crate::parse::{Limits, MAX_PARSE_SIDE_BYTES, Parsers, Verdict};
 use crate::repo::{EntryKind, MAX_TREE_BYTES, Repo};
 
@@ -530,6 +532,16 @@ pub(crate) fn scan_unchanged(
         let skip = changed.get(&dir);
         for (name, oid, lang) in &scan.cands {
             if skip.is_some_and(|s| s.contains(name.as_slice())) {
+                continue;
+            }
+            // No path is longer than a changed one may be (R38): a node holds the
+            // path, and the verifier bounds its hex before it decodes it (R80).
+            if pieces(&dir_path, name)
+                .iter()
+                .map(|p| p.len())
+                .sum::<usize>()
+                > MAX_PATH_BYTES
+            {
                 continue;
             }
             // The names of a directory ascend, and so do its paths: once one is
