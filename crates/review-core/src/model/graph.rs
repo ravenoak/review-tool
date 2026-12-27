@@ -31,6 +31,9 @@ const DOC_DOMAIN: &[u8] = b"gov1";
 /// The domain tag of a symbol node id (R77).
 const SYMBOL_DOMAIN: &[u8] = b"sym1";
 
+/// The domain tag of a `test` node id (R82).
+const TEST_DOMAIN: &[u8] = b"tst1";
+
 /// The most `changed_symbol` nodes a model has (R77). Past it no more are made
 /// and `graph.incomplete` says `symbols_nodes`.
 pub(crate) const MAX_SYMBOL_NODES: usize = 20_000;
@@ -68,13 +71,16 @@ pub(crate) fn symbol_edge_cap() -> usize {
 }
 
 /// The kind of a node other than a hunk, in the order of the rank that sorts
-/// them (R77): `doc` 0, `changed_symbol` 1, `affected_symbol` 2.
+/// them (R77, R82): `doc` 0, `changed_symbol` 1, `affected_symbol` 2, `test` 3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeKind {
     Doc,
     ChangedSymbol,
     AffectedSymbol,
+    /// A test file, or the in-file tests of a source file (R82). Its JSON is
+    /// the one of a `doc` node: `state` is `unchanged`, `modified` or `added`.
+    Test,
 }
 
 /// The state of a node. A `doc` node is `unchanged`, `modified` or `deleted`
@@ -140,11 +146,15 @@ pub enum EdgeKind {
     Defines,
     /// A symbol to a changed symbol it mentions (R78). No stage emits it yet.
     Uses,
+    /// A test node to a hunk of the source file it may cover (R82). Never
+    /// called "covers": it says a name or an import points at the file.
+    LikelyCovers,
 }
 
 impl EdgeKind {
-    /// The rank that orders edges (R68, R77): `moved_from` 0, `same_edit_as` 1,
-    /// `deviates_from` 2, `governs` 3, `defines` 4, `uses` 5.
+    /// The rank that orders edges (R68, R77, R82): `moved_from` 0,
+    /// `same_edit_as` 1, `deviates_from` 2, `governs` 3, `defines` 4, `uses` 5,
+    /// `likely_covers` 6.
     pub fn rank(self) -> u8 {
         match self {
             EdgeKind::MovedFrom => 0,
@@ -153,6 +163,7 @@ impl EdgeKind {
             EdgeKind::Governs => 3,
             EdgeKind::Defines => 4,
             EdgeKind::Uses => 5,
+            EdgeKind::LikelyCovers => 6,
         }
     }
 }
@@ -222,6 +233,36 @@ pub struct Edge {
     pub scope: Option<Scope>,
 }
 
+/// What the coverage stage checked for one source file, and what it could not
+/// (R83). `checked` and `incomplete` are sorted and have no repeats, and each
+/// entry is in the closed set below. `links` is the number of test nodes linked
+/// to a hunk of the file, at most 16.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Coverage {
+    pub checked: Vec<String>,
+    pub incomplete: Vec<String>,
+    pub links: usize,
+}
+
+/// The tiers `Coverage::checked` may name (R83), sorted.
+// Read by the stage of Tasks 38 and 39 and by `graph_coverage` (Task 40).
+#[allow(dead_code)]
+pub(crate) const COVERAGE_CHECKED: [&str; 3] = ["import", "in_file", "name"];
+
+/// The reasons `Coverage::incomplete` may name (R83), sorted.
+// Read by the stage of Tasks 38 and 39 and by `graph_coverage` (Task 40).
+#[allow(dead_code)]
+pub(crate) const COVERAGE_INCOMPLETE: [&str; 8] = [
+    "bad_object",
+    "dir_entries",
+    "import_unsupported",
+    "imports_truncated",
+    "read_bytes",
+    "read_files",
+    "test_ranges_truncated",
+    "tests_truncated",
+];
+
 /// The part of the graph the engine did not finish (R73). The codes are sorted
 /// and have no repeats.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -239,6 +280,8 @@ pub fn provenance_allowed(kind: EdgeKind, provenance: Provenance) -> bool {
         ),
         // Never deterministic: a name is not a binding (R78).
         EdgeKind::Uses => matches!(provenance, Provenance::Approximate | Provenance::Inferred),
+        // RED stub (Task 37): fails closed, nothing is allowed.
+        EdgeKind::LikelyCovers => false,
         EdgeKind::MovedFrom | EdgeKind::SameEditAs | EdgeKind::Governs => {
             provenance == Provenance::Deterministic
         }
@@ -292,6 +335,21 @@ pub fn doc_id(path: &[u8]) -> String {
         sha.update(part);
     }
     sha.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What a `test` node stands for (R82).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestKind {
+    /// A test file: `tests/a.rs`, `test_a.py`.
+    File,
+    /// The in-file tests of a source file: `#[cfg(test)]` and `#[test]`.
+    InFile,
+}
+
+/// The id of a `test` node (R82). RED stub (Task 37): an empty id.
+pub fn test_id(kind: TestKind, path: &[u8]) -> String {
+    let _ = (kind, path, TEST_DOMAIN);
+    String::new()
 }
 
 /// The id of a symbol node (R77): lowercase hex SHA-256 over the domain `sym1`,
@@ -894,6 +952,7 @@ mod tests {
                 old_oid: None,
                 new_oid: None,
                 similarity_percent: None,
+                coverage: None,
             })
             .collect()
     }
@@ -1301,6 +1360,7 @@ mod symbol_tests {
                     old_oid: None,
                     new_oid: None,
                     similarity_percent: None,
+                    coverage: None,
                 });
                 for (j, lh) in hunk_list.iter().enumerate() {
                     hunks.push(ModelHunk {
@@ -1503,6 +1563,122 @@ mod symbol_tests {
         );
         assert!(NodeKind::Doc < NodeKind::ChangedSymbol);
         assert!(NodeKind::ChangedSymbol < NodeKind::AffectedSymbol);
+    }
+
+    #[test]
+    fn test_id_is_a_framed_hash() {
+        // The expected ids were computed outside this code, with python3
+        // hashlib over le64(len) + part for each of the domain `tst1`, the kind
+        // byte (0 or 1) and the path bytes.
+        let file = test_id(TestKind::File, b"tests/a.rs");
+        let infile = test_id(TestKind::InFile, b"src/a.rs");
+        assert_eq!(
+            file,
+            "f62c6b65b8ed35e2809af9c1cd69312621431efba813867448c3280e0d3f3ebc"
+        );
+        assert_eq!(
+            infile,
+            "e8254a5d908b8e4fec0051d205597600a9ef53d9b0b21262eaaafb4d0f06414e"
+        );
+        // The two kinds differ for one path, and the kind is in the hash.
+        let path = b"tests/a.rs";
+        assert_eq!(
+            test_id(TestKind::InFile, path),
+            "f54478a2d344b2c684654ccfb23fe753b833ad3874fedcd5c30ad877181de190"
+        );
+        assert_ne!(
+            test_id(TestKind::File, path),
+            test_id(TestKind::InFile, path)
+        );
+        // Lowercase hex of 32 bytes.
+        for id in [&file, &infile] {
+            assert_eq!(id.len(), 64);
+            assert!(id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        }
+        // Framed: one hash over the same bytes with no lengths is another id,
+        // and so is the hash of a path that holds the kind byte.
+        let mut flat = Sha256::new();
+        flat.update(b"tst1\x00ab");
+        let flat: String = flat.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        assert_ne!(test_id(TestKind::File, b"ab"), flat);
+        assert_ne!(
+            test_id(TestKind::File, b"\x01ab"),
+            test_id(TestKind::InFile, b"ab")
+        );
+        // A split of one byte string between two paths gives two ids, and the
+        // domain separates a test id from a doc id of the same path.
+        assert_ne!(
+            test_id(TestKind::File, b"a/b"),
+            test_id(TestKind::File, b"a")
+        );
+        assert_ne!(test_id(TestKind::File, path), doc_id(path));
+        // No offset or clock: the same input is the same id.
+        assert_eq!(test_id(TestKind::File, path), file);
+    }
+
+    #[test]
+    fn provenance_allowed_covers_likely_covers() {
+        use EdgeKind::*;
+        use Provenance::*;
+        // R82 and R69, written out by hand: all seven kinds, all three
+        // provenances, as `[deterministic, approximate, inferred]`.
+        let table = [
+            (MovedFrom, [true, false, false]),
+            (SameEditAs, [true, false, false]),
+            (DeviatesFrom, [true, true, false]),
+            (Governs, [true, false, false]),
+            (Defines, [true, true, false]),
+            (Uses, [false, true, true]),
+            (LikelyCovers, [false, true, true]),
+        ];
+        assert_eq!(table.len(), 7);
+        for (kind, allowed) in table {
+            for (p, want) in [Deterministic, Approximate, Inferred]
+                .into_iter()
+                .zip(allowed)
+            {
+                assert_eq!(provenance_allowed(kind, p), want, "{kind:?} {p:?}");
+                let scope = (kind == Governs).then_some(Scope::Directory);
+                let built = Edge::new(kind, "a".into(), "b".into(), p, Vec::new(), 0, scope);
+                assert_eq!(built.is_some(), want, "{kind:?} {p:?}: Edge::new");
+            }
+        }
+        // The rank sorts it last, and a test node after every other node.
+        assert_eq!(LikelyCovers.rank(), 6);
+        assert!(Uses < LikelyCovers);
+        assert!(NodeKind::AffectedSymbol < NodeKind::Test);
+        assert_eq!(
+            serde_json::to_string(&LikelyCovers).expect("json"),
+            "\"likely_covers\""
+        );
+    }
+
+    #[test]
+    fn a_test_node_json_has_the_r82_fields() {
+        // The fields of a doc node, and nothing else: kind, id, path,
+        // path_bytes_hex and state.
+        for (kind, state, text) in [
+            (TestKind::File, DocState::Unchanged, "unchanged"),
+            (TestKind::File, DocState::Modified, "modified"),
+            (TestKind::InFile, DocState::Added, "added"),
+        ] {
+            let path = b"tests/a.rs";
+            let n = Node {
+                kind: NodeKind::Test,
+                id: test_id(kind, path),
+                path: "tests/a.rs".into(),
+                path_bytes_hex: hex(path),
+                state,
+                symbol: None,
+            };
+            assert_eq!(
+                serde_json::to_string(&n).expect("json"),
+                format!(
+                    r#"{{"kind":"test","id":"{}","path":"tests/a.rs","path_bytes_hex":"74657374732f612e7273","state":"{text}"}}"#,
+                    n.id
+                )
+            );
+        }
     }
 
     #[test]

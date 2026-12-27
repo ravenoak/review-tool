@@ -120,6 +120,7 @@ fn model_file(c: &FileChange) -> ModelFile {
         old_oid: c.old_oid.map(|o| o.to_string()),
         new_oid: c.new_oid.map(|o| o.to_string()),
         similarity_percent,
+        coverage: None,
     }
 }
 

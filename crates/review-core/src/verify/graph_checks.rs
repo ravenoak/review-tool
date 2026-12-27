@@ -169,7 +169,7 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
         match n.kind {
             NodeKind::ChangedSymbol => changed += 1,
             NodeKind::AffectedSymbol => affected += 1,
-            NodeKind::Doc => {}
+            NodeKind::Doc | NodeKind::Test => {}
         }
     }
     for (count, what) in [(changed, "changed_symbol"), (affected, "affected_symbol")] {

@@ -75,6 +75,11 @@ pub struct ModelFile {
     /// 100 for an exact rename, the whole-number similarity for a fuzzy one,
     /// absent for every other status.
     pub similarity_percent: Option<u32>,
+    /// What the coverage stage checked for this file (R83). Only a Rust or
+    /// Python source file has it. Absent from the JSON otherwise, so every
+    /// other entry is byte-identical to before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<graph::Coverage>,
 }
 
 /// What kind of change a hunk is (ADR 0011, ADR 0023). `edit` and `renamed` come
@@ -303,7 +308,80 @@ mod tests {
             old_oid: Some("1".repeat(40)),
             new_oid: Some(if same_oid { "1" } else { "2" }.repeat(40)),
             similarity_percent: None,
+            coverage: None,
         }
+    }
+
+    #[test]
+    fn a_file_without_coverage_has_unchanged_json() {
+        // The JSON of an entry before M1.5c: ten keys, and no `coverage`.
+        let f = file("modified", true, true);
+        assert!(f.coverage.is_none());
+        assert_eq!(
+            serde_json::to_string(&f).expect("json"),
+            concat!(
+                r#"{"status":"modified","old_path":"a","new_path":"b","#,
+                r#""old_path_bytes_hex":"61","new_path_bytes_hex":"62","#,
+                r#""old_mode":"100644","new_mode":"100644","#,
+                r#""old_oid":"1111111111111111111111111111111111111111","#,
+                r#""new_oid":"1111111111111111111111111111111111111111","#,
+                r#""similarity_percent":null}"#
+            )
+        );
+    }
+
+    #[test]
+    fn the_coverage_json_has_the_r83_fields() {
+        let mut f = file("modified", true, true);
+        f.coverage = Some(graph::Coverage {
+            checked: vec!["in_file".to_owned(), "name".to_owned()],
+            incomplete: vec!["import_unsupported".to_owned()],
+            links: 2,
+        });
+        let json = serde_json::to_string(&f).expect("json");
+        // After `similarity_percent`, in the order checked, incomplete, links.
+        assert!(
+            json.ends_with(
+                r#""similarity_percent":null,"coverage":{"checked":["in_file","name"],"incomplete":["import_unsupported"],"links":2}}"#
+            ),
+            "{json}"
+        );
+        // A tier that ran with nothing to say: empty lists are kept.
+        f.coverage = Some(graph::Coverage {
+            checked: vec!["import".to_owned(), "name".to_owned()],
+            incomplete: Vec::new(),
+            links: 0,
+        });
+        let json = serde_json::to_string(&f).expect("json");
+        assert!(
+            json.ends_with(
+                r#""coverage":{"checked":["import","name"],"incomplete":[],"links":0}}"#
+            ),
+            "{json}"
+        );
+    }
+
+    /// The closed sets of R83 are sorted and have no repeats, and the stage and
+    /// the verifier read the same lists.
+    #[test]
+    fn the_coverage_sets_are_closed_and_sorted() {
+        let sorted = |v: &[&str]| v.windows(2).all(|w| w[0] < w[1]);
+        assert!(sorted(&graph::COVERAGE_CHECKED));
+        assert!(sorted(&graph::COVERAGE_INCOMPLETE));
+        assert_eq!(graph::COVERAGE_CHECKED, ["import", "in_file", "name"]);
+        assert_eq!(
+            graph::COVERAGE_INCOMPLETE,
+            [
+                "bad_object",
+                "dir_entries",
+                "import_unsupported",
+                "imports_truncated",
+                "read_bytes",
+                "read_files",
+                "test_ranges_truncated",
+                "tests_truncated",
+            ]
+        );
     }
 
     #[test]

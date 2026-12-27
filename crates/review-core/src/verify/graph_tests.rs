@@ -9,8 +9,8 @@
 use super::*;
 use crate::escape_text;
 use crate::model::graph::{
-    DocState, Edge, EdgeKind, Node, NodeKind, Provenance, Scope, Span, SpanSide, doc_id, finish,
-    provenance_allowed,
+    DocState, Edge, EdgeKind, Node, NodeKind, Provenance, Scope, Span, SpanSide, TestKind, doc_id,
+    finish, provenance_allowed, test_id,
 };
 use review_testkit::{RepoBuilder, Scenario, TreeEnt, tree_scenario};
 
@@ -668,14 +668,20 @@ fn more_edges_than_the_hunks_allow_are_refused_before_any_edge_is_read() {
 /// each hunk, and one `moved_from` edge for each item pair, where an item has
 /// two lines or more and lies in the old range of one hunk, and one `defines`
 /// edge at most for each hunk and symbol node, and at most 100,000 (R77), and
-/// at most 64 `uses` edges from each symbol node, and at most 100,000 (R78).
+/// at most 64 `uses` edges from each symbol node, and at most 100,000 (R78), and
+/// at most 16 `likely_covers` edges into each hunk, and at most 100,000 (R82).
 fn honest_edge_bound(m: &Model) -> usize {
     let moves: usize = m.hunks.iter().map(|h| h.old_len / 2).sum();
-    let symbols = m.nodes.iter().filter(|n| n.kind != NodeKind::Doc).count();
+    let symbols = m
+        .nodes
+        .iter()
+        .filter(|n| matches!(n.kind, NodeKind::ChangedSymbol | NodeKind::AffectedSymbol))
+        .count();
     m.hunks.len() * 9
         + moves.min(50_000)
         + (symbols * m.hunks.len()).min(100_000)
         + (symbols * 64).min(100_000)
+        + (m.hunks.len() * 16).min(100_000)
 }
 
 #[test]
@@ -1300,8 +1306,8 @@ fn a_node_has_at_most_64_uses_edges_in_each_direction_counted_before_any_edge_is
 #[test]
 fn the_edge_cap_adds_64_uses_edges_for_each_symbol_node() {
     let f = uses_fx();
-    // 3 symbol nodes, 2 hunks: 2 * 9 + 3 * 2 + 3 * 64 in all.
-    let cap = f.m.hunks.len() * 9 + 3 * f.m.hunks.len() + 3 * 64;
+    // 3 symbol nodes, 2 hunks: 2 * 9 + 3 * 2 + 3 * 64 + 2 * 16 in all.
+    let cap = f.m.hunks.len() * 9 + 3 * f.m.hunks.len() + 3 * 64 + 16 * f.m.hunks.len();
     assert_eq!(cap, honest_edge_bound(&f.m));
     // A `defines` edge over and over: the `uses` edges are counted for each node
     // before the order is read, and a copy of one would say `graph_edge_count`.
@@ -2678,4 +2684,262 @@ fn the_language_of_a_removed_symbol_is_the_one_of_the_new_path_of_a_renamed_file
         got,
         format!("graph_symbol (node {}: language)", symbol_node(&m, "alpha"))
     );
+}
+
+// ---- likely_covers (M1.5c Task 37, R82, R86) ----
+
+/// A `test` node for a path, as the engine will make one (R82).
+fn forged_test_node(path: &str, kind: TestKind) -> Node {
+    let bytes = path.as_bytes();
+    Node {
+        kind: NodeKind::Test,
+        id: test_id(kind, bytes),
+        path: escape_text(bytes),
+        path_bytes_hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+        state: DocState::Modified,
+        symbol: None,
+    }
+}
+
+/// A `likely_covers` edge to a hunk, with the hunk's own span (R82).
+fn covers(from: &str, h: &ModelHunk, p: Provenance) -> Edge {
+    // `Edge::new` refuses `deterministic`: build with a legal one and set it.
+    let mut e = Edge::new(
+        EdgeKind::LikelyCovers,
+        from.to_owned(),
+        h.id.clone(),
+        Provenance::Approximate,
+        vec![new_span(h)],
+        1,
+        None,
+    )
+    .expect("a likely_covers edge builds");
+    e.provenance = p;
+    e
+}
+
+/// `rich()` with one test node and one `likely_covers` edge to a hunk of
+/// `part.rs`. The node and the edge sort last (node rank 3, edge rank 6).
+fn with_cover(f: &Fx, p: Provenance) -> Model {
+    let mut m = f.m.clone();
+    let node = forged_test_node("tests/part.rs", TestKind::File);
+    let h = hunk_of(&m, "part.rs").clone();
+    m.edges.push(covers(&node.id, &h, p));
+    m.nodes.push(node);
+    m
+}
+
+/// The codes the loop over the edges can give. A model that is refused by none
+/// of them got past the endpoint, provenance and count checks of its edges.
+const EDGE_CODES: [&str; 6] = [
+    "graph_endpoint",
+    "graph_provenance",
+    "graph_edge_count",
+    "graph_span",
+    "graph_order",
+    "graph_self_edge",
+];
+
+#[test]
+fn a_likely_covers_edge_from_a_test_node_to_a_hunk_passes_the_edge_checks() {
+    let f = rich();
+    for p in [Provenance::Approximate, Provenance::Inferred] {
+        let m = with_cover(&f, p);
+        // The checks of the test node itself are Task 40's: here the edge is
+        // not refused by any check of the edges.
+        if let Err(e) = f.independent(&m, &Options::default()) {
+            let got = message(Err(e));
+            assert!(
+                EDGE_CODES.iter().all(|c| !got.starts_with(c)),
+                "{p:?}: {got}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_likely_covers_edge_must_run_from_a_test_node_to_a_hunk() {
+    let f = rich();
+    let honest = with_cover(&f, Provenance::Approximate);
+    let at = kind_at(&honest, EdgeKind::LikelyCovers);
+    let doc = honest
+        .nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::Doc)
+        .expect("a doc")
+        .id
+        .clone();
+    let symbol = honest
+        .nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::ChangedSymbol)
+        .expect("a symbol")
+        .id
+        .clone();
+    let other_hunk = honest
+        .hunks
+        .iter()
+        .find(|h| h.id != honest.edges[at].to)
+        .expect("another hunk")
+        .id
+        .clone();
+    let from = honest.edges[at].from.clone();
+    // From a hunk, from a doc, from a changed symbol, from nothing.
+    for new_from in [other_hunk, doc.clone(), symbol.clone(), "00".to_owned()] {
+        let mut m = honest.clone();
+        m.edges[at].from = new_from;
+        f.fails(&sorted(m), "graph_endpoint");
+    }
+    // To a doc, to a symbol, to the test node itself (a hunk it is not), to
+    // nothing.
+    for new_to in [doc.clone(), symbol.clone(), from.clone(), "00".to_owned()] {
+        let mut m = honest.clone();
+        m.edges[at].to = new_to;
+        let got = f.fails(&sorted(m), "graph_endpoint");
+        assert!(got.contains("to"), "{got}");
+    }
+    // A test node is never an endpoint of another kind.
+    for (kind, as_from) in [
+        (EdgeKind::MovedFrom, true),
+        (EdgeKind::MovedFrom, false),
+        (EdgeKind::SameEditAs, true),
+        (EdgeKind::DeviatesFrom, false),
+        (EdgeKind::Governs, true),
+        (EdgeKind::Governs, false),
+        (EdgeKind::Defines, false),
+        (EdgeKind::Uses, true),
+        (EdgeKind::Uses, false),
+    ] {
+        let mut m = honest.clone();
+        let Some(i) = m.edges.iter().position(|e| e.kind == kind) else {
+            continue;
+        };
+        if as_from {
+            m.edges[i].from = from.clone();
+        } else {
+            m.edges[i].to = from.clone();
+        }
+        f.fails(&sorted(m), "graph_endpoint");
+    }
+}
+
+#[test]
+fn a_likely_covers_edge_is_never_deterministic() {
+    let f = rich();
+    // `deterministic` is refused by the one table, from a node that exists.
+    let m = with_cover(&f, Provenance::Deterministic);
+    f.fails(&m, "graph_provenance");
+    for p in [Provenance::Approximate, Provenance::Inferred] {
+        let m = with_cover(&f, p);
+        assert!(provenance_allowed(EdgeKind::LikelyCovers, p));
+        if let Err(e) = f.independent(&m, &Options::default()) {
+            let got = message(Err(e));
+            assert!(!got.starts_with("graph_provenance"), "{p:?}: {got}");
+        }
+    }
+}
+
+#[test]
+fn a_hunk_has_at_most_16_likely_covers_edges_counted_before_any_edge_is_read() {
+    let f = rich();
+    let h = hunk_of(&f.m, "part.rs").clone();
+    // `n` edges into one hunk from `n` test ids that are no node, all
+    // `deterministic` and out of the allowed order: a check that reads the
+    // edges first says another code. The count is read first.
+    let many = |n: usize| -> Model {
+        let mut m = f.m.clone();
+        for i in 0..n {
+            m.edges
+                .push(covers(&format!("{i:064x}"), &h, Provenance::Deterministic));
+        }
+        m
+    };
+    // 17 are one too many.
+    let got = f.fails(&many(17), "graph_edge_count");
+    assert!(got.contains("17"), "{got}");
+    // 16 are not: the count is not the failure.
+    let got = message(f.independent(&many(16), &Options::default()));
+    assert!(!got.starts_with("graph_edge_count"), "{got}");
+    // The count is for each hunk: 16 into one and 16 into another are fine.
+    let other =
+        f.m.hunks
+            .iter()
+            .find(|x| x.id != h.id)
+            .expect("another hunk")
+            .clone();
+    let mut m = many(16);
+    for i in 0..16 {
+        m.edges.push(covers(
+            &format!("{i:064x}"),
+            &other,
+            Provenance::Deterministic,
+        ));
+    }
+    let got = message(f.independent(&m, &Options::default()));
+    assert!(!got.starts_with("graph_edge_count"), "{got}");
+}
+
+#[test]
+fn the_edge_cap_adds_16_likely_covers_edges_for_each_hunk_read_before_any_loop() {
+    let f = group();
+    let hunks = f.m.hunks.len();
+    let symbols = f.m.nodes.iter().filter(|n| n.kind != NodeKind::Doc).count();
+    let moves: usize = f.m.hunks.iter().map(|h| h.old_len / 2).sum();
+    // Written out here: group and governs edges, moves, `defines`, `uses` and
+    // the new term, `min(16 * hunks, 100,000)`.
+    let cap = hunks * 9
+        + moves.min(50_000)
+        + (symbols * hunks).min(100_000)
+        + (symbols * 64).min(100_000)
+        + (16 * hunks).min(100_000);
+    assert_eq!(cap, honest_edge_bound(&f.m));
+    // A flood of `likely_covers` edges whose first span is bad too: a check
+    // that walks the edges, or counts them for a hunk, says another code. The
+    // cap is read first.
+    let h = f.m.hunks[0].clone();
+    let mut dup = covers(&format!("{:064x}", 1), &h, Provenance::Approximate);
+    dup.evidence[0].file = usize::MAX;
+    let mut m = f.m.clone();
+    m.edges = vec![dup; cap + 1];
+    let got = f.fails(&m, "graph_span");
+    assert_eq!(
+        got,
+        format!("graph_span ({} edges, at most {cap})", cap + 1)
+    );
+    // One past the cap without the new term is no flood: the count passes and
+    // the order says what is wrong.
+    let old = cap - 16 * hunks;
+    let defines = f.m.edges[kind_at(&f.m, EdgeKind::Defines)].clone();
+    let mut m = f.m.clone();
+    m.edges = vec![defines; old + 1];
+    let got = f.fails(&m, "graph_order");
+    assert!(got.starts_with("graph_order ("), "{got}");
+}
+
+#[test]
+fn coverage_edges_is_a_known_incomplete_code_and_an_unknown_one_is_still_refused() {
+    let f = rich();
+    // Shaped right: only the recompute knows it is the wrong word.
+    let mut m = f.m.clone();
+    m.graph.incomplete = vec!["coverage_edges".to_owned()];
+    f.recompute_fails(&m, "graph");
+    // Sorted among the others: `bad_object` < `coverage_edges` < `dir_entries`.
+    let mut m = f.m.clone();
+    m.graph.incomplete = ["bad_object", "coverage_edges", "dir_entries"]
+        .map(str::to_owned)
+        .to_vec();
+    f.recompute_fails(&m, "graph");
+    // Out of order, or a near miss, is still `graph_order`.
+    for list in [
+        vec!["dir_entries", "coverage_edges"],
+        vec!["coverage_edge"],
+        vec!["coverage_edges", "coverage_edges"],
+        vec!["coverage_tests"],
+        vec!["Coverage_Edges"],
+    ] {
+        let mut m = f.m.clone();
+        m.graph.incomplete = list.into_iter().map(str::to_owned).collect();
+        let got = f.fails(&m, "graph_order");
+        assert!(got.contains("incomplete"), "{got}");
+    }
 }
