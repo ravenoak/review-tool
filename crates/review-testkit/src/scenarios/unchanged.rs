@@ -145,6 +145,32 @@ pub fn lying_siblings(old: &[u8], new: &[u8], caller: &[u8]) -> Scenario {
     Scenario { repo, base, head }
 }
 
+/// `src/` holds `lib.rs`, which changes from `old` to `new`, and one entry
+/// `m.rs` for each of `copies`: the same name more than once, each with its own
+/// bytes, in the order given. A tree that git would refuse as a duplicate entry.
+///
+/// Not git-safe (R17b), like `wide_siblings`.
+pub fn duplicate_siblings(copies: &[&[u8]], old: &[u8], new: &[u8]) -> Scenario {
+    let mut repo = RepoBuilder::new();
+    let mut blobs = BTreeMap::new();
+    let (old, new) = (
+        blob_of(&mut repo, &mut blobs, old),
+        blob_of(&mut repo, &mut blobs, new),
+    );
+    let entries: Vec<(String, &str, String)> = copies
+        .iter()
+        .map(|bytes| {
+            (
+                "m.rs".to_owned(),
+                "100644",
+                blob_of(&mut repo, &mut blobs, bytes),
+            )
+        })
+        .collect();
+    let (base, head) = commit_siblings(&mut repo, &entries, &old, &new, true);
+    Scenario { repo, base, head }
+}
+
 /// `dirs` directories `d000`, `d001` and so on, each holding `lib.rs` (which
 /// changes from `old` to `new`) and `files` files `fNNNNN.rs` that all hold
 /// `sibling`. The directories of one commit name ONE tree object, so a model

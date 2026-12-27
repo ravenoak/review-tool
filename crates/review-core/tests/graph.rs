@@ -648,7 +648,9 @@ fn exactly_the_cap_is_not_incomplete() {
 
 use review_core::escape_text;
 use review_core::model::graph::{DocState, Scope};
-use review_testkit::{TreeEnt, WIDE_CHANGED, tree_scenario, unsorted_tree, wide_directory};
+use review_testkit::{
+    Repeat, TreeEnt, WIDE_CHANGED, duplicate_names, tree_scenario, unsorted_tree, wide_directory,
+};
 
 const RULES: TreeEnt = TreeEnt::File(b"rules\n");
 
@@ -1106,6 +1108,31 @@ fn an_unsorted_tree_still_finds_the_doc() {
         dir(&["AGENTS.md", "CLAUDE.md"])
     );
     assert!(m.graph.incomplete.is_empty());
+}
+
+/// A name that repeats in a directory of the rules tree is a malformed tree: one
+/// entry is used, the same one whatever the order, and the graph says
+/// `bad_object` (R34).
+fn repeated_name_says_bad_object(which: Repeat) {
+    let s = duplicate_names(which);
+    let m = model_of(&s);
+    assert_eq!(m.graph.incomplete, ["bad_object"]);
+    check(&s, &m);
+}
+
+#[test]
+fn a_repeated_doc_name_says_bad_object() {
+    repeated_name_says_bad_object(Repeat::Doc);
+}
+
+#[test]
+fn a_repeated_directory_name_in_the_rules_tree_says_bad_object() {
+    repeated_name_says_bad_object(Repeat::Dir);
+}
+
+#[test]
+fn a_repeated_name_of_a_doc_a_governs_entry_names_says_bad_object() {
+    repeated_name_says_bad_object(Repeat::Named);
 }
 
 // ---- [[governs]] entries ----

@@ -192,6 +192,75 @@ pub fn unsorted_tree() -> Scenario {
     Scenario { repo, base, head }
 }
 
+/// Which name `duplicate_names` writes twice in a tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Repeat {
+    /// `AGENTS.md` at the root: two blobs.
+    Doc,
+    /// `src`, the directory of the changed file: two trees.
+    Dir,
+    /// `docs/STYLE.md`, the doc a `[[governs]]` entry names: two blobs.
+    Named,
+}
+
+/// The config of `duplicate_names(Repeat::Named)`.
+const DUPLICATE_NAMES_CONFIG: &[u8] =
+    b"version = 1\n[[governs]]\ndoc = \"docs/STYLE.md\"\npaths = [\"src/**\"]\n";
+
+/// A tree object that names one entry twice, in both commits (`hash-object
+/// --literally` keeps what git would refuse as a duplicate entry). `src/code.rs`
+/// changes by a comment. Which name is repeated, with two different objects, is
+/// `which`.
+///
+/// Not git-safe (R17b): exported by name only. It runs no program, and git is
+/// not called after the last write.
+pub fn duplicate_names(which: Repeat) -> Scenario {
+    let mut repo = RepoBuilder::new();
+    // Comments only: the change names no symbol, so no scan of `uses` runs.
+    let one = hash_blob(&mut repo, b"// one\n");
+    let two = hash_blob(&mut repo, b"// one\n// two\n");
+    let rules = [
+        hash_blob(&mut repo, b"rules one\n"),
+        hash_blob(&mut repo, b"rules two\n"),
+    ];
+    let config = hash_blob(&mut repo, DUPLICATE_NAMES_CONFIG);
+    let root = |repo: &mut RepoBuilder, code: &str| {
+        let src = literal_tree(repo, &[("100644", "code.rs", code)]);
+        let other = literal_tree(repo, &[("100644", "code.rs", &one)]);
+        let rules_dir = literal_tree(repo, &[("100644", "config.toml", &config)]);
+        let docs = literal_tree(
+            repo,
+            &[
+                ("100644", "STYLE.md", &rules[0]),
+                ("100644", "STYLE.md", &rules[1]),
+            ],
+        );
+        let mut entries: Vec<(&str, &str, &str)> = Vec::new();
+        match which {
+            Repeat::Doc => {
+                entries.push(("100644", "AGENTS.md", &rules[0]));
+                entries.push(("100644", "AGENTS.md", &rules[1]));
+                entries.push(("40000", "src", &src));
+            }
+            Repeat::Dir => {
+                entries.push(("40000", "src", &src));
+                entries.push(("40000", "src", &other));
+            }
+            Repeat::Named => {
+                entries.push(("40000", ".review-tool", &rules_dir));
+                entries.push(("40000", "docs", &docs));
+                entries.push(("40000", "src", &src));
+            }
+        }
+        literal_tree(repo, &entries)
+    };
+    let before = root(&mut repo, &one);
+    let after = root(&mut repo, &two);
+    let base = commit_tree(&mut repo, &before, None, "base");
+    let head = commit_tree(&mut repo, &after, Some(&base), "head");
+    Scenario { repo, base, head }
+}
+
 /// Which entry of the rules tree of `lying_rules` lies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lie {

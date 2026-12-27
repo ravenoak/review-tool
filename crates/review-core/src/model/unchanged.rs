@@ -802,8 +802,9 @@ mod tests {
     use std::time::Duration;
 
     use review_testkit::{
-        RepoBuilder, SIBLINGS_CHANGED, Scenario, TreeEnt, lying_siblings, shared_sibling_dirs,
-        siblings_in_order, tree_scenario, wide_siblings, with_timeout,
+        Repeat, RepoBuilder, SIBLINGS_CHANGED, Scenario, TreeEnt, duplicate_names,
+        duplicate_siblings, lying_siblings, shared_sibling_dirs, siblings_in_order, tree_scenario,
+        wide_siblings, with_timeout,
     };
 
     use super::*;
@@ -1568,6 +1569,35 @@ mod tests {
         // The good caller still has its edge.
         assert_eq!(affected_paths(&m), ["src/caller.rs"]);
         assert_eq!(uses(&m).len(), 1);
+    }
+
+    /// A name that repeats in a directory is a malformed tree. The scan keeps one
+    /// of them, the same one whatever the order of the entries, and says
+    /// `bad_object` (R34).
+    #[test]
+    fn a_file_name_that_repeats_in_a_directory_says_bad_object_and_keeps_one() {
+        let copies: [&[u8]; 3] = [
+            CALLER.as_bytes(),
+            b"pub fn user_b() {\n    tgt();\n}\n",
+            b"pub fn user_c() {\n    tgt();\n}\n",
+        ];
+        let run = |order: [usize; 3]| {
+            let pick: Vec<&[u8]> = order.iter().map(|&i| copies[i]).collect();
+            let s = duplicate_siblings(&pick, OLD.as_bytes(), NEW.as_bytes());
+            let m = checked(&s, &Options::default());
+            assert!(incomplete(&m, "bad_object"), "{:?}", m.graph.incomplete);
+            assert_eq!(affected_paths(&m), ["src/m.rs"], "one of the three");
+            serde_json::to_string(&(&m.nodes, &m.edges, &m.graph)).expect("serializes")
+        };
+        assert_eq!(run([0, 1, 2]), run([2, 0, 1]), "two orders of the entries");
+    }
+
+    /// A directory name that repeats: one tree is followed, and the scan says so.
+    #[test]
+    fn a_directory_name_that_repeats_says_bad_object() {
+        let s = duplicate_names(Repeat::Dir);
+        let r = scan(&s, &["src/code.rs"], &["tgt"], &Options::default(), FRESH);
+        assert_eq!(r.out.incomplete, ["bad_object"]);
     }
 
     #[test]
