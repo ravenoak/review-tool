@@ -946,13 +946,17 @@ pub(crate) fn build_model_inner(
         // The content is the same on both sides: both blobs exist and are equal
         // (a mode change or an exact rename), and nothing kept the file from
         // being analyzed. A file with no hunks for any other reason (binary, over
-        // a cap, unreadable) did change, and stays a changed path.
+        // a cap, unreadable) did change, and stays a changed path. A rename that
+        // changes the language by path (R54) is not the same content: the text
+        // was not Rust or Python at the base (G2).
         same_content.push(
             zero_line
                 && unit.reasons.is_empty()
                 && parsed.reason.is_none()
                 && c.old_oid.is_some()
-                && c.old_oid == c.new_oid,
+                && c.old_oid == c.new_oid
+                && c.old_path.as_deref().and_then(language_for_path)
+                    == c.new_path.as_deref().and_then(language_for_path),
         );
         // A `Cargo.lock` that was not compared is flagged too (R50).
         let lock_flag = unit.lock_new_source
