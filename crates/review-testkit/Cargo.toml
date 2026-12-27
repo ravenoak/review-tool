@@ -11,3 +11,6 @@ workspace = true
 
 [dependencies]
 tempfile = { version = "3.27.0", default-features = false }
+# Test-only schema validator (ADR 0028). Already in the tree through review-core; same
+# features as there, so it adds no package and turns on no feature.
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }

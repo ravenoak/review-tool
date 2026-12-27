@@ -18,6 +18,7 @@ use std::process::Command;
 
 mod deadline;
 mod scenarios;
+pub mod schema_check;
 
 pub use deadline::with_timeout;
 
