@@ -1351,6 +1351,36 @@ mod tests {
         assert_eq!(affected_paths(&m), ["src/caller.rs"]);
     }
 
+    /// With fewer reads than candidates the first paths decide, and an unsorted
+    /// tree must give the same first paths as a sorted one (I5).
+    #[test]
+    fn an_unsorted_tree_keeps_the_same_first_paths_under_a_low_cap() {
+        let all: Vec<(String, String)> = ['d', 'a', 'e', 'c', 'b']
+            .iter()
+            .map(|&c| (format!("{c}.rs"), caller(c)))
+            .collect();
+        let files: Vec<(&str, &[u8])> = all
+            .iter()
+            .map(|(n, t)| (n.as_str(), t.as_bytes()))
+            .collect();
+        let opts = Options {
+            max_graph_read_files: 2,
+            ..Options::default()
+        };
+        let run = |reversed: bool| {
+            let s = siblings_in_order(&files, OLD.as_bytes(), NEW.as_bytes(), reversed);
+            let m = checked(&s, &opts);
+            let paths: Vec<String> = affected_paths(&m).iter().map(|p| (*p).to_owned()).collect();
+            (
+                paths,
+                serde_json::to_string(&(&m.nodes, &m.edges, &m.graph)).expect("json"),
+            )
+        };
+        let (sorted, unsorted) = (run(false), run(true));
+        assert_eq!(sorted.0, ["src/a.rs", "src/b.rs"]);
+        assert_eq!(sorted, unsorted);
+    }
+
     #[test]
     fn non_utf8_and_control_character_paths_are_escaped_in_the_affected_node() {
         let names: [&[u8]; 3] = [
