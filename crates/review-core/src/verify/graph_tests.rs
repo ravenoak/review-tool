@@ -901,12 +901,12 @@ fn a_blob_over_the_cap_has_its_byte_check_skipped_and_does_not_fail() {
     let big = Options::default();
     // The honest model, and a forged one: with the cap the blobs are not
     // reachable, so nothing is said; without it the forgery is found.
-    graph_checks::check_move_bytes(&repo, &f.m, &tiny).expect("honest");
-    graph_checks::check_move_bytes(&repo, &f.m, &big).expect("honest");
+    graph_checks::check_graph_bytes(&repo, &f.m, &tiny).expect("honest");
+    graph_checks::check_graph_bytes(&repo, &f.m, &big).expect("honest");
     let mut m = f.m.clone();
     m.edges[at].evidence.swap(1, 3);
-    graph_checks::check_move_bytes(&repo, &m, &tiny).expect("skipped, not failed");
-    assert!(graph_checks::check_move_bytes(&repo, &m, &big).is_err());
+    graph_checks::check_graph_bytes(&repo, &m, &tiny).expect("skipped, not failed");
+    assert!(graph_checks::check_graph_bytes(&repo, &m, &big).is_err());
 }
 
 // ---- what the independent checks leave to the recompute ----
@@ -1671,4 +1671,842 @@ fn the_new_incomplete_codes_are_known_and_a_removed_edge_or_node_fails_the_recom
     e.evidence = vec![new_span(&other)];
     m.edges.push(e);
     f.recompute_fails(&sorted(m), "edges");
+}
+
+// ---- the symbol checks and the text of a use (M1.5b Task 34, R80) ----
+//
+// `graph_symbol` reads the model alone, except for what needs the text of the
+// file: the range of a symbol, its id and the line of a use. Those run with the
+// blobs of step 4 (`check_graph_bytes`). The Rust enums close the sets of
+// `symbol_kind`, `side`, `state` and `lang` in a model of Rust types (no model
+// is parsed from text), so an unknown value cannot be built; what stays to check
+// is that the values agree with each other and with the path.
+
+use super::graph_checks::Caps;
+use crate::model::graph::{Language, MAX_SYMBOL_NODES, SymKind, SymbolFields, hex, symbol_id};
+
+/// The model passes the checks of the model alone (no blob is read).
+fn graph_only(m: &Model) -> Result<(), Error> {
+    graph_checks::check_graph(m)
+}
+
+fn fields(n: &mut Node) -> &mut SymbolFields {
+    n.symbol.as_mut().expect("a symbol node")
+}
+
+fn set_path(n: &mut Node, path: &[u8]) {
+    n.path = escape_text(path);
+    n.path_bytes_hex = hex(path);
+}
+
+fn set_name(n: &mut Node, name: &[u8]) {
+    let s = fields(n);
+    s.name = escape_text(name);
+    s.name_bytes_hex = hex(name);
+}
+
+/// The model with the node of `name` changed, sorted, and the edges that end or
+/// start at it following a new id.
+fn retouch(m: &Model, name: &str, change: impl FnOnce(&mut Node)) -> Model {
+    let mut m = m.clone();
+    let at = symbol_node(&m, name);
+    let old = m.nodes[at].id.clone();
+    change(&mut m.nodes[at]);
+    let new = m.nodes[at].id.clone();
+    for e in &mut m.edges {
+        if e.from == old {
+            e.from = new.clone();
+        }
+        if e.to == old {
+            e.to = new.clone();
+        }
+    }
+    sorted(m)
+}
+
+/// `message` is the text after the code, in the parentheses.
+fn says(got: String, code: &str, what: &str) {
+    assert_eq!(got, format!("{code} ({what})"));
+}
+
+/// The index of the node with this id.
+fn node_by_id(m: &Model, id: &str) -> usize {
+    m.nodes
+        .iter()
+        .position(|n| n.id == id)
+        .unwrap_or_else(|| panic!("no node {id}"))
+}
+
+/// `alpha` is removed and `gamma` is added (a rename), and `caller` uses the old
+/// name. Old text 7 lines, new text 5. Nodes: `alpha` (removed, old side, lines
+/// 0 to 2), `gamma` (added, new side, line 0) and `caller` (affected, new side).
+/// Edges: two `defines`, and `caller` uses `alpha` on new line 3.
+const RN_OLD: &str = "fn alpha() {\n    one();\n}\n\nfn caller() {\n    alpha();\n}\n";
+const RN_NEW: &str = "fn gamma() { one(); }\n\nfn caller() {\n    alpha();\n}\n";
+
+fn rename_fx() -> Fx {
+    let mut repo = RepoBuilder::new();
+    repo.write("a.rs", RN_OLD.as_bytes());
+    let base = repo.commit("base");
+    repo.write("a.rs", RN_NEW.as_bytes());
+    let head = repo.commit("head");
+    fx(Scenario { repo, base, head })
+}
+
+fn forged_symbol(i: usize, kind: NodeKind, state: DocState) -> Node {
+    let name = format!("f{i}");
+    Node {
+        kind,
+        id: format!("{i:064x}"),
+        path: "a.rs".to_owned(),
+        path_bytes_hex: hex(b"a.rs"),
+        state,
+        symbol: Some(SymbolFields {
+            name_bytes_hex: hex(name.as_bytes()),
+            name,
+            symbol_kind: SymKind::Function,
+            lang: Language::Rust,
+            side: SpanSide::New,
+            start: 0,
+            len: 1,
+        }),
+    }
+}
+
+#[test]
+fn the_symbol_fixtures_have_the_shapes_the_tests_below_rely_on() {
+    let f = symbols();
+    let n = &f.m.nodes[symbol_node(&f.m, "alpha")];
+    let s = n.symbol.as_ref().expect("fields");
+    assert_eq!(
+        (s.start, s.len, s.side, s.lang, s.symbol_kind),
+        (0, 3, SpanSide::New, Language::Rust, SymKind::Function)
+    );
+    f.passes(&f.m);
+    let r = rename_fx();
+    let s = |name: &str| {
+        r.m.nodes[symbol_node(&r.m, name)]
+            .symbol
+            .clone()
+            .expect("fields")
+    };
+    assert_eq!(
+        (s("alpha").side, s("alpha").start, s("alpha").len),
+        (SpanSide::Old, 0, 3)
+    );
+    assert_eq!(
+        r.m.nodes[symbol_node(&r.m, "alpha")].state,
+        DocState::Removed
+    );
+    assert_eq!(r.m.nodes[symbol_node(&r.m, "gamma")].state, DocState::Added);
+    assert_eq!(s("gamma").side, SpanSide::New);
+    let u = &r.m.edges[kind_at(&r.m, EdgeKind::Uses)];
+    assert_eq!(u.from, id_of(&r.m, "caller"));
+    assert_eq!(u.to, id_of(&r.m, "alpha"));
+    assert_eq!(
+        u.evidence,
+        [Span {
+            file: 0,
+            side: SpanSide::New,
+            start: 3,
+            len: 1
+        }]
+    );
+    r.passes(&r.m);
+}
+
+// ---- graph_symbol: the id ----
+
+#[test]
+fn a_symbol_id_that_is_not_the_hash_of_its_fields_is_graph_symbol() {
+    let f = symbols();
+    let flipped = {
+        let mut id = f.m.nodes[symbol_node(&f.m, "alpha")].id.clone();
+        id.replace_range(..1, if id.starts_with('0') { "1" } else { "0" });
+        id
+    };
+    let a = |lang, side, path: &[u8], kind, name: &[u8]| symbol_id(lang, side, path, kind, name, 0);
+    let (r, n) = (Language::Rust, SpanSide::New);
+    let f_ = SymKind::Function;
+    let wrong = [
+        ("a flipped digit", flipped),
+        ("all zeros", "0".repeat(64)),
+        ("another kind", a(r, n, b"a.rs", SymKind::Struct, b"alpha")),
+        ("another side", a(r, SpanSide::Old, b"a.rs", f_, b"alpha")),
+        ("another path", a(r, n, b"b.rs", f_, b"alpha")),
+        ("another name", a(r, n, b"a.rs", f_, b"beta")),
+        (
+            "another language",
+            a(Language::Python, n, b"a.rs", f_, b"alpha"),
+        ),
+        ("the id of a doc", doc_id(b"a.rs")),
+        ("empty", String::new()),
+        ("not hex", "zz".repeat(32)),
+        ("upper case", "A".repeat(64)),
+        ("too short", "ab".to_owned()),
+    ];
+    for (what, id) in wrong {
+        let m = retouch(&f.m, "alpha", |n| n.id = id);
+        let at = symbol_node(&m, "alpha");
+        let got = f.fails(&m, "graph_symbol");
+        assert_eq!(got, format!("graph_symbol (node {at}: id)"), "{what}");
+    }
+}
+
+#[test]
+fn an_id_with_another_ordinal_is_left_to_the_recompute_when_the_text_could_hold_it() {
+    // The ordinal is not in the node. The check tries every ordinal the text
+    // allows (a definition has a name, and names do not overlap, so the ordinal
+    // is under the length of the text over the length of the name): 25 bytes and
+    // a name of 5 give 0 to 4. The id of ordinal 1 is shaped right, and only the
+    // recompute knows that `alpha` is defined once. Ordinal 5 is not possible.
+    let f = symbols();
+    let at = |m: &Model| m.nodes[symbol_node(m, "alpha")].clone();
+    let id_of_ordinal = |o: u32| {
+        symbol_id(
+            Language::Rust,
+            SpanSide::New,
+            b"a.rs",
+            SymKind::Function,
+            b"alpha",
+            o,
+        )
+    };
+    let one = retouch(&f.m, "alpha", |n| n.id = id_of_ordinal(1));
+    assert_ne!(at(&one).id, at(&f.m).id);
+    f.recompute_fails(&one, "nodes");
+    let five = retouch(&f.m, "alpha", |n| n.id = id_of_ordinal(5));
+    let got = f.fails(&five, "graph_symbol");
+    says(
+        got,
+        "graph_symbol",
+        &format!("node {}: id", symbol_node(&five, "alpha")),
+    );
+}
+
+#[test]
+fn an_honest_ordinal_is_found_and_so_is_a_forged_one_past_the_budget_left_alone() {
+    // Two functions with one name in one file (two impls): ordinals 0 and 1.
+    let mut repo = RepoBuilder::new();
+    repo.write(
+        "a.rs",
+        b"struct A;\nstruct B;\nimpl A {\n    fn new() -> u8 {\n        1\n    }\n}\nimpl B {\n    fn new() -> u8 {\n        1\n    }\n}\n",
+    );
+    let base = repo.commit("base");
+    repo.write(
+        "a.rs",
+        b"struct A;\nstruct B;\nimpl A {\n    fn new() -> u8 {\n        2\n    }\n}\nimpl B {\n    fn new() -> u8 {\n        2\n    }\n}\n",
+    );
+    let head = repo.commit("head");
+    let f = fx(Scenario { repo, base, head });
+    let news: Vec<&Node> = f.m.nodes.iter().filter(|n| n.path == "a.rs").collect();
+    assert_eq!(news.len(), 2, "two nodes named new");
+    f.passes(&f.m);
+    // The budget of hashes spent: the id is left to the recompute, which still
+    // refuses a forged one, and the honest model still passes.
+    {
+        let _caps = Caps::set(0, usize::MAX);
+        f.passes(&f.m);
+        let m = retouch(&f.m, "new", |n| n.id = "0".repeat(64));
+        f.recompute_fails(&m, "nodes");
+    }
+    // One hash is enough for ordinal 0 and not for ordinal 1: the second node of
+    // the name is left alone, and the first is found.
+    let _caps = Caps::set(1, usize::MAX);
+    f.passes(&f.m);
+}
+
+// ---- graph_symbol: name, language, kind, side, range ----
+
+#[test]
+fn a_symbol_name_must_be_the_escape_of_the_bytes_of_its_hex() {
+    let f = symbols();
+    let name_at = |m: &Model| symbol_node(m, "alpha");
+    // The hex is not the bytes of the name, is odd, upper case, not hex, empty.
+    for (what, hexed, code_text) in [
+        ("other bytes", hex(b"zeta"), "name"),
+        ("odd length", "616c70686".to_owned(), "name_bytes_hex"),
+        ("upper case", "414C504841".to_owned(), "name_bytes_hex"),
+        ("not hex", "zz".to_owned(), "name_bytes_hex"),
+        ("empty", String::new(), "no name"),
+    ] {
+        let m = retouch(&f.m, "alpha", |n| fields(n).name_bytes_hex = hexed);
+        let got = f.fails(&m, "graph_symbol");
+        assert_eq!(
+            got,
+            format!("graph_symbol (node {}: {code_text})", name_at(&m)),
+            "{what}"
+        );
+    }
+    // The text is not the escape of the bytes.
+    for text in ["other", "alpha ", ""] {
+        let m = retouch(&f.m, "alpha", |n| fields(n).name = text.to_owned());
+        let got = f.fails(&m, "graph_symbol");
+        assert_eq!(
+            got,
+            format!("graph_symbol (node {}: name)", symbol_node(&m, text)),
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn a_hostile_name_is_accepted_only_when_it_is_escaped_exactly() {
+    let f = symbols();
+    // A control character, a right-to-left override and bytes that are not UTF-8.
+    let raw: &[u8] = b"al\x1b\xe2\x80\xaep\xffha";
+    let mut m = retouch(&f.m, "alpha", |n| set_name(n, raw));
+    let at = m
+        .nodes
+        .iter()
+        .position(|n| {
+            n.symbol
+                .as_ref()
+                .is_some_and(|s| s.name_bytes_hex == hex(raw))
+        })
+        .expect("the node");
+    graph_only(&m).expect("the model alone holds: the escape and the hex agree");
+    assert!(!m.nodes[at].symbol.as_ref().unwrap().name.contains('\u{1b}'));
+    // The same bytes with the text a lossy decoder gives, or with the raw string.
+    for text in [
+        String::from_utf8_lossy(raw).into_owned(),
+        "al\u{1b}\u{202e}p\u{fffd}ha".to_owned(),
+    ] {
+        fields(&mut m.nodes[at]).name = text;
+        let got = message(graph_only(&m));
+        assert_eq!(got, format!("graph_symbol (node {at}: name)"));
+    }
+}
+
+#[test]
+fn a_name_over_256_bytes_is_refused_by_its_hex_before_it_is_decoded() {
+    let f = symbols();
+    let id = f.m.nodes[symbol_node(&f.m, "alpha")].id.clone();
+    let at_cap = vec![b'a'; 256];
+    let m = retouch(&f.m, "alpha", |n| set_name(n, &at_cap));
+    graph_only(&m).expect("256 bytes is the longest the engine keeps");
+    // 514 digits is a name of 257 bytes. 100,000,000 digits is the hex of a name
+    // of 50 MB: a check that decoded it would allocate that first.
+    for digits in [514usize, 2_000, 100_000_000] {
+        let m = retouch(&f.m, "alpha", |n| {
+            fields(n).name_bytes_hex = "a".repeat(digits);
+        });
+        let at = node_by_id(&m, &id);
+        let got = f.fails(&m, "graph_symbol");
+        assert_eq!(
+            got,
+            format!("graph_symbol (node {at}: name over 256 bytes)")
+        );
+    }
+}
+
+#[test]
+fn a_path_hex_over_the_limit_is_refused_before_it_is_decoded() {
+    let f = symbols();
+    // 100,000,000 digits is 50 MB of bytes. The limit is twice the longest path
+    // a changed file may have, and the engine names no longer one (R38).
+    let at_limit = vec![b'p'; 2 * 4096];
+    let m = retouch(&f.m, "alpha", |n| set_path(n, &at_limit));
+    // Not a changed file, but the bound is not what refuses it.
+    assert!(!message(graph_only(&m)).starts_with("graph_doc ("));
+    for digits in [2 * (2 * 4096 + 1), 100_000_000] {
+        let m = retouch(&f.m, "alpha", |n| n.path_bytes_hex = "a".repeat(digits));
+        let at = symbol_node(&m, "alpha");
+        let got = f.fails(&m, "graph_doc");
+        assert_eq!(got, format!("graph_doc (node {at}: path_bytes_hex)"));
+    }
+    // A doc node is bound the same way.
+    let d = docs();
+    let mut m = d.m.clone();
+    let doc = node_at(&m, "AGENTS.md");
+    m.nodes[doc].path_bytes_hex = "a".repeat(100_000_000);
+    let got = d.fails(&m, "graph_doc");
+    assert_eq!(got, format!("graph_doc (node {doc}: path_bytes_hex)"));
+}
+
+#[test]
+fn a_hostile_symbol_path_is_accepted_only_when_it_is_escaped_exactly() {
+    // An affected symbol in an unchanged file, at a path of control characters,
+    // a bidi mark and bytes that are not UTF-8.
+    let f = uses_fx();
+    let raw: &[u8] = b"d\x1b[31m\xe2\x80\xaeo\xff.rs";
+    let m = retouch(&f.m, "caller", |n| set_path(n, raw));
+    graph_only(&m).expect("the escape matches");
+    let at = m
+        .nodes
+        .iter()
+        .position(|n| n.path_bytes_hex == hex(raw))
+        .expect("node");
+    assert!(
+        m.nodes[at]
+            .path
+            .chars()
+            .all(|c| !c.is_control() && c != '\u{202e}')
+    );
+    for text in [
+        String::from_utf8_lossy(raw).into_owned(),
+        "d\u{1b}[31m\u{202e}o\u{fffd}.rs".to_owned(),
+        String::new(),
+    ] {
+        let mut m = m.clone();
+        m.nodes[at].path = text;
+        let got = f.fails(&m, "graph_doc");
+        assert_eq!(got, format!("graph_doc (node {at}: path)"));
+    }
+}
+
+#[test]
+fn the_language_and_the_kind_of_a_symbol_must_fit_its_path() {
+    let f = symbols();
+    // Rust text, so not Python; and a class is Python's.
+    let m = retouch(&f.m, "alpha", |n| fields(n).lang = Language::Python);
+    let got = f.fails(&m, "graph_symbol");
+    says(
+        got,
+        "graph_symbol",
+        &format!("node {}: language", symbol_node(&m, "alpha")),
+    );
+    let m = retouch(&f.m, "alpha", |n| fields(n).symbol_kind = SymKind::Class);
+    let got = f.fails(&m, "graph_symbol");
+    says(
+        got,
+        "graph_symbol",
+        &format!("node {}: kind", symbol_node(&m, "alpha")),
+    );
+    // A Rust kind other than a class is shaped right; its id is the blob stage's.
+    let m = retouch(&f.m, "alpha", |n| fields(n).symbol_kind = SymKind::Struct);
+    graph_only(&m).expect("a struct is a Rust kind");
+    // The language is the one of the path of an affected symbol in an unchanged
+    // file: Python has functions and classes, and nothing else.
+    let u = uses_fx();
+    let py = |kind| {
+        retouch(&u.m, "caller", move |n| {
+            set_path(n, b"x.py");
+            let s = fields(n);
+            s.lang = Language::Python;
+            s.symbol_kind = kind;
+        })
+    };
+    for kind in [SymKind::Function, SymKind::Class] {
+        graph_only(&py(kind)).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+    }
+    for kind in [
+        SymKind::Struct,
+        SymKind::Module,
+        SymKind::Macro,
+        SymKind::Const,
+    ] {
+        let m = py(kind);
+        let got = message(graph_only(&m));
+        assert_eq!(
+            got,
+            format!("graph_symbol (node {}: kind)", symbol_node(&m, "caller"))
+        );
+    }
+    // And the language of that path is Python, not Rust.
+    let m = retouch(&u.m, "caller", |n| set_path(n, b"x.py"));
+    let got = message(graph_only(&m));
+    assert_eq!(
+        got,
+        format!(
+            "graph_symbol (node {}: language)",
+            symbol_node(&m, "caller")
+        )
+    );
+}
+
+#[test]
+fn a_removed_symbol_is_on_the_old_side_and_every_other_symbol_on_the_new() {
+    let r = rename_fx();
+    let bad = [
+        (
+            "removed on the new side",
+            "alpha",
+            DocState::Removed,
+            SpanSide::New,
+        ),
+        (
+            "modified on the old side",
+            "gamma",
+            DocState::Modified,
+            SpanSide::Old,
+        ),
+        (
+            "added on the old side",
+            "gamma",
+            DocState::Added,
+            SpanSide::Old,
+        ),
+    ];
+    for (what, name, state, side) in bad {
+        let m = retouch(&r.m, name, |n| {
+            n.state = state;
+            fields(n).side = side;
+        });
+        let got = r.fails(&m, "graph_symbol");
+        assert_eq!(
+            got,
+            format!("graph_symbol (node {}: side)", symbol_node(&m, name)),
+            "{what}"
+        );
+    }
+    // The states a node may not have are the existing `graph_doc` check (Task
+    // 31): `unchanged` on a changed symbol, a change state on an affected one.
+    let m = retouch(&r.m, "gamma", |n| n.state = DocState::Unchanged);
+    r.fails(&m, "graph_doc");
+    let m = retouch(&r.m, "caller", |n| n.state = DocState::Added);
+    r.fails(&m, "graph_doc");
+}
+
+#[test]
+fn the_line_range_of_a_symbol_must_be_one_line_or_more_and_inside_the_file() {
+    let f = symbols();
+    // `a.rs` has 3 lines. A length of 0, and a range that wraps, are refused
+    // from the model alone.
+    let m = retouch(&f.m, "alpha", |n| fields(n).len = 0);
+    let got = f.fails(&m, "graph_symbol");
+    says(
+        got,
+        "graph_symbol",
+        &format!("node {}: len", symbol_node(&m, "alpha")),
+    );
+    let m = retouch(&f.m, "alpha", |n| {
+        let s = fields(n);
+        (s.start, s.len) = (usize::MAX, 2);
+    });
+    let got = f.fails(&m, "graph_symbol");
+    says(
+        got,
+        "graph_symbol",
+        &format!("node {}: range", symbol_node(&m, "alpha")),
+    );
+    // Past the end of the file: from the blob.
+    for (start, len) in [(0, 4), (3, 1), (2, 2), (usize::MAX - 1, 1), (9_999, 1)] {
+        let m = retouch(&f.m, "alpha", |n| {
+            let s = fields(n);
+            (s.start, s.len) = (start, len);
+        });
+        let got = f.fails(&m, "graph_symbol");
+        assert_eq!(
+            got,
+            format!(
+                "graph_symbol (node {}: past the file)",
+                symbol_node(&m, "alpha")
+            ),
+            "{start}+{len}"
+        );
+    }
+    // Inside the file the range is shaped right, and only the recompute knows
+    // which lines the definition has.
+    for (start, len) in [(0, 1), (2, 1), (1, 2), (0, 3)] {
+        let m = retouch(&f.m, "alpha", |n| {
+            let s = fields(n);
+            (s.start, s.len) = (start, len);
+        });
+        if (start, len) == (0, 3) {
+            f.passes(&m);
+        } else {
+            f.recompute_fails(&m, "nodes");
+        }
+    }
+}
+
+#[test]
+fn a_removed_symbol_range_is_read_against_the_old_text_and_the_others_against_the_new() {
+    let r = rename_fx();
+    // Old text 7 lines, new text 5. The removed `alpha` may reach line 6 of the
+    // old text, which the new text does not have.
+    let set = |name: &str, start: usize, len: usize| {
+        retouch(&r.m, name, |n| {
+            let s = fields(n);
+            (s.start, s.len) = (start, len);
+        })
+    };
+    r.recompute_fails(&set("alpha", 6, 1), "nodes");
+    let got = r.fails(&set("alpha", 7, 1), "graph_symbol");
+    assert!(got.ends_with("past the file)"), "{got}");
+    // The added `gamma` is in the new text of 5 lines, and the affected `caller`.
+    r.recompute_fails(&set("gamma", 4, 1), "nodes");
+    for name in ["gamma", "caller"] {
+        let got = r.fails(&set(name, 5, 1), "graph_symbol");
+        assert!(got.ends_with("past the file)"), "{name}: {got}");
+    }
+}
+
+// ---- graph_symbol: counts, paths and edges ----
+
+#[test]
+fn more_than_20000_symbol_nodes_of_one_kind_are_refused_by_count() {
+    // The model has no JSON reader, so the nodes are built as values: 20,001 of a
+    // kind. No loop reads one of them before the count: the first message is the
+    // count, and not the order, the field or the edges that these nodes lack.
+    let f = symbols();
+    let build = |n: usize, kind: NodeKind, state: DocState| {
+        let mut m = f.m.clone();
+        m.nodes = (0..n).map(|i| forged_symbol(i, kind, state)).collect();
+        m
+    };
+    for (kind, state, what) in [
+        (
+            NodeKind::ChangedSymbol,
+            DocState::Modified,
+            "changed_symbol",
+        ),
+        (
+            NodeKind::AffectedSymbol,
+            DocState::Unchanged,
+            "affected_symbol",
+        ),
+    ] {
+        let m = build(MAX_SYMBOL_NODES + 1, kind, state);
+        let got = f.fails(&m, "graph_symbol");
+        assert_eq!(
+            got,
+            format!(
+                "graph_symbol ({} {what} nodes, at most {MAX_SYMBOL_NODES})",
+                MAX_SYMBOL_NODES + 1
+            )
+        );
+        // At the cap the count is fine: the failure is that no edge uses them.
+        let m = build(MAX_SYMBOL_NODES, kind, state);
+        let got = f.fails(&m, "graph_doc");
+        assert!(got.starts_with("graph_doc ("), "{got}");
+    }
+}
+
+#[test]
+fn a_changed_symbol_must_lie_in_a_changed_file_on_its_side() {
+    let f = symbols();
+    // A path that no file has, a file of the other side, no path at all.
+    for (what, path) in [
+        ("no such file", &b"zz.rs"[..]),
+        ("a path of no file, deeper", b"src/zz.rs"),
+    ] {
+        let m = retouch(&f.m, "alpha", |n| set_path(n, path));
+        let got = f.fails(&m, "graph_symbol");
+        assert_eq!(
+            got,
+            format!(
+                "graph_symbol (node {}: not a changed file)",
+                symbol_node(&m, "alpha")
+            ),
+            "{what}"
+        );
+    }
+    // A removed symbol is at the old path of a file: `a.rs` is both here.
+    let r = rename_fx();
+    let m = retouch(&r.m, "alpha", |n| set_path(n, b"zz.rs"));
+    let got = r.fails(&m, "graph_symbol");
+    assert!(got.ends_with("not a changed file)"), "{got}");
+}
+
+#[test]
+fn an_affected_symbol_node_needs_an_edge_and_a_forged_one_fails_the_recompute() {
+    let f = uses_fx();
+    // Without the `uses` edge the affected node is used by nothing.
+    let mut m = f.m.clone();
+    let at = kind_at(&m, EdgeKind::Uses);
+    m.edges.remove(at);
+    let got = f.fails(&m, "graph_doc");
+    assert!(got.ends_with("no edge)"), "{got}");
+    // A forged affected node in an unchanged file, with a `uses` edge to `alpha`:
+    // shaped right, so the checks that read the model alone pass; the recompute
+    // knows that the engine made no such node.
+    let mut m = f.m.clone();
+    let mut node = forged_symbol(7, NodeKind::AffectedSymbol, DocState::Unchanged);
+    set_path(&mut node, b"other.rs");
+    let id = node.id.clone();
+    m.nodes.push(node);
+    m.edges.push(uses_between(
+        &id,
+        &id_of(&f.m, "alpha"),
+        Provenance::Inferred,
+        0,
+    ));
+    f.recompute_fails(&sorted(m), "nodes");
+}
+
+// ---- graph_uses_text ----
+
+/// `caller` uses `alpha` on the line `start` of `a.rs`, once.
+fn use_at(f: &Fx, start: usize) -> Model {
+    let mut m = f.m.clone();
+    let at = kind_at(&m, EdgeKind::Uses);
+    m.edges[at].evidence = vec![Span {
+        file: 0,
+        side: SpanSide::New,
+        start,
+        len: 1,
+    }];
+    m
+}
+
+#[test]
+fn the_line_of_a_use_must_hold_the_name_of_the_target() {
+    let f = uses_fx();
+    let at = kind_at(&f.m, EdgeKind::Uses);
+    // `a.rs` is `fn alpha() -> u8 {`, `    2`, `}`, ``, `fn caller() {`,
+    // `    alpha();`, `}`. Line 5 is the use.
+    f.passes(&use_at(&f, 5));
+    for line in [1, 2, 3, 4, 6] {
+        let got = f.fails(&use_at(&f, line), "graph_uses_text");
+        assert_eq!(
+            got,
+            format!("graph_uses_text (edge {at}, span 0: no name on the line)"),
+            "line {line}"
+        );
+    }
+    // A line of another file, whose text has no `alpha`.
+    let mut m = use_at(&f, 0);
+    m.edges[at].evidence[0].file = 1;
+    let got = f.fails(&m, "graph_uses_text");
+    assert!(got.ends_with("no name on the line)"), "{got}");
+}
+
+#[test]
+fn a_use_on_a_line_past_the_file_is_graph_uses_text() {
+    let f = uses_fx();
+    let at = kind_at(&f.m, EdgeKind::Uses);
+    // `a.rs` has 7 lines, 0 to 6.
+    for line in [7, 8, 9_999, usize::MAX] {
+        let got = f.fails(&use_at(&f, line), "graph_uses_text");
+        assert_eq!(
+            got,
+            format!("graph_uses_text (edge {at}, span 0: line past the file)"),
+            "line {line}"
+        );
+    }
+}
+
+#[test]
+fn a_use_on_the_old_side_is_refused_before_any_blob_is_read() {
+    let f = uses_fx();
+    let at = kind_at(&f.m, EdgeKind::Uses);
+    let mut m = use_at(&f, 5);
+    m.edges[at].evidence[0].side = SpanSide::Old;
+    let got = f.fails(&m, "graph_span");
+    assert_eq!(got, format!("graph_span (edge {at}, span 0: use site)"));
+}
+
+#[test]
+fn the_bytes_on_the_line_are_proved_and_not_the_meaning() {
+    // The line that defines `alpha` holds the bytes, so the check accepts it. A
+    // definition is not a use, and only the recompute can tell: the check proves
+    // that the name occurs on the line, and so would a comment or a longer name.
+    let f = uses_fx();
+    let m = use_at(&f, 0);
+    f.recompute_fails(&m, "edges");
+}
+
+#[test]
+fn a_use_of_a_removed_symbol_holds_its_old_name_on_the_new_side() {
+    let r = rename_fx();
+    let at = kind_at(&r.m, EdgeKind::Uses);
+    let line = |n: usize| {
+        let mut m = r.m.clone();
+        m.edges[at].evidence[0].start = n;
+        m
+    };
+    // New line 3 is `    alpha();`: the use of the old name, in new text.
+    r.passes(&line(3));
+    // Line 0 holds `gamma` and not `alpha`: the target's own name is looked up,
+    // the old one, on the side of the use, which is new.
+    for n in [0, 1, 2, 4] {
+        let got = r.fails(&line(n), "graph_uses_text");
+        assert_eq!(
+            got,
+            format!("graph_uses_text (edge {at}, span 0: no name on the line)"),
+            "line {n}"
+        );
+    }
+    // The old text has 7 lines and the new 5: line 5 is past the new text.
+    let got = r.fails(&line(5), "graph_uses_text");
+    assert!(got.ends_with("line past the file)"), "{got}");
+}
+
+#[test]
+fn thirty_two_spans_on_one_line_are_32_scans_charged_to_the_budget() {
+    let f = uses_fx();
+    let at = kind_at(&f.m, EdgeKind::Uses);
+    let mut m = use_at(&f, 5);
+    m.edges[at].evidence = vec![m.edges[at].evidence[0]; 32];
+    m.edges[at].evidence_total = 32;
+    // The name ends at byte 9 of `    alpha();`: 9 bytes read for each span.
+    let opts = Options::default();
+    {
+        let _caps = Caps::set(usize::MAX, 32 * 9);
+        f.independent(&m, &opts).expect("exactly the budget");
+    }
+    let _caps = Caps::set(usize::MAX, 32 * 9 - 1);
+    let got = f.fails(&m, "graph_uses_text");
+    assert_eq!(
+        got,
+        format!("graph_uses_text (edge {at}, span 31: scan budget)")
+    );
+}
+
+#[test]
+fn spans_on_a_line_a_megabyte_long_are_charged_by_the_bytes_read_and_the_budget_ends_the_flood() {
+    // A name at the end of a line of 900,000 bytes costs the line each time it is
+    // looked up. 32 spans on that line for each of many edges is the flood that
+    // the budget ends. The search is one pass over the line for each span.
+    let line = format!(
+        "fn caller() {{ let _x = \"{}\"; alpha(); }}",
+        "a".repeat(900_000)
+    );
+    let text = |n: u8| format!("fn alpha() -> u8 {{\n    {n}\n}}\n\n{line}\n");
+    let mut repo = RepoBuilder::new();
+    repo.write("a.rs", text(1).as_bytes());
+    let base = repo.commit("base");
+    repo.write("a.rs", text(2).as_bytes());
+    let head = repo.commit("head");
+    let f = fx(Scenario { repo, base, head });
+    f.passes(&f.m);
+    let at = kind_at(&f.m, EdgeKind::Uses);
+    let honest = f.m.edges[at].evidence[0];
+    assert_eq!(honest.start, 4, "the long line is line 4");
+    let cost = line.find("alpha").expect("alpha") + "alpha".len();
+    let mut m = f.m.clone();
+    m.edges[at].evidence = vec![honest; 32];
+    m.edges[at].evidence_total = 32;
+    // 32 spans of 900 KB: 29 MB, far under the default budget.
+    f.independent(&m, &Options::default())
+        .expect("under budget");
+    // A budget of ten lines and a half ends it at the eleventh span.
+    let _caps = Caps::set(usize::MAX, 10 * cost + cost / 2);
+    let got = f.fails(&m, "graph_uses_text");
+    assert_eq!(
+        got,
+        format!("graph_uses_text (edge {at}, span 10: scan budget)")
+    );
+}
+
+#[test]
+fn a_blob_that_is_not_read_has_its_text_check_skipped_and_does_not_fail() {
+    let f = uses_fx();
+    let repo = Repo::open(f.s.repo.path()).unwrap();
+    let (tiny, big) = (
+        Options {
+            max_blob_bytes: 1,
+            ..Options::default()
+        },
+        Options::default(),
+    );
+    let m = use_at(&f, 1);
+    graph_checks::check_graph_bytes(&repo, &f.m, &tiny).expect("honest");
+    graph_checks::check_graph_bytes(&repo, &m, &tiny).expect("skipped, not failed");
+    assert!(graph_checks::check_graph_bytes(&repo, &m, &big).is_err());
+}
+
+#[test]
+fn a_text_check_reads_each_side_of_a_file_once_for_moves_symbols_and_uses() {
+    // `symbols` and `uses` share a file, and a file side is read once.
+    let f = uses_fx();
+    BLOB_READS.with(|c| c.set(0));
+    let repo = Repo::open(f.s.repo.path()).unwrap();
+    graph_checks::check_graph_bytes(&repo, &f.m, &Options::default()).expect("honest");
+    let reads = BLOB_READS.with(|c| c.get());
+    // Two files, both with a symbol node, and `a.rs` also holds the use: one read
+    // of the new side of each, and none for the old sides.
+    assert_eq!(reads, 2, "{reads} blob reads");
 }

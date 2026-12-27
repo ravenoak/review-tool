@@ -352,7 +352,8 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
         }
     }
 
-    check_docs(model, &used)
+    check_docs(model, &used)?;
+    check_symbols(model)
 }
 
 /// `graph_doc`: each node is used by an edge, its path text is the escape of its
@@ -417,6 +418,55 @@ fn check_docs(model: &Model, used: &[bool]) -> Result<(), Error> {
     Ok(())
 }
 
+/// RED stub (Task 34): fails closed on a model that has a symbol node.
+fn check_symbols(model: &Model) -> Result<(), Error> {
+    if model.nodes.iter().any(|n| n.kind != NodeKind::Doc) {
+        return Err(fail("graph_symbol", "not built"));
+    }
+    Ok(())
+}
+
+// The work the blob stage may spend (R80). Tests lower them.
+#[cfg(test)]
+thread_local! {
+    static CAPS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((MAX_ID_HASHES, MAX_TEXT_SCAN)) };
+}
+
+/// The most SHA-256 hashes the search for the ordinal of a symbol id may spend in
+/// all. Past it the id is left to the recompute.
+const MAX_ID_HASHES: usize = 200_000;
+
+/// The most bytes of lines the `graph_uses_text` search may read in all.
+const MAX_TEXT_SCAN: usize = 256 * 1024 * 1024;
+
+/// `(id hashes, scan bytes)`, or what a test set.
+#[allow(dead_code)]
+fn caps() -> (usize, usize) {
+    #[cfg(test)]
+    return CAPS.with(|c| c.get());
+    #[cfg(not(test))]
+    (MAX_ID_HASHES, MAX_TEXT_SCAN)
+}
+
+/// Sets the caps for this thread until it is dropped.
+#[cfg(test)]
+pub(super) struct Caps(());
+
+#[cfg(test)]
+impl Caps {
+    pub(super) fn set(hashes: usize, scan: usize) -> Caps {
+        CAPS.with(|c| c.set((hashes, scan)));
+        Caps(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for Caps {
+    fn drop(&mut self) {
+        CAPS.with(|c| c.set((MAX_ID_HASHES, MAX_TEXT_SCAN)));
+    }
+}
+
 /// `graph_move_bytes`: the old span and the new span of each item pair of a
 /// `moved_from` edge hold the same bytes once ASCII white space is trimmed at
 /// both ends (R71, R74). The bytes come from the blobs, each read once for a
@@ -427,7 +477,15 @@ fn check_docs(model: &Model, used: &[bool]) -> Result<(), Error> {
 /// `max_blob_bytes`. An unreadable blob is `blob_unreadable`, as everywhere in
 /// step 4. It runs after `check_graph`, which has bounded the number of spans
 /// (at most 32 pairs for an edge, 50,000 in all) and put each inside a hunk.
-pub(super) fn check_move_bytes(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> {
+pub(super) fn check_graph_bytes(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> {
+    // RED stub (Task 34): fails closed on a `uses` edge that has evidence.
+    if model
+        .edges
+        .iter()
+        .any(|e| e.kind == EdgeKind::Uses && !e.evidence.is_empty())
+    {
+        return Err(fail("graph_uses_text", "not built"));
+    }
     // (edge, item, old span, new span), and for each side of a file the spans
     // that want its bytes: (slot, start, len), slot 2p for old and 2p + 1 for
     // new.
