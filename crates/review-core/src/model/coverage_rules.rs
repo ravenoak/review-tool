@@ -1,0 +1,639 @@
+//! The pure rules of `likely_covers` (R84, R85, ADR 0026): which file names can
+//! be the test of a source file, which dotted names a line of Python imports,
+//! and when a dotted name reaches a Python file.
+//!
+//! Nothing here reads a repository. Every path and name is a byte string:
+//! non-UTF-8 bytes, control characters and bidi marks are data, compared by
+//! exact bytes, and no function panics on any input. Paths are at most
+//! `MAX_PATH_BYTES` long (R38), and the work of each function is linear in its
+//! input.
+//!
+//! # The candidate shape (R84)
+//!
+//! A candidate is `Cand { dir, name }`: a directory, and the exact name of a
+//! regular file to look for in it. The stage reads each directory once and
+//! asks it, by exact name, whether it holds `name`. `Rel` says which directory,
+//! relative to the directory of the source file. The directory components of a
+//! path are the segments of the path before its last `/`, split at each `/`
+//! (`a/b/c.rs` has `[a, b]`; `c.rs` has none). Three kinds of directory occur:
+//!
+//! * `Same`: the directory of the source file itself;
+//! * `Child(name)`: the directory `name` inside the directory of the source file
+//!   (Rust `a.rs` looks for `a/tests.rs`, so the directory is named `a`);
+//! * `Under { depth, child }`: the directory `child` (one of `tests`, `test`,
+//!   `benches`, `__tests__`) inside the ancestor that keeps the first `depth`
+//!   directory components. `depth` 0 is the root of the repository, and the
+//!   depth of the file's own directory is the number of its directory
+//!   components, so the file's own directory is an ancestor of itself.
+//!
+//! The list is in a fixed order: the same-directory forms, then the ancestors
+//! from the nearest to the root, and within an ancestor `tests`, then `test`,
+//! then `benches` or `__tests__`. Names are shared (`Arc<[u8]>`), so a 4,096-byte
+//! path with 2,000 ancestors holds each name once and not 6,000 copies.
+use std::sync::Arc;
+
+/// The longest dotted name `python_imports` keeps. A name reaches a file only if
+/// it equals the file's components joined by `.`, which is at most as long as a
+/// path (`MAX_PATH_BYTES`, R38), so a longer name can never match.
+pub(crate) const MAX_IMPORT_NAME_BYTES: usize = 4_096;
+
+/// The most import lines `python_imports` reads in one file (R85).
+pub(crate) const MAX_IMPORT_LINES: usize = 4_096;
+
+/// The most names `python_imports` takes from one line (R85).
+pub(crate) const MAX_NAMES_PER_LINE: usize = 256;
+
+/// The bytes `python_imports` returns in all, each name charged for its length
+/// and for the 24 bytes of its `Vec`. Without it, 4,096 lines that each repeat a
+/// 4,096-byte module before 256 names would give 4 GiB.
+pub(crate) const MAX_IMPORT_BYTES: usize = 1 << 20;
+
+/// Where the directory of a candidate is (see the module comment).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Rel {
+    Same,
+    Child(Arc<[u8]>),
+    Under { depth: usize, child: &'static [u8] },
+}
+
+/// One name to look for: a regular file `name` in the directory `dir`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Cand {
+    pub dir: Rel,
+    pub name: Arc<[u8]>,
+}
+
+/// The candidate test files of a Rust source file (R84). Empty for a path whose
+/// file name has no stem (no extension, or only an extension).
+pub(crate) fn rust_candidates(_path: &[u8]) -> Vec<Cand> {
+    Vec::new()
+}
+
+/// The candidate test files of a Python source file (R84). Empty for a path whose
+/// file name has no stem, and for an `__init__.py` in the root.
+pub(crate) fn python_candidates(_path: &[u8]) -> Vec<Cand> {
+    Vec::new()
+}
+
+/// The dotted names that the import lines of a Python file can mean (R85),
+/// in file order, within the bounds above.
+pub(crate) fn python_imports(_src: &[u8]) -> Vec<Vec<u8>> {
+    Vec::new()
+}
+
+/// The dotted-path components of a Python source file: `p/q/m.py` is
+/// `[p, q, m]`, and `p/q/__init__.py` is `[p, q]`. `None` for a path that is not
+/// a Python file by `language_for_path`, for a file with no stem, and for a root
+/// `__init__.py`.
+pub(crate) fn module_components(_path: &[u8]) -> Option<Vec<Vec<u8>>> {
+    None
+}
+
+/// Whether the dotted name `import` reaches a file with these components: its
+/// parts, each non-empty, equal the last parts of `components` (R85). `p.q`
+/// reaches `[p, q]` and `[src, p, q]`, and does not reach `[p, q, m]`.
+pub(crate) fn import_reaches(_import: &[u8], _components: &[Vec<u8>]) -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// The candidates as `dir|name` text, for a path that is UTF-8.
+    fn shown(c: &[Cand]) -> Vec<String> {
+        c.iter()
+            .map(|c| {
+                let dir = match &c.dir {
+                    Rel::Same => "same".to_owned(),
+                    Rel::Child(n) => format!("child({})", String::from_utf8_lossy(n)),
+                    Rel::Under { depth, child } => {
+                        format!("{depth}/{}", String::from_utf8_lossy(child))
+                    }
+                };
+                format!("{dir}|{}", String::from_utf8_lossy(&c.name))
+            })
+            .collect()
+    }
+
+    fn rust(path: &str) -> Vec<String> {
+        shown(&rust_candidates(path.as_bytes()))
+    }
+
+    fn python(path: &str) -> Vec<String> {
+        shown(&python_candidates(path.as_bytes()))
+    }
+
+    fn strs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+        review_testkit::with_timeout(Duration::from_secs(60), what, f)
+    }
+
+    #[test]
+    fn rust_candidates_table() {
+        let table: &[(&str, &[&str])] = &[
+            (
+                "a.rs",
+                &[
+                    "same|a_test.rs",
+                    "same|a_tests.rs",
+                    "same|test_a.rs",
+                    "child(a)|tests.rs",
+                    "0/tests|a.rs",
+                    "0/tests|test_a.rs",
+                    "0/benches|a.rs",
+                ],
+            ),
+            (
+                "src/a.rs",
+                &[
+                    "same|a_test.rs",
+                    "same|a_tests.rs",
+                    "same|test_a.rs",
+                    "child(a)|tests.rs",
+                    "1/tests|a.rs",
+                    "1/tests|test_a.rs",
+                    "1/benches|a.rs",
+                    "0/tests|a.rs",
+                    "0/tests|test_a.rs",
+                    "0/benches|a.rs",
+                ],
+            ),
+            (
+                "a/b.rs",
+                &[
+                    "same|b_test.rs",
+                    "same|b_tests.rs",
+                    "same|test_b.rs",
+                    "child(b)|tests.rs",
+                    "1/tests|b.rs",
+                    "1/tests|test_b.rs",
+                    "1/benches|b.rs",
+                    "0/tests|b.rs",
+                    "0/tests|test_b.rs",
+                    "0/benches|b.rs",
+                ],
+            ),
+            // A module directory: only `tests.rs` beside the file. The file name
+            // is no stem, so no `tests/mod.rs`, `mod_test.rs` or `test_mod.rs`.
+            ("src/a/mod.rs", &["same|tests.rs"]),
+            ("mod.rs", &["same|tests.rs"]),
+            ("src/lib.rs", &["same|tests.rs"]),
+            ("crates/x/src/main.rs", &["same|tests.rs"]),
+            // A stem is the name up to its last dot.
+            (
+                "a.b.rs",
+                &[
+                    "same|a.b_test.rs",
+                    "same|a.b_tests.rs",
+                    "same|test_a.b.rs",
+                    "child(a.b)|tests.rs",
+                    "0/tests|a.b.rs",
+                    "0/tests|test_a.b.rs",
+                    "0/benches|a.b.rs",
+                ],
+            ),
+            // `lib.py` and `Mod.rs` are not the file names of R84.
+            (
+                "lib.rs.rs",
+                &[
+                    "same|lib.rs_test.rs",
+                    "same|lib.rs_tests.rs",
+                    "same|test_lib.rs.rs",
+                    "child(lib.rs)|tests.rs",
+                    "0/tests|lib.rs.rs",
+                    "0/tests|test_lib.rs.rs",
+                    "0/benches|lib.rs.rs",
+                ],
+            ),
+            // No extension, only an extension, a trailing slash, an empty path:
+            // no stem, so no candidate.
+            ("src/Makefile", &[]),
+            ("src/.rs", &[]),
+            (".rs", &[]),
+            ("src/", &[]),
+            ("", &[]),
+            (".", &[]),
+        ];
+        for (path, want) in table {
+            assert_eq!(rust(path), strs(want), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn rust_candidates_keep_exact_bytes() {
+        // Non-UTF-8 in the file name and in a directory, control characters and a
+        // bidi mark: names are the bytes, never a lossy copy.
+        let path: &[u8] = b"d\xff/\x01a\xe2\x80\xaeb\xfe.rs";
+        let got = rust_candidates(path);
+        // 4 same-directory forms, and 3 forms in each of 2 ancestors.
+        assert_eq!(got.len(), 4 + 3 * 2);
+        let stem: &[u8] = b"\x01a\xe2\x80\xaeb\xfe";
+        let want = |suffix: &[u8], prefix: &[u8]| [prefix, stem, suffix].concat();
+        let names: Vec<&[u8]> = got.iter().map(|c| &*c.name).collect();
+        assert_eq!(names[0], want(b"_test.rs", b"").as_slice());
+        assert_eq!(names[1], want(b"_tests.rs", b"").as_slice());
+        assert_eq!(names[2], want(b".rs", b"test_").as_slice());
+        assert_eq!(names[3], b"tests.rs");
+        assert_eq!(got[3].dir, Rel::Child(Arc::from(stem)));
+        assert_eq!(
+            got[4].dir,
+            Rel::Under {
+                depth: 1,
+                child: b"tests"
+            }
+        );
+        assert_eq!(names[4], want(b".rs", b"").as_slice());
+    }
+
+    #[test]
+    fn python_candidates_table() {
+        let table: &[(&str, &[&str])] = &[
+            (
+                "m.py",
+                &[
+                    "same|test_m.py",
+                    "same|m_test.py",
+                    "0/tests|test_m.py",
+                    "0/tests|m_test.py",
+                    "0/test|test_m.py",
+                    "0/test|m_test.py",
+                    "0/__tests__|test_m.py",
+                    "0/__tests__|m_test.py",
+                ],
+            ),
+            (
+                "src/p/m.py",
+                &[
+                    "same|test_m.py",
+                    "same|m_test.py",
+                    "2/tests|test_m.py",
+                    "2/tests|m_test.py",
+                    "2/test|test_m.py",
+                    "2/test|m_test.py",
+                    "2/__tests__|test_m.py",
+                    "2/__tests__|m_test.py",
+                    "1/tests|test_m.py",
+                    "1/tests|m_test.py",
+                    "1/test|test_m.py",
+                    "1/test|m_test.py",
+                    "1/__tests__|test_m.py",
+                    "1/__tests__|m_test.py",
+                    "0/tests|test_m.py",
+                    "0/tests|m_test.py",
+                    "0/test|test_m.py",
+                    "0/test|m_test.py",
+                    "0/__tests__|test_m.py",
+                    "0/__tests__|m_test.py",
+                ],
+            ),
+            // `__init__.py` has no stem match; the directory name makes the forms.
+            (
+                "pkg/__init__.py",
+                &[
+                    "same|test_pkg.py",
+                    "same|pkg_test.py",
+                    "1/tests|test_pkg.py",
+                    "1/tests|pkg_test.py",
+                    "1/test|test_pkg.py",
+                    "1/test|pkg_test.py",
+                    "1/__tests__|test_pkg.py",
+                    "1/__tests__|pkg_test.py",
+                    "0/tests|test_pkg.py",
+                    "0/tests|pkg_test.py",
+                    "0/test|test_pkg.py",
+                    "0/test|pkg_test.py",
+                    "0/__tests__|test_pkg.py",
+                    "0/__tests__|pkg_test.py",
+                ],
+            ),
+            // The stub of a module keeps the stem.
+            (
+                "m.pyi",
+                &[
+                    "same|test_m.py",
+                    "same|m_test.py",
+                    "0/tests|test_m.py",
+                    "0/tests|m_test.py",
+                    "0/test|test_m.py",
+                    "0/test|m_test.py",
+                    "0/__tests__|test_m.py",
+                    "0/__tests__|m_test.py",
+                ],
+            ),
+            // No extension, only an extension, a root `__init__.py`: no stem.
+            ("src/Makefile", &[]),
+            ("src/.py", &[]),
+            ("__init__.py", &[]),
+            ("", &[]),
+        ];
+        for (path, want) in table {
+            assert_eq!(python(path), strs(want), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn python_candidates_of_a_nested_package_walk_every_ancestor() {
+        let got = python("a/b/c/d.py");
+        assert_eq!(got.len(), 2 + 4 * 6);
+        let depths: Vec<&str> = got.iter().skip(2).step_by(6).map(String::as_str).collect();
+        assert_eq!(
+            depths,
+            [
+                "3/tests|test_d.py",
+                "2/tests|test_d.py",
+                "1/tests|test_d.py",
+                "0/tests|test_d.py"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_4096_byte_path_gives_candidates_that_share_their_names() {
+        // 2,047 directories of one byte each: 2,048 ancestors, 3 forms each.
+        let mut path = "a/".repeat(2_047).into_bytes();
+        path.extend_from_slice(b"mmmmm.rs");
+        assert!(path.len() <= 4_096);
+        let got = rust_candidates(&path);
+        assert_eq!(got.len(), 4 + 3 * 2_048);
+        // The same bytes are one allocation, not one for each ancestor.
+        assert!(Arc::ptr_eq(&got[4].name, &got[7].name));
+        // A path with no extension or only a dot never panics.
+        for p in [&b"a/b/."[..], b"/", b"//", b".", b"..", b"a/.."] {
+            let _ = (
+                rust_candidates(p),
+                python_candidates(p),
+                module_components(p),
+            );
+        }
+    }
+
+    /// The names of `python_imports` as lossy strings.
+    fn imports(src: &str) -> Vec<String> {
+        python_imports(src.as_bytes())
+            .into_iter()
+            .map(|n| String::from_utf8_lossy(&n).into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn python_imports_table() {
+        let table: &[(&str, &[&str])] = &[
+            ("import a.b\n", &["a.b"]),
+            ("import a\n", &["a"]),
+            ("import a.b as c, d\n", &["a.b", "d"]),
+            ("import a, b.c as d, e as f\n", &["a", "b.c", "e"]),
+            ("from a.b import c, d\n", &["a.b", "a.b.c", "a.b.d"]),
+            ("from a import b as c, d\n", &["a", "a.b", "a.d"]),
+            ("from a import *\n", &["a"]),
+            // A list that continues on the next line gives what the first line has.
+            ("from a.b import (c,\n    d)\n", &["a.b", "a.b.c"]),
+            ("from a.b import (\n    c,\n    d,\n)\n", &["a.b"]),
+            ("from a.b import c, \\\n    d\n", &["a.b", "a.b.c"]),
+            ("from a.b import (c, d)\n", &["a.b", "a.b.c", "a.b.d"]),
+            ("from a import(b)\n", &["a", "a.b"]),
+            // Relative imports are skipped.
+            ("from . import x\n", &[]),
+            ("from .a import b\n", &[]),
+            ("from .. import y\n", &[]),
+            ("from ..a.b import c\n", &[]),
+            ("from.a import b\n", &[]),
+            // An import inside a function or a class.
+            (
+                "def f():\n    import a\n    from b import c\n",
+                &["a", "b", "b.c"],
+            ),
+            // Tabs, form feeds and CRLF.
+            ("\timport a\n", &["a"]),
+            ("import\ta.b\tas\tc\n", &["a.b"]),
+            ("from\ta\timport\tb,\tc\n", &["a", "a.b", "a.c"]),
+            ("import a\r\nfrom b import c\r\n", &["a", "b", "b.c"]),
+            ("import a\rimport b\r", &["a", "b"]),
+            ("\x0cimport a\n", &["a"]),
+            // A comment after the names, and a second statement after `;`.
+            ("import a  # b\n", &["a"]),
+            ("import a; import b\n", &["a"]),
+            // A word that only starts like a keyword.
+            ("importlib.import_module('x')\n", &[]),
+            ("fromage = 1\n", &[]),
+            ("import_x = 1\n", &[]),
+            ("from_x = 1\n", &[]),
+            ("x = 1  # import y\n", &[]),
+            ("# import y\n", &[]),
+            // Not an import: no names, a bad name.
+            ("import\n", &[]),
+            ("from a\n", &[]),
+            ("from a import\n", &["a"]),
+            ("import a.\n", &[]),
+            ("import .a\n", &[]),
+            ("import a..b\n", &[]),
+            ("import (a)\n", &[]),
+            ("import a,\n", &["a"]),
+            ("import a, , b\n", &["a"]),
+            ("", &[]),
+        ];
+        for (src, want) in table {
+            assert_eq!(imports(src), strs(want), "{src:?}");
+        }
+    }
+
+    /// An import that sits in a docstring is accepted: the scan reads lines and
+    /// does not parse strings. This is a known false link (R85, ADR 0026). An
+    /// edge from it is `inferred`, and a file has at most 16 tests.
+    #[test]
+    fn an_import_in_a_docstring_is_a_known_false_link() {
+        let src = "def f():\n    \"\"\"Example:\n\n    import not_really.here\n    \"\"\"\n";
+        assert_eq!(imports(src), strs(&["not_really.here"]));
+        // A comment is skipped: its first token is `#`.
+        assert_eq!(imports("# import in_a_comment\n"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn python_imports_keep_exact_bytes() {
+        // Non-UTF-8, a bidi override and a control character. The control
+        // character ends the name; it is never inside one.
+        let got = python_imports(b"import caf\xe9.\xff, a\xe2\x80\xaeb\nimport c\x01d\n");
+        // `caf\xe9.\xff` is a dotted name of two parts, kept whole.
+        let want: Vec<&[u8]> = vec![b"caf\xe9.\xff", b"a\xe2\x80\xaeb", b"c"];
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn python_imports_stop_at_4096_lines() {
+        let src = "import a.b\n".repeat(100_000);
+        let got = within("100,000 import lines", move || {
+            python_imports(src.as_bytes())
+        });
+        assert_eq!(got.len(), MAX_IMPORT_LINES);
+        // Exactly at the bound, and one past it.
+        let at = "import a\n".repeat(MAX_IMPORT_LINES);
+        assert_eq!(imports(&at).len(), MAX_IMPORT_LINES);
+        let over = "import a\n".repeat(MAX_IMPORT_LINES + 1);
+        assert_eq!(imports(&over).len(), MAX_IMPORT_LINES);
+        // A line that is no import does not count.
+        let mixed = "x = 1\nimport a\n".repeat(MAX_IMPORT_LINES + 1);
+        assert_eq!(imports(&mixed).len(), MAX_IMPORT_LINES);
+    }
+
+    #[test]
+    fn python_imports_stop_at_256_names_per_line() {
+        let list = (0..300)
+            .map(|i| format!("a{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let got = imports(&format!("import {list}\n"));
+        assert_eq!(got.len(), MAX_NAMES_PER_LINE);
+        assert_eq!(got[255], "a255");
+        let got = imports(&format!("from m import {list}\n"));
+        assert_eq!(got.len(), MAX_NAMES_PER_LINE);
+        assert_eq!(got[0], "m");
+        assert_eq!(got[255], "m.a254");
+        // The count is per line: the next line starts again.
+        let two = imports(&format!("import {list}\nimport b\n"));
+        assert_eq!(two.len(), MAX_NAMES_PER_LINE + 1);
+    }
+
+    #[test]
+    fn a_1_mib_single_line_is_bounded() {
+        const MIB: usize = 1 << 20;
+        within("1 MiB import lines", || {
+            // One name of 1 MiB: longer than any path, so no name.
+            let one = format!("import {}\n", "a".repeat(MIB));
+            assert!(python_imports(one.as_bytes()).is_empty());
+            // A module of 1 MiB before the list: nothing.
+            let from = format!("from {} import x, y\n", "a".repeat(MIB));
+            assert!(python_imports(from.as_bytes()).is_empty());
+            // A 1 MiB list of short names: 256 names.
+            let many = format!("import {}\n", "a,".repeat(MIB / 2));
+            assert_eq!(python_imports(many.as_bytes()).len(), MAX_NAMES_PER_LINE);
+            // A 1 MiB line with no newline and no closing: no panic, bounded.
+            let open = format!("from a import ({}", "b, ".repeat(MIB / 3));
+            assert_eq!(python_imports(open.as_bytes()).len(), MAX_NAMES_PER_LINE);
+            // A 1 MiB line that is spaces, then a keyword.
+            let spaces = format!("{}import a\n", " ".repeat(MIB));
+            assert_eq!(python_imports(spaces.as_bytes()), vec![b"a".to_vec()]);
+            // 1 MiB of nothing but `import`.
+            let words = "import ".repeat(MIB / 7);
+            assert!(python_imports(words.as_bytes()).is_empty());
+        });
+    }
+
+    #[test]
+    fn python_imports_charge_every_name_against_the_total() {
+        // 4,096 lines, each a 4,000-byte module and 255 items: without a total
+        // bound, 4 GiB of names.
+        let module = "m".repeat(4_000);
+        let items = (0..255)
+            .map(|i| format!("x{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let src = format!("from {module} import {items}\n").repeat(MAX_IMPORT_LINES);
+        let got = within("repeated long modules", move || {
+            python_imports(src.as_bytes())
+        });
+        let bytes: usize = got.iter().map(|n| n.len() + 24).sum();
+        assert!(bytes <= MAX_IMPORT_BYTES, "{bytes}");
+        assert!(!got.is_empty());
+        // A name over the bound is dropped, one at the bound is kept.
+        let at = "a".repeat(MAX_IMPORT_NAME_BYTES);
+        assert_eq!(imports(&format!("import {at}\n")), vec![at]);
+        let over = "a".repeat(MAX_IMPORT_NAME_BYTES + 1);
+        assert!(imports(&format!("import {over}\n")).is_empty());
+    }
+
+    fn comps(path: &str) -> Vec<Vec<u8>> {
+        module_components(path.as_bytes()).expect("a module")
+    }
+
+    #[test]
+    fn module_components_table() {
+        let table: &[(&str, Option<&[&str]>)] = &[
+            ("m.py", Some(&["m"])),
+            ("p/q/m.py", Some(&["p", "q", "m"])),
+            ("src/p/q/m.py", Some(&["src", "p", "q", "m"])),
+            ("p/q/__init__.py", Some(&["p", "q"])),
+            ("p/__init__.pyi", Some(&["p"])),
+            ("p/m.pyi", Some(&["p", "m"])),
+            ("p/M.PY", Some(&["p", "M"])),
+            ("a.b/c.py", Some(&["a.b", "c"])),
+            ("__init__.py", None),
+            ("a.rs", None),
+            ("Makefile", None),
+            ("p/m.py.orig", None),
+            (".py", None),
+            ("p/.py", None),
+            ("p/", None),
+            ("", None),
+        ];
+        for (path, want) in table {
+            let want = want.map(|w| w.iter().map(|c| c.as_bytes().to_vec()).collect::<Vec<_>>());
+            assert_eq!(module_components(path.as_bytes()), want, "{path:?}");
+        }
+        assert_eq!(
+            module_components(b"d\xff/m\xfe.py"),
+            Some(vec![b"d\xff".to_vec(), b"m\xfe".to_vec()])
+        );
+    }
+
+    #[test]
+    fn import_reaches_table() {
+        let reaches = |import: &str, path: &str| import_reaches(import.as_bytes(), &comps(path));
+        let table: &[(&str, &str, bool)] = &[
+            // The whole name, and a suffix of it.
+            ("p.q.m", "p/q/m.py", true),
+            ("q.m", "p/q/m.py", true),
+            ("m", "p/q/m.py", true),
+            // A source root above the package.
+            ("p.q.m", "src/p/q/m.py", true),
+            ("p.q.m", "lib/python/p/q/m.py", true),
+            // A package: `__init__` is dropped.
+            ("p.q", "p/q/__init__.py", true),
+            ("q", "p/q/__init__.py", true),
+            ("p.q", "src/p/q/__init__.py", true),
+            // A prefix is not a suffix.
+            ("p", "p/q/m.py", false),
+            ("p.q", "p/q/m.py", false),
+            ("p.q", "p/q/r/__init__.py", false),
+            // An item name matches nothing: the file is `m`, the item is `f`.
+            ("p.q.m.f", "p/q/m.py", false),
+            ("m.f", "m.py", false),
+            ("p.q.f", "p/q/m.py", false),
+            // A longer name than the file has.
+            ("x.p.q.m", "p/q/m.py", false),
+            ("p.q.m", "q/m.py", false),
+            // Names are exact bytes.
+            ("P.Q.M", "p/q/m.py", false),
+            ("p.q.m ", "p/q/m.py", false),
+            // Empty parts are never a match.
+            ("", "p/q/m.py", false),
+            (".", "p/q/m.py", false),
+            ("m.", "p/q/m.py", false),
+            (".m", "p/q/m.py", false),
+            ("q..m", "p/q/m.py", false),
+            // A single component.
+            ("m", "m.py", true),
+            ("n", "m.py", false),
+        ];
+        for (import, path, want) in table {
+            assert_eq!(reaches(import, path), *want, "{import:?} -> {path:?}");
+        }
+        // Components that are not dotted-name parts match nothing but themselves.
+        assert!(!import_reaches(b"a.b.c", &comps("a.b/c.py")));
+        assert!(import_reaches(b"a.b.c", &comps("a/b/c.py")));
+        // A path with an empty component: an empty part is never equal to it.
+        let odd = vec![b"a".to_vec(), Vec::new(), b"b".to_vec()];
+        assert!(!import_reaches(b"a..b", &odd));
+        assert!(import_reaches(b"b", &odd));
+        // Non-UTF-8 equals only the same bytes.
+        let bytes = vec![b"caf\xe9".to_vec()];
+        assert!(import_reaches(b"caf\xe9", &bytes));
+        assert!(!import_reaches(b"caf\xc3\xa9", &bytes));
+        // No components: nothing is reached.
+        assert!(!import_reaches(b"a", &[]));
+    }
+}

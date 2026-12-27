@@ -1918,6 +1918,7 @@ mod symbol_tests {
             defs: vec![def],
             idents: Vec::new(),
             names_skipped: false,
+            test_ranges: Vec::new(),
         });
         let mut case = Case::new(
             RS,

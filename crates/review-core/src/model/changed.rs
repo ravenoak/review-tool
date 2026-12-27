@@ -1301,6 +1301,7 @@ mod tests {
             defs,
             idents: Vec::new(),
             names_skipped: false,
+            test_ranges: Vec::new(),
         };
         let hunk = ranges(&[(depth, 1, depth, 1)]);
         let run =
@@ -1354,6 +1355,7 @@ mod tests {
             defs,
             idents: Vec::new(),
             names_skipped: false,
+            test_ranges: Vec::new(),
         };
         (s, src)
     }
@@ -1509,6 +1511,7 @@ mod tests {
                 defs,
                 idents: Vec::new(),
                 names_skipped: false,
+                test_ranges: Vec::new(),
             };
             let hunks: Vec<HunkRange> = (0..5_000u32)
                 .map(|k| HunkRange {

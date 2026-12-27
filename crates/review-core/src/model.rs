@@ -260,6 +260,9 @@ mod builder;
 pub(crate) mod changed;
 pub(crate) mod classify;
 pub(crate) mod content;
+// Nothing calls the rules until the stage of M1.5c Tasks 38 and 39 (`coverage.rs`).
+#[allow(dead_code)]
+pub(crate) mod coverage_rules;
 mod facts;
 pub(crate) mod flags;
 pub(crate) mod governs;

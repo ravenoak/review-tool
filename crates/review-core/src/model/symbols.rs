@@ -39,6 +39,10 @@ pub(crate) const MAX_NAME_BYTES: usize = 256;
 /// The most definitions of one side (R75). Past it the side has no symbols.
 pub(crate) const MAX_DEFS_PER_FILE: usize = 100_000;
 
+/// The most test ranges of one side (R84).
+#[allow(dead_code)] // RED stub: the walk uses it in the next commit
+pub(crate) const MAX_TEST_RANGES: usize = 1_024;
+
 /// `Ident::enclosing` for an identifier that lies outside every definition.
 pub(crate) const NO_ENCLOSING: u32 = u32::MAX;
 
@@ -176,6 +180,13 @@ pub(crate) struct Symbols {
     pub idents: Vec<Ident>,
     /// A definition had no name, or a name over `MAX_NAME_BYTES`: `symbols_names`.
     pub names_skipped: bool,
+    /// Rust only (R84): the byte ranges `(start, end)` of the items that follow
+    /// an `attribute_item` that reads exactly `#[cfg(test)]` or `#[test]`, in
+    /// source order, disjoint (an item inside an earlier range is not listed
+    /// again), at most `MAX_TEST_RANGES`. Python has none.
+    // Read by the tier-1 stage of `coverage.rs` (M1.5c Task 38).
+    #[allow(dead_code)]
+    pub test_ranges: Vec<(u32, u32)>,
 }
 
 /// Where an identifier leaf sits, by the grammar's names (R78).
@@ -703,6 +714,7 @@ fn walk(
         defs: Vec::new(),
         idents: Vec::new(),
         names_skipped: false,
+        test_ranges: Vec::new(),
     };
     let mut cut = false;
     // The open definitions, `(end byte, ordinal)`, innermost last.
@@ -1563,6 +1575,162 @@ async def coro(): pass
             assert_eq!(outside, 0, "{lang:?}");
             assert!(nodes <= walk_cap(len), "{lang:?}: {nodes}");
         }
+    }
+
+    /// The text of each test range of a clean Rust source.
+    fn test_texts(src: &str) -> Vec<&str> {
+        symbols(Language::Rust, src)
+            .test_ranges
+            .iter()
+            .map(|&(a, b)| text(src, a as usize..b as usize))
+            .collect()
+    }
+
+    #[test]
+    fn test_ranges_table() {
+        let table: &[(&str, &str, &[&str])] = &[
+            (
+                "a cfg(test) module",
+                "fn f() {}\n#[cfg(test)]\nmod tests { fn a() {} }\nfn g() {}\n",
+                &["mod tests { fn a() {} }"],
+            ),
+            (
+                "a test function",
+                "#[test]\nfn t() {}\nfn other() {}\n",
+                &["fn t() {}"],
+            ),
+            (
+                "two modules",
+                "#[cfg(test)]\nmod a { fn x() {} }\nfn mid() {}\n#[cfg(test)]\nmod b {}\n",
+                &["mod a { fn x() {} }", "mod b {}"],
+            ),
+            (
+                "an impl method",
+                "impl S {\n    #[test]\n    fn t() {}\n    fn u() {}\n}\n",
+                &["fn t() {}"],
+            ),
+            (
+                "a test module that is a file",
+                "#[cfg(test)]\nmod tests;\n",
+                &["mod tests;"],
+            ),
+            (
+                "attributes and comments between the attribute and the item",
+                "#[cfg(test)]\n#[allow(dead_code)]\n// note\n/* more */\nmod t {}\nfn after() {}\n",
+                &["mod t {}"],
+            ),
+            (
+                "both attributes name one item",
+                "#[cfg(test)]\n#[test]\nfn t() {}\n",
+                &["fn t() {}"],
+            ),
+            (
+                "a test in a test module is inside the outer range",
+                "#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() {}\n    #[test]\n    fn b() {}\n}\n",
+                &["mod tests {\n    #[test]\n    fn a() {}\n    #[test]\n    fn b() {}\n}"],
+            ),
+            (
+                "a test module inside code is a range",
+                "mod outer {\n    #[cfg(test)]\n    mod t {}\n    fn code() {}\n}\n",
+                &["mod t {}"],
+            ),
+            (
+                "crlf",
+                "#[test]\r\nfn t() {}\r\nfn u() {}\r\n",
+                &["fn t() {}"],
+            ),
+            // Only the two spellings of R84 count.
+            ("cfg(not(test))", "#[cfg(not(test))]\nmod m {}\n", &[]),
+            ("cfg(all(test))", "#[cfg(all(test, unix))]\nmod m {}\n", &[]),
+            (
+                "cfg_attr",
+                "#[cfg_attr(test, derive(Debug))]\nstruct S;\n",
+                &[],
+            ),
+            ("spaced", "#[ test ]\nfn t() {}\n", &[]),
+            ("tokio test", "#[tokio::test]\nasync fn t() {}\n", &[]),
+            ("inner attribute", "#![cfg(test)]\nfn t() {}\n", &[]),
+            ("derive", "#[derive(Debug)]\nstruct S;\n", &[]),
+            // Text that only looks like an attribute: no `attribute_item` node.
+            ("line comment", "// #[cfg(test)]\nmod m {}\n", &[]),
+            ("doc comment", "/// #[test]\nfn f() {}\n", &[]),
+            ("block comment", "/* #[cfg(test)] */ mod m {}\n", &[]),
+            (
+                "string",
+                "const S: &str = \"#[cfg(test)]\";\nfn f() {}\n",
+                &[],
+            ),
+            (
+                "raw string",
+                "const S: &str = r#\"\n#[test]\n\"#;\nfn f() {}\n",
+                &[],
+            ),
+            (
+                "a macro body",
+                "macro_rules! m { () => { #[test] fn x() {} } }\nfn f() {}\n",
+                &[],
+            ),
+        ];
+        for (what, src, want) in table {
+            assert_eq!(test_texts(src), *want, "{what}");
+        }
+    }
+
+    #[test]
+    fn test_ranges_stop_at_1024() {
+        let src: String = (0..2_000)
+            .map(|i| format!("#[test]\nfn t{i}() {{}}\n"))
+            .collect();
+        let got = test_texts(&src);
+        assert_eq!(got.len(), MAX_TEST_RANGES);
+        assert_eq!(got[0], "fn t0() {}");
+        assert_eq!(
+            got[MAX_TEST_RANGES - 1],
+            format!("fn t{}() {{}}", MAX_TEST_RANGES - 1)
+        );
+        // Exactly at the bound.
+        let at: String = (0..MAX_TEST_RANGES)
+            .map(|i| format!("#[test]\nfn t{i}() {{}}\n"))
+            .collect();
+        assert_eq!(test_texts(&at).len(), MAX_TEST_RANGES);
+        // The ranges are sorted and disjoint, and the walk stays inside its cap.
+        let s = symbols(Language::Rust, &src);
+        assert!(s.test_ranges.windows(2).all(|w| w[0].1 <= w[1].0));
+        // 2,000 definitions are all still found: the cut is on ranges only.
+        assert_eq!(s.defs.len(), 2_000);
+    }
+
+    #[test]
+    fn python_has_no_test_ranges() {
+        let src = "#[test]\n# #[cfg(test)]\ndef test_a():\n    pass\n\nclass TestB:\n    def test_c(self):\n        pass\n";
+        assert!(symbols(Language::Python, src).test_ranges.is_empty());
+    }
+
+    #[test]
+    fn nested_test_modules_give_one_range() {
+        // 5,000 test modules inside each other: one range, and the walk is one
+        // pass that never recurses.
+        let deep = format!(
+            "{}{}",
+            "#[cfg(test)]\nmod a {".repeat(5_000),
+            "}".repeat(5_000)
+        );
+        within("nested test modules", move || {
+            let (got, nodes) = run(
+                Language::Rust,
+                deep.as_bytes(),
+                walk_cap(deep.len()),
+                usize::MAX,
+            );
+            let (s, _) = got.expect("symbols");
+            assert!(nodes <= walk_cap(deep.len()));
+            // Every inner module is inside the first range.
+            assert_eq!(s.test_ranges.len(), 1);
+            assert_eq!(
+                s.test_ranges[0].0 as usize,
+                deep.find("mod a").expect("a module")
+            );
+        });
     }
 
     /// `symbols.rs` never asks a node for its parent or a sibling: those climb
