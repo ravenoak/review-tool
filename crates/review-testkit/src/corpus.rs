@@ -193,13 +193,9 @@ pub fn parse_manifest(text: &str) -> Result<Vec<Change>, ManifestError> {
         if !seen.insert(c.label.clone()) {
             return Err(ManifestError::DuplicateLabel);
         }
-        // Not expanded: `~` is a name for a directory, not a path here.
+        // Not expanded. `~` and a relative path are not absolute, so both are refused.
         let repo = PathBuf::from(&c.repo);
-        if c.repo.len() > MAX_REPO_BYTES
-            || c.repo.contains('\0')
-            || c.repo.starts_with('~')
-            || !repo.is_absolute()
-        {
+        if c.repo.len() > MAX_REPO_BYTES || c.repo.contains('\0') || !repo.is_absolute() {
             return Err(ManifestError::Repo);
         }
         for rev in [&c.base, &c.head] {
@@ -222,18 +218,20 @@ pub fn parse_manifest(text: &str) -> Result<Vec<Change>, ManifestError> {
     Ok(changes)
 }
 
-/// Reads the manifest at `path`, at most 1 MiB, and parses it. The size is
-/// taken from the open file's metadata before any byte is read, and the read is
-/// bounded too, so a file that grows after the check is still refused.
+/// Reads the manifest at `path`, at most 1 MiB, and parses it. The file must be
+/// a regular file. The size is taken from its metadata before any byte is read,
+/// and the read is bounded too, so a file that grows after the check is still
+/// refused.
 pub fn load_manifest(path: &Path) -> Result<Vec<Change>, ManifestError> {
-    let file = File::open(path).map_err(|_| ManifestError::Unreadable)?;
-    let meta = file.metadata().map_err(|_| ManifestError::Unreadable)?;
+    // `metadata` first, then open: opening a named pipe would wait for a writer.
+    let meta = std::fs::metadata(path).map_err(|_| ManifestError::Unreadable)?;
     if !meta.is_file() {
         return Err(ManifestError::Unreadable);
     }
     if meta.len() > MAX_MANIFEST_BYTES {
         return Err(ManifestError::TooLarge);
     }
+    let file = File::open(path).map_err(|_| ManifestError::Unreadable)?;
     let mut bytes = Vec::new();
     file.take(MAX_MANIFEST_BYTES + 1)
         .read_to_end(&mut bytes)

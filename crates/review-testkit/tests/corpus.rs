@@ -470,6 +470,12 @@ fn a_manifest_that_is_not_utf8_or_not_a_file_is_refused() {
     fs::write(&path, [0xff, 0xfe, 0x00, b'[', b'[']).unwrap();
     assert_eq!(load_manifest(&path).unwrap_err().class(), "not_utf8");
     assert_eq!(load_manifest(dir.path()).unwrap_err().class(), "unreadable");
+    // A device is not a regular file. `/dev/null` reads as an empty file, so a
+    // check that only read it would call it "no_changes".
+    assert_eq!(
+        load_manifest(Path::new("/dev/null")).unwrap_err().class(),
+        "unreadable"
+    );
     assert_eq!(
         load_manifest(&dir.path().join("missing.toml"))
             .unwrap_err()
@@ -593,6 +599,26 @@ fn a_panic_in_one_change_is_reported_and_the_run_goes_on() {
     let (all, out) = run_with(&["C1"], &|_| std::panic::panic_any(7_u32));
     assert!(!all);
     assert_eq!(out, "C1: FAILED panic\ncorpus: some change failed\n");
+}
+
+#[test]
+fn a_verifier_code_that_is_not_a_code_is_never_printed() {
+    for bad in [
+        "/secret/path",
+        "has space",
+        "UPPER",
+        "",
+        "9x",
+        "a\nb",
+        &"a".repeat(41),
+    ] {
+        let (all, out) = run_with(&["C1"], &|_| Err(Failure::Verifier(bad.to_owned())));
+        assert!(!all);
+        assert_eq!(
+            out, "C1: FAILED conservation\ncorpus: some change failed\n",
+            "{bad:?}"
+        );
+    }
 }
 
 #[test]
