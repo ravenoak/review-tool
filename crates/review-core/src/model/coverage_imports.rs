@@ -614,4 +614,53 @@ mod tests {
             assert!(!n.path.contains('\u{7}') && !n.path.contains('\u{202e}'));
         }
     }
+
+    /// A file entry that names a tree is a lying entry: its header says it is no
+    /// blob, so it is never read, and the files say `bad_object`. The honest test
+    /// next to it still links.
+    #[test]
+    fn a_file_entry_that_names_a_tree_says_bad_object() {
+        let s = review_testkit::coverage_py_lying_test(
+            PY_OLD.as_bytes(),
+            PY_NEW.as_bytes(),
+            b"import pkg.m\n",
+        );
+        let (m, reads) = reads_of(&s, &Options::default());
+        assert_eq!(reads, 1, "only the honest test is read");
+        assert_eq!(test_nodes(&m), ["tests/test_y.py"]);
+        assert_eq!(incomplete(&m, "pkg/m.py"), ["bad_object"]);
+    }
+
+    /// 2,000 changed modules with one name, and 100 test files that each import
+    /// that name: every test reaches every module, and every module keeps 16 and
+    /// says so. Modules that are full leave the index, so the work is not
+    /// 100 x 2,000 tries; each test blob is read once.
+    #[test]
+    fn many_modules_with_one_name_and_many_tests_stay_bounded() {
+        let dirs: Vec<String> = (0..2_000).map(|i| format!("d{i:04}/m.py")).collect();
+        let tests: Vec<String> = (0..100).map(|i| format!("tests/test_{i:03}.py")).collect();
+        let bodies: Vec<String> = (0..100).map(|i| format!("import m\n# {i}\n")).collect();
+        let mut base: Vec<(&str, TreeEnt)> = dirs.iter().map(|p| (p.as_str(), f(PY_OLD))).collect();
+        base.extend(tests.iter().zip(&bodies).map(|(p, b)| (p.as_str(), f(b))));
+        let head: Vec<(&str, Option<TreeEnt>)> =
+            dirs.iter().map(|p| (p.as_str(), Some(f(PY_NEW)))).collect();
+        let base: Vec<(&[u8], TreeEnt)> = base.iter().map(|(p, e)| (p.as_bytes(), *e)).collect();
+        let head: Vec<(&[u8], Option<TreeEnt>)> =
+            head.iter().map(|(p, e)| (p.as_bytes(), *e)).collect();
+        let s = tree_scenario(&base, &head);
+        // Measured: a few seconds in a debug build; the limit is far above.
+        let (m, reads) = with_timeout(Duration::from_secs(600), "2,000 modules", move || {
+            reads_of(&s, &Options::default())
+        });
+        assert_eq!(reads, 100);
+        for p in &dirs {
+            assert_eq!(cov(&m, p).links, 16, "{p}");
+            assert_eq!(incomplete(&m, p), ["tests_truncated"], "{p}");
+        }
+        assert_eq!(
+            test_nodes(&m).len(),
+            16,
+            "the first 16 by path, for every module"
+        );
+    }
 }

@@ -123,6 +123,40 @@ pub fn coverage_py_tests_dir(
     Scenario { repo, base, head }
 }
 
+/// `pkg/m.py` changes. `tests/` holds `test_x.py` as a file entry (mode 100644)
+/// that names an empty tree object, and `test_y.py`, a real test (`test`): a
+/// lying entry next to an honest one.
+///
+/// Not git-safe (R17b), like `coverage_tests_dir`.
+pub fn coverage_py_lying_test(old: &[u8], new: &[u8], test: &[u8]) -> Scenario {
+    let mut repo = RepoBuilder::new();
+    let mut blobs = BTreeMap::new();
+    let (old, new) = (
+        blob_of(&mut repo, &mut blobs, old),
+        blob_of(&mut repo, &mut blobs, new),
+    );
+    let test = blob_of(&mut repo, &mut blobs, test);
+    let empty = literal_tree(&mut repo, &[]);
+    let dir = literal_tree(
+        &mut repo,
+        &[
+            ("100644", "test_x.py", &empty),
+            ("100644", "test_y.py", &test),
+        ],
+    );
+    let mut root = |m: &str| {
+        let pkg = literal_tree(&mut repo, &[("100644", "m.py", m)]);
+        literal_tree(
+            &mut repo,
+            &[("40000", "pkg", &pkg), ("40000", "tests", &dir)],
+        )
+    };
+    let (before, after) = (root(&old), root(&new));
+    let base = commit_tree(&mut repo, &before, None, "base");
+    let head = commit_tree(&mut repo, &after, Some(&base), "head");
+    Scenario { repo, base, head }
+}
+
 /// `src/a.rs` changes. `tests/` holds the name `a.rs` twice, as a blob (`test`)
 /// and as a tree: a tree that git would refuse as a duplicate entry. The blob
 /// comes first.
