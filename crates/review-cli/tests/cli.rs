@@ -230,6 +230,7 @@ fn model_snapshots() {
         ("uses", review_testkit::uses()),
         ("coverage", review_testkit::coverage()),
         ("coverage_py", review_testkit::coverage_py()),
+        ("cohorts", review_testkit::cohorts()),
     ] {
         let out = run(&cmd_args("model", &scenario, &[]));
         assert_eq!(out.code, Some(0), "{name}: {}", out.stderr_text());
