@@ -260,6 +260,17 @@ fn a_ref_cycle_stops_at_the_depth_limit() {
 }
 
 #[test]
+fn a_schema_nested_deeper_than_the_limit_is_an_error_even_where_no_value_goes() {
+    // The walk of the schema itself has a depth limit: 100 levels of `items`.
+    let mut schema = json!({"type": "null"});
+    for _ in 0..100 {
+        schema = json!({"type": "array", "items": schema});
+    }
+    let err = validate(&schema, &json!(null)).expect_err("a deep schema");
+    assert!(err.contains("nested deeper than"), "{err}");
+}
+
+#[test]
 fn a_ref_that_points_at_itself_stops_at_the_depth_limit() {
     let schema = json!({"$ref": "#"});
     let err = validate(&schema, &json!(1)).expect_err("a cycle");

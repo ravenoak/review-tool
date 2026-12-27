@@ -569,6 +569,53 @@ fn a_verifier_code_is_the_first_word_and_nothing_else() {
     }
 }
 
+/// Records the order of writes and flushes, so a test can see that each line is
+/// flushed as it is written (the owner sees progress on a long run).
+#[derive(Default)]
+struct Journal(Vec<&'static str>);
+
+impl std::io::Write for Journal {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.push("write");
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.push("flush");
+        Ok(())
+    }
+}
+
+#[test]
+fn every_line_is_flushed_as_it_is_written() {
+    let table = |l: &str| Change {
+        label: l.into(),
+        repo: PathBuf::from("/srv/example"),
+        base: "main".into(),
+        head: "topic".into(),
+        shape: "single change".into(),
+        late_find: false,
+    };
+    let changes = [table("C1"), table("C2")];
+    let mut journal = Journal::default();
+    let passed = run_changes(&changes, &|_| Ok(()), &mut journal).expect("writes");
+    assert!(passed);
+    // A flush follows the last write of each change line, before the next change
+    // is checked: at least one flush for each of the two lines, and the first
+    // flush comes before the second line is written.
+    let flushes = journal.0.iter().filter(|s| **s == "flush").count();
+    assert!(flushes >= 3, "{:?}", journal.0);
+    let first_flush = journal.0.iter().position(|s| *s == "flush").unwrap();
+    let writes_before = journal.0[..first_flush]
+        .iter()
+        .filter(|s| **s == "write")
+        .count();
+    assert!(
+        (1..=2).contains(&writes_before),
+        "the first line is not flushed before the second is written: {:?}",
+        journal.0
+    );
+}
+
 #[test]
 fn a_real_conservation_failure_gives_the_verifiers_code() {
     let s = rename_edit();

@@ -134,6 +134,51 @@ fn the_printed_schema_is_open() {
     );
 }
 
+/// The general rule behind the test below: a property that is not in `required`
+/// is one that serde leaves out when it has no value, so it must not allow
+/// `null` or an `anyOf` (the shape `Option<T>` gets without the attribute).
+/// A sixth such field without its attribute fails here, with no list to update.
+#[test]
+fn no_optional_property_allows_null() {
+    let schema = schema();
+    let mut checked = 0;
+    let mut roots: Vec<(&str, &Value)> = vec![("root", &schema)];
+    let defs = schema["$defs"].as_object().expect("$defs");
+    roots.extend(defs.iter().map(|(k, v)| (k.as_str(), v)));
+    for (name, def) in roots {
+        let Some(properties) = def["properties"].as_object() else {
+            continue;
+        };
+        let required: Vec<&str> = def["required"]
+            .as_array()
+            .map(|r| r.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        for (field, property) in properties {
+            if required.contains(&field.as_str()) {
+                continue;
+            }
+            checked += 1;
+            let mut allows_null = false;
+            walk(property, &mut |v| {
+                if let Value::Object(map) = v {
+                    allows_null |= map.get("type") == Some(&Value::from("null"))
+                        || map
+                            .get("type")
+                            .and_then(Value::as_array)
+                            .is_some_and(|t| t.contains(&Value::from("null")))
+                        || map.get("const") == Some(&Value::Null)
+                        || map.contains_key("anyOf");
+                }
+            });
+            assert!(
+                !allows_null,
+                "{name}.{field} is optional and allows null: {property}"
+            );
+        }
+    }
+    assert!(checked >= 5, "only {checked} optional properties were seen");
+}
+
 /// The five fields that `serde` leaves out when `None`: the schema must not
 /// allow `null` for them, because the engine never writes one.
 #[test]
