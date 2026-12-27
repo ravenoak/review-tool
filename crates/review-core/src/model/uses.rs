@@ -49,8 +49,10 @@ use super::graph::{
 };
 use super::language::Language;
 use super::symbols::{Class, MAX_NAME_BYTES, NO_ENCLOSING, Pos, SymKind, Symbols};
+use super::unchanged::{Meters, scan_unchanged};
 use super::whitespace::line_starts;
-use crate::escape_text;
+use crate::repo::Repo;
+use crate::{Options, escape_text};
 
 #[cfg(test)]
 thread_local! {
@@ -809,9 +811,25 @@ fn keep_first_of_each(edges: &mut Vec<Edge>, end: fn(&Edge) -> &str) -> bool {
     dropped
 }
 
+/// What the scan of the unchanged files reads from (R79): the repository, the
+/// head commit, the options and the counters of the model.
+pub(crate) struct ScanInput<'a, 'm> {
+    pub repo: &'a Repo,
+    pub head: gix::ObjectId,
+    pub opts: &'a Options,
+    pub meters: Meters<'m>,
+}
+
 /// Adds the `uses` edges and the affected nodes to `graph`, the changed symbols
 /// and their `defines` edges (R78). Returns at once when no symbol changed.
-pub(crate) fn add_uses(graph: &mut SymbolGraph, changed: &[FileChanged], paths: &[FilePaths]) {
+/// The files are the head side of each changed file and then the unchanged files
+/// of their directories (R79), whose uses have no evidence span.
+pub(crate) fn add_uses(
+    graph: &mut SymbolGraph,
+    changed: &[FileChanged],
+    paths: &[FilePaths],
+    scan: &mut ScanInput<'_, '_>,
+) {
     if graph.targets.is_empty() {
         return;
     }
@@ -822,7 +840,15 @@ pub(crate) fn add_uses(graph: &mut SymbolGraph, changed: &[FileChanged], paths: 
     let items = std::mem::take(&mut graph.targets);
     let names = Names::new(items.iter().map(|t| t.name.as_slice()));
     let targets = Targets::new(&names, items);
-    let files: Vec<UseFile<'_>> = changed
+    let scanned = scan_unchanged(
+        scan.repo,
+        scan.head,
+        paths,
+        &names,
+        scan.opts,
+        &mut scan.meters,
+    );
+    let mut files: Vec<UseFile<'_>> = changed
         .iter()
         .filter_map(|fc| {
             let (_, new_path) = paths.get(fc.file as usize)?;
@@ -836,6 +862,14 @@ pub(crate) fn add_uses(graph: &mut SymbolGraph, changed: &[FileChanged], paths: 
             })
         })
         .collect();
+    files.extend(scanned.files.iter().map(|f| UseFile {
+        path: f.path.as_slice(),
+        lang: f.lang,
+        file: None,
+        symbols: &f.symbols,
+        src: f.src.as_slice(),
+        changed: None,
+    }));
     let catalog = Catalog::of(&names, &files);
     let room = symbol_edge_cap().saturating_sub(graph.edges.len());
     let found = uses_in_symbols(&names, &targets, &catalog, &files, room);
@@ -857,6 +891,7 @@ pub(crate) fn add_uses(graph: &mut SymbolGraph, changed: &[FileChanged], paths: 
         }),
     }));
     graph.incomplete.extend(found.incomplete);
+    graph.incomplete.extend(scanned.incomplete);
     graph.incomplete.sort_unstable();
     graph.incomplete.dedup();
 }

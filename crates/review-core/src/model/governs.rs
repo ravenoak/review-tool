@@ -72,20 +72,21 @@ fn doc_rank(name: &[u8]) -> Option<usize> {
     rank(name).or_else(|| ascii_fold_map(name).and_then(|m| rank(&m)))
 }
 
-const NO_PARENT: usize = usize::MAX;
+pub(super) const NO_PARENT: usize = usize::MAX;
 
 /// The directories that matter: every ancestor directory of a changed path, and
 /// of a `[[governs]]` doc. Index 0 is the root. A directory is created after its
-/// parent, so a parent has the smaller index.
-struct Trie<'a> {
-    parent: Vec<usize>,
-    name: Vec<&'a [u8]>,
+/// parent, so a parent has the smaller index. The unchanged-file scan of `uses`
+/// (R79) builds the same trie over the new paths.
+pub(super) struct Trie<'a> {
+    pub(super) parent: Vec<usize>,
+    pub(super) name: Vec<&'a [u8]>,
     /// (parent, name) to the directory.
-    index: BTreeMap<(usize, &'a [u8]), usize>,
+    pub(super) index: BTreeMap<(usize, &'a [u8]), usize>,
 }
 
 impl<'a> Trie<'a> {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Trie {
             parent: vec![NO_PARENT],
             name: vec![&[]],
@@ -105,7 +106,7 @@ impl<'a> Trie<'a> {
     }
 
     /// The directory that holds `path`, and the last part of it.
-    fn dir_of(&mut self, path: &'a [u8]) -> (usize, &'a [u8]) {
+    pub(super) fn dir_of(&mut self, path: &'a [u8]) -> (usize, &'a [u8]) {
         let mut dir = 0;
         let mut parts = path.split(|&b| b == b'/').peekable();
         let mut last = path;
@@ -120,7 +121,7 @@ impl<'a> Trie<'a> {
     }
 
     /// The path of directory `dir`, `/`-separated, with no trailing `/`.
-    fn path_of(&self, dir: usize) -> Vec<u8> {
+    pub(super) fn path_of(&self, dir: usize) -> Vec<u8> {
         let mut parts = Vec::new();
         let mut cur = dir;
         while cur != 0 && cur != NO_PARENT {

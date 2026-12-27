@@ -1119,7 +1119,18 @@ pub(crate) fn build_model_inner(
     // The changed symbols and the hunks that define them (R77).
     let mut symbols = defines_edges(&relations.changed, &hunks, &files, &paths);
     // The uses of those symbols, inside the changed files (R78).
-    super::uses::add_uses(&mut symbols, &relations.changed, &paths);
+    let mut scan = super::uses::ScanInput {
+        repo: &repo,
+        head: head_id,
+        opts,
+        meters: super::unchanged::Meters {
+            parsers: &mut work.parsers,
+            parse_used: &mut work.parse_used,
+            parse_spent: &mut work.parse_spent,
+            idents_used: &mut work.idents_used,
+        },
+    };
+    super::uses::add_uses(&mut symbols, &relations.changed, &paths, &mut scan);
     edges.extend(symbols.edges);
     let mut nodes = found.nodes;
     nodes.extend(symbols.nodes);
