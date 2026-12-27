@@ -1736,6 +1736,97 @@ mod tests {
         assert_eq!((listings, reads), (1, 0));
     }
 
+    // ---- a changed path with no line hunks has the content it had (F2) ----
+
+    const TWIN: &str = "pub fn tgt() -> u8 {\n    9\n}\n";
+
+    /// How `b.rs`, a second definition of `tgt` beside the changed `a.rs`, is
+    /// touched between the commits.
+    #[derive(Clone, Copy)]
+    enum Touch {
+        Nothing,
+        Mode,
+        Rename,
+    }
+
+    /// `a.rs` changes `tgt`, `b.rs` also defines `tgt`, `c.rs` calls it.
+    fn twin_of(touch: Touch) -> Scenario {
+        let mut repo = RepoBuilder::new();
+        repo.write("a.rs", OLD.as_bytes());
+        repo.write(
+            match touch {
+                Touch::Rename => "b0.rs",
+                _ => "b.rs",
+            },
+            TWIN.as_bytes(),
+        );
+        repo.write("c.rs", CALLER.as_bytes());
+        let base = repo.commit("base");
+        repo.write("a.rs", NEW.as_bytes());
+        match touch {
+            Touch::Nothing => {}
+            Touch::Mode => repo.chmod_x("b.rs"),
+            Touch::Rename => {
+                repo.remove("b0.rs");
+                repo.write("b.rs", TWIN.as_bytes());
+            }
+        }
+        let head = repo.commit("head");
+        Scenario { repo, base, head }
+    }
+
+    /// A twin definition in a file that changed only its mode or its name still
+    /// counts: one changed `tgt` and two definitions make the edge `inferred`.
+    fn twin_edge_is_inferred(touch: Touch, status: &str) {
+        let m = checked(&twin_of(touch), &Options::default());
+        if !status.is_empty() {
+            let b = m
+                .files
+                .iter()
+                .find(|f| f.new_path.as_deref() == Some("b.rs"));
+            assert_eq!(b.map(|f| f.status.as_str()), Some(status));
+            let bare = m.hunks.iter().filter(|h| h.old_len + h.new_len == 0);
+            assert_eq!(bare.count(), 1, "one hunk with no lines");
+        }
+        assert_eq!(uses(&m).len(), 1);
+        assert_eq!(uses(&m)[0].provenance, Provenance::Inferred);
+        assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
+    }
+
+    #[test]
+    fn a_twin_definition_in_an_untouched_file_makes_the_edge_inferred() {
+        twin_edge_is_inferred(Touch::Nothing, "");
+    }
+
+    #[test]
+    fn a_twin_definition_in_a_file_that_only_changed_mode_is_seen() {
+        twin_edge_is_inferred(Touch::Mode, "modified");
+    }
+
+    #[test]
+    fn a_twin_definition_in_a_purely_renamed_file_is_seen() {
+        twin_edge_is_inferred(Touch::Rename, "renamed");
+    }
+
+    /// A caller that only changed its mode is read like any unchanged file.
+    #[test]
+    fn a_caller_that_only_changed_its_mode_is_scanned() {
+        let mut repo = RepoBuilder::new();
+        repo.write("a.rs", OLD.as_bytes());
+        repo.write("c.rs", CALLER.as_bytes());
+        let base = repo.commit("base");
+        repo.write("a.rs", NEW.as_bytes());
+        repo.chmod_x("c.rs");
+        let head = repo.commit("head");
+        let s = Scenario { repo, base, head };
+        let (m, (_, reads, parses, _)) = counted(&s, &Options::default());
+        assert_eq!(affected_paths(&m), ["c.rs"]);
+        assert_eq!(uses(&m).len(), 1);
+        // `c.rs` is read once, as a candidate. `a.rs` is a changed file.
+        assert_eq!((reads, parses), (1, 1));
+        assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
+    }
+
     // ---- the budgets, with the scan called directly ----
 
     struct Run {
