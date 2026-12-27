@@ -17,3 +17,7 @@ serde_json = { version = "1.0.157", default-features = false, features = ["std"]
 # The corpus runner (ADR 0029) calls the engine. Not a new package: a path edge. A dev-dependency
 # cycle with `review-core` is allowed, and the tests of `review-core` link the same library.
 review-core = { path = "../review-core" }
+# The manifest parser of the corpus runner (ADR 0029). Same version and features as in
+# `review-core`, so it adds no package and no feature.
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde"] }
+serde = { version = "1.0.230", default-features = false, features = ["derive", "std"] }
