@@ -268,7 +268,7 @@ pub(crate) mod content;
 pub(crate) mod coverage;
 pub(crate) mod coverage_imports;
 // `module_components` and `import_reaches` state the rule of tier 2 on lists of
-// components. The stage applies it to paths (`module_last`, `path_reached_by`),
+// components. The stage applies it to paths (`module_last`, `path_reach`),
 // and a test holds the two to the same answer.
 #[allow(dead_code)]
 pub(crate) mod coverage_rules;

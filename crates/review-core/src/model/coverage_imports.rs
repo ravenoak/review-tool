@@ -23,27 +23,37 @@
 //! * Matching. A source is indexed by the last component of its module, so a
 //!   name is tried against the sources that end like it and not against all
 //!   of them. A name reaches a source by the suffix rule of `import_reaches`,
-//!   computed on the path (`path_reached_by`), so no list of components is built.
+//!   computed on the path (`path_reach`), so no list of components is built.
 //!   A source that has 17 test files is full: it is dropped from the index and
 //!   asks for no more, because a 17th test already means `tests_truncated`
 //!   whatever comes after. A blob's sources are found once, so a blob at 5,000
 //!   paths costs one matching and 5,000 short walks over what it reaches. The
-//!   work is counted (`MAX_MATCH_WORK`, a count of names, sources tried and name
-//!   parts, never a clock). When it is spent the stage stops and says
+//!   work is counted (`MAX_MATCH_WORK`, a count of names, sources tried, name
+//!   parts and one unit for each 16 bytes of path read, never a clock). A try
+//!   reads the path from its end as far as the name has parts, so a deep path
+//!   costs no more than its file name, and a long component is read whole and
+//!   charged for its bytes. When the work is spent the stage stops and says
 //!   `imports_truncated`.
 //! * A known false link. The scan reads lines, not Python, so an import line in a
 //!   docstring or a string is an import. The edge is `inferred` and costs one
 //!   extra link under the cap of 16.
 use std::collections::BTreeMap;
 
-use super::coverage_rules::{module_last, path_reached_by, python_imports};
+use super::coverage_rules::{module_last, path_reach, python_imports};
 use crate::Repo;
 
 /// The work the matching of imports may do in one model, in units: one for each
-/// name and one for each source it is tried against, plus its parts (R85). A
+/// name and one for each source it is tried against, plus its parts, and one for
+/// each 16 bytes of path read (R85). A
 /// round bound, not a measured limit; a deterministic count, so the model does
 /// not depend on the machine (I5).
 pub(crate) const MAX_MATCH_WORK: usize = 1 << 24;
+
+/// The bytes of a path that count as one unit of match work: a try that reads a
+/// long path (one long component is read whole) costs more than a try that
+/// reads a few bytes. Measured in a debug build: 93 us for a 4,000-byte name,
+/// 0.5 us for a short path, so 16 bytes cost about as much as a unit.
+const BYTES_PER_UNIT: usize = 16;
 
 /// The names of test files the stage may look at in one model while it collects
 /// the files to read (one for each name, and one for each directory).
@@ -141,9 +151,17 @@ impl Matcher<'_> {
                     continue;
                 }
                 i += 1;
-                if self.seen[s] != stamp && path_reached_by(name, self.sources[s]) {
-                    self.seen[s] = stamp;
-                    hit.push(bucket[i - 1]);
+                if self.seen[s] != stamp {
+                    let (reached, read) = path_reach(name, self.sources[s]);
+                    // The bytes of the path that were read are work too.
+                    self.work = self.work.saturating_add(read / BYTES_PER_UNIT);
+                    if self.work > self.cap {
+                        return None;
+                    }
+                    if reached {
+                        self.seen[s] = stamp;
+                        hit.push(bucket[i - 1]);
+                    }
                 }
             }
         }

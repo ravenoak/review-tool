@@ -579,26 +579,57 @@ pub(crate) fn module_last(path: &[u8]) -> Option<&[u8]> {
     dir.map(|d| d.rsplit(|&b| b == b'/').next().unwrap_or_default())
 }
 
+/// The directory components of a path from the last, each found by a scan from
+/// the end, so reading one costs its own length. `rest` is what is left.
+struct FromEnd<'a> {
+    rest: Option<&'a [u8]>,
+}
+
+impl<'a> Iterator for FromEnd<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        let rest = self.rest?;
+        match rest.iter().rposition(|&b| b == b'/') {
+            Some(i) => {
+                self.rest = Some(&rest[..i]);
+                Some(&rest[i + 1..])
+            }
+            None => {
+                self.rest = None;
+                Some(rest)
+            }
+        }
+    }
+}
+
 /// `import_reaches(import, &module_components(path)?)` without building the
-/// list: the same answer for every input (R85). It reads the path from its end,
+/// list: the same first answer for every input (R85). It reads the path from its end,
 /// one component for each part of the name at most, and never counts the
-/// components of the whole path: the work is the name's parts and the length of
-/// the file name, not the depth of the path.
-pub(crate) fn path_reached_by(import: &[u8], path: &[u8]) -> bool {
+/// components of the whole path.
+///
+/// The second answer is the bytes of the path it read from the end: the file name
+/// and the components it compared. A long component is read whole, so the caller
+/// that bounds work (the matcher of R85) charges these bytes and not only the
+/// parts of the name.
+pub(crate) fn path_reach(import: &[u8], path: &[u8]) -> (bool, usize) {
     if language_for_path(path) != Some(Language::Python) {
-        return false;
+        return (false, 0);
     }
     let (dir, name) = split_last(path);
     let Some(stem) = stem_of(name) else {
-        return false;
+        return (false, name.len());
     };
     let package = stem == b"__init__";
     if package && dir.is_none() {
-        return false;
+        return (false, name.len());
     }
     let own = (!package).then_some(stem);
-    let above = dir.into_iter().flat_map(|d| d.rsplit(|&b| b == b'/'));
-    reaches(import, own.into_iter().chain(above))
+    let mut above = FromEnd { rest: dir };
+    let reached = reaches(import, own.into_iter().chain(&mut above));
+    // What the walk left of the directory part was not read.
+    let left = above.rest.map_or(0, <[u8]>::len);
+    (reached, path.len().saturating_sub(left))
 }
 
 #[cfg(test)]
@@ -1540,7 +1571,7 @@ mod tests {
             );
             for import in &all_imports {
                 let want = comps.as_ref().is_some_and(|c| import_reaches(import, c));
-                assert_eq!(path_reached_by(import, path), want, "{import:?} {path:?}");
+                assert_eq!(path_reach(import, path).0, want, "{import:?} {path:?}");
             }
         }
     }
@@ -1559,7 +1590,7 @@ mod tests {
         for path in [&long, &deep_package] {
             let _ = module_last(path);
             for import in imports {
-                let _ = path_reached_by(import, path);
+                let _ = path_reach(import, path);
             }
         }
         assert_eq!(
@@ -1573,8 +1604,8 @@ mod tests {
         // And the answers are the right ones for these paths.
         assert_eq!(module_last(&long), Some(&b"m"[..]));
         assert_eq!(module_last(&deep_package), Some(&b"d"[..]));
-        assert!(path_reached_by(b"d.d.m", &long));
-        assert!(!path_reached_by(b"x.m", &long));
-        assert!(path_reached_by(b"d.d", &deep_package));
+        assert!(path_reach(b"d.d.m", &long).0);
+        assert!(!path_reach(b"x.m", &long).0);
+        assert!(path_reach(b"d.d", &deep_package).0);
     }
 }
