@@ -33,7 +33,7 @@ pub use scenarios::{
     TRUNK_CONFIG, TreeEnt, UNION_CONFIG_AT_BASE, UNION_CONFIG_AT_FORK, UNION_CONFIG_AT_TRUNK,
     WIDE_CHANGED, WIDE_DIR, annotated_tag, attributes_in_base, attributes_in_head, bad_config,
     bad_config_bytes, bare, basename_and_limit, bidi, bidi_added_line, bidi_variant,
-    binary_modified, config_gitlink_parent, config_in_base, config_in_head_only,
+    binary_modified, cohorts, config_gitlink_parent, config_in_base, config_in_head_only,
     config_moved_after_fork, config_only_in_head, config_symlink, config_symlinked_parent,
     config_trap, corrupt_base, corrupt_rules, coverage, coverage_py, coverage_py_lying_test,
     coverage_py_tests_dir, coverage_repeated_name, coverage_shared_dirs, coverage_tests_dir,

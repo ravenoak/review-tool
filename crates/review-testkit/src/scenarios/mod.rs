@@ -15,6 +15,7 @@ use std::os::unix::ffi::OsStrExt;
 use crate::RepoBuilder;
 
 mod changes;
+mod cohorts;
 mod config;
 mod coverage;
 mod flags;
@@ -31,6 +32,7 @@ mod unchanged;
 mod uses;
 
 pub use changes::*;
+pub use cohorts::*;
 pub use config::*;
 pub use coverage::*;
 pub use flags::*;
