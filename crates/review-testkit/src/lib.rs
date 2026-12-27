@@ -319,6 +319,8 @@ pub fn openable_scenarios() -> Vec<(&'static str, Scenario)> {
         ("moved_items", moved_items()),
         ("symbols", symbols()),
         ("uses", uses()),
+        ("coverage", coverage()),
+        ("coverage_py", coverage_py()),
     ]
 }
 
@@ -419,6 +421,8 @@ pub fn git_safe_scenarios() -> Vec<(&'static str, Scenario)> {
         ("moved_items", moved_items()),
         ("symbols", symbols()),
         ("uses", uses()),
+        ("coverage", coverage()),
+        ("coverage_py", coverage_py()),
     ]
 }
 
