@@ -208,9 +208,9 @@ fn every_fixture_model_validates_against_the_closed_schema() {
             None => without.push(name),
         }
     }
-    assert_eq!(without, ["unrelated"], "only `unrelated` has no model");
     // A registry change must not shrink the check unseen: 68 today.
     assert!(checked >= 60, "only {checked} fixture models were checked");
+    assert_eq!(without, ["unrelated"], "only `unrelated` has no model");
 }
 
 fn uses_model() -> Value {
