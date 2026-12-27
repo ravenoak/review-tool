@@ -60,7 +60,7 @@ How a manifest is read:
 - **Exit codes.** 0 when every change passed, 1 when any failed, 2 for a manifest error or an output that could not be written.
 - **Why no count, no time.** A line per change gives the labels, and the reader of the output knows how many there are only by counting lines, which the owner can choose not to paste. The runner prints no total, no number of files or hunks, no clock time and no size (ADR 0003). A test checks the whole output against a strict grammar, so a digit anywhere but in a label fails.
 - **A panic does not stop the run.** Each check runs inside `catch_unwind`, so a panic in one change is `panic` for that label and the next change runs. The binary also installs a panic hook that prints nothing, because the default hook writes the panic message to stderr and the message can hold repository text. A test runs the library in a child process with `--nocapture` and a check that panics with a marker text, and requires that the marker is not on stderr.
-- **Stderr.** The runner prints nothing there. What the OS or the Rust runtime prints on its own (an abort on stack overflow or on out-of-memory) is not under its control. Neither holds manifest or repository text.
+- **Stderr.** The runner prints nothing there. What the OS or the Rust runtime prints on its own (an abort on stack overflow or on out-of-memory) is not under its control. A stack overflow message holds the thread name and id. An out-of-memory abort prints the size of the allocation that failed ("memory allocation of N bytes failed"), a number that repository content can drive, and stable Rust cannot replace that hook; ADR 0003 treats sizes as private. Neither holds manifest or repository text.
 - **No file is written.** The runner opens the manifest for reading and the repository through gix. A test compares the listing of the manifest directory, the repository and the working directory before and after a run.
 - **A symlinked `repo` is followed.** The path is the owner's own and gix opens a directory through a symlink. The runner does not look at the target. A test shows that a link to a fixture repository gives `ok`.
 - **What `ok` says.** The model was built from the repository with the default options, and the verifier found it accounts for the diff. It does not say the model is a good one, that no budget ran out, or that a flag is right. A model that stopped on `max_total_parse_bytes` still passes.
@@ -88,7 +88,7 @@ How a manifest is read:
 - It never reads a manifest in a test: every test gives a synthetic manifest in a temp dir, and every run of the binary in a test starts from an empty environment.
 
 ## Known limits
-Each limit has an issue (the numbers are filled in when the issues are filed).
+Each limit has an issue.
 - **No calibration (#145).** #71 and the weights of R65 stay uncalibrated. See above.
 - **A stack overflow aborts the whole run (#146).** The checks run in the main thread of one process. `catch_unwind` does not catch a stack overflow, an abort or an out-of-memory. The labels printed before it stay on stdout. The engine is written not to recurse on input, and its tests cover that in places (ADR 0027 for cohorts), so this is a defense in depth that is not built. A thread for each change would not help: an overflow in any thread aborts the process.
 - **A symlinked `repo` is followed (#147).** Said above. A manifest that lists a symlink to a repository the owner did not mean would run on that repository. The owner writes the manifest.
