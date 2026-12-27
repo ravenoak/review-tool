@@ -952,12 +952,12 @@ pub(crate) fn build_model_inner(
         // symlink that became a file with the same blob is a type change and
         // stays out: at the base it was not code. A rename that changes the
         // language by path (R54) is not the same content either: the text was not
-        // Rust or Python at the base (G2).
+        // Rust or Python at the base (G2). Two tests are not needed. `parse_reason`
+        // returns no reason for a unit with no hunks, which `zero_line` says. And
+        // every `FileChange` has an old or a new id, so equal ids are both there.
         same_content.push(
             zero_line
                 && !unit.reasons.contains(&Reason::Symlink)
-                && parsed.reason.is_none()
-                && c.old_oid.is_some()
                 && c.old_oid == c.new_oid
                 && c.old_path.as_deref().and_then(language_for_path)
                     == c.new_path.as_deref().and_then(language_for_path),
