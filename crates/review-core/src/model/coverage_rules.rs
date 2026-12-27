@@ -899,7 +899,7 @@ mod tests {
             ("\x0cimport a\n", &["a"]),
             // A comment after the names, and a second statement after `;`.
             ("import a  # b\n", &["a"]),
-            ("import a; import b\n", &["a"]),
+            ("import a; import b\n", &["a", "b"]),
             // A word that only starts like a keyword.
             ("importlib.import_module('x')\n", &[]),
             ("fromage = 1\n", &[]),
@@ -1032,6 +1032,85 @@ mod tests {
         let got = within("1 MiB of line ends", move || python_imports(src.as_bytes()));
         assert_eq!(got.0, vec![b"a".to_vec()]);
         assert!(got.1);
+    }
+
+    /// R85: a line is split at each `;` into statements, and each statement is
+    /// read from its first word. A `#` ends the rest of the line, so a `;` in a
+    /// comment starts nothing.
+    #[test]
+    fn a_semicolon_starts_a_new_statement() {
+        let table: &[(&str, &[&str])] = &[
+            ("import os; import pkg.m\n", &["os", "pkg.m"]),
+            ("x = 1; import a\n", &["a"]),
+            (
+                "import a; from b import c; import d\n",
+                &["a", "b", "b.c", "d"],
+            ),
+            ("import a;import b;\n", &["a", "b"]),
+            ("import a ; import b\n", &["a", "b"]),
+            ("import a;\n", &["a"]),
+            (
+                "from a import b; from c import d\n",
+                &["a", "a.b", "c", "c.d"],
+            ),
+            // A statement that is no import is skipped up to its `;`.
+            ("f(x); import a\n", &["a"]),
+            ("importlib.import_module('x'); import a\n", &["a"]),
+            ("import a; x = 1; import b\n", &["a", "b"]),
+            // A `;` in a comment starts nothing.
+            ("import a  # x; import b\n", &["a"]),
+            ("# x; import b\n", &[]),
+            ("x = 1  # y; import b\nimport a\n", &["a"]),
+            // A statement after a list in parentheses, and a continuation.
+            (
+                "from a import (b,\n    c); import d\n",
+                &["a", "a.b", "a.c", "d"],
+            ),
+            ("import a, \\\n    b; import c\n", &["a", "b", "c"]),
+            // The line end still ends a statement, with `\r` and `\r\n` too.
+            ("import a\r\nimport b; import c\r\n", &["a", "b", "c"]),
+            ("import a;\rimport b\r", &["a", "b"]),
+        ];
+        for (src, want) in table {
+            assert_eq!(imports(src), strs(want), "{src:?}");
+            assert!(!cut(src), "{src:?}");
+        }
+        // A `;` inside a string starts a statement too: the scan reads no string
+        // (a known false link, as for a docstring), and a `#` in a string hides
+        // the rest of its line (a miss).
+        assert_eq!(imports("s = 'a; import b'\n"), strs(&["b"]));
+        assert_eq!(imports("s = '#'; import a\n"), Vec::<String>::new());
+    }
+
+    /// The bounds hold when many statements share a line: each statement counts
+    /// as a line, and the names of one statement are counted apart from the next.
+    #[test]
+    fn the_bounds_hold_for_statements_on_one_line() {
+        let one_line = "import a;".repeat(MAX_IMPORT_LINES + 1);
+        let got = imports(&one_line);
+        assert_eq!(got.len(), MAX_IMPORT_LINES);
+        assert!(cut(&one_line));
+        assert!(!cut(&"import a;".repeat(MAX_IMPORT_LINES)));
+        // The names of a statement are 256 at most, and the next one starts again.
+        let list = (0..300)
+            .map(|i| format!("a{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let src = format!("import {list}; import b\n");
+        assert_eq!(imports(&src).len(), MAX_NAMES_PER_LINE + 1);
+        assert!(cut(&src));
+        // 1 MiB of `;` is no statement, and 1 MiB of `;` and `import` words is
+        // bounded.
+        within("1 MiB of semicolons", || {
+            assert!(scan(&b";".repeat(1 << 20)).is_empty());
+            assert!(!cut(&";".repeat(1 << 20)));
+            let words = "import;".repeat((1 << 20) / 7);
+            assert!(scan(words.as_bytes()).is_empty());
+            let many = "import a;".repeat((1 << 20) / 9);
+            let got = python_imports(many.as_bytes());
+            assert_eq!(got.0.len(), MAX_IMPORT_LINES);
+            assert!(got.1);
+        });
     }
 
     /// An import that sits in a docstring is accepted: the scan reads lines and

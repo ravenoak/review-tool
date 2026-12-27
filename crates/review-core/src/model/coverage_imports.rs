@@ -564,6 +564,21 @@ mod tests {
         assert!(incomplete(&m, "pkg/m.py").is_empty());
     }
 
+    /// R85: a second statement after a `;` is read, so `import os; import pkg.m`
+    /// links the module. A `;` in a comment starts nothing.
+    #[test]
+    fn a_statement_after_a_semicolon_links_the_module() {
+        let s = with_module(&[("tests/test_other.py", f("import os; import pkg.m\n"))]);
+        let (m, reads) = reads_of(&s, &Options::default());
+        assert_eq!(reads, 1);
+        assert_eq!(test_nodes(&m), ["tests/test_other.py"]);
+        assert_eq!(cov(&m, "pkg/m.py").links, 1);
+        assert!(incomplete(&m, "pkg/m.py").is_empty());
+        let s = with_module(&[("tests/test_other.py", f("import os  # x; import pkg.m\n"))]);
+        let m = model(&s, &Options::default());
+        assert_eq!(cov(&m, "pkg/m.py").links, 0);
+    }
+
     /// A symlink and a submodule named like tests are never read.
     #[test]
     fn a_symlink_named_test_x_py_is_never_read() {
