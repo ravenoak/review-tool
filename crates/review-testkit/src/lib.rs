@@ -23,32 +23,34 @@ pub use deadline::with_timeout;
 
 pub use scenarios::{
     BAD_CONFIG_CODES, BASIC_HEAD_BYTES, BASIC_PATH, BIDI_PATH, CONFIG_AT_BASE, CONFIG_AT_FORK,
-    CONFIG_AT_HEAD, CONFIG_MOVED_ON_BASE, CONFIG_PATH, EMPTY_BLOB_OID, GITLINK_OID,
+    CONFIG_AT_HEAD, CONFIG_MOVED_ON_BASE, CONFIG_PATH, EMPTY_BLOB_OID, Ent, GITLINK_OID,
     GOVERNANCE_CONFIG_AT_BASE, GOVERNANCE_CONFIG_AT_HEAD, HOSTILE_CONFIG_PATH, HOSTILE_DIR_ENTRY,
     HOSTILE_FILE_ENTRY, LOCKFILE_UNPROVABLE_CAP, LYING_DIR_PATH, LYING_FILE_PATH,
     LYING_MOVED_INNER, LYING_MOVED_PATH, LYING_RULES_CONFIG, Lie, MARKER_ATTRIBUTES, ODD_DIR_ADDED,
     ODD_DIR_DELETED, ODD_DIR_MODIFIED, PARENT_CONFIG, POISONED_COMMITTED_ATTRIBUTES,
     POISONED_PAYLOAD, POISONED_REPO_DIR, POISONED_SENTINEL, PoisonedPaths, RAISING_CONFIG,
-    REPLACE_ORIGINAL, REPLACE_PATH, Shared, TRAP_SENTINEL, TRUNK_CONFIG, TreeEnt,
-    UNION_CONFIG_AT_BASE, UNION_CONFIG_AT_FORK, UNION_CONFIG_AT_TRUNK, WIDE_CHANGED, WIDE_DIR,
-    annotated_tag, attributes_in_base, attributes_in_head, bad_config, bad_config_bytes, bare,
-    basename_and_limit, bidi, bidi_added_line, bidi_variant, binary_modified,
-    config_gitlink_parent, config_in_base, config_in_head_only, config_moved_after_fork,
-    config_only_in_head, config_symlink, config_symlinked_parent, config_trap, corrupt_base,
-    corrupt_rules, deep_chain, deep_chains, deleted, dir_file_swap, directory_rename,
-    distinct_garbage_rules, diverged, empty_file_added, empty_file_renamed, eq_classes,
-    exact_lock_renames, exact_renames_into_lock_names, file_to_symlink, generated_markers,
+    REPLACE_ORIGINAL, REPLACE_PATH, Repeat, SIBLINGS_CHANGED, SIBLINGS_DIR, Shared, TRAP_SENTINEL,
+    TRUNK_CONFIG, TreeEnt, UNION_CONFIG_AT_BASE, UNION_CONFIG_AT_FORK, UNION_CONFIG_AT_TRUNK,
+    WIDE_CHANGED, WIDE_DIR, annotated_tag, attributes_in_base, attributes_in_head, bad_config,
+    bad_config_bytes, bare, basename_and_limit, bidi, bidi_added_line, bidi_variant,
+    binary_modified, config_gitlink_parent, config_in_base, config_in_head_only,
+    config_moved_after_fork, config_only_in_head, config_symlink, config_symlinked_parent,
+    config_trap, corrupt_base, corrupt_rules, deep_chain, deep_chains, deleted, dir_file_swap,
+    directory_rename, distinct_garbage_rules, diverged, duplicate_names, duplicate_siblings,
+    empty_file_added, empty_file_renamed, eq_classes, exact_lock_renames,
+    exact_renames_into_lock_names, file_to_symlink, generated_markers,
     governance_and_config_change, hostile_config_at_explicit_base, hostile_config_at_merge_base,
     hostile_config_entry, hostile_config_parent, hostile_dir_modes, hostile_tree,
     hostile_tree_diff, hostile_tree_swap, identical, large_blob, lfs_pointer, lock_binary_blob,
     lock_comment_blob, lock_pointer_blob, lockfile_and_generated, lockfile_baseline,
     lockfile_new_source, lockfile_unprovable, long_path, lying_commit_graph,
-    lying_dir_modifications, lying_rules, many_directories, many_renames,
+    lying_dir_modifications, lying_rules, lying_siblings, many_directories, many_renames,
     mechanical_group_with_deviant, mode_and_edit, mode_only, mode_spellings, moved_items, non_utf8,
-    odd_modes, odd_paths, parse_reasons, poisoned, poisoned_in, poisoned_paths, raw_byte_path,
-    reftable, rename_edit, rename_pure, replace_ref, rules_union, sha256, shallow,
-    shared_blob_pair, shared_rules, stack, submodule_added, symlink_added, tree_scenario,
-    unrelated, unsorted_tree, whitespace_changes, wide_directory, with_alternates, with_grafts,
+    odd_modes, odd_paths, ordered_root, parse_reasons, poisoned, poisoned_in, poisoned_paths,
+    raw_byte_path, reftable, rename_edit, rename_pure, replace_ref, rules_union, sha256, shallow,
+    shared_blob_pair, shared_rules, shared_sibling_dirs, siblings_in_order, stack, submodule_added,
+    symbols, symlink_added, tree_scenario, unrelated, unsorted_tree, uses, whitespace_changes,
+    wide_directory, wide_siblings, with_alternates, with_grafts,
 };
 
 const AUTHOR_NAME: &str = "Fixture Author";
@@ -313,6 +315,8 @@ pub fn openable_scenarios() -> Vec<(&'static str, Scenario)> {
         ),
         ("parse_reasons", parse_reasons()),
         ("moved_items", moved_items()),
+        ("symbols", symbols()),
+        ("uses", uses()),
     ]
 }
 
@@ -411,6 +415,8 @@ pub fn git_safe_scenarios() -> Vec<(&'static str, Scenario)> {
         ),
         ("parse_reasons", parse_reasons()),
         ("moved_items", moved_items()),
+        ("symbols", symbols()),
+        ("uses", uses()),
     ]
 }
 

@@ -179,8 +179,68 @@ expression: redact(out.stdout_text())
       ]
     }
   ],
-  "nodes": [],
-  "edges": [],
+  "nodes": [
+    {
+      "kind": "changed_symbol",
+      "id": "600eefee8aabda1b8325fe5da6b628398848f25e4cfb8b13518eb4c190ad7f41",
+      "path": "src/lib.rs",
+      "path_bytes_hex": "7372632f6c69622e7273",
+      "state": "added",
+      "name": "two",
+      "name_bytes_hex": "74776f",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 1,
+      "len": 1
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "de40a92c3fb53c706e8693887d3fcb2a99ddc3d9c761478073fe586bcb0618df",
+      "path": "src/proto.pb.rs",
+      "path_bytes_hex": "7372632f70726f746f2e70622e7273",
+      "state": "added",
+      "name": "B",
+      "name_bytes_hex": "42",
+      "symbol_kind": "struct",
+      "lang": "rust",
+      "side": "new",
+      "start": 2,
+      "len": 1
+    }
+  ],
+  "edges": [
+    {
+      "kind": "defines",
+      "from": "5003af81c144eeaad0703fd9298245ce881ea01aab04d04bb4445c4f15f05995",
+      "to": "de40a92c3fb53c706e8693887d3fcb2a99ddc3d9c761478073fe586bcb0618df",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 5,
+          "side": "new",
+          "start": 2,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "c5bded58793dba12b290671bc2dd20927972fd734b30efa4e27f45df70bc9a9f",
+      "to": "600eefee8aabda1b8325fe5da6b628398848f25e4cfb8b13518eb4c190ad7f41",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 4,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    }
+  ],
   "graph": {
     "incomplete": []
   },

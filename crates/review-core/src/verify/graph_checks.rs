@@ -4,28 +4,55 @@
 //! it reads every count before it walks or allocates for what the count
 //! measures: edges, nodes, the entries of `graph.incomplete`, and the spans of
 //! an edge. The model is hostile, so a list that is longer than the engine
-//! could have made is refused by its length. `check_move_bytes` is the one
-//! check that reads blobs, and it runs after the per-file checks of step 4, so
-//! the hunks its spans lie in were validated against the same blobs.
+//! could have made is refused by its length. `check_graph_bytes` is the one
+//! check that reads blobs (`graph_move_bytes`, the range and the id of a symbol,
+//! `graph_uses_text`), and it runs after the per-file checks of step 4, so the
+//! hunks its spans lie in were validated against the same blobs. It reads each
+//! side of a file once for all three.
 //!
 //! Whether an edge or a node should exist, and `graph.incomplete`, are the
-//! recompute's to say.
+//! recompute's to say. So are the ordinal in a symbol id (the check tries the
+//! ordinals the text allows, within a budget of hashes), the lines a definition
+//! really has, and whether a line that holds the name of a symbol is a use of it.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use sha2::{Digest, Sha256};
 
 use super::*;
+use crate::changes::MAX_PATH_BYTES;
 use crate::escape_text;
 use crate::model::governs::MAX_DOCS_PER_HUNK;
 use crate::model::graph::{
-    DocState, Edge, EdgeKind, Span, SpanSide, doc_id, provenance_allowed, span_side,
+    DocState, Edge, EdgeKind, Language, MAX_NAME_BYTES, MAX_SYMBOL_EDGES, MAX_SYMBOL_NODES, Node,
+    NodeKind, Span, SpanSide, SymKind, SymbolFields, doc_id, provenance_allowed, span_side,
+    symbol_id,
 };
 use crate::model::items::{MAX_EVIDENCE_ITEMS, MAX_MOVE_ITEMS, trimmed_lines};
+use crate::model::uses::{MAX_EDGES_PER_NODE_DIR, MAX_EVIDENCE_SITES};
 use crate::model::whitespace::line_starts;
 
-/// The codes `graph.incomplete` may hold (R73), in order.
-const KNOWN_INCOMPLETE: [&str; 4] = ["bad_object", "dir_entries", "docs_per_hunk", "move_items"];
+/// The codes `graph.incomplete` may hold (R73, R81), in order.
+const KNOWN_INCOMPLETE: [&str; 17] = [
+    "bad_object",
+    "dir_entries",
+    "docs_per_hunk",
+    "move_items",
+    "symbols_links",
+    "symbols_names",
+    "symbols_nodes",
+    "symbols_walk",
+    "uses_bytes",
+    "uses_candidates",
+    "uses_edges",
+    "uses_edges_per_node",
+    "uses_files",
+    "uses_parse_budget",
+    "uses_paths",
+    "uses_records",
+    "uses_unparsed",
+];
 
 /// Most spans of one edge: two for each of at most 32 item pairs (R69).
 const MAX_SPANS: usize = 2 * MAX_EVIDENCE_ITEMS;
@@ -42,7 +69,26 @@ const MAX_SPANS: usize = 2 * MAX_EVIDENCE_ITEMS;
 ///   item, of two lines or more, inside the old range of the hunk it is `from`,
 ///   and no two items share a line. So the edges from a hunk are at most half
 ///   its old lines, and the edges in all are at most `MAX_PAIRS`.
+/// - A `defines` edge is one (hunk, symbol node) pair, so there are at most
+///   hunks times symbol nodes of them, and the engine keeps at most
+///   `MAX_SYMBOL_EDGES` (R77).
+/// - A `uses` edge leaves a symbol node and a node has at most
+///   `MAX_EDGES_PER_NODE_DIR` of them (R78), so there are at most that many for
+///   each symbol node, and the engine keeps at most `MAX_SYMBOL_EDGES` of
+///   `defines` and `uses` together. The bound is the sum of the two bounds: the
+///   count of each kind is read in the loop.
 fn edge_cap(model: &Model) -> usize {
+    let symbols = model
+        .nodes
+        .iter()
+        .filter(|n| n.kind != NodeKind::Doc)
+        .count();
+    let defines = symbols
+        .saturating_mul(model.hunks.len())
+        .min(MAX_SYMBOL_EDGES);
+    let uses = symbols
+        .saturating_mul(MAX_EDGES_PER_NODE_DIR)
+        .min(MAX_SYMBOL_EDGES);
     let moves = model
         .hunks
         .iter()
@@ -53,14 +99,13 @@ fn edge_cap(model: &Model) -> usize {
         .len()
         .saturating_mul(1 + MAX_DOCS_PER_HUNK)
         .saturating_add(moves)
+        .saturating_add(defines)
+        .saturating_add(uses)
 }
 
 /// Most item pairs of all `moved_from` edges together: each pair spends two of
 /// the `MAX_MOVE_ITEMS` items the engine keeps (R71).
 const MAX_PAIRS: usize = MAX_MOVE_ITEMS / 2;
-
-/// The spans that want the bytes of one side of a file: `(slot, start, len)`.
-type Wanted = BTreeMap<(usize, SpanSide), Vec<(usize, usize, usize)>>;
 
 /// The order of edges (R68): kind rank, `from`, `to`.
 fn edge_key(e: &Edge) -> (u8, &str, &str) {
@@ -88,7 +133,8 @@ fn inside(s: &Span, h: &ModelHunk) -> bool {
 }
 
 /// The checks that read the model alone: `graph_order`, `graph_self_edge`,
-/// `graph_provenance`, `graph_endpoint`, `graph_span` and `graph_doc`.
+/// `graph_provenance`, `graph_endpoint`, `graph_span`, `graph_edge_count`,
+/// `graph_doc` and `graph_symbol`.
 ///
 /// Linear in the nodes, the edges and their spans, each of which is bounded
 /// before it is walked. The work holds no allocation sized by a model value but
@@ -97,13 +143,42 @@ fn inside(s: &Span, h: &ModelHunk) -> bool {
 pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
     let (nodes, edges) = (&model.nodes, &model.edges);
 
-    // Counts first.
+    // Counts first. No model has more nodes than twice the cap of a kind, and the
+    // docs that its hunks allow (R72, R77): the length alone refuses the rest,
+    // before any node is read, even to be counted.
+    let most =
+        (2 * MAX_SYMBOL_NODES).saturating_add(model.hunks.len().saturating_mul(MAX_DOCS_PER_HUNK));
+    if nodes.len() > most {
+        return Err(fail(
+            "graph_doc",
+            format!("{} nodes, at most {most}", nodes.len()),
+        ));
+    }
     let cap = edge_cap(model);
     if edges.len() > cap {
         return Err(fail(
             "graph_span",
             format!("{} edges, at most {cap}", edges.len()),
         ));
+    }
+    // No more symbol nodes of a kind than the engine makes (R77), counted before
+    // any node is read: there is one pass over the nodes, none of which is
+    // decoded.
+    let (mut changed, mut affected) = (0usize, 0usize);
+    for n in nodes {
+        match n.kind {
+            NodeKind::ChangedSymbol => changed += 1,
+            NodeKind::AffectedSymbol => affected += 1,
+            NodeKind::Doc => {}
+        }
+    }
+    for (count, what) in [(changed, "changed_symbol"), (affected, "affected_symbol")] {
+        if count > MAX_SYMBOL_NODES {
+            return Err(fail(
+                "graph_symbol",
+                format!("{count} {what} nodes, at most {MAX_SYMBOL_NODES}"),
+            ));
+        }
     }
     // A node exists only if an edge uses it (R72), so there are no more nodes
     // than edges.
@@ -119,6 +194,27 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
             "graph_order",
             format!("incomplete, {} entries", incomplete.len()),
         ));
+    }
+
+    // At most `MAX_EDGES_PER_NODE_DIR` `uses` edges out of a node and into a
+    // node (R78, R80), counted before any other walk of the edges. The maps hold
+    // at most one entry for each edge, which the cap above has bounded.
+    let (mut out_of, mut into): (HashMap<&str, usize>, HashMap<&str, usize>) =
+        (HashMap::new(), HashMap::new());
+    for e in edges.iter().filter(|e| e.kind == EdgeKind::Uses) {
+        for (counts, what, id) in [
+            (&mut out_of, "from a node", &e.from),
+            (&mut into, "to a node", &e.to),
+        ] {
+            let n = counts.entry(id.as_str()).or_insert(0);
+            *n += 1;
+            if *n > MAX_EDGES_PER_NODE_DIR {
+                return Err(fail(
+                    "graph_edge_count",
+                    format!("{n} uses edges {what}, at most {MAX_EDGES_PER_NODE_DIR}"),
+                ));
+            }
+        }
     }
 
     // Order: strictly increasing, which is sorted and without repeats.
@@ -153,12 +249,15 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
     let mut pairs = 0usize;
 
     for (i, e) in edges.iter().enumerate() {
-        // The length of the evidence, before a span of it is read.
+        // The length of the evidence, before a span of it is read. A `uses`
+        // edge shows at most one span for each of 32 sites (R78).
         let spans = e.evidence.len();
-        if spans > MAX_SPANS {
+        let uses = e.kind == EdgeKind::Uses;
+        let most = if uses { MAX_EVIDENCE_SITES } else { MAX_SPANS };
+        if spans > most {
             return Err(fail(
                 "graph_span",
-                format!("edge {i}: {spans} spans, at most {MAX_SPANS}"),
+                format!("edge {i}: {spans} spans, at most {most}"),
             ));
         }
         if e.from == e.to {
@@ -168,17 +267,35 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
             return Err(fail("graph_provenance", format!("edge {i}")));
         }
 
-        // Endpoints: hunk to hunk, except that `governs` is from a doc node.
-        // `scope` belongs to `governs` alone.
+        // Endpoints: hunk to hunk, except that `governs` is from a doc node,
+        // `defines` is from a hunk to a changed symbol and `uses` is from a
+        // changed or an affected symbol to a changed symbol. `scope` belongs to
+        // `governs` alone.
         let governs = e.kind == EdgeKind::Governs;
+        let defines = e.kind == EdgeKind::Defines;
         if e.scope.is_some() != governs {
             return Err(fail("graph_endpoint", format!("edge {i}: scope")));
         }
+        // A node of one of the kinds the edge needs, and it is used.
+        let mut node_of = |id: &str, kinds: &[NodeKind], what: &str| match node_at
+            .get(id)
+            .filter(|&&n| kinds.contains(&nodes[n].kind))
+        {
+            Some(&n) => {
+                used[n] = true;
+                Ok(())
+            }
+            None => Err(fail("graph_endpoint", format!("edge {i}: {what}"))),
+        };
         let from_hunk = if governs {
-            let Some(&n) = node_at.get(e.from.as_str()) else {
-                return Err(fail("graph_endpoint", format!("edge {i}: from")));
-            };
-            used[n] = true;
+            node_of(&e.from, &[NodeKind::Doc], "from")?;
+            None
+        } else if uses {
+            node_of(
+                &e.from,
+                &[NodeKind::ChangedSymbol, NodeKind::AffectedSymbol],
+                "from",
+            )?;
             None
         } else {
             let Some(&h) = hunks.get(e.from.as_str()) else {
@@ -186,9 +303,40 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
             };
             Some(h)
         };
-        let Some(&to_hunk) = hunks.get(e.to.as_str()) else {
-            return Err(fail("graph_endpoint", format!("edge {i}: to")));
+        let to_hunk = if defines || uses {
+            node_of(&e.to, &[NodeKind::ChangedSymbol], "to")?;
+            None
+        } else {
+            let Some(&h) = hunks.get(e.to.as_str()) else {
+                return Err(fail("graph_endpoint", format!("edge {i}: to")));
+            };
+            Some(h)
         };
+
+        // Evidence of a `uses` edge: one one-line span on the new side of a
+        // changed file for each of at most 32 sites, and no more than the total.
+        // A site in an unchanged file has no span, so none is fine. The exact
+        // line is the recompute's to say.
+        if uses {
+            if e.evidence_total == 0 || spans > e.evidence_total {
+                return Err(fail(
+                    "graph_span",
+                    format!("edge {i}: {spans} spans, total {}", e.evidence_total),
+                ));
+            }
+            for (j, s) in e.evidence.iter().enumerate() {
+                let fits = s.side == SpanSide::New
+                    && s.len == 1
+                    && model
+                        .files
+                        .get(s.file)
+                        .is_some_and(|f| f.new_path_bytes_hex.is_some());
+                if !fits {
+                    return Err(fail("graph_span", format!("edge {i}, span {j}: use site")));
+                }
+            }
+            continue;
+        }
 
         // Evidence.
         let moved = e.kind == EdgeKind::MovedFrom;
@@ -223,7 +371,7 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
                 let (side, hunk) = if j % 2 == 0 {
                     (SpanSide::Old, from_hunk)
                 } else {
-                    (SpanSide::New, Some(to_hunk))
+                    (SpanSide::New, to_hunk)
                 };
                 s.side == side && s.len >= 2 && hunk.is_some_and(|h| inside(s, h))
             } else {
@@ -231,7 +379,7 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
                 // that hunk: the engine's own function (R70, R72).
                 let on =
                     |h: &ModelHunk| inside(s, h) && s.side == span_side(h, model.files.get(h.file));
-                from_hunk.is_some_and(on) || on(to_hunk)
+                from_hunk.is_some_and(on) || to_hunk.is_some_and(on)
             };
             if !fits {
                 return Err(bad("outside its hunk"));
@@ -242,36 +390,95 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
     check_docs(model, &used)
 }
 
-/// `graph_doc`: each node is used by an edge, its id is the hash of its path
-/// bytes, its path text is the escape of them, and its state follows the
-/// files (R72).
+/// The files by the exact bytes of their paths, the old and the new. A path
+/// belongs to one file (step 2), and both spellings are lowercase hex, so equal
+/// text is equal bytes.
+struct Homes<'a> {
+    old: HashMap<&'a str, usize>,
+    new: HashMap<&'a str, usize>,
+}
+
+impl<'a> Homes<'a> {
+    fn new(model: &'a Model) -> Homes<'a> {
+        let by = |hex: fn(&ModelFile) -> &Option<String>| -> HashMap<&'a str, usize> {
+            model
+                .files
+                .iter()
+                .enumerate()
+                .filter_map(|(i, f)| Some((hex(f).as_deref()?, i)))
+                .collect()
+        };
+        Homes {
+            old: by(|f| &f.old_path_bytes_hex),
+            new: by(|f| &f.new_path_bytes_hex),
+        }
+    }
+
+    /// The file that has this path on this side.
+    fn of(&self, path_hex: &str, side: SpanSide) -> Option<usize> {
+        match side {
+            SpanSide::Old => &self.old,
+            SpanSide::New => &self.new,
+        }
+        .get(path_hex)
+        .copied()
+    }
+}
+
+/// `graph_doc`: each node is used by an edge, its path text is the escape of its
+/// path bytes, and the fields that fit its kind are present. The hex of the path
+/// is bounded before it is decoded: a path is at most `MAX_PATH_BYTES` for a
+/// changed file and for the unchanged files the engine scans (R38, R79), and a doc
+/// adds its own name, so twice the bound is more than any node holds. A `doc`
+/// node's id is the hash of its path bytes, and its state follows the files
+/// (R72). A symbol node has its R77 fields, and its state is one of the symbol
+/// ones; `check_symbol` takes it from there.
 fn check_docs(model: &Model, used: &[bool]) -> Result<(), Error> {
     if model.nodes.is_empty() {
         return Ok(());
     }
-    // The files by the exact bytes of their old path. A path belongs to one
-    // file (step 2), and both spellings are lowercase hex, so equal text is
-    // equal bytes.
-    let by_old: HashMap<&str, &ModelFile> = model
-        .files
-        .iter()
-        .filter_map(|f| Some((f.old_path_bytes_hex.as_deref()?, f)))
-        .collect();
+    let homes = Homes::new(model);
     for (i, n) in model.nodes.iter().enumerate() {
         let bad = |what: &str| fail("graph_doc", format!("node {i}: {what}"));
         if !used.get(i).copied().unwrap_or(false) {
             return Err(bad("no edge"));
         }
+        if n.path_bytes_hex.len() > 2 * MAX_NODE_PATH_BYTES {
+            return Err(bad("path_bytes_hex"));
+        }
         let Some(bytes) = unhex(&n.path_bytes_hex).filter(|b| !b.is_empty()) else {
             return Err(bad("path_bytes_hex"));
         };
-        if n.id != doc_id(&bytes) {
-            return Err(bad("id"));
-        }
         if n.path != escape_text(&bytes) {
             return Err(bad("path"));
         }
-        let state = match by_old.get(n.path_bytes_hex.as_str()) {
+        if n.kind != NodeKind::Doc {
+            // A changed symbol is `added`, `modified` or `removed`, an affected
+            // one `unchanged`.
+            let fits = match n.kind {
+                NodeKind::ChangedSymbol => matches!(
+                    n.state,
+                    DocState::Added | DocState::Modified | DocState::Removed
+                ),
+                _ => n.state == DocState::Unchanged,
+            };
+            let Some(s) = n.symbol.as_ref().filter(|_| fits) else {
+                return Err(bad("symbol fields"));
+            };
+            check_symbol(model, &homes, i, n, s, &bytes)?;
+            continue;
+        }
+        if n.symbol.is_some() {
+            return Err(bad("symbol fields on a doc"));
+        }
+        if n.id != doc_id(&bytes) {
+            return Err(bad("id"));
+        }
+        let state = match homes
+            .old
+            .get(n.path_bytes_hex.as_str())
+            .and_then(|&k| model.files.get(k))
+        {
             None => DocState::Unchanged,
             Some(f) if matches!(f.status.as_str(), "deleted" | "renamed") => DocState::Deleted,
             Some(_) => DocState::Modified,
@@ -283,39 +490,306 @@ fn check_docs(model: &Model, used: &[bool]) -> Result<(), Error> {
     Ok(())
 }
 
-/// `graph_move_bytes`: the old span and the new span of each item pair of a
-/// `moved_from` edge hold the same bytes once ASCII white space is trimmed at
-/// both ends (R71, R74). The bytes come from the blobs, each read once for a
-/// file side, with the engine's own line starts and trim.
+/// `graph_symbol`, from the model alone: the id is a lowercase SHA-256, the name
+/// is at most 256 bytes (the hex is bounded before it is decoded), not empty, and
+/// its text is the escape of its bytes (I3); the language is the one of the path
+/// that names the file, the kind is one of that language's, a removed symbol is on
+/// the old side and every other on the new, the range is one line or more and does
+/// not wrap, and a changed symbol lies in a changed file, on the side it names.
 ///
-/// A side whose blob is not reachable is skipped, and the pair with it: a
-/// symlink, a submodule, an entry that lies about its object, a blob over
-/// `max_blob_bytes`. An unreadable blob is `blob_unreadable`, as everywhere in
-/// step 4. It runs after `check_graph`, which has bounded the number of spans
-/// (at most 32 pairs for an edge, 50,000 in all) and put each inside a hunk.
-pub(super) fn check_move_bytes(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> {
-    // (edge, item, old span, new span), and for each side of a file the spans
-    // that want its bytes: (slot, start, len), slot 2p for old and 2p + 1 for
+/// The enums close the sets of `symbol_kind`, `side`, `state` and `lang` in a
+/// model of Rust types, so a value outside them cannot be built. Whether the id is
+/// the hash of the node's own fields (the ordinal is not in the node) and whether
+/// the range lies inside the text need the file: `check_graph_bytes` does that.
+/// What stays with the recompute is the ordinal, the lines the definition
+/// really has, and whether the symbol exists at all.
+fn check_symbol(
+    model: &Model,
+    homes: &Homes,
+    i: usize,
+    n: &Node,
+    s: &SymbolFields,
+    path: &[u8],
+) -> Result<(), Error> {
+    let bad = |what: &str| fail("graph_symbol", format!("node {i}: {what}"));
+    if n.id.len() != 64 || !n.id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(bad("id"));
+    }
+    if s.name_bytes_hex.len() > 2 * MAX_NAME_BYTES {
+        return Err(bad("name over 256 bytes"));
+    }
+    let Some(name) = unhex(&s.name_bytes_hex) else {
+        return Err(bad("name_bytes_hex"));
+    };
+    if name.is_empty() {
+        return Err(bad("no name"));
+    }
+    if s.name != escape_text(&name) {
+        return Err(bad("name"));
+    }
+    // The language of the path that names the file: its new path, else its old
+    // one (R57). A node at the old path of a renamed file is named by the new.
+    let file = homes
+        .new
+        .get(n.path_bytes_hex.as_str())
+        .or_else(|| homes.old.get(n.path_bytes_hex.as_str()))
+        .and_then(|&k| model.files.get(k));
+    let other = file
+        .and_then(|f| f.new_path_bytes_hex.as_deref())
+        .filter(|h| *h != n.path_bytes_hex);
+    let naming = match other {
+        Some(h) => Cow::Owned(unhex(h).ok_or_else(|| bad("language"))?),
+        None => Cow::Borrowed(path),
+    };
+    if language_for_path(&naming) != Some(s.lang) {
+        return Err(bad("language"));
+    }
+    let fits = match s.lang {
+        Language::Rust => s.symbol_kind != SymKind::Class,
+        Language::Python => matches!(s.symbol_kind, SymKind::Function | SymKind::Class),
+    };
+    if !fits {
+        return Err(bad("kind"));
+    }
+    if (n.state == DocState::Removed) != (s.side == SpanSide::Old) {
+        return Err(bad("side"));
+    }
+    if s.len == 0 {
+        return Err(bad("len"));
+    }
+    if s.start.checked_add(s.len).is_none() {
+        return Err(bad("range"));
+    }
+    if n.kind == NodeKind::ChangedSymbol && homes.of(&n.path_bytes_hex, s.side).is_none() {
+        return Err(bad("not a changed file"));
+    }
+    Ok(())
+}
+
+// The work the blob stage may spend (R80). Tests lower them.
+#[cfg(test)]
+thread_local! {
+    static CAPS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((MAX_ID_HASHES, MAX_TEXT_SCAN)) };
+}
+
+/// The most SHA-256 hashes the search for the ordinal of a symbol id may spend in
+/// all. Past it the ids that are left are the recompute's. One hash costs about a
+/// microsecond, so this is a fifth of a second.
+const MAX_ID_HASHES: usize = 200_000;
+
+/// The most bytes of lines the `graph_uses_text` search may read in all, each
+/// span charged the bytes up to the end of the name, or the whole line when it
+/// holds none. An honest model, at 100,000 edges of 32 spans on lines of a few
+/// dozen bytes, is a half of this.
+const MAX_TEXT_SCAN: usize = 256 * 1024 * 1024;
+
+/// The longest path hex a node may carry, in bytes of path: twice the longest
+/// path of a changed file (R38), which the unchanged files the engine scans obey
+/// too and to which a doc adds its own name.
+const MAX_NODE_PATH_BYTES: usize = 2 * MAX_PATH_BYTES;
+
+/// `(id hashes, scan bytes)`, or what a test set.
+fn caps() -> (usize, usize) {
+    #[cfg(test)]
+    return CAPS.with(|c| c.get());
+    #[cfg(not(test))]
+    (MAX_ID_HASHES, MAX_TEXT_SCAN)
+}
+
+/// Sets the caps for this thread until it is dropped.
+#[cfg(test)]
+pub(super) struct Caps(());
+
+#[cfg(test)]
+impl Caps {
+    pub(super) fn set(hashes: usize, scan: usize) -> Caps {
+        CAPS.with(|c| c.set((hashes, scan)));
+        Caps(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for Caps {
+    fn drop(&mut self) {
+        CAPS.with(|c| c.set((MAX_ID_HASHES, MAX_TEXT_SCAN)));
+    }
+}
+
+/// The offset just past the first occurrence of `needle` in `hay`. Knuth, Morris
+/// and Pratt: linear in `hay`, whatever the two hold, and no allocation, because
+/// a name is at most `MAX_NAME_BYTES` bytes and the longest border of a prefix is
+/// shorter than that. A needle that is empty or longer than that finds nothing.
+pub(super) fn find_end(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > MAX_NAME_BYTES {
+        return None;
+    }
+    // `border[i]` is the length of the longest proper border of `needle[..=i]`.
+    let mut border = [0u8; MAX_NAME_BYTES];
+    let mut k = 0usize;
+    for i in 1..needle.len() {
+        while k > 0 && needle.get(i) != needle.get(k) {
+            k = usize::from(border.get(k - 1).copied().unwrap_or(0));
+        }
+        if needle.get(i) == needle.get(k) {
+            k += 1;
+        }
+        if let Some(slot) = border.get_mut(i) {
+            *slot = u8::try_from(k).unwrap_or(u8::MAX);
+        }
+    }
+    let mut k = 0usize;
+    for (i, b) in hay.iter().enumerate() {
+        while k > 0 && Some(b) != needle.get(k) {
+            k = usize::from(border.get(k - 1).copied().unwrap_or(0));
+        }
+        if Some(b) == needle.get(k) {
+            k += 1;
+        }
+        if k == needle.len() {
+            return Some(i + 1);
+        }
+    }
+    None
+}
+
+/// The bytes of line `line` (0-based), with its newline, or `None` past the end.
+fn line_at<'a>(blob: &'a [u8], starts: &[u32], line: usize) -> Option<&'a [u8]> {
+    let from = usize::try_from(*starts.get(line)?).ok()?;
+    let to = match line.checked_add(1).and_then(|n| starts.get(n)) {
+        Some(&s) => usize::try_from(s).ok()?,
+        None => blob.len(),
+    };
+    blob.get(from..to)
+}
+
+/// What one side of one file is wanted for.
+#[derive(Default)]
+struct Wants {
+    /// `moved_from` spans: (slot, start, len).
+    moves: Vec<(usize, usize, usize)>,
+    /// The symbol nodes that lie on this side.
+    symbols: Vec<usize>,
+    /// The `uses` edges with a span on this side, each once.
+    uses: Vec<usize>,
+}
+
+/// The sides of the files that some check wants, by file index and side.
+type Wanted = BTreeMap<(usize, SpanSide), Wants>;
+
+/// The first node of `members`, all of one kind, language and name on one side of
+/// one file, whose id is not `symbol_id` for any ordinal the text allows, or
+/// `None` if each has one, or the hash budget ended first.
+///
+/// The ordinal is the number of definitions of that kind and name before the
+/// node. The names of two definitions are two places in the text and do not
+/// overlap, so there are at most `text / name` of them, and an ordinal below that
+/// is the only kind there is. A group is searched once for all its nodes, so 20,000
+/// functions named `new` cost 20,000 hashes and not 200 million.
+fn wrong_id(
+    model: &Model,
+    members: &[usize],
+    (kind, lang, name_hex): (SymKind, Language, &str),
+    side: SpanSide,
+    text_len: usize,
+    budget: &mut usize,
+) -> Option<usize> {
+    let first = model.nodes.get(*members.first()?)?;
+    let (name, path) = (unhex(name_hex)?, unhex(&first.path_bytes_hex)?);
+    let bound = text_len.checked_div(name.len())?;
+    let mut want: HashMap<&str, usize> = members
+        .iter()
+        .filter_map(|&i| Some((model.nodes.get(i)?.id.as_str(), i)))
+        .collect();
+    for ordinal in 0..u32::try_from(bound).unwrap_or(u32::MAX) {
+        if want.is_empty() {
+            return None;
+        }
+        if *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        want.remove(symbol_id(lang, side, &path, kind, &name, ordinal).as_str());
+    }
+    want.values().min().copied()
+}
+
+/// The checks that read the text of a file, run with the blobs of step 4 and each
+/// side of a file read once for all of them:
+///
+/// - `graph_move_bytes`: the old span and the new span of each item pair of a
+///   `moved_from` edge hold the same bytes once ASCII white space is trimmed at
+///   both ends (R71, R74), with the engine's own line starts and trim.
+/// - `graph_symbol`: the range of a symbol node lies inside the lines of its side
+///   of its file (`start + len` is at most the line count), and its id is
+///   `symbol_id` of its own fields for some ordinal (see `wrong_id`; spent
+///   hashes leave the rest to the recompute).
+/// - `graph_uses_text`: for each evidence span of a `uses` edge, the line of the
+///   span on the new side of its file holds the bytes of the name of the target.
+///   For a removed target that is the old name, which a use that was not updated
+///   still spells. The check proves that the bytes occur on that line, not that
+///   the line is a use: a definition, a comment or a longer name that holds the
+///   bytes passes, and the recompute is what knows the site. Each span is charged
+///   the bytes read up to the end of the name, and the whole line when it is not
+///   there, against `MAX_TEXT_SCAN`.
+///
+/// A side whose blob is not reachable is skipped with what it holds: a symlink, a
+/// submodule, an entry that lies about its object, a blob over `max_blob_bytes`.
+/// An unreadable blob is `blob_unreadable`, as everywhere in step 4. It runs
+/// after `check_graph`, which has bounded the nodes, the edges and the spans of
+/// each (at most 32 pairs for a `moved_from` edge and 50,000 in all, at most 32
+/// sites for a `uses` edge), put each span inside its hunk or in a changed file,
+/// and decoded and bounded the name of each symbol, so nothing here allocates for
+/// a number of the model but the lists of what is wanted, each at most the size of
+/// the model's own.
+pub(super) fn check_graph_bytes(repo: &Repo, model: &Model, opts: &Options) -> Result<(), Error> {
+    let (mut hashes_left, mut scan_left) = caps();
+    let homes = Homes::new(model);
+    // (edge, item, old span, new span), and for each side of a file what wants
+    // its bytes: for the pairs, (slot, start, len), slot 2p for old and 2p + 1 for
     // new.
     let mut pairs: Vec<(usize, usize, Span, Span)> = Vec::new();
     let mut wanted: Wanted = BTreeMap::new();
     for (i, e) in model.edges.iter().enumerate() {
-        if e.kind != EdgeKind::MovedFrom {
-            continue;
-        }
-        for (k, pair) in e.evidence.as_chunks::<2>().0.iter().enumerate() {
-            let p = pairs.len();
-            for (slot, s) in [(2 * p, pair[0]), (2 * p + 1, pair[1])] {
-                wanted
-                    .entry((s.file, s.side))
-                    .or_default()
-                    .push((slot, s.start, s.len));
+        match e.kind {
+            EdgeKind::MovedFrom => {
+                for (k, pair) in e.evidence.as_chunks::<2>().0.iter().enumerate() {
+                    let p = pairs.len();
+                    for (slot, s) in [(2 * p, pair[0]), (2 * p + 1, pair[1])] {
+                        wanted
+                            .entry((s.file, s.side))
+                            .or_default()
+                            .moves
+                            .push((slot, s.start, s.len));
+                    }
+                    pairs.push((i, k, pair[0], pair[1]));
+                }
             }
-            pairs.push((i, k, pair[0], pair[1]));
+            EdgeKind::Uses => {
+                for s in e.evidence.iter().filter(|s| s.side == SpanSide::New) {
+                    let uses = &mut wanted.entry((s.file, SpanSide::New)).or_default().uses;
+                    if uses.last() != Some(&i) {
+                        uses.push(i);
+                    }
+                }
+            }
+            _ => {}
         }
     }
+    for (i, n) in model.nodes.iter().enumerate() {
+        if let Some(s) = n.symbol.as_ref().filter(|_| n.kind != NodeKind::Doc)
+            && let Some(file) = homes.of(&n.path_bytes_hex, s.side)
+        {
+            wanted.entry((file, s.side)).or_default().symbols.push(i);
+        }
+    }
+    let node_at: HashMap<&str, usize> = model
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.as_str(), i))
+        .collect();
     let mut hashes: Vec<Option<[u8; 32]>> = vec![None; pairs.len() * 2];
-    for ((file, side), spans) in wanted {
+    for ((file, side), w) in wanted {
         let Some(f) = model.files.get(file) else {
             continue;
         };
@@ -332,7 +806,7 @@ pub(super) fn check_move_bytes(repo: &Repo, model: &Model, opts: &Options) -> Re
         }
         let blob = read_side(repo, oid, opts, file)?;
         let starts = line_starts(&blob);
-        for (slot, start, len) in spans {
+        for (slot, start, len) in w.moves {
             let text = trimmed_lines(&blob, &starts, start, len);
             if text.is_empty() {
                 let (edge, item, ..) = pairs[slot / 2];
@@ -342,6 +816,64 @@ pub(super) fn check_move_bytes(repo: &Repo, model: &Model, opts: &Options) -> Re
                 ));
             }
             hashes[slot] = Some(Sha256::digest(text).into());
+        }
+
+        // The range of each symbol, and the ids of those of one kind and name
+        // together.
+        let mut groups: BTreeMap<(SymKind, Language, &str), Vec<usize>> = BTreeMap::new();
+        for &i in &w.symbols {
+            let Some(s) = model.nodes.get(i).and_then(|n| n.symbol.as_ref()) else {
+                continue;
+            };
+            if s.start
+                .checked_add(s.len)
+                .is_none_or(|end| end > starts.len())
+            {
+                return Err(fail("graph_symbol", format!("node {i}: past the file")));
+            }
+            groups
+                .entry((s.symbol_kind, s.lang, s.name_bytes_hex.as_str()))
+                .or_default()
+                .push(i);
+        }
+        for (key, members) in groups {
+            if let Some(i) = wrong_id(model, &members, key, side, blob.len(), &mut hashes_left) {
+                return Err(fail("graph_symbol", format!("node {i}: id")));
+            }
+        }
+
+        // The line of each use.
+        for &e in &w.uses {
+            let Some(edge) = model.edges.get(e) else {
+                continue;
+            };
+            let name = node_at
+                .get(edge.to.as_str())
+                .and_then(|&t| model.nodes.get(t))
+                .and_then(|t| t.symbol.as_ref())
+                .and_then(|s| unhex(&s.name_bytes_hex));
+            let Some(name) = name else {
+                continue;
+            };
+            for (j, s) in edge.evidence.iter().enumerate() {
+                if s.file != file || s.side != SpanSide::New {
+                    continue;
+                }
+                let bad =
+                    |what: &str| fail("graph_uses_text", format!("edge {e}, span {j}: {what}"));
+                let Some(line) = line_at(&blob, &starts, s.start) else {
+                    return Err(bad("line past the file"));
+                };
+                let found = find_end(line, &name);
+                let cost = found.unwrap_or(line.len());
+                if cost > scan_left {
+                    return Err(bad("scan budget"));
+                }
+                scan_left -= cost;
+                if found.is_none() {
+                    return Err(bad("no name on the line"));
+                }
+            }
         }
     }
     for (p, &(edge, item, ..)) in pairs.iter().enumerate() {

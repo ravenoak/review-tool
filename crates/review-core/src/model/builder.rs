@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
+use super::changed::{Changes, FileChanged, HunkRange, MAX_MODEL_LINKS, changed_symbols};
 use super::classify::{Flag, classify_files, finish_config, hunk_flags, with_content_flags};
 use super::facts::{self, SideFacts};
 use super::flags::{
@@ -12,12 +13,14 @@ use super::flags::{
     lock_not_compared, read_head_attrs,
 };
 use super::governs::{FilePaths, governs};
+use super::graph::defines_edges;
 use super::groups::{Meta, meta};
 use super::items::{Item, MAX_MOVE_ITEMS, items, move_edges, pair_items};
 use super::kinds::{self, Input, Relations};
 use super::language::{Language, language_for_path, unsupported_language};
 use super::moves::{Candidate, Side, candidate};
 use super::rules::read_rule_sources;
+use super::symbols::{self, Symbols};
 use super::whitespace::{byte_range, line_starts, whitespace_only};
 use super::{
     ContentKind, Model, ModelFile, ModelHunk, NotAnalyzed, Reason, Revisions, Rules,
@@ -58,6 +61,27 @@ thread_local! {
     /// A walk cap that replaces `facts::walk_cap` while it is `Some`, so a test
     /// can force `extract` to give up on a side.
     pub(crate) static WALK_CAP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// A room for the changed-symbol links of a model that replaces
+    /// `MAX_MODEL_LINKS` while it is `Some`, so a test can run it out.
+    pub(crate) static MODEL_LINKS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// One entry for each side `symbols::collect` ran on, on this thread.
+    pub(crate) static COLLECTED: std::cell::RefCell<Vec<Collected>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// What `symbols::collect` was given and found for one side: the room for
+/// records, and `(definitions, records, cut)` when it found symbols.
+#[cfg(test)]
+pub(crate) type Collected = (usize, Option<(usize, usize, bool)>);
+
+/// The most links the changed symbols of a model may have (R76). Tests can
+/// replace it.
+fn model_links() -> usize {
+    #[cfg(test)]
+    if let Some(cap) = MODEL_LINKS.with(|c| c.get()) {
+        return cap;
+    }
+    MAX_MODEL_LINKS
 }
 
 /// The most nodes a walk of a side of `len` bytes may visit (R62). Tests can
@@ -146,6 +170,14 @@ struct Work {
     /// (R71), and whether any was dropped.
     items_used: usize,
     items_dropped: bool,
+    /// The identifier records the symbol indexes of this model hold so far,
+    /// against `Options::max_index_records` (R75).
+    idents_used: usize,
+    /// The (hunk, definition) links the changed symbols of this model hold so
+    /// far, against `MAX_MODEL_LINKS` (R76).
+    links_used: usize,
+    /// Some pair had a side whose symbol walk failed (R81, `symbols_walk`).
+    symbols_walk: bool,
 }
 
 /// What the parse of a pair in a language gave: its reason (`None`: both sides
@@ -165,6 +197,21 @@ struct Parsed {
     items: Option<Rc<Vec<Item>>>,
     /// Items of the pair were dropped to fit that room.
     items_cut: bool,
+    /// The symbols of each side that parsed clean and whose walk finished (R75),
+    /// from the same parse as the facts (R62). Read by the changed-symbol stage
+    /// (R76).
+    old_symbols: Option<Rc<Symbols>>,
+    new_symbols: Option<Rc<Symbols>>,
+    /// The definitions the hunks of the pair change (R76), for the file numbers
+    /// of the pair's own hunks. A function of the pair and the language, so
+    /// every path that holds the pair shares it.
+    changed: Option<Rc<Changes>>,
+    /// A side that parsed clean has no symbols because its walk passed the cap:
+    /// `graph.incomplete` gets `symbols_walk` (R81).
+    symbols_walk: bool,
+    /// An index was cut at the record cap: `uses_records` when the model has a
+    /// changed name (R78).
+    idents_cut: bool,
 }
 
 /// What the facts proved about one line hunk of a pair.
@@ -565,6 +612,8 @@ fn parse_reason(
     // which is for work.
     let mut answer = None;
     let (mut old_facts, mut new_facts): (Option<SideFacts>, Option<SideFacts>) = (None, None);
+    let (mut old_symbols, mut new_symbols) = (None, None);
+    let (mut symbols_walk, mut idents_cut) = (false, false);
     let mut all_facts = true;
     for (is_old, side) in sides {
         let len = side.len() as u64;
@@ -584,12 +633,23 @@ fn parse_reason(
         // that passes the budget the side keeps its verdict, and the next side
         // and every later file are refused.
         work.parse_used += len;
+        // What is left of the model's identifier records (R75).
+        let room = opts.max_index_records.saturating_sub(work.idents_used);
         let (verdict, counters, got) =
             work.parsers
                 .parse_with(lang, side, Limits::DEFAULT, |tree| {
                     #[cfg(test)]
                     EXTRACTS.with(|c| c.set(c.get() + 1));
-                    facts::extract(lang, tree, side, side_walk_cap(side.len()))
+                    let cap = side_walk_cap(side.len());
+                    let syms = symbols::collect(lang, tree, side, cap, room);
+                    #[cfg(test)]
+                    COLLECTED.with(|c| {
+                        let seen = syms
+                            .as_ref()
+                            .map(|(s, cut)| (s.defs.len(), s.idents.len(), *cut));
+                        c.borrow_mut().push((room, seen));
+                    });
+                    (facts::extract(lang, tree, side, cap), syms)
                 });
         work.parse_used = work
             .parse_used
@@ -601,12 +661,21 @@ fn parse_reason(
             answer = Some(reason);
             break;
         }
-        let got = got.flatten();
+        // The verdict is clean here, so the closure ran.
+        let (got, syms) = got.unwrap_or_default();
         all_facts &= got.is_some();
+        symbols_walk |= syms.is_none();
+        let syms = syms.map(|(s, cut)| {
+            idents_cut |= cut;
+            work.idents_used = work.idents_used.saturating_add(s.idents.len());
+            Rc::new(s)
+        });
         if is_old {
             old_facts = got;
+            old_symbols = syms;
         } else {
             new_facts = got;
+            new_symbols = syms;
         }
     }
     // The proofs need every side that exists to have parsed clean (R62). The
@@ -625,14 +694,50 @@ fn parse_reason(
     } else {
         (None, false)
     };
+    // The links are charged once for a pair, when it is first parsed: paths
+    // that hold it share the result.
+    let changed = (old_symbols.is_some() || new_symbols.is_some()).then(|| {
+        let got = changed_symbols(
+            lang,
+            old_symbols.as_deref(),
+            new_symbols.as_deref(),
+            &unit.old,
+            &unit.new,
+            &hunk_ranges(unit),
+            model_links().saturating_sub(work.links_used),
+        );
+        work.links_used = work.links_used.saturating_add(got.links());
+        Rc::new(got)
+    });
     let parsed = Parsed {
         reason: answer,
         proofs,
         items,
         items_cut,
+        old_symbols,
+        new_symbols,
+        changed,
+        symbols_walk,
+        idents_cut,
     };
     work.parsed.insert(key, parsed.clone());
     parsed
+}
+
+/// The line ranges of each hunk of `unit`, for the changed symbols (R76).
+fn hunk_ranges(unit: &Unit) -> Vec<HunkRange> {
+    let to = |x: usize| u32::try_from(x).unwrap_or(u32::MAX);
+    unit.hunks
+        .iter()
+        .enumerate()
+        .map(|(i, h)| HunkRange {
+            index: to(i),
+            old_start: to(h.old_start),
+            old_len: to(h.old_len),
+            new_start: to(h.new_start),
+            new_len: to(h.new_len),
+        })
+        .collect()
 }
 
 /// The `(hunk, first line, line count)` of each hunk of `unit` that has lines on
@@ -803,6 +908,11 @@ pub(crate) fn build_model_inner(
     let mut inputs: Vec<Input> = Vec::new();
     // The removed and added items of every parsed file, for `moved_from` (R71).
     let mut move_items: Vec<Item> = Vec::new();
+    // The changed symbols of each file that has any (R76), for the nodes.
+    let mut changed_files: Vec<FileChanged> = Vec::new();
+    // Whether each file has the content it had (a mode change or an exact
+    // rename). Its head content is scanned like an unchanged file (R79).
+    let mut same_content: Vec<bool> = Vec::with_capacity(changes.len());
     let mut work = Work {
         lock_budget: LockBaselineBudget::new(lock_cap),
         parsers: Parsers::new(),
@@ -824,6 +934,7 @@ pub(crate) fn build_model_inner(
         if let Some(reason) = parsed.reason {
             not_analyzed.push((display_path(c).to_vec(), reason, index));
         }
+        work.symbols_walk |= parsed.symbols_walk;
         // The rename search was cut short: an added or deleted file may be the
         // other half of a rename that was not found.
         if stats.rename_limit_exceeded && matches!(c.status, Status::Added | Status::Deleted) {
@@ -832,6 +943,25 @@ pub(crate) fn build_model_inner(
 
         let file = model_file(c);
         let zero_line = unit.hunks.is_empty();
+        // The content is the same on both sides: both blobs exist and are equal
+        // (a mode change or an exact rename). A file with no hunks for another
+        // reason (binary, over a cap, unreadable) and different blobs did change,
+        // and stays a changed path. An equal-blob file that is not analyzed
+        // (binary, not UTF-8, over a cap) is a candidate too, so the scan reports
+        // the gap with its usual code, as for the same file untouched (G3). A
+        // symlink that became a file with the same blob is a type change and
+        // stays out: at the base it was not code. A rename that changes the
+        // language by path (R54) is not the same content either: the text was not
+        // Rust or Python at the base (G2). Two tests are not needed. `parse_reason`
+        // returns no reason for a unit with no hunks, which `zero_line` says. And
+        // every `FileChange` has an old or a new id, so equal ids are both there.
+        same_content.push(
+            zero_line
+                && !unit.reasons.contains(&Reason::Symlink)
+                && c.old_oid == c.new_oid
+                && c.old_path.as_deref().and_then(language_for_path)
+                    == c.new_path.as_deref().and_then(language_for_path),
+        );
         // A `Cargo.lock` that was not compared is flagged too (R50).
         let lock_flag = unit.lock_new_source
             || (zero_line && lock_not_compared(c.new_path.as_deref(), &c.old_oid, &c.new_oid));
@@ -884,6 +1014,34 @@ pub(crate) fn build_model_inner(
                 file: file_index,
                 hunk: it.hunk.saturating_add(hunk_base),
                 ..*it
+            }));
+        }
+        // The changed symbols of the file (R76): its own hunk numbers, and the
+        // model's number of its first hunk.
+        // A file whose head side has identifiers is kept too: its uses of a
+        // changed name are edges (R78).
+        let has_idents = parsed
+            .new_symbols
+            .as_ref()
+            .is_some_and(|s| !s.idents.is_empty());
+        if let Some(changes) = parsed.changed.as_ref().filter(|c| {
+            !zero_line
+                && (!c.changed.is_empty()
+                    || c.cut
+                    || c.names_skipped
+                    || has_idents
+                    || parsed.idents_cut)
+        }) {
+            changed_files.extend(language_for_path(display_path(c)).map(|lang| FileChanged {
+                file: u32::try_from(index).unwrap_or(u32::MAX),
+                hunk_base: u32::try_from(hunks.len()).unwrap_or(u32::MAX),
+                lang,
+                changes: Rc::clone(changes),
+                old_symbols: parsed.old_symbols.clone(),
+                new_symbols: parsed.new_symbols.clone(),
+                old_src: Rc::clone(&old),
+                new_src: Rc::clone(&new),
+                idents_cut: parsed.idents_cut,
             }));
         }
         for (j, ((h, fingerprint), id)) in line_hunks.iter().zip(fingerprints).zip(ids).enumerate()
@@ -951,7 +1109,8 @@ pub(crate) fn build_model_inner(
         .collect();
 
     // The labels come last: a move needs every hunk of the model (R64).
-    let relations = kinds::label(&mut hunks, &inputs);
+    let mut relations = kinds::label(&mut hunks, &inputs);
+    relations.changed = changed_files;
     let mut edges = super::graph::group_edges(&relations.groups, &hunks, &files);
     // Past `MAX_MOVE_ITEMS` the items kept are a prefix in file order, and the
     // exactly-once rule over a prefix can pair two items that have a twin among
@@ -979,9 +1138,32 @@ pub(crate) fn build_model_inner(
         &globs_ok,
     )?;
     edges.extend(found.edges);
-    let (nodes, edges) = super::graph::finish(found.nodes, edges);
+    // The changed symbols and the hunks that define them (R77).
+    let mut symbols = defines_edges(&relations.changed, &hunks, &files, &paths);
+    // The uses of those symbols, inside the changed files (R78).
+    let mut scan = super::uses::ScanInput {
+        repo: &repo,
+        head: head_id,
+        opts,
+        scope: super::unchanged::ScanScope::of(&changes, &same_content),
+        meters: super::unchanged::Meters {
+            parsers: &mut work.parsers,
+            parse_used: &mut work.parse_used,
+            parse_spent: &mut work.parse_spent,
+            idents_used: &mut work.idents_used,
+        },
+    };
+    super::uses::add_uses(&mut symbols, &relations.changed, &paths, &mut scan);
+    edges.extend(symbols.edges);
+    let mut nodes = found.nodes;
+    nodes.extend(symbols.nodes);
+    let (nodes, edges) = super::graph::finish(nodes, edges);
     // Each code once, sorted (R68). A bound that cut the graph adds its code.
     let mut incomplete: Vec<String> = found.incomplete.iter().map(|c| (*c).to_owned()).collect();
+    incomplete.extend(symbols.incomplete.iter().map(|c| (*c).to_owned()));
+    if work.symbols_walk {
+        incomplete.push("symbols_walk".to_owned());
+    }
     if work.items_dropped {
         incomplete.push("move_items".to_owned());
     }
@@ -1897,8 +2079,11 @@ mod tests {
 
     use super::{EXTRACTS, WALK_CAP, build_model_inner};
     use crate::model::ChangeKind;
+    use crate::model::changed::{SymState, Via};
     use crate::model::flags::MAX_LOCK_BASELINE_BYTES;
     use crate::model::language::Language;
+    use crate::model::moves::Side;
+    use std::rc::Rc;
 
     const COMPACT: &str = "fn total(items: &[u32]) -> u32 {\nlet mut sum = 0;\nfor item in items {\nsum += item;\n}\nsum\n}\n";
     const SPREAD: &str = "fn total(items: &[u32]) -> u32 {\n    let mut sum = 0;\n\n    for item in items {\n        sum += item;\n    }\n\n    sum\n}\n";
@@ -1959,6 +2144,73 @@ mod tests {
         assert_eq!(sides_parsed(), 2, "one parse for each side");
         assert_eq!(EXTRACTS.with(|c| c.get()), 2, "one extract for each side");
         assert_eq!(kinds_in(&m), [ChangeKind::WhitespaceOnly; 3]);
+    }
+
+    // ---- M1.5b: symbols come from the same parse (R62, R75) ----
+
+    use super::COLLECTED;
+
+    fn collected_after<T>(f: impl FnOnce() -> T) -> (T, Vec<super::Collected>) {
+        COLLECTED.with(|c| c.borrow_mut().clear());
+        let out = f();
+        (out, COLLECTED.with(|c| c.borrow().clone()))
+    }
+
+    /// A pair seen under three paths is collected once for each side, inside the
+    /// parse of that side: no side is parsed a second time.
+    #[test]
+    fn symbols_are_collected_once_for_each_side_with_no_second_parse() {
+        let (repo, base, head) = reindent_at(&["a.rs", "b.rs", "c.rs"]);
+        reset_parses();
+        let (_, seen) = collected_after(|| {
+            build_model(repo.path(), &base, &head, None, &Options::default()).unwrap()
+        });
+        assert_eq!(sides_parsed(), 2, "one parse for each side");
+        assert_eq!(seen.len(), 2, "one collect for each side: {seen:?}");
+        for (room, found) in &seen {
+            let (defs, idents, cut) = found.expect("symbols");
+            assert_eq!((defs, cut), (1, false));
+            assert!(idents > 0 && idents <= *room);
+        }
+    }
+
+    /// The identifier records are one budget for the model: the second side gets
+    /// what the first left, and the cap is `Options::max_index_records`.
+    #[test]
+    fn the_index_record_cap_is_shared_by_the_sides_of_a_model() {
+        let (repo, base, head) = reindent_at(&["a.rs"]);
+        let run = |cap: usize| {
+            let opts = Options {
+                max_index_records: cap,
+                ..Options::default()
+            };
+            collected_after(|| build_model(repo.path(), &base, &head, None, &opts).unwrap()).1
+        };
+        let seen = run(Options::default().max_index_records);
+        let (first, second) = (seen[0].1.expect("old"), seen[1].1.expect("new"));
+        assert_eq!(seen[0].0, 2_000_000);
+        assert_eq!(seen[1].0, 2_000_000 - first.1, "the room left");
+        assert_eq!((first.2, second.2), (false, false));
+        // A cap of 3 fills with the old side: the new side gets none.
+        assert_eq!(run(3), [(3, Some((1, 3, true))), (0, Some((1, 0, true)))]);
+        assert_eq!(run(0), [(0, Some((1, 0, true))), (0, Some((1, 0, true)))]);
+    }
+
+    /// A side whose walk passes the cap has no symbols, and the model is the same
+    /// one that a model with symbols builds (they add nothing yet).
+    #[test]
+    fn a_side_over_the_walk_cap_collects_no_symbols() {
+        let (repo, base, head) = reindent_at(&["a.rs"]);
+        let opts = Options::default();
+        let (with, _) =
+            collected_after(|| build_model(repo.path(), &base, &head, None, &opts).unwrap());
+        let (without, seen) = collected_after(|| {
+            with_walk_cap(Some(0), || {
+                build_model(repo.path(), &base, &head, None, &opts).unwrap()
+            })
+        });
+        assert_eq!(seen, [(2_000_000, None), (2_000_000, None)]);
+        assert_eq!(with.not_analyzed, without.not_analyzed);
     }
 
     /// Facts are read inside the parse that R56 charges, so the charge is the same
@@ -2097,5 +2349,205 @@ mod tests {
         };
         assert_eq!(route(&rel.moves[0]), ("a.rs".to_owned(), "d.rs".to_owned()));
         assert_eq!(route(&rel.moves[1]), ("b.rs".to_owned(), "c.rs".to_owned()));
+    }
+
+    /// Real pairs give changed symbols per file (R76): one entry for each file
+    /// that has any, with the file's index and the index of its first hunk, and a
+    /// pair seen under two paths shares one result.
+    #[test]
+    fn the_changed_symbols_of_real_pairs_are_kept_per_file() {
+        let mut repo = RepoBuilder::new();
+        let rs_old: &[u8] = b"fn alpha() {\n    one();\n}\nfn beta() {}\n";
+        repo.write("a.rs", rs_old);
+        repo.write(
+            "b.py",
+            b"def f():\n    return 1\n\nclass K:\n    def m(self):\n        pass\n",
+        );
+        repo.write("c.go", b"package main\nfunc g() {\n\tone()\n}\n");
+        repo.write("d.rs", rs_old);
+        let base = repo.commit("base");
+        let rs_new: &[u8] = b"fn alpha() {\n    uno();\n}\nfn beta() {}\n";
+        repo.write("a.rs", rs_new);
+        repo.write(
+            "b.py",
+            b"def f():\n    return 2\n\nclass K:\n    def m(self):\n        pass\n",
+        );
+        repo.write("c.go", b"package main\nfunc g() {\n\tuno()\n}\n");
+        repo.write("d.rs", rs_new);
+        let head = repo.commit("head");
+        let (m, rel) = build_model_inner(
+            repo.path(),
+            &base,
+            &head,
+            None,
+            &Options::default(),
+            MAX_LOCK_BASELINE_BYTES,
+        )
+        .unwrap();
+        assert_eq!(m.hunks.len(), 4);
+        // The files are a.rs, b.py, c.go and d.rs: the Go file has no symbols.
+        let got: Vec<(u32, u32, usize)> = rel
+            .changed
+            .iter()
+            .map(|f| (f.file, f.hunk_base, f.changes.changed.len()))
+            .collect();
+        assert_eq!(got, [(0, 0, 1), (1, 1, 1), (3, 3, 1)]);
+        let one = |i: usize| &rel.changed[i].changes.changed[0];
+        for i in 0..3 {
+            let c = one(i);
+            assert_eq!(
+                (c.def, c.side, c.state, c.hunks.clone()),
+                (0, Side::Added, SymState::Modified, vec![(0, Via::Overlap)])
+            );
+        }
+        assert!(Rc::ptr_eq(&rel.changed[0].changes, &rel.changed[2].changes));
+        // Their nodes are symbol nodes (R77), one for each file: the repository
+        // has no docs, so no node is a doc.
+        assert_eq!(m.nodes.len(), 3, "{:?}", m.nodes);
+        assert!(
+            m.nodes
+                .iter()
+                .all(|n| n.kind == super::super::graph::NodeKind::ChangedSymbol)
+        );
+    }
+
+    /// `n` Rust files `f0.rs`, ... each a chain of 100 nested constants (a
+    /// constant has no body, so its whole extent is its header) with 20 hunks
+    /// at the innermost level: 2,000 links for each file.
+    fn header_chain_repo(n: usize) -> (RepoBuilder, String, String) {
+        let file = |tag: &str, edit: bool| {
+            let mut s = String::new();
+            for i in 0..100 {
+                s.push_str(&format!("const {tag}{i}: u8 = {{\n"));
+            }
+            for j in 0..40 {
+                let v = if edit && j % 2 == 0 { 2 } else { 1 };
+                s.push_str(&format!("    {v};\n"));
+            }
+            s.push_str("    0\n");
+            for _ in 0..100 {
+                s.push_str("};\n");
+            }
+            s
+        };
+        let mut repo = RepoBuilder::new();
+        for k in 0..n {
+            repo.write(
+                format!("f{k}.rs"),
+                file(&format!("C{k}_"), false).as_bytes(),
+            );
+        }
+        let base = repo.commit("base");
+        for k in 0..n {
+            repo.write(format!("f{k}.rs"), file(&format!("C{k}_"), true).as_bytes());
+        }
+        let head = repo.commit("head");
+        (repo, base, head)
+    }
+
+    /// The links of the whole model are bounded, not only those of each file:
+    /// past the room, a file gets none and says it was cut.
+    #[test]
+    fn the_links_of_a_model_are_bounded() {
+        use super::MODEL_LINKS;
+        let (repo, base, head) = header_chain_repo(6);
+        let run = |room: Option<usize>| {
+            MODEL_LINKS.with(|c| c.set(room));
+            let got = build_model_inner(
+                repo.path(),
+                &base,
+                &head,
+                None,
+                &Options::default(),
+                MAX_LOCK_BASELINE_BYTES,
+            )
+            .unwrap()
+            .1;
+            MODEL_LINKS.with(|c| c.set(None));
+            got
+        };
+        let links = |rel: &super::Relations| -> usize {
+            rel.changed
+                .iter()
+                .flat_map(|f| &f.changes.changed)
+                .map(|c| c.hunks.len())
+                .sum()
+        };
+        let cut = |rel: &super::Relations| rel.changed.iter().any(|f| f.changes.cut);
+        let free = run(None);
+        assert_eq!((links(&free), cut(&free)), (6 * 2_000, false));
+        let tight = run(Some(5_000));
+        assert_eq!((links(&tight), cut(&tight)), (5_000, true));
+        // The files after the one that ran out are still listed, with the cut.
+        assert_eq!(tight.changed.len(), 6);
+        let exact = run(Some(12_000));
+        assert_eq!((links(&exact), cut(&exact)), (12_000, false));
+    }
+
+    /// A file whose only changed definition has a name over 256 bytes has no
+    /// symbol, and is still listed with the flag, so the graph can say why.
+    #[test]
+    fn a_file_with_a_skipped_name_is_listed_with_the_flag() {
+        let mut repo = RepoBuilder::new();
+        let text = |v: u8| format!("fn {}() {{\n    {v};\n}}\n", "n".repeat(300));
+        repo.write("long.rs", text(1).as_bytes());
+        repo.write("short.rs", b"fn a() {\n    1;\n}\n");
+        let base = repo.commit("base");
+        repo.write("long.rs", text(2).as_bytes());
+        repo.write("short.rs", b"fn a() {\n    2;\n}\n");
+        let head = repo.commit("head");
+        let (_, rel) = build_model_inner(
+            repo.path(),
+            &base,
+            &head,
+            None,
+            &Options::default(),
+            MAX_LOCK_BASELINE_BYTES,
+        )
+        .unwrap();
+        // long.rs is file 0 and short.rs file 1.
+        let got: Vec<(u32, usize, bool)> = rel
+            .changed
+            .iter()
+            .map(|f| (f.file, f.changes.changed.len(), f.changes.names_skipped))
+            .collect();
+        assert_eq!(got, [(0, 0, true), (1, 1, false)]);
+    }
+
+    // ---- M1.5b Task 31: the codes the builder derives (R81) ----
+
+    /// A side whose walk fails has no symbols, and the graph says so; a model
+    /// whose walks finish does not.
+    #[test]
+    fn a_side_whose_walk_failed_sets_symbols_walk() {
+        let (repo, base, head) = reindent_at(&["a.rs"]);
+        let opts = Options::default();
+        let with = build_model(repo.path(), &base, &head, None, &opts).unwrap();
+        assert!(with.graph.incomplete.is_empty(), "{:?}", with.graph);
+        assert_eq!(with.nodes.len(), 1, "the function that was reindented");
+        let without = with_walk_cap(Some(0), || {
+            build_model(repo.path(), &base, &head, None, &opts).unwrap()
+        });
+        assert_eq!(without.graph.incomplete, ["symbols_walk"]);
+        assert!(without.nodes.is_empty());
+    }
+
+    /// The links of the whole model run out: the graph says `symbols_links`,
+    /// and no more than the room is linked.
+    #[test]
+    fn the_model_link_budget_sets_symbols_links() {
+        use super::MODEL_LINKS;
+        let (repo, base, head) = header_chain_repo(6);
+        let run = |room: Option<usize>| {
+            MODEL_LINKS.with(|c| c.set(room));
+            let m = build_model(repo.path(), &base, &head, None, &Options::default()).unwrap();
+            MODEL_LINKS.with(|c| c.set(None));
+            m
+        };
+        let free = run(None);
+        assert!(free.graph.incomplete.is_empty(), "{:?}", free.graph);
+        let tight = run(Some(5_000));
+        assert_eq!(tight.graph.incomplete, ["symbols_links"]);
+        assert!(tight.edges.len() < free.edges.len());
     }
 }

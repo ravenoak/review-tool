@@ -539,7 +539,7 @@ fn too_deep(limit: usize) -> Error {
 /// macOS. Longer than that is no tree a checkout can hold, and each queued tree
 /// holds a copy of its path, so without it long names at depth would defeat the
 /// bound on entries and levels.
-const MAX_PATH_BYTES: usize = 4096;
+pub(crate) const MAX_PATH_BYTES: usize = 4096;
 
 /// The tree walk's visitor: the recorder, behind three bounds that stop the walk
 /// (R35, R38).

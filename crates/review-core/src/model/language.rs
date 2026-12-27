@@ -3,10 +3,21 @@ use super::ContentKind;
 use super::content::any_spelling_ext_with;
 
 /// A language the parse step has a grammar for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum Language {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Language {
     Python,
     Rust,
+}
+
+impl Language {
+    /// The text that serializes and enters a symbol id (R77).
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Language::Python => "python",
+            Language::Rust => "rust",
+        }
+    }
 }
 
 /// The language of a repo-relative path, by its extension alone: no shebang and

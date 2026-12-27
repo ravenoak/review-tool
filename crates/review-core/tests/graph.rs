@@ -3,12 +3,13 @@
 use review_core::{Options, build_model};
 use review_testkit::{RepoBuilder, Scenario};
 
-/// One file, edited in place: no move, no group, no doc.
+/// One file, edited in place: no move, no group, no doc. It is a Go file: a
+/// Rust or Python file has symbols, and so nodes and `defines` edges (M1.5b).
 fn simple() -> Scenario {
     let mut repo = RepoBuilder::new();
-    repo.write("src/lib.rs", b"fn one() {}\n");
+    repo.write("src/lib.go", b"func one() {}\n");
     let base = repo.commit("base");
-    repo.write("src/lib.rs", b"fn one() {}\nfn two() {}\n");
+    repo.write("src/lib.go", b"func one() {}\nfunc two() {}\n");
     let head = repo.commit("head");
     Scenario { repo, base, head }
 }
@@ -35,6 +36,24 @@ fn every_model_has_an_empty_graph_when_nothing_relates() {
 use review_core::check_conservation;
 use review_core::model::Model;
 use review_core::model::graph::{EdgeKind, Provenance, SpanSide};
+
+/// The edges M1.5a makes. The Rust and Python files of the fixtures also give
+/// `defines` edges and symbol nodes (M1.5b, `tests/symbols.rs`), which these
+/// tests leave out: they are about the other kinds.
+fn relation_edges(m: &Model) -> Vec<&review_core::model::graph::Edge> {
+    m.edges
+        .iter()
+        .filter(|e| e.kind != EdgeKind::Defines)
+        .collect()
+}
+
+/// The doc nodes of the model.
+fn doc_nodes(m: &Model) -> Vec<&review_core::model::graph::Node> {
+    m.nodes
+        .iter()
+        .filter(|n| n.kind == review_core::model::graph::NodeKind::Doc)
+        .collect()
+}
 
 fn model_of(s: &Scenario) -> Model {
     build_model(s.repo.path(), &s.base, &s.head, None, &Options::default())
@@ -67,7 +86,10 @@ fn the_deviant_c13_deviates_from_the_representative() {
     let ids = member_ids(&m);
     let rep = ids.iter().min().expect("members").clone();
     let c13 = hunk_id(&m, "calls/c13.rs");
-    let from_c13: Vec<_> = m.edges.iter().filter(|e| e.from == c13).collect();
+    let from_c13: Vec<_> = relation_edges(&m)
+        .into_iter()
+        .filter(|e| e.from == c13)
+        .collect();
     assert_eq!(from_c13.len(), 1, "{from_c13:?}");
     let e = from_c13[0];
     assert_eq!(e.kind, EdgeKind::DeviatesFrom);
@@ -89,8 +111,12 @@ fn the_deviant_c13_deviates_from_the_representative() {
         same.iter()
             .all(|e| e.provenance == Provenance::Deterministic)
     );
-    assert_eq!(m.edges.len(), 12, "no other edge exists");
-    assert!(m.nodes.is_empty());
+    assert_eq!(
+        relation_edges(&m).len(),
+        12,
+        "no other relation edge exists"
+    );
+    assert!(doc_nodes(&m).is_empty());
     assert!(m.graph.incomplete.is_empty());
     check_conservation(s.repo.path(), &m, &Options::default())
         .unwrap_or_else(|e| panic!("check_conservation: {e}"));
@@ -104,11 +130,13 @@ fn c12_the_superset_has_no_edge() {
     let s = review_testkit::mechanical_group_with_deviant();
     let m = model_of(&s);
     // The model has the group, so the test is not vacuous.
-    assert_eq!(m.edges.len(), 12);
+    assert_eq!(relation_edges(&m).len(), 12);
     for path in ["calls/c12.rs", "calls/other.rs"] {
         let id = hunk_id(&m, path);
         assert!(
-            m.edges.iter().all(|e| e.from != id && e.to != id),
+            relation_edges(&m)
+                .iter()
+                .all(|e| e.from != id && e.to != id),
             "{path} has an edge"
         );
     }
@@ -118,7 +146,7 @@ fn c12_the_superset_has_no_edge() {
 fn the_group_edges_carry_the_new_side_spans_of_both_hunks() {
     let s = review_testkit::mechanical_group_with_deviant();
     let m = model_of(&s);
-    assert_eq!(m.edges.len(), 12);
+    assert_eq!(relation_edges(&m).len(), 12);
     let rep = member_ids(&m).into_iter().min().expect("members");
     let rep_hunk = m.hunks.iter().find(|h| h.id == rep).expect("rep hunk");
     let want = |h: &review_core::model::ModelHunk| review_core::model::graph::Span {
@@ -127,7 +155,7 @@ fn the_group_edges_carry_the_new_side_spans_of_both_hunks() {
         start: h.new_start,
         len: h.new_len,
     };
-    for e in &m.edges {
+    for e in relation_edges(&m) {
         let from = m.hunks.iter().find(|h| h.id == e.from).expect("from hunk");
         assert_eq!(e.evidence, [want(from), want(rep_hunk)]);
     }
@@ -237,8 +265,8 @@ fn a_file_split_gives_moved_from_edges_between_the_hunks() {
     let from = hunks_of(&m, "big.rs");
     let to = hunks_of(&m, "part.rs");
     assert_eq!((from.len(), to.len()), (1, 1));
-    assert_eq!(m.edges.len(), 1, "{:?}", m.edges);
-    let e = &m.edges[0];
+    assert_eq!(relation_edges(&m).len(), 1, "{:?}", m.edges);
+    let e = relation_edges(&m)[0];
     assert_eq!(e.kind, EdgeKind::MovedFrom);
     assert_eq!((&e.from, &e.to), (&from[0].id, &to[0].id));
     assert_eq!(e.provenance, Provenance::Deterministic);
@@ -320,7 +348,7 @@ fn the_moved_items_fixture_has_the_edges_its_cases_name() {
     ] {
         let ids: Vec<&str> = hunks_of(&m, path).iter().map(|h| h.id.as_str()).collect();
         assert!(
-            m.edges
+            relation_edges(&m)
                 .iter()
                 .all(|e| !ids.contains(&e.from.as_str()) && !ids.contains(&e.to.as_str())),
             "{path} has an edge"
@@ -377,7 +405,7 @@ fn an_item_with_a_twin_in_a_t0_hunk_has_no_edge() {
     );
     let m = model_of(&s);
     assert_eq!(hunks_of(&m, "build.rs")[0].tier, Tier::T0);
-    assert!(m.edges.is_empty(), "{:?}", m.edges);
+    assert!(relation_edges(&m).is_empty(), "{:?}", m.edges);
     // The control: without the twin in `build.rs` the pair exists.
     let s = two_commits(
         &[
@@ -492,7 +520,7 @@ fn crlf_files_pair_by_trimmed_bytes_only_when_equal() {
         ],
     );
     let m = model_of(&s);
-    assert!(m.edges.is_empty(), "{:?}", m.edges);
+    assert!(relation_edges(&m).is_empty(), "{:?}", m.edges);
 }
 
 #[test]
@@ -511,7 +539,7 @@ fn items_that_look_moved_and_are_not_have_no_edge() {
             ("b.rs", Some(&format!("{keep_b}\n{one_line}"))),
         ],
     );
-    assert!(model_of(&s).edges.is_empty(), "one line");
+    assert!(relation_edges(&model_of(&s)).is_empty(), "one line");
     // A file that does not parse gives no items on either side.
     let broken = "fn broken( {\n";
     let s = two_commits(
@@ -524,7 +552,7 @@ fn items_that_look_moved_and_are_not_have_no_edge() {
             ("b.rs", Some(&join(&[&keep_b, &shift]))),
         ],
     );
-    assert!(model_of(&s).edges.is_empty(), "parse error");
+    assert!(relation_edges(&model_of(&s)).is_empty(), "parse error");
     // A twin in a `generated` file does not count (it is not parsed), so the
     // pair stays. The control without the generated file has the edge too.
     let config = "version = 1\ngenerated = ['gen/**']\n";
@@ -589,8 +617,10 @@ fn a_hundred_and_fifty_thousand_items_stop_at_the_cap() {
     );
     let (s, m) = m;
     assert_eq!(m.hunks.len(), 3);
-    assert_eq!(m.graph.incomplete, ["move_items"]);
-    assert!(m.edges.is_empty());
+    // The 150,000 removed functions are also 150,000 changed symbols, and the
+    // node cap cuts them (R77).
+    assert_eq!(m.graph.incomplete, ["move_items", "symbols_nodes"]);
+    assert!(relation_edges(&m).is_empty());
     assert_eq!(move_edges(&m), [], "no moved_from edge past the cap");
     let _ = s;
 }
@@ -609,14 +639,19 @@ fn exactly_the_cap_is_not_incomplete() {
         "100,000 items",
         move || model_of(&s),
     );
-    assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
+    // The 100,000 removed functions are changed symbols too: past 20,000 the
+    // node cap says so (R77), and no move was dropped.
+    assert_eq!(m.graph.incomplete, ["symbols_nodes"]);
 }
 
 // ---- governs (M1.5a Task 26, R72) ----
 
 use review_core::escape_text;
 use review_core::model::graph::{DocState, Scope};
-use review_testkit::{TreeEnt, WIDE_CHANGED, tree_scenario, unsorted_tree, wide_directory};
+use review_testkit::{
+    Ent, Repeat, TreeEnt, WIDE_CHANGED, duplicate_names, ordered_root, tree_scenario,
+    unsorted_tree, wide_directory,
+};
 
 const RULES: TreeEnt = TreeEnt::File(b"rules\n");
 
@@ -1074,6 +1109,157 @@ fn an_unsorted_tree_still_finds_the_doc() {
         dir(&["AGENTS.md", "CLAUDE.md"])
     );
     assert!(m.graph.incomplete.is_empty());
+}
+
+/// A name that repeats in a directory of the rules tree is a malformed tree: one
+/// entry is used, the same one whatever the order, and the graph says
+/// `bad_object` (R34).
+fn repeated_name_says_bad_object(which: Repeat) {
+    let s = duplicate_names(which);
+    let m = model_of(&s);
+    assert_eq!(m.graph.incomplete, ["bad_object"]);
+    check(&s, &m);
+}
+
+#[test]
+fn a_repeated_doc_name_says_bad_object() {
+    repeated_name_says_bad_object(Repeat::Doc);
+}
+
+#[test]
+fn a_repeated_directory_name_in_the_rules_tree_says_bad_object() {
+    repeated_name_says_bad_object(Repeat::Dir);
+}
+
+#[test]
+fn a_repeated_name_of_a_doc_a_governs_entry_names_says_bad_object() {
+    repeated_name_says_bad_object(Repeat::Named);
+}
+
+/// A rules tree with entries of one name in more than one kind (review G1). The
+/// root is written as given and then in the reverse order, and both models must
+/// be the same.
+fn across_orders(root: &[(&str, Ent)]) -> Model {
+    let (one, two) = (&b"one\n"[..], &b"one\ntwo\n"[..]);
+    let forward = ordered_root(root, one, two);
+    let mut reversed = root.to_vec();
+    reversed.reverse();
+    let backward = ordered_root(&reversed, one, two);
+    let (a, b) = (model_of(&forward), model_of(&backward));
+    check(&forward, &a);
+    check(&backward, &b);
+    let shape = |m: &Model| serde_json::to_string(&(&m.nodes, &m.edges, &m.graph)).expect("json");
+    assert_eq!(shape(&a), shape(&b), "the order of the entries decided");
+    a
+}
+
+const SRC: &[(&str, Ent)] = &[("x.txt", Ent::Edited)];
+
+/// A name used by a blob and by an entry of another kind is a malformed tree:
+/// the blob is kept, whatever the order, and the graph says `bad_object`.
+fn doc_and(other: Ent) {
+    let m = across_orders(&[
+        ("AGENTS.md", Ent::File(b"rules\n")),
+        ("AGENTS.md", other),
+        ("src", Ent::Dir(SRC)),
+    ]);
+    assert_eq!(m.graph.incomplete, ["bad_object"]);
+    assert_eq!(governing(&m, "src/x.txt"), dir(&["AGENTS.md"]));
+}
+
+#[test]
+fn a_doc_name_used_by_a_blob_and_a_tree_says_bad_object_and_keeps_the_blob() {
+    doc_and(Ent::Dir(&[("inner.md", Ent::File(b"inner\n"))]));
+}
+
+#[test]
+fn a_doc_name_used_by_a_blob_and_a_symlink_says_bad_object() {
+    doc_and(Ent::Symlink("elsewhere.md"));
+}
+
+#[test]
+fn a_doc_name_used_by_a_blob_and_a_submodule_says_bad_object() {
+    doc_and(Ent::Submodule);
+}
+
+#[test]
+fn a_directory_name_used_by_a_tree_and_a_submodule_says_bad_object_and_follows_the_tree() {
+    let with_doc: &[(&str, Ent)] = &[("x.txt", Ent::Edited), ("AGENTS.md", Ent::File(b"rules\n"))];
+    let m = across_orders(&[("src", Ent::Dir(with_doc)), ("src", Ent::Submodule)]);
+    assert_eq!(m.graph.incomplete, ["bad_object"]);
+    assert_eq!(governing(&m, "src/x.txt"), dir(&["src/AGENTS.md"]));
+}
+
+/// Two `src` trees of different ids: the smaller id is followed, whichever comes
+/// first. `with` has a doc and `without` has none, and the id of `without` is
+/// the smaller (an id is a hash of fixed bytes, so it is the same on every run).
+#[test]
+fn a_directory_name_that_repeats_keeps_the_smaller_id_in_either_order() {
+    let with: &[(&str, Ent)] = &[("x.txt", Ent::Edited), ("AGENTS.md", Ent::File(b"rules\n"))];
+    let without: &[(&str, Ent)] = &[("other.txt", Ent::File(b"other\n"))];
+    let m = across_orders(&[("src", Ent::Dir(with)), ("src", Ent::Dir(without))]);
+    assert_eq!(m.graph.incomplete, ["bad_object"]);
+    assert_eq!(
+        governing(&m, "src/x.txt"),
+        dir(&[]),
+        "the larger id was kept"
+    );
+}
+
+/// A name that no doc, directory or `[[governs]]` entry wants counts too: any
+/// name that repeats in a directory is a malformed tree.
+#[test]
+fn a_name_nobody_wants_that_repeats_across_kinds_says_bad_object() {
+    let inner: &[(&str, Ent)] = &[("a.txt", Ent::File(b"a\n"))];
+    for other in [Ent::Dir(inner), Ent::Symlink("t"), Ent::Submodule] {
+        let m = across_orders(&[
+            ("notes.txt", Ent::File(b"notes\n")),
+            ("notes.txt", other),
+            ("src", Ent::Dir(SRC)),
+        ]);
+        assert_eq!(m.graph.incomplete, ["bad_object"]);
+    }
+    let m = across_orders(&[
+        ("notes.txt", Ent::File(b"one\n")),
+        ("notes.txt", Ent::File(b"two\n")),
+        ("src", Ent::Dir(SRC)),
+    ]);
+    assert_eq!(m.graph.incomplete, ["bad_object"]);
+}
+
+/// The doc a `[[governs]]` entry names, used by a blob and by a tree.
+#[test]
+fn a_governs_doc_used_by_a_blob_and_a_tree_says_bad_object_and_keeps_the_blob() {
+    const CONFIG: &[u8] =
+        b"version = 1\n[[governs]]\ndoc = \"docs/STYLE.md\"\npaths = [\"src/**\"]\n";
+    let rules_dir: &[(&str, Ent)] = &[("config.toml", Ent::File(CONFIG))];
+    let docs: &[(&str, Ent)] = &[
+        ("STYLE.md", Ent::File(b"style\n")),
+        ("STYLE.md", Ent::Dir(&[("inner.md", Ent::File(b"inner\n"))])),
+    ];
+    let m = across_orders(&[
+        (".review-tool", Ent::Dir(rules_dir)),
+        ("docs", Ent::Dir(docs)),
+        ("src", Ent::Dir(SRC)),
+    ]);
+    assert_eq!(m.graph.incomplete, ["bad_object"]);
+    assert_eq!(
+        governing(&m, "src/x.txt"),
+        vec![("docs/STYLE.md".to_owned(), Scope::Glob)]
+    );
+}
+
+/// Names compare by exact bytes: `agents.md` is not `AGENTS.md`, so two such
+/// entries are not a repeat. Each is a doc under the ASCII fold (ADR 0021).
+#[test]
+fn names_that_differ_in_case_are_two_docs_and_no_repeat() {
+    let m = across_orders(&[
+        ("AGENTS.md", Ent::File(b"rules\n")),
+        ("agents.md", Ent::File(b"rules two\n")),
+        ("src", Ent::Dir(SRC)),
+    ]);
+    assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
+    assert_eq!(governing(&m, "src/x.txt"), dir(&["AGENTS.md", "agents.md"]));
 }
 
 // ---- [[governs]] entries ----
@@ -1582,7 +1768,7 @@ fn past_the_item_cap_no_moved_from_edge_is_emitted() {
         move || (model_of(&s), s),
     );
     let (m, s) = m;
-    assert_eq!(m.graph.incomplete, ["move_items"]);
+    assert_eq!(m.graph.incomplete, ["move_items", "symbols_nodes"]);
     assert_eq!(move_edges(&m), [], "{:?}", m.edges);
     // A model with `move_items` and no `moved_from` edge is honest (G3): the
     // verifier rebuilds it and agrees.

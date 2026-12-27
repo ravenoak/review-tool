@@ -19,22 +19,30 @@ mod config;
 mod flags;
 mod governs;
 mod hostile;
+mod mixed;
 mod moves;
 mod open;
 mod parse;
 mod poisoned;
 mod rules;
+mod symbols;
+mod unchanged;
+mod uses;
 
 pub use changes::*;
 pub use config::*;
 pub use flags::*;
 pub use governs::*;
 pub use hostile::*;
+pub use mixed::*;
 pub use moves::*;
 pub use open::*;
 pub use parse::*;
 pub use poisoned::*;
 pub use rules::*;
+pub use symbols::*;
+pub use unchanged::*;
+pub use uses::*;
 
 /// Path and bytes at `head` in `sha256`, `reftable`, `annotated_tag` and the
 /// other two-commit scenarios.

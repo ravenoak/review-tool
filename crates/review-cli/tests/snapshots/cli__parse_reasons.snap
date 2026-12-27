@@ -250,8 +250,68 @@ expression: redact(out.stdout_text())
       "flags": []
     }
   ],
-  "nodes": [],
-  "edges": [],
+  "nodes": [
+    {
+      "kind": "changed_symbol",
+      "id": "7d04a0e43a83fb1a36edb42b23990ef5db105e25223b47c12d66351d2e8033d1",
+      "path": "src/ok.py",
+      "path_bytes_hex": "7372632f6f6b2e7079",
+      "state": "modified",
+      "name": "a",
+      "name_bytes_hex": "61",
+      "symbol_kind": "function",
+      "lang": "python",
+      "side": "new",
+      "start": 0,
+      "len": 2
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "c7129d7ed59701aa140a2efcdb5cf4d8b6626c0d3f5743c4f413493ee04bd95b",
+      "path": "src/ok.rs",
+      "path_bytes_hex": "7372632f6f6b2e7273",
+      "state": "modified",
+      "name": "a",
+      "name_bytes_hex": "61",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 0,
+      "len": 3
+    }
+  ],
+  "edges": [
+    {
+      "kind": "defines",
+      "from": "281e9a0e4846d3d9365a69b3dc2af3fd440eeef7f806a7e3fb1e52a6877f6c92",
+      "to": "7d04a0e43a83fb1a36edb42b23990ef5db105e25223b47c12d66351d2e8033d1",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 6,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "284a943474a79317a3b6f9994182bf44f0754930f1270e09f8c7b85bf538d126",
+      "to": "c7129d7ed59701aa140a2efcdb5cf4d8b6626c0d3f5743c4f413493ee04bd95b",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 7,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    }
+  ],
   "graph": {
     "incomplete": []
   },

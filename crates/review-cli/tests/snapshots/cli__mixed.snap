@@ -125,8 +125,39 @@ expression: redact(out.stdout_text())
       "flags": []
     }
   ],
-  "nodes": [],
-  "edges": [],
+  "nodes": [
+    {
+      "kind": "changed_symbol",
+      "id": "c60b68a438c73ccfaf1be08eb22dcd4c2c787352e809f0bb5f5bc1c7d97caafb",
+      "path": "src/added.rs",
+      "path_bytes_hex": "7372632f61646465642e7273",
+      "state": "added",
+      "name": "added",
+      "name_bytes_hex": "6164646564",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 0,
+      "len": 1
+    }
+  ],
+  "edges": [
+    {
+      "kind": "defines",
+      "from": "33edbca17020da0dad7c87bb23ed742bf3b52ed1cf00435fb84c86b53707a445",
+      "to": "c60b68a438c73ccfaf1be08eb22dcd4c2c787352e809f0bb5f5bc1c7d97caafb",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 2,
+          "side": "new",
+          "start": 0,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    }
+  ],
   "graph": {
     "incomplete": []
   },

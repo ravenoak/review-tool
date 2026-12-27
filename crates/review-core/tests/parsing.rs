@@ -337,6 +337,49 @@ fn default_parse_budget_is_eight_mebibytes() {
     assert_eq!(json["max_total_parse_bytes"], 8 * 1024 * 1024);
 }
 
+#[test]
+fn default_index_record_cap_is_two_million() {
+    assert_eq!(Options::default().max_index_records, 2_000_000);
+    // It is serialized, so the analyzer version hashes it (ADR 0012).
+    let json = serde_json::to_value(Options::default()).expect("serializes");
+    assert_eq!(json["max_index_records"], 2_000_000);
+    let more = Options {
+        max_index_records: 1,
+        ..Options::default()
+    };
+    assert_ne!(
+        review_core::analyzer_version(&more),
+        review_core::analyzer_version(&Options::default())
+    );
+}
+
+#[test]
+fn default_graph_read_caps_are_1024_files_and_64_mebibytes() {
+    let d = Options::default();
+    assert_eq!(
+        (d.max_graph_read_files, d.max_graph_read_bytes),
+        (1_024, 64 << 20)
+    );
+    // Both are serialized, so the analyzer version hashes them (ADR 0012).
+    let json = serde_json::to_value(&d).expect("serializes");
+    assert_eq!(json["max_graph_read_files"], 1_024);
+    assert_eq!(json["max_graph_read_bytes"], 64 << 20);
+    let files = Options {
+        max_graph_read_files: 1,
+        ..Options::default()
+    };
+    let bytes = Options {
+        max_graph_read_bytes: 1,
+        ..Options::default()
+    };
+    let (a, b, c) = (
+        review_core::analyzer_version(&d),
+        review_core::analyzer_version(&files),
+        review_core::analyzer_version(&bytes),
+    );
+    assert!(a != b && a != c && b != c);
+}
+
 /// The `parse_reasons` fixture shows each reason on the files that earn it, and
 /// every file keeps its line hunks (R59). `check` passes on it.
 #[test]

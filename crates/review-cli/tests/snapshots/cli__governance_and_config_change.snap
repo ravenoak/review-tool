@@ -134,6 +134,34 @@ expression: redact(out.stdout_text())
       "path": "AGENTS.md",
       "path_bytes_hex": "4147454e54532e6d64",
       "state": "modified"
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "00265f8eb3fb4934c1b3f82022c9beee00c4abdff6dbabda62a421d62c7a00e2",
+      "path": "src/b.rs",
+      "path_bytes_hex": "7372632f622e7273",
+      "state": "added",
+      "name": "b2",
+      "name_bytes_hex": "6232",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 1,
+      "len": 1
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "6112a18b9f50f390b2a02e7b3c75908774975219ae6a8dd417f984bea323b269",
+      "path": "lib/a.rs",
+      "path_bytes_hex": "6c69622f612e7273",
+      "state": "added",
+      "name": "a2",
+      "name_bytes_hex": "6132",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 1,
+      "len": 1
     }
   ],
   "edges": [
@@ -184,6 +212,36 @@ expression: redact(out.stdout_text())
       ],
       "evidence_total": 1,
       "scope": "directory"
+    },
+    {
+      "kind": "defines",
+      "from": "11bcc75f577743d9d446b341c5ca8e94ef7e43079a0edd8819f9a8135ecaec9e",
+      "to": "6112a18b9f50f390b2a02e7b3c75908774975219ae6a8dd417f984bea323b269",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 2,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "4620bdb61438156e77abf4e144e0ef43a543f546dc3db282e0735f9d658936ad",
+      "to": "00265f8eb3fb4934c1b3f82022c9beee00c4abdff6dbabda62a421d62c7a00e2",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 3,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
     }
   ],
   "graph": {

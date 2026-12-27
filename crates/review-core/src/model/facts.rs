@@ -111,7 +111,7 @@ pub(crate) fn extract_counted(
 }
 
 /// Count one node, or `None` when that would pass the cap.
-fn visit(nodes: &mut u64, cap: u64) -> Option<()> {
+pub(super) fn visit(nodes: &mut u64, cap: u64) -> Option<()> {
     if *nodes >= cap {
         return None;
     }

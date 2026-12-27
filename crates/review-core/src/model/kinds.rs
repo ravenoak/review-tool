@@ -7,6 +7,7 @@
 //! `mechanical`. It never changes a hunk that is not `edit`, and it never reads
 //! a tier or a flag itself: eligibility arrives as a fact.
 
+use super::changed::FileChanged;
 use super::groups::{Meta, groups};
 use super::language::{Language, language_for_path};
 use super::moves::{Candidate, pair_moves};
@@ -97,6 +98,9 @@ pub(crate) struct EditGroup {
 pub(crate) struct Relations {
     pub moves: Vec<MovePair>,
     pub groups: Vec<EditGroup>,
+    /// The changed symbols of each file that has any, in file order (R76). Read
+    /// by the node and `defines` stage (R77).
+    pub changed: Vec<FileChanged>,
 }
 
 /// What the engine proved about one hunk, one entry per hunk of the model.
@@ -188,7 +192,11 @@ pub(crate) fn label(hunks: &mut [ModelHunk], inputs: &[Input]) -> Relations {
             confidence_milli: g.confidence_milli,
         });
     }
-    Relations { moves, groups: out }
+    Relations {
+        moves,
+        groups: out,
+        changed: Vec::new(),
+    }
 }
 
 #[cfg(test)]

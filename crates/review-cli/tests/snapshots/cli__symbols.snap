@@ -1,0 +1,445 @@
+---
+source: crates/review-cli/tests/cli.rs
+expression: redact(out.stdout_text())
+---
+{
+  "schema_version": 0,
+  "analyzer_version": "[redacted]",
+  "revisions": {
+    "base": "f1e6b54486505bd341e954cd139b0be802c24904",
+    "head": "17b8f24687462d4698b14f547f9809a85aac7b57",
+    "merge_base": "f1e6b54486505bd341e954cd139b0be802c24904"
+  },
+  "rules": {
+    "explicit": false,
+    "oids": [
+      "f1e6b54486505bd341e954cd139b0be802c24904"
+    ]
+  },
+  "config": {
+    "source": "builtin",
+    "path": ".review-tool/config.toml",
+    "oid": null
+  },
+  "files": [
+    {
+      "status": "modified",
+      "old_path": "src/lib.rs",
+      "new_path": "src/lib.rs",
+      "old_path_bytes_hex": "7372632f6c69622e7273",
+      "new_path_bytes_hex": "7372632f6c69622e7273",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "d43e744236d3ad75424dd179dfad232899ba6bb1",
+      "new_oid": "bda1b5a80648c0777e84856c08e0953f4c8122c0",
+      "similarity_percent": null
+    },
+    {
+      "status": "modified",
+      "old_path": "src/shelf.rs",
+      "new_path": "src/shelf.rs",
+      "old_path_bytes_hex": "7372632f7368656c662e7273",
+      "new_path_bytes_hex": "7372632f7368656c662e7273",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "59565874ba9f9353255ac439f1f535aba4131082",
+      "new_oid": "02c479cd367d80a2bf3b8470c9993e772fc7b3b9",
+      "similarity_percent": null
+    }
+  ],
+  "hunks": [
+    {
+      "id": "6ce04a00a1150e4a12f48a63b3304ca7235e33668c597661046960b0925cabd9",
+      "fingerprint": "fc4a55bb094ac051beeeeeadc6dce7c0a80f7658740e53ec1a9ff9c2002619f3",
+      "file": 0,
+      "old_start": 5,
+      "old_len": 1,
+      "new_start": 5,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
+    },
+    {
+      "id": "d464280c004b573f79323dbb455a2b5bb1d31676cdee4f976570c0c3e8057473",
+      "fingerprint": "3be167f875e779289ece83dbd14a5b374333fdb92760e63c113ed35310119965",
+      "file": 0,
+      "old_start": 8,
+      "old_len": 5,
+      "new_start": 8,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
+    },
+    {
+      "id": "076c3ce6ef7335020f9928637e4d2de71a25e96d0301aa76b70229d2eddde972",
+      "fingerprint": "4d56ccbf5d41c536de9c80cc89acfb8dcdfa2456671c72e5058380e3f19b128c",
+      "file": 0,
+      "old_start": 16,
+      "old_len": 1,
+      "new_start": 12,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
+    },
+    {
+      "id": "0174e0b37f861eb4dff49dd0a33786d2e766e205861ba623e1c0a6df4de0964e",
+      "fingerprint": "0ffc56668bc889b8e77807d83304229062c522dcaa09944334f35a441b44b555",
+      "file": 0,
+      "old_start": 23,
+      "old_len": 1,
+      "new_start": 19,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
+    },
+    {
+      "id": "e23862c07b5e8d634dcbe12c8296f0bdf2fe994e1ac082af9daae6208d4d8ce5",
+      "fingerprint": "c61d9987070cb575b3f5a81c17290dfd56ea8a2cd4e50fc3ae7dd77671e284fc",
+      "file": 1,
+      "old_start": 6,
+      "old_len": 1,
+      "new_start": 6,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
+    }
+  ],
+  "nodes": [
+    {
+      "kind": "changed_symbol",
+      "id": "207301f3553e531fb0808f0ac96453ca78525256e15e5b09928bb5614deec582",
+      "path": "src/lib.rs",
+      "path_bytes_hex": "7372632f6c69622e7273",
+      "state": "modified",
+      "name": "scale",
+      "name_bytes_hex": "7363616c65",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 4,
+      "len": 3
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "3b67afa6b7fab272abf61872aad8b3ee6e30b21d9a3338672bb8d3d437cb0b8f",
+      "path": "src/lib.rs",
+      "path_bytes_hex": "7372632f6c69622e7273",
+      "state": "added",
+      "name": "grand_total",
+      "name_bytes_hex": "6772616e645f746f74616c",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 8,
+      "len": 3
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "3f815dd644ebf73c8d7cde1a694dda5fab1cc030c23765bab7834bd642f93517",
+      "path": "src/lib.rs",
+      "path_bytes_hex": "7372632f6c69622e7273",
+      "state": "modified",
+      "name": "report",
+      "name_bytes_hex": "7265706f7274",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 17,
+      "len": 4
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "71a03257b282b117a13ce997a21a770d294044728df59881b6fe58d9714c518a",
+      "path": "src/shelf.rs",
+      "path_bytes_hex": "7372632f7368656c662e7273",
+      "state": "modified",
+      "name": "bump",
+      "name_bytes_hex": "62756d70",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 5,
+      "len": 3
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "a55f14696a87aac7b92d52d717dc9f93ff18e8d4e67e48e1d0975d4b5edc60a4",
+      "path": "src/lib.rs",
+      "path_bytes_hex": "7372632f6c69622e7273",
+      "state": "removed",
+      "name": "old_total",
+      "name_bytes_hex": "6f6c645f746f74616c",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "old",
+      "start": 12,
+      "len": 3
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "cf67abb987bc1c8e0d8ac1dc98023ff47fbb3c19a54586d8bd15ac7c9babdbda",
+      "path": "src/lib.rs",
+      "path_bytes_hex": "7372632f6c69622e7273",
+      "state": "modified",
+      "name": "plain",
+      "name_bytes_hex": "706c61696e",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 13,
+      "len": 3
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "ef6aeb1a1d404bf9e25dd1fe0fcc49c43ff5f5968da40be5c09baf2e8f404cf4",
+      "path": "src/lib.rs",
+      "path_bytes_hex": "7372632f6c69622e7273",
+      "state": "removed",
+      "name": "retire",
+      "name_bytes_hex": "726574697265",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "old",
+      "start": 8,
+      "len": 3
+    },
+    {
+      "kind": "affected_symbol",
+      "id": "143144df6896d97ca749cc8fb63c80f5d39608c1f3929c52f208eac415595392",
+      "path": "src/shelf.rs",
+      "path_bytes_hex": "7372632f7368656c662e7273",
+      "state": "unchanged",
+      "name": "audit",
+      "name_bytes_hex": "6175646974",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 10,
+      "len": 3
+    },
+    {
+      "kind": "affected_symbol",
+      "id": "400f1a671b2ae2758748cdfbe6ded0d93885371bd5a2354935b146e0d3fd1a39",
+      "path": "src/shelf.rs",
+      "path_bytes_hex": "7372632f7368656c662e7273",
+      "state": "unchanged",
+      "name": "shadow",
+      "name_bytes_hex": "736861646f77",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 14,
+      "len": 4
+    },
+    {
+      "kind": "affected_symbol",
+      "id": "b0050038296b6efb7248e4a8a7187254e51cd65eb953d848df977ce688d47a7f",
+      "path": "src/lib.rs",
+      "path_bytes_hex": "7372632f6c69622e7273",
+      "state": "unchanged",
+      "name": "stale",
+      "name_bytes_hex": "7374616c65",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 22,
+      "len": 3
+    }
+  ],
+  "edges": [
+    {
+      "kind": "defines",
+      "from": "0174e0b37f861eb4dff49dd0a33786d2e766e205861ba623e1c0a6df4de0964e",
+      "to": "3f815dd644ebf73c8d7cde1a694dda5fab1cc030c23765bab7834bd642f93517",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 0,
+          "side": "new",
+          "start": 19,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "076c3ce6ef7335020f9928637e4d2de71a25e96d0301aa76b70229d2eddde972",
+      "to": "cf67abb987bc1c8e0d8ac1dc98023ff47fbb3c19a54586d8bd15ac7c9babdbda",
+      "provenance": "approximate",
+      "evidence": [
+        {
+          "file": 0,
+          "side": "new",
+          "start": 12,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "6ce04a00a1150e4a12f48a63b3304ca7235e33668c597661046960b0925cabd9",
+      "to": "207301f3553e531fb0808f0ac96453ca78525256e15e5b09928bb5614deec582",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 0,
+          "side": "new",
+          "start": 5,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "d464280c004b573f79323dbb455a2b5bb1d31676cdee4f976570c0c3e8057473",
+      "to": "3b67afa6b7fab272abf61872aad8b3ee6e30b21d9a3338672bb8d3d437cb0b8f",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 0,
+          "side": "new",
+          "start": 8,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "d464280c004b573f79323dbb455a2b5bb1d31676cdee4f976570c0c3e8057473",
+      "to": "a55f14696a87aac7b92d52d717dc9f93ff18e8d4e67e48e1d0975d4b5edc60a4",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 0,
+          "side": "new",
+          "start": 8,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "d464280c004b573f79323dbb455a2b5bb1d31676cdee4f976570c0c3e8057473",
+      "to": "ef6aeb1a1d404bf9e25dd1fe0fcc49c43ff5f5968da40be5c09baf2e8f404cf4",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 0,
+          "side": "new",
+          "start": 8,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "e23862c07b5e8d634dcbe12c8296f0bdf2fe994e1ac082af9daae6208d4d8ce5",
+      "to": "71a03257b282b117a13ce997a21a770d294044728df59881b6fe58d9714c518a",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 1,
+          "side": "new",
+          "start": 6,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "uses",
+      "from": "143144df6896d97ca749cc8fb63c80f5d39608c1f3929c52f208eac415595392",
+      "to": "71a03257b282b117a13ce997a21a770d294044728df59881b6fe58d9714c518a",
+      "provenance": "inferred",
+      "evidence": [
+        {
+          "file": 1,
+          "side": "new",
+          "start": 11,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "uses",
+      "from": "3f815dd644ebf73c8d7cde1a694dda5fab1cc030c23765bab7834bd642f93517",
+      "to": "207301f3553e531fb0808f0ac96453ca78525256e15e5b09928bb5614deec582",
+      "provenance": "approximate",
+      "evidence": [
+        {
+          "file": 0,
+          "side": "new",
+          "start": 18,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "uses",
+      "from": "3f815dd644ebf73c8d7cde1a694dda5fab1cc030c23765bab7834bd642f93517",
+      "to": "3b67afa6b7fab272abf61872aad8b3ee6e30b21d9a3338672bb8d3d437cb0b8f",
+      "provenance": "approximate",
+      "evidence": [
+        {
+          "file": 0,
+          "side": "new",
+          "start": 19,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "uses",
+      "from": "400f1a671b2ae2758748cdfbe6ded0d93885371bd5a2354935b146e0d3fd1a39",
+      "to": "207301f3553e531fb0808f0ac96453ca78525256e15e5b09928bb5614deec582",
+      "provenance": "inferred",
+      "evidence": [
+        {
+          "file": 1,
+          "side": "new",
+          "start": 16,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "uses",
+      "from": "b0050038296b6efb7248e4a8a7187254e51cd65eb953d848df977ce688d47a7f",
+      "to": "a55f14696a87aac7b92d52d717dc9f93ff18e8d4e67e48e1d0975d4b5edc60a4",
+      "provenance": "inferred",
+      "evidence": [
+        {
+          "file": 0,
+          "side": "new",
+          "start": 23,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    }
+  ],
+  "graph": {
+    "incomplete": []
+  },
+  "not_analyzed": []
+}
