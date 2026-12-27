@@ -1345,6 +1345,64 @@ mod tests {
         }
     }
 
+    /// A Rust side with more test items than `MAX_TEST_RANGES` says
+    /// `test_ranges_truncated` on its file: later test code may get in-file
+    /// edges. Exactly at the bound it does not.
+    #[test]
+    fn more_than_1024_test_items_say_test_ranges_truncated() {
+        let tests = |n: usize| -> String {
+            (0..n)
+                .map(|i| format!("#[test]\nfn t{i}() {{}}\n"))
+                .collect()
+        };
+        let model_with = |n: usize| {
+            let old = format!("pub fn one() -> u8 {{\n    1\n}}\n\n{}", tests(n));
+            let new = format!("pub fn one() -> u8 {{\n    10\n}}\n\n{}", tests(n));
+            let s = scenario(&[("src/a.rs", f(&old))], &[("src/a.rs", Some(f(&new)))]);
+            with_timeout(Duration::from_secs(600), "1,025 tests", move || {
+                model_of(&s)
+            })
+        };
+        let at = model_with(1_024);
+        assert_eq!(incomplete(&at, "src/a.rs"), ["import_unsupported"]);
+        let over = model_with(1_025);
+        assert_eq!(
+            incomplete(&over, "src/a.rs"),
+            ["import_unsupported", "test_ranges_truncated"]
+        );
+        // The hunk is outside every test item, so the in-file node still links it.
+        assert_eq!(links(&over, "src/a.rs"), 1);
+    }
+
+    /// A file is never its own test: `benches/a.rs` is a changed Rust source
+    /// (`benches` is not a test directory for the content kind), and the root
+    /// candidate `benches/a.rs` is itself. No node is made for it.
+    #[test]
+    fn a_changed_bench_is_never_its_own_test() {
+        let s = scenario(
+            &[("benches/a.rs", f(OLD))],
+            &[("benches/a.rs", Some(f(NEW)))],
+        );
+        let m = model_of(&s);
+        assert!(m.nodes.iter().all(|n| n.kind != NodeKind::Test));
+        assert_eq!(links(&m, "benches/a.rs"), 0);
+        assert_eq!(incomplete(&m, "benches/a.rs"), ["import_unsupported"]);
+        // A real test of the bench is still found: only the file itself is out.
+        let s = scenario(
+            &[("benches/a.rs", f(OLD)), ("tests/a.rs", f(TEST))],
+            &[("benches/a.rs", Some(f(NEW)))],
+        );
+        let m = model_of(&s);
+        let nodes: Vec<&str> = m
+            .nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::Test)
+            .map(|n| n.path.as_str())
+            .collect();
+        assert_eq!(nodes, ["tests/a.rs"]);
+        assert_eq!(links(&m, "benches/a.rs"), 1);
+    }
+
     /// The entries the stage may list in all: past them a directory is not read,
     /// and every file that needed it says `dir_entries`.
     #[test]
