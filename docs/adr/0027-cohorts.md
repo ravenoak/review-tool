@@ -29,7 +29,7 @@ What a giant is: more than 50 % of the hunks of a range in one component.
 The vertices are the hunks. Union two hunks when an edge of kind `moved_from`, `same_edit_as` or `deviates_from` joins them, and when each has a `defines` edge to the same `changed_symbol` node. Every hunk is in exactly one component. Provenance does not matter for the join: a `defines` of a header or a decoration is `approximate` and joins too.
 
 ### R89, order and condensation
-For each `uses` edge whose provenance is `deterministic` or `approximate`, whose `from` and `to` are `changed_symbol` nodes, with C(S) the component that holds the hunks that define S: when C(to) is not C(from), add the order edge C(to) before C(from). A changed symbol with no `defines` edge has no component, and its edges are skipped. Condense the strongly connected components of this graph; a component of size over 1 becomes one cohort, the union of its members. Cohorts are listed in topological order of the condensed graph, ties broken by the smallest member hunk id (Kahn's algorithm with a min-heap keyed by that id, ids compared as bytes). The code is iterative and has no recursion on input.
+For each `uses` edge whose provenance is not `inferred` (R78 gives a `uses` edge only `approximate` or `inferred`), whose `from` and `to` are `changed_symbol` nodes, with C(S) the component that holds the hunks that define S: when C(to) is not C(from), add the order edge C(to) before C(from). A changed symbol with no `defines` edge has no component, and its edges are skipped. Condense the strongly connected components of this graph; a component of size over 1 becomes one cohort, the union of its members. Cohorts are listed in topological order of the condensed graph, ties broken by the smallest member hunk id (Kahn's algorithm with a min-heap keyed by that id, ids compared as bytes). The code is iterative and has no recursion on input.
 
 As built (Tasks 41 and 42):
 - `cohort_order(n, joins, order)` has no `key` parameter and there is no `Order` struct: items are numbered by sorted hunk id, so the index is the key. A pair with an item `>= n` is ignored.
@@ -54,11 +54,12 @@ New code `graph_cohort`, from the model alone, run last of the model-only checks
 3. For each cohort in order: it is not empty; its id is 64 lowercase hex digits; its list is strictly ascending as bytes; each entry is the id of a hunk of the model and is in no earlier cohort; the id is the hash of its own list.
 4. The two ends of a `moved_from`, `same_edit_as` or `deviates_from` edge are in one cohort, and so are all hunks that have a `defines` edge to one changed symbol.
 
-With the sum right, no entry repeated and every entry a hunk, each hunk is in exactly one cohort. The order of the cohorts, and whether a cohort should exist where no edge joins its hunks (a cycle of `uses` makes one), are the recompute's: it rebuilds the model and compares `cohorts` whole, order and ids included. It reads no tree beyond what the other checks read.
+With the sum right, no entry repeated and every entry a hunk, each hunk is in exactly one cohort. The order of the cohorts, and whether a cohort should exist where no edge joins its hunks (a cycle of `uses` makes one), are the recompute's: it rebuilds the model and compares `cohorts` whole, order and ids included. `graph_cohort` reads the model alone. The recompute is the full build from the repository that `check` always runs, so it reads what `check` reads for the other checks and no more.
 
 As built (Task 43):
 - The recompute's `first_difference` names `cohorts` after `nodes`, `edges` and `graph`, not before them. The cohorts are built from those, so a forged edge is named before the cohort change it would cause. Task 42 had put the line first, in field order.
 - Six existing tests changed, each in one commit with the check. They forge a model by adding an edge that joins hunks or by changing the hunks, so `graph_cohort` now refuses the model before the recompute. Each builds the cohorts that fit its forged model and expects the code it expected before. In `graph_tests.rs` (`with_cohorts`): `an_added_edge_fails_the_recompute` and `the_new_incomplete_codes_are_known_and_a_removed_edge_or_node_fails_the_recompute`. In `tests/conservation.rs` (`refit`): `tampered_fingerprint_is_caught`, `a_degrading_reason_that_the_file_does_not_have_does_not_excuse_it`, `a_diff_budget_claim_on_a_file_that_was_analyzed_is_caught` and `a_line_bound_claim_on_a_file_that_was_analyzed_is_caught`.
+- The plan said the recompute "rebuilds the cohorts from the model's own edges and nodes". As built it rebuilds the whole model from the repository and compares it, as it does for every other part of the model. The check is the same and the cost is the one `check` already pays.
 - The 10 million cohorts test builds the vector as Rust values (the model has no JSON reader): 10,000,000 entries with an empty id and an empty list, which allocate nothing and use 480 MB. The count is refused before any entry is read.
 
 ## Bounds
@@ -70,12 +71,12 @@ As built (Task 43):
 | `uses` edges | 100,000 in a model (`MAX_SYMBOL_EDGES`), 64 for a node in each direction (`MAX_EDGES_PER_NODE_DIR`) | Existing (ADR 0025). Bounds the order pairs. |
 | Order pairs | at most one for each `uses` edge, sorted and deduplicated | R91. A repeated pair adds no information. |
 | Work | linear in hunks plus edges, with a log factor for the sorts and the heap | Counted in a test, not timed (I5). |
-| Stack | none used | No recursion on input. Tests: a path and a cycle of 100,000 on a 2 MiB thread, a chain of 5,000 cohorts on hand-made input. |
+| Stack | none used | No recursion on input. Guard: a path and a cycle of 100,000 on a 2 MiB thread (a recursive Tarjan overflows there and passes the 5,000 tests). A chain of 5,000 cohorts is an end to end check of the order. |
 | Item index | `u32`, clamped at `u32::MAX` | A model cannot hold that many hunks. |
 | Verifier: cohorts | at most the hunks, read before any list | `graph_cohort`. |
 | Verifier: listed hunks | the sum of the list lengths equals the hunks, saturating, before any entry | `graph_cohort`. A flood of a million entries in one list is refused by the sum. |
 | Verifier: id | 64 bytes, checked before any hash | `graph_cohort`. An id of a megabyte is refused by its length. |
-| Verifier: sets | one set and one map of at most the hunks of the model, built after the sum | `graph_cohort`. |
+| Verifier: sets | one set and one map of at most the hunks of the model, built after the sum; a map from changed symbol to its first definer, at most the edge cap; one list of members for each cohort | `graph_cohort`. |
 | Verifier: edges | the edge cap of `graph_edge_count` and `graph_span`, which run first | One pass over the edges. |
 
 ## What a cohort does not mean

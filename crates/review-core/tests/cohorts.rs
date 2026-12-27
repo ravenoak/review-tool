@@ -797,7 +797,9 @@ fn json_has_cohorts_after_hunks_and_before_nodes() {
 #[test]
 fn a_chain_of_5000_changed_functions_runs_on_a_2_mib_thread() {
     // Symbol i uses symbol i + 1, so the order is h4999 first and h0000 last:
-    // the reverse of the ids. A recursion over the chain would overflow 2 MiB.
+    // the reverse of the ids. This is an end to end check of the order, not a
+    // stack guard: a recursive Tarjan passes it. The 100,000-node test of
+    // `a_path_and_a_cycle_of_100000_run_on_a_2_mib_thread` in `model/cohorts.rs` is the stack guard.
     const N: usize = 5000;
     let out = with_timeout(Duration::from_secs(120), "a chain of 5000 cohorts", || {
         std::thread::Builder::new()
