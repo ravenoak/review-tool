@@ -88,18 +88,18 @@ As built (Task 43):
 - A large cohort is one place to look. It says nothing about risk.
 
 ## Known limits
-Each limit has "no issue yet"; the person who files them will add the numbers.
-- **Giants are left and reported (no issue yet).** The spike found a giant in 2 of 79 ranges of 10 or more hunks with the chosen join, and in 3 of 79 after condensation. Each giant read was one file with one large symbol. A cap or a split is rejected (P4, the recompute).
-- **`uses` by name can order wrongly (no issue yet).** A call by a bare name matches every changed symbol of that name. A method call is `inferred` and orders nothing, so the order misses real uses. A same-named pair that both change can still order wrongly through an `approximate` edge, and a cycle of them condenses into one cohort.
-- **No join through `uses`, `likely_covers` or `governs` (no issue yet).** `governs` and `likely_covers` are for the UI to show beside a cohort. "Join by `uses` under a hub cap" is not built: a cap of 1 or 2 users removed the giants in the spike, but it also brought the share of lone hunks back to about 50 %, and a cap tuned on seven repositories is not a rule to ship.
-- **Rust and Python only (no issue yet).** Symbols exist for these two languages. A hunk of another language has no `defines` edge, so it is in a cohort only through `moved_from`, `same_edit_as` or `deviates_from`, or alone.
-- **The order is advice (no issue yet).** The model-only check cannot see the order, a cycle, or a cohort made by one. The recompute does.
-- **`graph.incomplete` makes cohorts a lower bound (no issue yet).** A cut `uses` or `defines` stage drops edges, so fewer hunks join. 49 of 210 spike ranges (the large ones) had a cut stage. The giants did not come from them, but the joins are undercounted there.
-- **One-symbol rewrites make the largest cohorts (no issue yet).** Hunks of one symbol join, so a rewrite of one large function is one cohort of many hunks.
-- **A small sample (no issue yet).** Seven repositories and 211 ranges, one commit window each, the largest range 1,613 hunks. The largest model the engine accepts is not measured. Only one repository has docs that govern.
-- **The spike measured shape and not use (no issue yet).** Size, giants and lone hunks are numbers. Whether a reviewer walks a change better by cohorts is not measured.
-- **Work at 250,000 hunks is not measured (no issue yet).** The bound is linear and the 5,000-hunk case is tested.
-- **"Join by `uses` under a hub cap" and "annotate a cohort with its docs and tests" (no issue yet).** The second is UI work (M2).
+Each limit has an issue.
+- **Giants are left and reported (#125).** The spike found a giant in 2 of 79 ranges of 10 or more hunks with the chosen join, and in 3 of 79 after condensation. Each giant read was one file with one large symbol. A cap or a split is rejected (P4, the recompute).
+- **`uses` by name can order wrongly (#126).** A call by a bare name matches every changed symbol of that name. A method call is `inferred` and orders nothing, so the order misses real uses. A same-named pair that both change can still order wrongly through an `approximate` edge, and a cycle of them condenses into one cohort.
+- **No join through `uses`, `likely_covers` or `governs` (#127).** `governs` and `likely_covers` are for the UI to show beside a cohort. "Join by `uses` under a hub cap" is not built: a cap of 1 or 2 users removed the giants in the spike, but it also brought the share of lone hunks back to about 50 %, and a cap tuned on seven repositories is not a rule to ship.
+- **Rust and Python only (#128, #101).** Symbols exist for these two languages. A hunk of another language has no `defines` edge, so it is in a cohort only through `moved_from`, `same_edit_as` or `deviates_from`, or alone.
+- **The order is advice (#129).** The model-only check cannot see the order, a cycle, or a cohort made by one. The recompute does.
+- **`graph.incomplete` makes cohorts a lower bound (#130).** A cut `uses` or `defines` stage drops edges, so fewer hunks join. 49 of 210 spike ranges (the large ones) had a cut stage. The giants did not come from them, but the joins are undercounted there.
+- **One-symbol rewrites make the largest cohorts (#131).** Hunks of one symbol join, so a rewrite of one large function is one cohort of many hunks.
+- **A small sample (#132).** Seven repositories and 211 ranges, one commit window each, the largest range 1,613 hunks. The largest model the engine accepts is not measured. Only one repository has docs that govern.
+- **The spike measured shape and not use (#132).** Size, giants and lone hunks are numbers. Whether a reviewer walks a change better by cohorts is not measured.
+- **Work at 250,000 hunks is not measured (#133).** The bound is linear and the 5,000-hunk case is tested.
+- **"Join by `uses` under a hub cap" (#127) and "annotate a cohort with its docs and tests" (#134).** The second is UI work (M2).
 
 ## The verifier
 See R92 above. `check_cohort`, in `verify/graph_checks.rs`, is called last by `independent_checks`. Each rule has a forged-model test that names it and fails when the rule is removed, and the recompute tests below it show what the model-only check leaves out: a cohort moved in the list, two cohorts swapped against the order of a `uses` edge, two cohorts merged, and a cohort made by a cycle split in two each fail it with `recompute (cohorts)`.
