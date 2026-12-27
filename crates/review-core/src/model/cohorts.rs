@@ -22,6 +22,10 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
+use serde::Serialize;
+
+use super::graph::{Edge, Node};
+
 #[cfg(test)]
 thread_local! {
     /// Steps of work done on this thread: a test says the work is linear
@@ -241,6 +245,25 @@ pub(crate) fn cohort_order(n: usize, joins: &[(u32, u32)], order: &[(u32, u32)])
         }
     }
     out
+}
+
+/// One cohort (R90): hunks that relate by a join edge or one changed symbol.
+/// `hunks` are the member hunk ids, ascending as bytes. The fields serialize in
+/// the order declared here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Cohort {
+    pub id: String,
+    pub hunks: Vec<String>,
+}
+
+/// The id of a cohort (R90). RED stub: not written yet.
+pub fn cohort_id(_sorted_ids: &[&str]) -> String {
+    String::new()
+}
+
+/// The cohorts of a model (R88, R89). RED stub: not written yet.
+pub fn cohorts_of(_hunk_ids: &[&str], _nodes: &[Node], _edges: &[Edge]) -> Vec<Cohort> {
+    Vec::new()
 }
 
 #[cfg(test)]

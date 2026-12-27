@@ -1209,6 +1209,10 @@ pub(crate) fn build_model_inner(
     nodes.extend(symbols.nodes);
     nodes.extend(covered.nodes);
     let (nodes, edges) = super::graph::finish(nodes, edges);
+    let cohorts = {
+        let ids: Vec<&str> = hunks.iter().map(|h| h.id.as_str()).collect();
+        super::cohorts::cohorts_of(&ids, &nodes, &edges)
+    };
     // Each code once, sorted (R68). A bound that cut the graph adds its code.
     let mut incomplete: Vec<String> = found.incomplete.iter().map(|c| (*c).to_owned()).collect();
     incomplete.extend(symbols.incomplete.iter().map(|c| (*c).to_owned()));
@@ -1236,6 +1240,7 @@ pub(crate) fn build_model_inner(
         config,
         files,
         hunks,
+        cohorts,
         nodes,
         edges,
         graph: super::graph::Graph { incomplete },

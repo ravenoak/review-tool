@@ -4,6 +4,7 @@ use serde::Serialize;
 
 use crate::Tier;
 
+pub use cohorts::{Cohort, cohort_id, cohorts_of};
 pub use content::ContentKind;
 
 /// The schema version of the model JSON. 0 means unstable until M2 (ADR 0012).
@@ -237,6 +238,9 @@ pub struct Model {
     pub files: Vec<ModelFile>,
     /// Sorted by (file, old_start). Every file has at least one.
     pub hunks: Vec<ModelHunk>,
+    /// The cohorts (R88 to R90): every hunk is in exactly one, and the list is in
+    /// the order of R89. Always present.
+    pub cohorts: Vec<Cohort>,
     /// The nodes that are not hunks (R68), sorted by (kind, id). Empty when
     /// nothing relates.
     pub nodes: Vec<graph::Node>,

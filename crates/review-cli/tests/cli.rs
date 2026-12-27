@@ -135,6 +135,25 @@ fn model_is_byte_identical_across_processes() {
     assert!(!first.stdout_text().contains(&path_of(&s)));
 }
 
+/// R90, I5: the cohorts are the same bytes in two processes. Each process seeds
+/// its `HashMap`s differently, so an iteration order that reached the output
+/// would show here. The scenario has eight cohorts, one of them ordered by a use.
+#[test]
+fn output_is_identical_across_two_processes() {
+    let s = review_testkit::cohorts();
+    let first = run(&cmd_args("model", &s, &[]));
+    let second = run(&cmd_args("model", &s, &[]));
+    assert_eq!(first.code, Some(0), "{}", first.stderr_text());
+    assert_eq!(first.stdout, second.stdout, "two runs differ");
+    let text = first.stdout_text();
+    let at = text.find("\n  \"cohorts\": [").expect("a cohorts array");
+    let end = text[at..]
+        .find("\n  \"nodes\"")
+        .expect("nodes follow cohorts");
+    let ids = text[at..at + end].matches("\"id\":").count();
+    assert_eq!(ids, 8, "{}", &text[at..at + end]);
+}
+
 #[test]
 fn model_json_ends_with_single_newline() {
     let out = run(&cmd_args("model", &rename_edit(), &[]));
