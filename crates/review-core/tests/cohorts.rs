@@ -601,6 +601,21 @@ fn a_repeated_hunk_id_is_one_hunk() {
     assert_eq!(run(&["a", "a", "b"], &[], &[]), lists(&[&["a"], &["b"]]));
 }
 
+#[test]
+fn an_approximate_defines_joins_like_a_deterministic_one() {
+    // R88: provenance does not matter for the join. A header or decoration
+    // `defines` is `approximate`, and it joins the hunks of its symbol.
+    let out = run(
+        &["a", "b"],
+        &[changed("s")],
+        &[
+            defines("a", "s"),
+            edge(EdgeKind::Defines, "b", "s", Approximate),
+        ],
+    );
+    assert_eq!(out, lists(&[&["a", "b"]]));
+}
+
 // ---- R90: the id ----
 
 /// The id by the rule of R90, written out again.
