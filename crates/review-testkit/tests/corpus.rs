@@ -252,6 +252,36 @@ fn a_valid_manifest_parses_with_every_field() {
 }
 
 #[test]
+fn a_late_find_that_is_a_short_text_is_accepted_and_is_not_marked() {
+    // An older manifest keeps a short text in `late_find`. The runner never reads
+    // the key, so the text is checked for size and control characters and is not
+    // kept: the change reads as not marked.
+    for note in ["no", "", "found late in review", &"x".repeat(200)] {
+        let text = valid().replace("late_find = false", &format!("late_find = {note:?}"));
+        assert_ne!(text, valid());
+        let changes = parse_manifest(&text).unwrap_or_else(|e| panic!("{note:?}: {}", e.class()));
+        assert_eq!(changes.len(), 1);
+        assert!(!changes[0].late_find, "{note:?}");
+    }
+}
+
+#[test]
+fn a_late_find_text_over_200_bytes_or_with_a_control_character_is_refused() {
+    // Each entry is the TOML text of a string, with the escapes of TOML.
+    let long = format!("\"{}\"", "x".repeat(201));
+    for note in [
+        long.as_str(),
+        "\"a\\u0007b\"",
+        "\"a\\u007fb\"",
+        "\"a\\u0085b\"",
+    ] {
+        let text = valid().replace("late_find = false", &format!("late_find = {note}"));
+        assert_ne!(text, valid());
+        assert_eq!(refused(&text), "shape", "{note}");
+    }
+}
+
+#[test]
 fn the_example_manifest_follows_the_layout() {
     // Parsed only: no repository is opened, and the paths are invented.
     let example = include_str!("../../../corpus/manifest.example.toml");
@@ -289,8 +319,8 @@ fn a_missing_key_is_refused() {
 #[test]
 fn a_wrong_type_is_refused() {
     for (from, to) in [
-        ("late_find = false", "late_find = \"no\""),
         ("late_find = false", "late_find = 0"),
+        ("late_find = false", "late_find = [true]"),
         ("label = \"C1\"", "label = 1"),
         ("base = \"main\"", "base = 5"),
         ("shape = \"single change\"", "shape = [\"a\"]"),
