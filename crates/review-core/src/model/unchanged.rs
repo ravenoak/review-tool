@@ -1417,6 +1417,42 @@ mod tests {
         assert!(!json.contains('\u{1b}') && !json.contains('\u{202e}'));
     }
 
+    /// A path of a changed file is at most `MAX_PATH_BYTES` (R38), and a node holds
+    /// a path, so the verifier can bound the hex of a node's path before it decodes
+    /// it (R80). An unchanged file with a longer path is not a candidate.
+    #[test]
+    fn an_unchanged_path_over_the_changed_path_limit_is_not_scanned() {
+        use crate::changes::MAX_PATH_BYTES;
+        // `src/` and the name make the whole path.
+        let name = |total: usize| {
+            let mut n = vec![b'x'; total - "src/".len() - ".rs".len()];
+            n.extend_from_slice(b".rs");
+            [b"src/".as_slice(), &n].concat()
+        };
+        let (at_limit, over) = (name(MAX_PATH_BYTES), name(MAX_PATH_BYTES + 1));
+        assert_eq!((at_limit.len(), over.len()), (4096, 4097));
+        let base: Vec<(&[u8], TreeEnt)> = vec![
+            (&b"src/lib.rs"[..], TreeEnt::File(OLD.as_bytes())),
+            (&b"src/caller.rs"[..], TreeEnt::File(CALLER.as_bytes())),
+            (&at_limit[..], TreeEnt::File(CALLER.as_bytes())),
+            (&over[..], TreeEnt::File(CALLER.as_bytes())),
+        ];
+        let s = tree_scenario(
+            &base,
+            &[(b"src/lib.rs", Some(TreeEnt::File(NEW.as_bytes())))],
+        );
+        let m = checked(&s, &Options::default());
+        let hexes: Vec<&str> = affected(&m)
+            .iter()
+            .map(|n| n.path_bytes_hex.as_str())
+            .collect();
+        let hex = super::super::graph::hex;
+        assert_eq!(hexes.len(), 2, "{} affected nodes", hexes.len());
+        assert!(hexes.contains(&hex(b"src/caller.rs").as_str()));
+        assert!(hexes.contains(&hex(&at_limit).as_str()));
+        assert!(!hexes.contains(&hex(&over).as_str()));
+    }
+
     #[test]
     fn a_lying_or_corrupt_entry_degrades_with_bad_object_and_never_blocks() {
         let s = lying_siblings(OLD.as_bytes(), NEW.as_bytes(), CALLER.as_bytes());
