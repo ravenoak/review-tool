@@ -188,7 +188,10 @@ fn independent_checks_with_lock_cap(
     // Last of the model-only checks: `coverage` is judged against the files, the
     // hunks and the reasons that the checks above have vouched for, and a model
     // that fails one of them says that code first.
-    graph_checks::check_coverage(model)
+    graph_checks::check_coverage(model)?;
+    // After the hunks and the edges are vouched for: a cohort is a claim about
+    // both.
+    graph_checks::check_cohort(model)
 }
 
 /// Step 5: the rule sources, the tiers, the flags and `config.error` (R40 to
@@ -1087,6 +1090,11 @@ fn first_difference(a: &Model, b: &Model) -> &'static str {
         "edges"
     } else if a.graph != b.graph {
         "graph"
+    } else if a.cohorts != b.cohorts {
+        // Last of the parts that are built from others: the cohorts are the
+        // joins and the order of the edges and the nodes, so a forged edge is
+        // named before the cohorts that it would also change.
+        "cohorts"
     } else {
         "not_analyzed"
     }

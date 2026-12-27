@@ -147,6 +147,32 @@ expression: redact(out.stdout_text())
       "flags": []
     }
   ],
+  "cohorts": [
+    {
+      "id": "6aa0d24ce635573707aa0fb92bae0969b7e1803bc5fb9799c2ab5eae74a8819a",
+      "hunks": [
+        "11bcc75f577743d9d446b341c5ca8e94ef7e43079a0edd8819f9a8135ecaec9e"
+      ]
+    },
+    {
+      "id": "88ca87e7066d4eb815d25992c69ea4d52ffc107952062d25575a446bd83f9bf2",
+      "hunks": [
+        "2f6eae29928785084796659ea1aba9482fd38e0ec784f95234efc1283ac486d1"
+      ]
+    },
+    {
+      "id": "6f40e7db754039b46f06009060f0beb862ab970eed6d62f99d45881f44247333",
+      "hunks": [
+        "4620bdb61438156e77abf4e144e0ef43a543f546dc3db282e0735f9d658936ad"
+      ]
+    },
+    {
+      "id": "60deeaab27da927131606ee563ba66a95eb8eb2f11a31e6c36155adc8474c9b1",
+      "hunks": [
+        "def129c4c33a94c4c9005444a4053ecbced71909b66ac90882f995fc54cd7359"
+      ]
+    }
+  ],
   "nodes": [
     {
       "kind": "doc",
