@@ -56,7 +56,17 @@ expression: redact(out.stdout_text())
       "new_mode": "100644",
       "old_oid": null,
       "new_oid": "fa66fb2738ab0a3bf1c9d3b261897661de5f9d32",
-      "similarity_percent": null
+      "similarity_percent": null,
+      "coverage": {
+        "checked": [
+          "in_file",
+          "name"
+        ],
+        "incomplete": [
+          "import_unsupported"
+        ],
+        "links": 0
+      }
     },
     {
       "status": "modified",

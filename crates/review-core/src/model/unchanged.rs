@@ -122,6 +122,10 @@ pub(crate) struct ScanFile {
 pub(crate) struct ScanOut {
     pub files: Vec<ScanFile>,
     pub incomplete: Vec<&'static str>,
+    /// What the scan spent of the model-wide read counters: the candidate paths
+    /// it counted and the bytes it counted (R79). The coverage stage gets the
+    /// rest (R85).
+    pub reads: (usize, u64),
 }
 
 /// Whether `b` can be part of an ASCII identifier.
@@ -395,7 +399,7 @@ fn scan_tree_once(
 /// The directories in the order of the pass: shallowest first, and inside a
 /// depth by the order of the parent and then by name, so the order depends only
 /// on the paths, never on the order of the changed files or of a tree.
-fn pass_order(trie: &Trie<'_>) -> Vec<usize> {
+pub(super) fn pass_order(trie: &Trie<'_>) -> Vec<usize> {
     let count = trie.parent.len();
     let mut depth = vec![0usize; count];
     let mut levels: Vec<Vec<usize>> = Vec::new();
@@ -729,6 +733,7 @@ pub(crate) fn scan_unchanged(
     }
     out.files.sort_by(|a, b| a.path.cmp(&b.path));
     out.incomplete = flags.into_iter().collect();
+    out.reads = (files_used, bytes_used);
     out
 }
 

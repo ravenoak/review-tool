@@ -304,8 +304,29 @@ fn parse_reasons_never_change_the_hunks() {
             ..Options::default()
         },
     );
-    assert_eq!(full.files, starved.files);
+    // R83: a file with a reason in `not_analyzed` has no `coverage`, so the one
+    // field that follows the reasons is left out of the comparison, and its
+    // dependence is pinned instead.
+    let plain = |m: &Model| {
+        m.files
+            .iter()
+            .cloned()
+            .map(|mut f| {
+                f.coverage = None;
+                f
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(plain(&full), plain(&starved));
     assert_eq!(full.hunks, starved.hunks);
+    let coverage_of = |m: &Model, path: &str| {
+        m.files
+            .iter()
+            .find(|f| f.new_path.as_deref() == Some(path))
+            .map(|f| f.coverage.is_some())
+    };
+    assert_eq!(coverage_of(&full, "a.py"), Some(true));
+    assert_eq!(coverage_of(&starved, "a.py"), Some(false));
     assert_eq!(reasons(&full, "b.py"), [Reason::ParseError]);
     assert_eq!(reasons(&starved, "b.py"), [Reason::ParseBudgetExceeded]);
     assert_eq!(reasons(&starved, "a.py"), [Reason::ParseBudgetExceeded]);

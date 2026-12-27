@@ -80,7 +80,17 @@ expression: redact(out.stdout_text())
       "new_mode": "100644",
       "old_oid": "46e89a20198dc3175599f285c8d874fc19439a64",
       "new_oid": "74b744054bc0580719c0765bd5efdf0ba1638668",
-      "similarity_percent": null
+      "similarity_percent": null,
+      "coverage": {
+        "checked": [
+          "in_file",
+          "name"
+        ],
+        "incomplete": [
+          "import_unsupported"
+        ],
+        "links": 0
+      }
     },
     {
       "status": "modified",
@@ -92,7 +102,17 @@ expression: redact(out.stdout_text())
       "new_mode": "100644",
       "old_oid": "a53e1352cdbc84d100aab9ab3caa1a19e1338c37",
       "new_oid": "c49c204115040b45ea78669a8289bb9dc4673cc4",
-      "similarity_percent": null
+      "similarity_percent": null,
+      "coverage": {
+        "checked": [
+          "in_file",
+          "name"
+        ],
+        "incomplete": [
+          "import_unsupported"
+        ],
+        "links": 0
+      }
     }
   ],
   "hunks": [

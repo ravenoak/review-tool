@@ -919,6 +919,7 @@ pub(crate) fn add_uses(
     }));
     graph.incomplete.extend(found.incomplete);
     graph.incomplete.extend(scanned.incomplete);
+    graph.reads = scanned.reads;
     graph.incomplete.sort_unstable();
     graph.incomplete.dedup();
 }

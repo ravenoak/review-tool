@@ -1,0 +1,288 @@
+---
+source: crates/review-cli/tests/cli.rs
+expression: redact(out.stdout_text())
+---
+{
+  "schema_version": 0,
+  "analyzer_version": "[redacted]",
+  "revisions": {
+    "base": "1b21b86b617a634e7fb04cafdfb0676ce5a3be22",
+    "head": "e92b79d2de1547ecbeed8b42f3fbdad2e1d11991",
+    "merge_base": "1b21b86b617a634e7fb04cafdfb0676ce5a3be22"
+  },
+  "rules": {
+    "explicit": false,
+    "oids": [
+      "1b21b86b617a634e7fb04cafdfb0676ce5a3be22"
+    ]
+  },
+  "config": {
+    "source": "builtin",
+    "path": ".review-tool/config.toml",
+    "oid": null
+  },
+  "files": [
+    {
+      "status": "modified",
+      "old_path": "pantry/inner/deep.py",
+      "new_path": "pantry/inner/deep.py",
+      "old_path_bytes_hex": "70616e7472792f696e6e65722f646565702e7079",
+      "new_path_bytes_hex": "70616e7472792f696e6e65722f646565702e7079",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "fb81b2b59420f340bf008db99e340ee4af768ce9",
+      "new_oid": "74b83cbc9ae559e686e722cea549a2ed1dfa427b",
+      "similarity_percent": null,
+      "coverage": {
+        "checked": [
+          "import",
+          "name"
+        ],
+        "incomplete": [],
+        "links": 1
+      }
+    },
+    {
+      "status": "modified",
+      "old_path": "pantry/items.py",
+      "new_path": "pantry/items.py",
+      "old_path_bytes_hex": "70616e7472792f6974656d732e7079",
+      "new_path_bytes_hex": "70616e7472792f6974656d732e7079",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "b1bfe7ae1b0b37e2dadc0c0748875d3572537822",
+      "new_oid": "688f11e54168c26698c252d01ed10da1de111b29",
+      "similarity_percent": null,
+      "coverage": {
+        "checked": [
+          "import",
+          "name"
+        ],
+        "incomplete": [],
+        "links": 1
+      }
+    },
+    {
+      "status": "modified",
+      "old_path": "pantry/rates.py",
+      "new_path": "pantry/rates.py",
+      "old_path_bytes_hex": "70616e7472792f72617465732e7079",
+      "new_path_bytes_hex": "70616e7472792f72617465732e7079",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "76c2308ca0b462d35be97237b195bdd6671964ea",
+      "new_oid": "5e7e48eefdd30b8568468a0968a293ae9dcc10ad",
+      "similarity_percent": null,
+      "coverage": {
+        "checked": [
+          "import",
+          "name"
+        ],
+        "incomplete": [],
+        "links": 1
+      }
+    }
+  ],
+  "hunks": [
+    {
+      "id": "62493895dadbd9ea09410af922fb78e6d4a336f78cf6a3af7c8531e8cd8137f9",
+      "fingerprint": "039786547e48c02934c84a84d017a21a57c5e8771a8e5d07984ce09db58fc9ab",
+      "file": 0,
+      "old_start": 1,
+      "old_len": 1,
+      "new_start": 1,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
+    },
+    {
+      "id": "f6a702767485c8e6146dee3ff24d6e142baa5d837a04393930381907043de7b8",
+      "fingerprint": "38e6284b72d43844b6bd133577ceab2796363ddd3e725f8666e6d66173bb3f82",
+      "file": 1,
+      "old_start": 1,
+      "old_len": 1,
+      "new_start": 1,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
+    },
+    {
+      "id": "f69d3293a01f122c8337a2fb2237b7177ecab23afca7c58179a94fccd9e565ec",
+      "fingerprint": "f66d0689bc618a76d205847c4dd457688b8ac4f0203559e955e4ee1280a790cd",
+      "file": 2,
+      "old_start": 1,
+      "old_len": 1,
+      "new_start": 1,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
+    }
+  ],
+  "nodes": [
+    {
+      "kind": "changed_symbol",
+      "id": "7f50655b0385a0b2389c29dc403f9175342ed4a9a073fa60a4676a259b7652a7",
+      "path": "pantry/inner/deep.py",
+      "path_bytes_hex": "70616e7472792f696e6e65722f646565702e7079",
+      "state": "modified",
+      "name": "depth",
+      "name_bytes_hex": "6465707468",
+      "symbol_kind": "function",
+      "lang": "python",
+      "side": "new",
+      "start": 0,
+      "len": 2
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "adc0a6c3aef5c48351fd95c73f4cfda727e3e68fae4237bfee89885d1412d152",
+      "path": "pantry/items.py",
+      "path_bytes_hex": "70616e7472792f6974656d732e7079",
+      "state": "modified",
+      "name": "count",
+      "name_bytes_hex": "636f756e74",
+      "symbol_kind": "function",
+      "lang": "python",
+      "side": "new",
+      "start": 0,
+      "len": 2
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "af537590ab9bd8c4f74f4f79a35c26206ead1fb3de94fedc5f78cbc580a3ae20",
+      "path": "pantry/rates.py",
+      "path_bytes_hex": "70616e7472792f72617465732e7079",
+      "state": "modified",
+      "name": "convert",
+      "name_bytes_hex": "636f6e76657274",
+      "symbol_kind": "function",
+      "lang": "python",
+      "side": "new",
+      "start": 0,
+      "len": 2
+    },
+    {
+      "kind": "test",
+      "id": "02c72bbeb26d9ad95bbced0c608228b7930c413c1377a17e926587e1d71cd09f",
+      "path": "pantry/inner/tests/test_deep.py",
+      "path_bytes_hex": "70616e7472792f696e6e65722f74657374732f746573745f646565702e7079",
+      "state": "unchanged"
+    },
+    {
+      "kind": "test",
+      "id": "4bddd3240d6d64fcc361a8348cd64fddfb56527da53642192201dfa78f654a30",
+      "path": "tests/test_rates.py",
+      "path_bytes_hex": "74657374732f746573745f72617465732e7079",
+      "state": "unchanged"
+    },
+    {
+      "kind": "test",
+      "id": "e7e7bfa7e2baca5b97b1a17ea3721e5b8dabcc9427b86fd609cc9fc90243dcfc",
+      "path": "tests/test_stock.py",
+      "path_bytes_hex": "74657374732f746573745f73746f636b2e7079",
+      "state": "unchanged"
+    }
+  ],
+  "edges": [
+    {
+      "kind": "defines",
+      "from": "62493895dadbd9ea09410af922fb78e6d4a336f78cf6a3af7c8531e8cd8137f9",
+      "to": "7f50655b0385a0b2389c29dc403f9175342ed4a9a073fa60a4676a259b7652a7",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 0,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "f69d3293a01f122c8337a2fb2237b7177ecab23afca7c58179a94fccd9e565ec",
+      "to": "af537590ab9bd8c4f74f4f79a35c26206ead1fb3de94fedc5f78cbc580a3ae20",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 2,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "f6a702767485c8e6146dee3ff24d6e142baa5d837a04393930381907043de7b8",
+      "to": "adc0a6c3aef5c48351fd95c73f4cfda727e3e68fae4237bfee89885d1412d152",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 1,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "likely_covers",
+      "from": "02c72bbeb26d9ad95bbced0c608228b7930c413c1377a17e926587e1d71cd09f",
+      "to": "62493895dadbd9ea09410af922fb78e6d4a336f78cf6a3af7c8531e8cd8137f9",
+      "provenance": "approximate",
+      "evidence": [
+        {
+          "file": 0,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "likely_covers",
+      "from": "4bddd3240d6d64fcc361a8348cd64fddfb56527da53642192201dfa78f654a30",
+      "to": "f69d3293a01f122c8337a2fb2237b7177ecab23afca7c58179a94fccd9e565ec",
+      "provenance": "approximate",
+      "evidence": [
+        {
+          "file": 2,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "likely_covers",
+      "from": "e7e7bfa7e2baca5b97b1a17ea3721e5b8dabcc9427b86fd609cc9fc90243dcfc",
+      "to": "f6a702767485c8e6146dee3ff24d6e142baa5d837a04393930381907043de7b8",
+      "provenance": "inferred",
+      "evidence": [
+        {
+          "file": 1,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    }
+  ],
+  "graph": {
+    "incomplete": []
+  },
+  "not_analyzed": []
+}

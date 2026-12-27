@@ -209,6 +209,8 @@ fn model_snapshots() {
         ("moved_items", review_testkit::moved_items()),
         ("symbols", review_testkit::symbols()),
         ("uses", review_testkit::uses()),
+        ("coverage", review_testkit::coverage()),
+        ("coverage_py", review_testkit::coverage_py()),
     ] {
         let out = run(&cmd_args("model", &scenario, &[]));
         assert_eq!(out.code, Some(0), "{name}: {}", out.stderr_text());

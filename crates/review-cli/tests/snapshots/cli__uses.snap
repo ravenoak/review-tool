@@ -32,7 +32,15 @@ expression: redact(out.stdout_text())
       "new_mode": "100644",
       "old_oid": "99bf0c0e25ab274aa34b978815a918bd3b42eccd",
       "new_oid": "884c1f01d38a2dc5f3a4f7f8fadb3b4ec8c0f87a",
-      "similarity_percent": null
+      "similarity_percent": null,
+      "coverage": {
+        "checked": [
+          "import",
+          "name"
+        ],
+        "incomplete": [],
+        "links": 0
+      }
     }
   ],
   "hunks": [

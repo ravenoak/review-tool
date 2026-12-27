@@ -1252,6 +1252,9 @@ fn every_hunk_has_kinds_and_ids() {
             } else if path.ends_with(".json") {
                 // `parse_reasons` has one config file (R46).
                 ContentKind::Config
+            } else if path.starts_with("tests/") {
+                // The `coverage` fixture changes `tests/b.rs` (M1.5c).
+                ContentKind::Test
             } else {
                 ContentKind::Code
             };

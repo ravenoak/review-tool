@@ -1,0 +1,529 @@
+---
+source: crates/review-cli/tests/cli.rs
+expression: redact(out.stdout_text())
+---
+{
+  "schema_version": 0,
+  "analyzer_version": "[redacted]",
+  "revisions": {
+    "base": "2f499e059b7cda062fed527c723667f2649ab54c",
+    "head": "92966050c64703af297efb3200e7937fb0d12978",
+    "merge_base": "2f499e059b7cda062fed527c723667f2649ab54c"
+  },
+  "rules": {
+    "explicit": false,
+    "oids": [
+      "2f499e059b7cda062fed527c723667f2649ab54c"
+    ]
+  },
+  "config": {
+    "source": "builtin",
+    "path": ".review-tool/config.toml",
+    "oid": null
+  },
+  "files": [
+    {
+      "status": "modified",
+      "old_path": "src/a.rs",
+      "new_path": "src/a.rs",
+      "old_path_bytes_hex": "7372632f612e7273",
+      "new_path_bytes_hex": "7372632f612e7273",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "41cfd25ad6b79fa1764e960694334a24a44032a6",
+      "new_oid": "dec3982285f697c27303d3483e20d8255defc6e8",
+      "similarity_percent": null,
+      "coverage": {
+        "checked": [
+          "in_file",
+          "name"
+        ],
+        "incomplete": [
+          "import_unsupported"
+        ],
+        "links": 2
+      }
+    },
+    {
+      "status": "modified",
+      "old_path": "src/b.rs",
+      "new_path": "src/b.rs",
+      "old_path_bytes_hex": "7372632f622e7273",
+      "new_path_bytes_hex": "7372632f622e7273",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "6ce775667c6c96b22bc820242da19fce390f9c1c",
+      "new_oid": "36c3a29440d4e9c282352f7a3bad88146b03a3c5",
+      "similarity_percent": null,
+      "coverage": {
+        "checked": [
+          "in_file",
+          "name"
+        ],
+        "incomplete": [
+          "import_unsupported"
+        ],
+        "links": 1
+      }
+    },
+    {
+      "status": "modified",
+      "old_path": "src/lib.rs",
+      "new_path": "src/lib.rs",
+      "old_path_bytes_hex": "7372632f6c69622e7273",
+      "new_path_bytes_hex": "7372632f6c69622e7273",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "16b09728af2c04b3e99a9436001b6c50968cb7d5",
+      "new_oid": "ce5a02da4051420b44edbfeebfaa0d373ed4a098",
+      "similarity_percent": null,
+      "coverage": {
+        "checked": [
+          "in_file",
+          "name"
+        ],
+        "incomplete": [
+          "import_unsupported"
+        ],
+        "links": 0
+      }
+    },
+    {
+      "status": "modified",
+      "old_path": "tests/b.rs",
+      "new_path": "tests/b.rs",
+      "old_path_bytes_hex": "74657374732f622e7273",
+      "new_path_bytes_hex": "74657374732f622e7273",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "2ddca41d8ef4e318b2ebd6018ff6b9ed9752ef18",
+      "new_oid": "ac82a4f56bb505fe13da6fa3b706c5005874a947",
+      "similarity_percent": null
+    }
+  ],
+  "hunks": [
+    {
+      "id": "f219a7e5abb726ab8bd210578ce4adf1b34e81c780857709ad4fa2e81a697443",
+      "fingerprint": "86126c1e28013961e253a52fdc2564d41beea6bfe6b3cf2bbe60cde4b3e18fa8",
+      "file": 0,
+      "old_start": 1,
+      "old_len": 1,
+      "new_start": 1,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
+    },
+    {
+      "id": "f02490a81e38521946f33cfa108c2a3b029760bae540380183b59deba20666a5",
+      "fingerprint": "a18c8e46fc8e884ea3a5b0165eaecf3e4bd5f64b2ec9de2cced2079ee255e3f0",
+      "file": 0,
+      "old_start": 5,
+      "old_len": 1,
+      "new_start": 5,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
+    },
+    {
+      "id": "90866cf678c263b85d7340916f31681d1255d328ee314f15eec1c0d5c6e4911e",
+      "fingerprint": "2f538b3c1cb8b09a0bf521f58fd44ba04afbb8618c6e0028763734811931b1e1",
+      "file": 0,
+      "old_start": 12,
+      "old_len": 1,
+      "new_start": 12,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
+    },
+    {
+      "id": "8c1003d72907521ce74576e85ccabaac193c0f3aa9ef2886c8f3b9d0cca5a9ca",
+      "fingerprint": "76d8e77ff828f662334e3daa7929208527bee8ad19a155c4f29d03abbb83d96c",
+      "file": 1,
+      "old_start": 1,
+      "old_len": 1,
+      "new_start": 1,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
+    },
+    {
+      "id": "421f77475a5745394be3d9d2b72a6e39e51e9d49f963c0c555d37e0dfa114a8e",
+      "fingerprint": "be0bb54f9d0ad69c1c502cf905d8c294c85c718290bfb49ed6ba8bf52594a640",
+      "file": 2,
+      "old_start": 3,
+      "old_len": 1,
+      "new_start": 3,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
+    },
+    {
+      "id": "125b28ebfd69ec714b5109fd81ccc6f4bcb0a11e7085cdf4041943d6b4042f6f",
+      "fingerprint": "38766e61d11b58040c629739ae5429e4a6f595061ad0d9c383699cc41e1fb5df",
+      "file": 3,
+      "old_start": 4,
+      "old_len": 1,
+      "new_start": 4,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "test",
+      "tier": "t2",
+      "flags": []
+    }
+  ],
+  "nodes": [
+    {
+      "kind": "changed_symbol",
+      "id": "0c8c46a750a4e25394b3df5380d84ddd89adc55ba325864eb7e58df5e89da2a1",
+      "path": "src/lib.rs",
+      "path_bytes_hex": "7372632f6c69622e7273",
+      "state": "modified",
+      "name": "SHELVES",
+      "name_bytes_hex": "5348454c564553",
+      "symbol_kind": "const",
+      "lang": "rust",
+      "side": "new",
+      "start": 3,
+      "len": 1
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "98cea01dca007ba9835d89df991c95c99539a5ed00cdd03f8f990cd0c06aa8cc",
+      "path": "src/a.rs",
+      "path_bytes_hex": "7372632f612e7273",
+      "state": "modified",
+      "name": "pack",
+      "name_bytes_hex": "7061636b",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 0,
+      "len": 3
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "9e93d329bd8e7b4abbf22878c71ea6f49e84d7fdb78ada540f39887d4cfe46b2",
+      "path": "tests/b.rs",
+      "path_bytes_hex": "74657374732f622e7273",
+      "state": "modified",
+      "name": "labels",
+      "name_bytes_hex": "6c6162656c73",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 3,
+      "len": 3
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "d3734680b45e4d038cc897156d588961dd26f6aeb987df7e5ce366a5313df675",
+      "path": "src/a.rs",
+      "path_bytes_hex": "7372632f612e7273",
+      "state": "modified",
+      "name": "packs",
+      "name_bytes_hex": "7061636b73",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 11,
+      "len": 3
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "ebdd868cf5ce796c335747fc4a141f07cb4c85c9863614e0ba56d296aa5fa0fc",
+      "path": "src/b.rs",
+      "path_bytes_hex": "7372632f622e7273",
+      "state": "modified",
+      "name": "label",
+      "name_bytes_hex": "6c6162656c",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 0,
+      "len": 3
+    },
+    {
+      "kind": "changed_symbol",
+      "id": "f9ce3332aaabb1670a9e81bc43ef12eff904b99146cd0fb4c505c25ffa2c0ccd",
+      "path": "src/a.rs",
+      "path_bytes_hex": "7372632f612e7273",
+      "state": "modified",
+      "name": "unpack",
+      "name_bytes_hex": "756e7061636b",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 4,
+      "len": 3
+    },
+    {
+      "kind": "affected_symbol",
+      "id": "e18fad531895680cbfb8a025aa5c3301efbe8faca9078c6ac0d98bbc3cbdbea9",
+      "path": "tests/a.rs",
+      "path_bytes_hex": "74657374732f612e7273",
+      "state": "unchanged",
+      "name": "packs_one",
+      "name_bytes_hex": "7061636b735f6f6e65",
+      "symbol_kind": "function",
+      "lang": "rust",
+      "side": "new",
+      "start": 3,
+      "len": 3
+    },
+    {
+      "kind": "test",
+      "id": "e8254a5d908b8e4fec0051d205597600a9ef53d9b0b21262eaaafb4d0f06414e",
+      "path": "src/a.rs",
+      "path_bytes_hex": "7372632f612e7273",
+      "state": "modified"
+    },
+    {
+      "kind": "test",
+      "id": "f39564fa5470116dc1cdb5a87f99251c6f75123b59d877fa4c4c90cff0e564d6",
+      "path": "tests/b.rs",
+      "path_bytes_hex": "74657374732f622e7273",
+      "state": "modified"
+    },
+    {
+      "kind": "test",
+      "id": "f62c6b65b8ed35e2809af9c1cd69312621431efba813867448c3280e0d3f3ebc",
+      "path": "tests/a.rs",
+      "path_bytes_hex": "74657374732f612e7273",
+      "state": "unchanged"
+    }
+  ],
+  "edges": [
+    {
+      "kind": "defines",
+      "from": "125b28ebfd69ec714b5109fd81ccc6f4bcb0a11e7085cdf4041943d6b4042f6f",
+      "to": "9e93d329bd8e7b4abbf22878c71ea6f49e84d7fdb78ada540f39887d4cfe46b2",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 3,
+          "side": "new",
+          "start": 4,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "421f77475a5745394be3d9d2b72a6e39e51e9d49f963c0c555d37e0dfa114a8e",
+      "to": "0c8c46a750a4e25394b3df5380d84ddd89adc55ba325864eb7e58df5e89da2a1",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 2,
+          "side": "new",
+          "start": 3,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "8c1003d72907521ce74576e85ccabaac193c0f3aa9ef2886c8f3b9d0cca5a9ca",
+      "to": "ebdd868cf5ce796c335747fc4a141f07cb4c85c9863614e0ba56d296aa5fa0fc",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 1,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "90866cf678c263b85d7340916f31681d1255d328ee314f15eec1c0d5c6e4911e",
+      "to": "d3734680b45e4d038cc897156d588961dd26f6aeb987df7e5ce366a5313df675",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 0,
+          "side": "new",
+          "start": 12,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "f02490a81e38521946f33cfa108c2a3b029760bae540380183b59deba20666a5",
+      "to": "f9ce3332aaabb1670a9e81bc43ef12eff904b99146cd0fb4c505c25ffa2c0ccd",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 0,
+          "side": "new",
+          "start": 5,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "defines",
+      "from": "f219a7e5abb726ab8bd210578ce4adf1b34e81c780857709ad4fa2e81a697443",
+      "to": "98cea01dca007ba9835d89df991c95c99539a5ed00cdd03f8f990cd0c06aa8cc",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 0,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "uses",
+      "from": "9e93d329bd8e7b4abbf22878c71ea6f49e84d7fdb78ada540f39887d4cfe46b2",
+      "to": "ebdd868cf5ce796c335747fc4a141f07cb4c85c9863614e0ba56d296aa5fa0fc",
+      "provenance": "inferred",
+      "evidence": [
+        {
+          "file": 3,
+          "side": "new",
+          "start": 4,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "uses",
+      "from": "d3734680b45e4d038cc897156d588961dd26f6aeb987df7e5ce366a5313df675",
+      "to": "98cea01dca007ba9835d89df991c95c99539a5ed00cdd03f8f990cd0c06aa8cc",
+      "provenance": "inferred",
+      "evidence": [
+        {
+          "file": 0,
+          "side": "new",
+          "start": 12,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "uses",
+      "from": "e18fad531895680cbfb8a025aa5c3301efbe8faca9078c6ac0d98bbc3cbdbea9",
+      "to": "98cea01dca007ba9835d89df991c95c99539a5ed00cdd03f8f990cd0c06aa8cc",
+      "provenance": "inferred",
+      "evidence": [],
+      "evidence_total": 1
+    },
+    {
+      "kind": "likely_covers",
+      "from": "e8254a5d908b8e4fec0051d205597600a9ef53d9b0b21262eaaafb4d0f06414e",
+      "to": "f02490a81e38521946f33cfa108c2a3b029760bae540380183b59deba20666a5",
+      "provenance": "approximate",
+      "evidence": [
+        {
+          "file": 0,
+          "side": "new",
+          "start": 5,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "likely_covers",
+      "from": "e8254a5d908b8e4fec0051d205597600a9ef53d9b0b21262eaaafb4d0f06414e",
+      "to": "f219a7e5abb726ab8bd210578ce4adf1b34e81c780857709ad4fa2e81a697443",
+      "provenance": "approximate",
+      "evidence": [
+        {
+          "file": 0,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "likely_covers",
+      "from": "f39564fa5470116dc1cdb5a87f99251c6f75123b59d877fa4c4c90cff0e564d6",
+      "to": "8c1003d72907521ce74576e85ccabaac193c0f3aa9ef2886c8f3b9d0cca5a9ca",
+      "provenance": "approximate",
+      "evidence": [
+        {
+          "file": 1,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "likely_covers",
+      "from": "f62c6b65b8ed35e2809af9c1cd69312621431efba813867448c3280e0d3f3ebc",
+      "to": "90866cf678c263b85d7340916f31681d1255d328ee314f15eec1c0d5c6e4911e",
+      "provenance": "approximate",
+      "evidence": [
+        {
+          "file": 0,
+          "side": "new",
+          "start": 12,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "likely_covers",
+      "from": "f62c6b65b8ed35e2809af9c1cd69312621431efba813867448c3280e0d3f3ebc",
+      "to": "f02490a81e38521946f33cfa108c2a3b029760bae540380183b59deba20666a5",
+      "provenance": "approximate",
+      "evidence": [
+        {
+          "file": 0,
+          "side": "new",
+          "start": 5,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "likely_covers",
+      "from": "f62c6b65b8ed35e2809af9c1cd69312621431efba813867448c3280e0d3f3ebc",
+      "to": "f219a7e5abb726ab8bd210578ce4adf1b34e81c780857709ad4fa2e81a697443",
+      "provenance": "approximate",
+      "evidence": [
+        {
+          "file": 0,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    }
+  ],
+  "graph": {
+    "incomplete": []
+  },
+  "not_analyzed": []
+}

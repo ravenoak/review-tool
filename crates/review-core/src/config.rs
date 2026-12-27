@@ -411,6 +411,14 @@ const FOLDS_TO_ASCII: [(char, &str); 12] = [
     ('\u{FB06}', "st"),
 ];
 
+#[cfg(test)]
+thread_local! {
+    /// The bytes that `ascii_fold_map` has scanned character by character, on this
+    /// thread (a path that is ASCII is not scanned): a test says that a function
+    /// does not fold a long path (G1).
+    pub(crate) static FOLDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The path with every code point of `FOLDS_TO_ASCII` replaced by its ASCII, or
 /// `None` if the path has none (R40). On APFS and NTFS those characters name the
 /// ASCII file (`\u{17F}ECURITY.md` is `SECURITY.md`), so the built-in `t0` floor is
@@ -420,6 +428,8 @@ pub(crate) fn ascii_fold_map(path: &[u8]) -> Option<Vec<u8>> {
     if path.is_ascii() {
         return None;
     }
+    #[cfg(test)]
+    FOLDED.with(|c| c.set(c.get() + path.len()));
     let mut out = Vec::with_capacity(path.len());
     let mut changed = false;
     for (start, end, c) in path.char_indices() {

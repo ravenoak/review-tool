@@ -35,22 +35,24 @@ pub use scenarios::{
     bad_config_bytes, bare, basename_and_limit, bidi, bidi_added_line, bidi_variant,
     binary_modified, config_gitlink_parent, config_in_base, config_in_head_only,
     config_moved_after_fork, config_only_in_head, config_symlink, config_symlinked_parent,
-    config_trap, corrupt_base, corrupt_rules, deep_chain, deep_chains, deleted, dir_file_swap,
-    directory_rename, distinct_garbage_rules, diverged, duplicate_names, duplicate_siblings,
-    empty_file_added, empty_file_renamed, eq_classes, exact_lock_renames,
-    exact_renames_into_lock_names, file_to_symlink, generated_markers,
-    governance_and_config_change, hostile_config_at_explicit_base, hostile_config_at_merge_base,
-    hostile_config_entry, hostile_config_parent, hostile_dir_modes, hostile_tree,
-    hostile_tree_diff, hostile_tree_swap, identical, large_blob, lfs_pointer, lock_binary_blob,
-    lock_comment_blob, lock_pointer_blob, lockfile_and_generated, lockfile_baseline,
-    lockfile_new_source, lockfile_unprovable, long_path, lying_commit_graph,
-    lying_dir_modifications, lying_rules, lying_siblings, many_directories, many_renames,
-    mechanical_group_with_deviant, mode_and_edit, mode_only, mode_spellings, moved_items, non_utf8,
-    odd_modes, odd_paths, ordered_root, parse_reasons, poisoned, poisoned_in, poisoned_paths,
-    raw_byte_path, reftable, rename_edit, rename_pure, replace_ref, rules_union, sha256, shallow,
-    shared_blob_pair, shared_rules, shared_sibling_dirs, siblings_in_order, stack, submodule_added,
-    symbols, symlink_added, tree_scenario, unrelated, unsorted_tree, uses, whitespace_changes,
-    wide_directory, wide_siblings, with_alternates, with_grafts,
+    config_trap, corrupt_base, corrupt_rules, coverage, coverage_py, coverage_py_lying_test,
+    coverage_py_tests_dir, coverage_repeated_name, coverage_shared_dirs, coverage_tests_dir,
+    coverage_wide_tests, deep_chain, deep_chains, deleted, dir_file_swap, directory_rename,
+    distinct_garbage_rules, diverged, duplicate_names, duplicate_siblings, empty_file_added,
+    empty_file_renamed, eq_classes, exact_lock_renames, exact_renames_into_lock_names,
+    file_to_symlink, generated_markers, governance_and_config_change,
+    hostile_config_at_explicit_base, hostile_config_at_merge_base, hostile_config_entry,
+    hostile_config_parent, hostile_dir_modes, hostile_tree, hostile_tree_diff, hostile_tree_swap,
+    identical, large_blob, lfs_pointer, lock_binary_blob, lock_comment_blob, lock_pointer_blob,
+    lockfile_and_generated, lockfile_baseline, lockfile_new_source, lockfile_unprovable, long_path,
+    lying_commit_graph, lying_dir_modifications, lying_rules, lying_siblings, many_directories,
+    many_renames, mechanical_group_with_deviant, mode_and_edit, mode_only, mode_spellings,
+    moved_items, non_utf8, odd_modes, odd_paths, ordered_root, parse_reasons, poisoned,
+    poisoned_in, poisoned_paths, raw_byte_path, reftable, rename_edit, rename_pure, replace_ref,
+    rules_union, sha256, shallow, shared_blob_pair, shared_rules, shared_sibling_dirs,
+    siblings_in_order, stack, submodule_added, symbols, symlink_added, tree_scenario, unrelated,
+    unsorted_tree, uses, whitespace_changes, wide_directory, wide_siblings, with_alternates,
+    with_grafts,
 };
 
 const AUTHOR_NAME: &str = "Fixture Author";
@@ -317,6 +319,8 @@ pub fn openable_scenarios() -> Vec<(&'static str, Scenario)> {
         ("moved_items", moved_items()),
         ("symbols", symbols()),
         ("uses", uses()),
+        ("coverage", coverage()),
+        ("coverage_py", coverage_py()),
     ]
 }
 
@@ -417,6 +421,8 @@ pub fn git_safe_scenarios() -> Vec<(&'static str, Scenario)> {
         ("moved_items", moved_items()),
         ("symbols", symbols()),
         ("uses", uses()),
+        ("coverage", coverage()),
+        ("coverage_py", coverage_py()),
     ]
 }
 
