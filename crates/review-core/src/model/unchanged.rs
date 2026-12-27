@@ -21,7 +21,8 @@
 //!   entries and `bad_object`. The model is built either way.
 //! * Candidates. A regular blob (never a symlink, a submodule or a tree) whose
 //!   name has the extension of Rust or Python and whose path is not a changed
-//!   path and is at most `MAX_PATH_BYTES` long, as a changed path is. Only the
+//!   path and is at most `MAX_PATH_BYTES` long, as a changed path is (a longer
+//!   one is not scanned and `uses_paths` says so). Only the
 //!   first `max_graph_read_files + 1` in path order are kept while
 //!   the directories are scanned, so the memory is bounded by that and not by
 //!   the directories.
@@ -542,6 +543,7 @@ pub(crate) fn scan_unchanged(
                 .sum::<usize>()
                 > MAX_PATH_BYTES
             {
+                flags.insert("uses_paths");
                 continue;
             }
             // The names of a directory ascend, and so do its paths: once one is
