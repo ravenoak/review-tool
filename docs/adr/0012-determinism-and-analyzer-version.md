@@ -47,3 +47,5 @@ Inputs 6 to 8 are `include_bytes!` in `model/version.rs`, not folded into the `b
 **Tests.** Two processes give byte-identical model JSON (`model_is_byte_identical_across_processes`, which also builds the same history in a second directory). Each input changes the version (`every_input_changes_the_version`), and so do the options. The snapshots in `review-cli` redact `analyzer_version` because it changes with every source edit. Only macOS has run the snapshots so far. Matching output on Linux waits for hosted CI.
 
 **Model fields.** `revisions` records `base`, `head` and `merge_base`. `rules` records `explicit` and the rules commit oids, which in M0b is exactly one. The cache key in the Decision applies as written, with that single rules oid.
+
+Updated: 2026-12-27, M1.7. `schema_version` is 1, and the shape is frozen as the Decision says: the schema only grows by adding fields. ADR 0028 says what that means in practice and how the schema is printed (`review-tool schema`). The word "until M2 consumes it" in the Decision is replaced by "until M1.7".
