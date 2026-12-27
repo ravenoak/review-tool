@@ -179,10 +179,11 @@ pub(crate) struct Symbols {
     pub idents: Vec<Ident>,
     /// A definition had no name, or a name over `MAX_NAME_BYTES`: `symbols_names`.
     pub names_skipped: bool,
-    /// Rust only (R84): the byte ranges `(start, end)` of the items that follow
-    /// an `attribute_item` that reads exactly `#[cfg(test)]` or `#[test]`, in
-    /// source order, disjoint (an item inside an earlier range is not listed
-    /// again), at most `MAX_TEST_RANGES`. Python has none.
+    /// Rust only (R84): the byte ranges `(start, end)` from the start of an
+    /// `attribute_item` that reads exactly `#[cfg(test)]` or `#[test]` to the end
+    /// of the item that follows it, in source order, disjoint (an item inside an
+    /// earlier range is not listed again), at most `MAX_TEST_RANGES`. Python has
+    /// none.
     // Read by the tier-1 stage of `coverage.rs` (M1.5c Task 38).
     #[allow(dead_code)]
     pub test_ranges: Vec<(u32, u32)>,
@@ -734,10 +735,12 @@ fn walk(
     // The ancestors of the node being visited, `(kind id, field id)`, the root
     // first. Never empty.
     let mut path: Vec<(u16, u16)> = vec![(tree.root_node().kind_id(), 0)];
-    // The depth (`path.len()`) of a test attribute whose item has not come yet
-    // (R84). The item is the next sibling that is not an attribute or a comment:
-    // a node at that depth. A node above it means the attribute had no item.
-    let mut test_attr: Option<usize> = None;
+    // The depth (`path.len()`) and the start byte of a test attribute whose item
+    // has not come yet (R84). The item is the next sibling that is not an
+    // attribute or a comment: a node at that depth. A node above it means the
+    // attribute had no item. The range starts at the attribute, so a hunk on the
+    // attribute line is test code.
+    let mut test_attr: Option<(usize, usize)> = None;
     visit(nodes, cap)?;
     let mut cursor = tree.walk();
     if !cursor.goto_first_child() {
@@ -755,19 +758,21 @@ fn walk(
         let field = cursor.field_id().map_or(0, std::num::NonZero::get);
         let role = table.role(kind);
         let depth = path.len();
-        if test_attr.is_some_and(|d| depth < d) {
+        if test_attr.is_some_and(|(d, _)| depth < d) {
             test_attr = None;
         }
-        if test_attr == Some(depth) && !matches!(role, Role::Attribute | Role::Comment) {
+        if let Some((_, attr_start)) = test_attr.filter(|&(d, _)| d == depth)
+            && !matches!(role, Role::Attribute | Role::Comment)
+        {
             test_attr = None;
             // Sorted by start, so an item inside the last range is inside it.
             let covered = out
                 .test_ranges
                 .last()
-                .is_some_and(|&(_, end)| end as usize > start);
+                .is_some_and(|&(_, end)| end as usize > attr_start);
             if !covered && out.test_ranges.len() < MAX_TEST_RANGES {
                 out.test_ranges.push((
-                    u32::try_from(start).ok()?,
+                    u32::try_from(attr_start).ok()?,
                     u32::try_from(node.end_byte()).ok()?,
                 ));
             }
@@ -777,7 +782,7 @@ fn walk(
             Role::Attribute => {
                 let text = src.get(start..node.end_byte()).map(<[u8]>::trim_ascii);
                 if text == Some(b"#[cfg(test)]") || text == Some(b"#[test]") {
-                    test_attr.get_or_insert(depth);
+                    test_attr.get_or_insert((depth, start));
                 }
             }
             Role::Def(sym) => {
