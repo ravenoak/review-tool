@@ -1465,6 +1465,50 @@ mod tests {
         assert!(!hexes.contains(&hex(&over).as_str()));
     }
 
+    /// A path as long as `total` bytes: `src/`, a run of `x` and `.rs`.
+    fn path_of_len(total: usize) -> Vec<u8> {
+        let mut n = vec![b'x'; total - "src/".len() - ".rs".len()];
+        n.extend_from_slice(b".rs");
+        [b"src/".as_slice(), &n].concat()
+    }
+
+    /// The scan skips a candidate over the path limit. That is a cut, so it must
+    /// be said: an empty list of edges is "none exist" only when `incomplete` is
+    /// empty (R73).
+    #[test]
+    fn a_candidate_over_the_path_limit_is_not_scanned_and_says_uses_paths() {
+        let over = path_of_len(crate::changes::MAX_PATH_BYTES + 1);
+        assert_eq!(over.len(), 4097);
+        let base: Vec<(&[u8], TreeEnt)> = vec![
+            (&b"src/lib.rs"[..], TreeEnt::File(OLD.as_bytes())),
+            (&over[..], TreeEnt::File(CALLER.as_bytes())),
+        ];
+        let s = tree_scenario(
+            &base,
+            &[(b"src/lib.rs", Some(TreeEnt::File(NEW.as_bytes())))],
+        );
+        let m = checked(&s, &Options::default());
+        assert!(affected(&m).is_empty(), "the long path was scanned");
+        assert!(incomplete(&m, "uses_paths"), "{:?}", m.graph.incomplete);
+    }
+
+    #[test]
+    fn a_candidate_at_the_path_limit_is_scanned_and_says_nothing() {
+        let at_limit = path_of_len(crate::changes::MAX_PATH_BYTES);
+        assert_eq!(at_limit.len(), 4096);
+        let base: Vec<(&[u8], TreeEnt)> = vec![
+            (&b"src/lib.rs"[..], TreeEnt::File(OLD.as_bytes())),
+            (&at_limit[..], TreeEnt::File(CALLER.as_bytes())),
+        ];
+        let s = tree_scenario(
+            &base,
+            &[(b"src/lib.rs", Some(TreeEnt::File(NEW.as_bytes())))],
+        );
+        let m = checked(&s, &Options::default());
+        assert_eq!(affected(&m).len(), 1, "the 4,096-byte path was not scanned");
+        assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
+    }
+
     #[test]
     fn a_lying_or_corrupt_entry_degrades_with_bad_object_and_never_blocks() {
         let s = lying_siblings(OLD.as_bytes(), NEW.as_bytes(), CALLER.as_bytes());

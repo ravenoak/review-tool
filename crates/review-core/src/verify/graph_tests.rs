@@ -1439,18 +1439,19 @@ fn the_uses_incomplete_codes_are_known_and_shaped_by_the_checks() {
 #[test]
 fn the_unchanged_scan_incomplete_codes_are_known_and_shaped_by_the_checks() {
     let f = uses_fx();
-    // The four codes of the unchanged-file scan (R79, R81) pass the checks that
+    // The five codes of the unchanged-file scan (R79, R81) pass the checks that
     // read the model alone, and the recompute says they are not true here.
     let known = [
         "uses_bytes",
         "uses_files",
         "uses_parse_budget",
+        "uses_paths",
         "uses_unparsed",
     ];
     let mut m = f.m.clone();
     m.graph.incomplete = known.map(str::to_owned).to_vec();
     f.recompute_fails(&m, "graph");
-    // Each is one of the 16 known codes alone, and out of order is refused.
+    // Each is one of the 17 known codes alone, and out of order is refused.
     m.graph.incomplete = vec!["uses_unparsed".to_owned(), "uses_bytes".to_owned()];
     f.fails(&m, "graph_order");
 }
