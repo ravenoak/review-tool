@@ -999,6 +999,32 @@ mod tests {
         assert_eq!(t.count(99), 0);
     }
 
+    /// With no name the stage returns before it groups anything.
+    #[test]
+    fn an_empty_n_reads_nothing() {
+        let src = "fn a() { b(); }\nfn b() {}\n";
+        let sym = parse(Language::Rust, src);
+        let file = UseFile {
+            path: b"a.rs",
+            lang: Language::Rust,
+            file: Some(0),
+            symbols: &sym,
+            src: src.as_bytes(),
+            changed: None,
+        };
+        let names = Names::default();
+        HITS_BUILT.with(|c| c.set(0));
+        let out = uses_in_symbols(
+            &names,
+            &Targets::default(),
+            &Catalog::new(&names),
+            &[file],
+            100,
+        );
+        assert!(out.edges.is_empty() && out.affected.is_empty() && out.incomplete.is_empty());
+        assert_eq!(HITS_BUILT.with(|c| c.get()), 0);
+    }
+
     fn uses_edge(from: &str, to: &str, p: Provenance) -> Edge {
         Edge::new(
             EdgeKind::Uses,

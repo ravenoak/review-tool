@@ -509,6 +509,24 @@ fn evidence_is_one_line_per_site_capped_at_32_with_the_exact_total() {
 }
 
 #[test]
+fn sites_of_two_classes_are_merged_in_line_order_and_capped_at_32() {
+    // 20 calls (class path) and 20 method calls (class member) of one name in
+    // one definition, on alternate lines: one edge, `approximate` (the best of its
+    // sites), the 32 first lines of the 40, and a total of 40.
+    let text = |v: u8| {
+        let calls: String = (0..20).map(|_| "    tgt();\n    x.tgt();\n").collect();
+        format!("fn tgt() -> u8 {{\n    {v}\n}}\n\nfn user() {{\n{calls}}}\n")
+    };
+    let m = checked(&two_commits(&[("src/lib.rs", &text(1), &text(2))]));
+    let e = uses_edges(&m);
+    assert_eq!(e.len(), 1);
+    assert_eq!(e[0].provenance, Approximate);
+    assert_eq!((e[0].evidence.len(), e[0].evidence_total), (32, 40));
+    let starts: Vec<usize> = e[0].evidence.iter().map(|s| s.start).collect();
+    assert_eq!(starts, (5..37).collect::<Vec<_>>());
+}
+
+#[test]
 fn crlf_does_not_move_a_line_or_hide_a_name() {
     let text = |v: u8| {
         format!("fn tgt() -> u8 {{\r\n    {v}\r\n}}\r\n\r\nfn user() {{\r\n    tgt();\r\n}}\r\n")
