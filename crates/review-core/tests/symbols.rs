@@ -414,3 +414,198 @@ fn a_model_with_symbols_and_docs_passes_check_conservation() {
     let json = serde_json::to_string(&m.nodes[0]).expect("json");
     assert!(json.ends_with(r#""state":"unchanged"}"#), "{json}");
 }
+
+// ---- the M1.5b fixtures (Task 35) ----
+
+/// `(path, name, state)` of each symbol node of a model, sorted.
+fn symbol_nodes(m: &Model) -> Vec<(String, String, DocState)> {
+    let mut v: Vec<_> = m
+        .nodes
+        .iter()
+        .filter_map(|n| {
+            n.symbol
+                .as_ref()
+                .map(|s| (n.path.clone(), s.name.clone(), n.state))
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// Each new fixture is in both registries, so the loops that open every
+/// scenario, run `check` and compare with the I1 oracle cover it.
+#[test]
+fn the_m1_5b_fixtures_are_in_the_registries() {
+    for name in ["symbols", "uses"] {
+        assert!(
+            review_testkit::openable_scenarios()
+                .iter()
+                .any(|(n, _)| *n == name),
+            "{name} is not openable"
+        );
+        assert!(
+            review_testkit::git_safe_scenarios()
+                .iter()
+                .any(|(n, _)| *n == name),
+            "{name} is not git safe"
+        );
+    }
+}
+
+/// The model of each fixture passes `check`, with the files, symbols and edges
+/// that the fixture says it has.
+#[test]
+fn the_m1_5b_fixtures_model_and_pass_check() {
+    for (name, s, files) in [
+        ("symbols", review_testkit::symbols(), 2),
+        ("uses", review_testkit::uses(), 1),
+    ] {
+        let m = checked(&s);
+        assert_eq!(m.files.len(), files, "{name}");
+        assert_eq!(m.config.error, None, "{name}");
+        assert!(
+            m.nodes.iter().any(|n| n.symbol.is_some()),
+            "{name}: no symbol node"
+        );
+        assert!(
+            m.edges.iter().any(|e| e.kind == EdgeKind::Uses),
+            "{name}: no uses edge"
+        );
+    }
+}
+
+/// `(from, to, provenance, evidence spans, evidence_total)` of each `uses`
+/// edge, by the names of its two ends, sorted.
+fn use_edges(m: &Model) -> Vec<(String, String, Provenance, usize, usize)> {
+    let name = |id: &str| {
+        let n = m.nodes.iter().find(|n| n.id == id).expect("endpoint node");
+        format!("{}:{}", n.path, n.symbol.as_ref().expect("symbol").name)
+    };
+    let mut v: Vec<_> = m
+        .edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::Uses)
+        .map(|e| {
+            (
+                name(&e.from),
+                name(&e.to),
+                e.provenance,
+                e.evidence.len(),
+                e.evidence_total,
+            )
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// What `symbols` is built to show, case by case (its doc comment).
+#[test]
+fn the_symbols_fixture_has_the_nodes_and_edges_its_cases_name() {
+    use DocState::{Added, Modified, Removed, Unchanged};
+    let m = checked(&review_testkit::symbols());
+    let node = |p: &str, n: &str, st| (p.to_owned(), n.to_owned(), st);
+    assert_eq!(
+        symbol_nodes(&m),
+        [
+            node("src/lib.rs", "grand_total", Added),
+            node("src/lib.rs", "old_total", Removed),
+            node("src/lib.rs", "plain", Modified),
+            node("src/lib.rs", "report", Modified),
+            node("src/lib.rs", "retire", Removed),
+            node("src/lib.rs", "scale", Modified),
+            node("src/lib.rs", "stale", Unchanged),
+            node("src/shelf.rs", "audit", Unchanged),
+            node("src/shelf.rs", "bump", Modified),
+            node("src/shelf.rs", "shadow", Unchanged),
+        ]
+    );
+    // The attribute alone ties `plain` by decoration. The other hunks overlap.
+    let defines: Vec<_> = m
+        .edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::Defines)
+        .map(|e| e.provenance)
+        .collect();
+    assert_eq!(defines.len(), 7);
+    assert_eq!(
+        defines
+            .iter()
+            .filter(|p| **p == Provenance::Approximate)
+            .count(),
+        1
+    );
+    assert!(!defines.contains(&Provenance::Inferred));
+    let edge = |from: &str, to: &str, p| (from.to_owned(), to.to_owned(), p, 1, 1);
+    assert_eq!(
+        use_edges(&m),
+        [
+            // A plain call, a call to the new name, and a stale call to the old one.
+            edge(
+                "src/lib.rs:report",
+                "src/lib.rs:grand_total",
+                Provenance::Approximate
+            ),
+            edge(
+                "src/lib.rs:report",
+                "src/lib.rs:scale",
+                Provenance::Approximate
+            ),
+            edge(
+                "src/lib.rs:stale",
+                "src/lib.rs:old_total",
+                Provenance::Inferred
+            ),
+            // A method call, and a read of a local that is named like `scale`.
+            edge(
+                "src/shelf.rs:audit",
+                "src/shelf.rs:bump",
+                Provenance::Inferred
+            ),
+            edge(
+                "src/shelf.rs:shadow",
+                "src/lib.rs:scale",
+                Provenance::Inferred
+            ),
+        ]
+    );
+    assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
+}
+
+/// What `uses` is built to show: a caller in an unchanged file, a second
+/// definition, a symlink that is never read and a sibling that does not parse.
+#[test]
+fn the_uses_fixture_has_the_edge_from_an_unchanged_caller() {
+    let m = checked(&review_testkit::uses());
+    assert_eq!(
+        symbol_nodes(&m),
+        [
+            (
+                "pantry/rates.py".to_owned(),
+                "convert".to_owned(),
+                DocState::Modified
+            ),
+            (
+                "pantry/report.py".to_owned(),
+                "summary".to_owned(),
+                DocState::Unchanged
+            ),
+        ]
+    );
+    // `legacy.py` defines a second `convert`, so the edge is inferred, and the
+    // unchanged caller has no span: the total is 1 and the list is empty.
+    assert_eq!(
+        use_edges(&m),
+        [(
+            "pantry/report.py:summary".to_owned(),
+            "pantry/rates.py:convert".to_owned(),
+            Provenance::Inferred,
+            0,
+            1
+        )]
+    );
+    // `broken.py` mentions `convert` and does not parse. `linked.py` is a
+    // symlink: no node, no path, no code.
+    assert_eq!(m.graph.incomplete, ["uses_unparsed"]);
+    assert!(m.nodes.iter().all(|n| !n.path.contains("linked")));
+}
