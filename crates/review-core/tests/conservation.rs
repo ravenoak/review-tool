@@ -1310,7 +1310,9 @@ fn any_other_edit_is_caught_by_the_recompute() {
     type Edit = fn(&mut Model);
     let edits: [(&str, Edit); 7] = [
         ("analyzer_version", |m| m.analyzer_version.push('0')),
-        ("schema_version", |m| m.schema_version = 1),
+        ("schema_version", |m| {
+            m.schema_version = review_core::model::SCHEMA_VERSION + 1
+        }),
         ("config", |m| m.config.source = "rules".into()),
         ("not_analyzed", |m| m.not_analyzed.clear()),
         ("not_analyzed", |m| {

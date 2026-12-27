@@ -7,8 +7,10 @@ use crate::Tier;
 pub use cohorts::{Cohort, cohort_id, cohorts_of};
 pub use content::ContentKind;
 
-/// The schema version of the model JSON. 0 means unstable until M2 (ADR 0012).
-pub const SCHEMA_VERSION: u32 = 0;
+/// The schema version of the model JSON. 1 from M1.7: the shape is frozen by
+/// ADR 0012, and a later version only adds fields. The printed JSON Schema pins
+/// this number with a `const`.
+pub const SCHEMA_VERSION: u32 = 1;
 
 /// The revisions the model is a function of, as full lowercase hex ids.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
