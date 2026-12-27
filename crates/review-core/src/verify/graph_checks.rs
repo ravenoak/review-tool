@@ -557,8 +557,9 @@ fn check_docs(model: &Model, used: &[bool]) -> Result<(), Error> {
 /// `graph_test_node`, from the model alone (R82, R86). A test node is used by an
 /// edge, has no symbol fields, and its state is `unchanged`, `modified` or
 /// `added`: a deleted test file is no test at the head. The hex of its path is
-/// bounded before it is decoded, as for a doc, and its text is the escape of the
-/// bytes (I3). Its id is the hash of its own fields for one of the two kinds: the
+/// bounded before it is decoded, to `MAX_PATH_BYTES` of path, the same bound that
+/// the stage keeps for a test path in both tiers (a doc may be longer, it adds
+/// its own name), and its text is the escape of the bytes (I3). Its id is the hash of its own fields for one of the two kinds: the
 /// kind is not in the node, so the check hashes the path under each and takes the
 /// one that matches. Then the kind says where the path may be: the in-file tests
 /// of a source file are at the path of a changed file, and a test file is at no
@@ -584,7 +585,7 @@ fn check_test_node(
     ) {
         return Err(bad("state"));
     }
-    if n.path_bytes_hex.len() > 2 * MAX_NODE_PATH_BYTES {
+    if n.path_bytes_hex.len() > 2 * MAX_PATH_BYTES {
         return Err(bad("path_bytes_hex"));
     }
     let Some(bytes) = unhex(&n.path_bytes_hex).filter(|b| !b.is_empty()) else {

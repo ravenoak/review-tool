@@ -38,7 +38,9 @@
 //!   directory, which gives the same set (a test pins it) without a list as
 //!   long as the path is deep. A candidate counts only if the head entry is a
 //!   regular blob (never a symlink, a submodule or a tree) and its object is a
-//!   blob (a lying entry is `bad_object`). A file is never its own test.
+//!   blob (a lying entry is `bad_object`). A file is never its own test. A test
+//!   path over `MAX_PATH_BYTES` is no node, in tier 1 as in tier 2: it is left
+//!   out and the file says `dir_entries`.
 //! * Lookups. At most `MAX_COVER_PROBES` in a model. A file that does not fit
 //!   what is left is not looked up, and neither is any later one: each says
 //!   `dir_entries`. The cost of a file is worked out from counters before any
@@ -745,11 +747,22 @@ pub(crate) fn cover(input: &CoverIn<'_>) -> CoverOut {
             flags |= CUT;
         } else {
             probes_used += needed;
-            let mut lying = false;
+            let (mut lying, mut too_long) = (false, false);
             let mut look = |node: usize, name: &[u8]| {
                 let Some(blob) = usable(node).and_then(|scan| find(scan, name)) else {
                     return;
                 };
+                // A path longer than a changed path may be cannot be a node (the
+                // verifier bounds it, R38), the same bound as in tier 2: it is
+                // left out, and the file says an entry of a directory was.
+                let dir_len = dir_paths[node]
+                    .get_or_insert_with(|| Rc::from(trie.path_of(node)))
+                    .len();
+                let sep = usize::from(dir_len > 0);
+                if dir_len.saturating_add(sep).saturating_add(name.len()) > MAX_PATH_BYTES {
+                    too_long = true;
+                    return;
+                }
                 // An entry with a file mode must name a blob (R34).
                 if !input.repo.is_blob(blob) {
                     lying = true;
@@ -797,6 +810,9 @@ pub(crate) fn cover(input: &CoverIn<'_>) -> CoverOut {
             }
             if lying {
                 flags |= BAD;
+            }
+            if too_long {
+                flags |= CUT;
             }
         }
 
