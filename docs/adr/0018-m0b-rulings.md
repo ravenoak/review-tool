@@ -13,6 +13,8 @@ M0b was built task by task, with an independent review after each task. The plan
 ## Decision
 Each row is a decision in force. "Undo" says what changes if it is reversed.
 
+Update (M1.7): rows R82 to R87 are history and keep the names they were written with. `coverage` (the key of a file entry) is now `test_links`, `graph_coverage` is `graph_test_links`, and `coverage_edges` is `test_link_edges` (R94).
+
 | No. | Decision | Why | Undo |
 |---|---|---|---|
 | R0 | No change to the plan. | The pre-flight scan found nothing to rule on in the first item. | none |

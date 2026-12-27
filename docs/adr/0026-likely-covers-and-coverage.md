@@ -165,5 +165,7 @@ Risks:
 - The bounds of 16, 1,048,576, 4,194,304 and 16,777,216 are round bounds and not measured optima. Their effect on real repositories is not measured.
 - Tier 2 reads up to the shared 64 MiB for each model, and `check` builds the model twice.
 
+Update (M1.7): `coverage` is now `test_links` (R94). The key of a file entry, the Rust type, the verifier code (`graph_coverage` is `graph_test_links`) and the `graph.incomplete` code (`coverage_edges` is `test_link_edges`) have the new names, because `coverage` reads as line coverage. This ADR keeps the old names as history.
+
 ## Undo
 Stop emitting test nodes, `likely_covers` and `coverage`, drop the two verifier codes and the one incomplete code. Each decision names its own undo above (build the Rust import tier, link symbols, add a tier field to the edge, parse the test files).

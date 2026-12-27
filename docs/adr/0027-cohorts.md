@@ -48,7 +48,7 @@ At most one cohort for each hunk. No new cap on `uses` edges: the existing 100,0
 As built: the plan said "at most the hunk cap (5,000)". The cap counts line hunks only (ADR 0009). A file with no line hunks has one zero-line hunk, and a model may hold up to `max_changed_files` (250,000) files. So the bound is the number of hunks of the model, and the work at 250,000 hunks is not measured (see Known limits).
 
 ### R92, the verifier
-New code `graph_cohort`, from the model alone, run last of the model-only checks (after `graph_coverage`). With counts first:
+New code `graph_cohort`, from the model alone, run last of the model-only checks (after `graph_test_links`, named `graph_coverage` until M1.7). With counts first:
 1. The number of cohorts is at most the number of hunks.
 2. The lists together hold as many entries as there are hunks (the sum of the lengths, read before any list is walked).
 3. For each cohort in order: it is not empty; its id is 64 lowercase hex digits; its list is strictly ascending as bytes; each entry is the id of a hunk of the model and is in no earlier cohort; the id is the hash of its own list.

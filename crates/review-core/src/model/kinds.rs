@@ -221,7 +221,7 @@ mod tests {
             old_oid: None,
             new_oid: None,
             similarity_percent: None,
-            coverage: None,
+            test_links: None,
         }
     }
 

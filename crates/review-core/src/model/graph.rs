@@ -233,22 +233,23 @@ pub struct Edge {
     pub scope: Option<Scope>,
 }
 
-/// What the coverage stage checked for one source file, and what it could not
-/// (R83). `checked` and `incomplete` are sorted and have no repeats, and each
+/// What the test-links stage checked for one source file, and what it could not
+/// do (R83). It says how far the search for tests went. It is not line
+/// coverage. `checked` and `incomplete` are sorted and have no repeats, and each
 /// entry is in the closed set below. `links` is the number of test nodes linked
 /// to a hunk of the file, at most 16.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Coverage {
+pub struct TestLinks {
     pub checked: Vec<String>,
     pub incomplete: Vec<String>,
     pub links: usize,
 }
 
-/// The tiers `Coverage::checked` may name (R83), sorted.
-pub(crate) const COVERAGE_CHECKED: [&str; 3] = ["import", "in_file", "name"];
+/// The tiers `TestLinks::checked` may name (R83), sorted.
+pub(crate) const TEST_LINKS_CHECKED: [&str; 3] = ["import", "in_file", "name"];
 
-/// The reasons `Coverage::incomplete` may name (R83), sorted.
-pub(crate) const COVERAGE_INCOMPLETE: [&str; 8] = [
+/// The reasons `TestLinks::incomplete` may name (R83), sorted.
+pub(crate) const TEST_LINKS_INCOMPLETE: [&str; 8] = [
     "bad_object",
     "dir_entries",
     "import_unsupported",
@@ -267,7 +268,7 @@ pub(crate) const MAX_COVERS_PER_HUNK: usize = 16;
 pub(crate) const MAX_COVERS_EDGES: usize = 100_000;
 
 /// The most `test` nodes in a model (R82). Past it no more are made and
-/// `graph.incomplete` says `coverage_edges`.
+/// `graph.incomplete` says `test_link_edges`.
 pub(crate) const MAX_TEST_NODES: usize = 20_000;
 
 /// The part of the graph the engine did not finish (R73). The codes are sorted
@@ -416,7 +417,7 @@ pub(crate) struct SymbolGraph {
     /// `uses` edge can point at (R78).
     pub targets: Vec<Target>,
     /// What the scan of the unchanged files spent of the read counters: files and
-    /// bytes (R79). The coverage stage reads from what is left (R85).
+    /// bytes (R79). The test-links stage reads from what is left (R85).
     pub reads: (usize, u64),
 }
 
@@ -976,7 +977,7 @@ mod tests {
                 old_oid: None,
                 new_oid: None,
                 similarity_percent: None,
-                coverage: None,
+                test_links: None,
             })
             .collect()
     }
@@ -1384,7 +1385,7 @@ mod symbol_tests {
                     old_oid: None,
                     new_oid: None,
                     similarity_percent: None,
-                    coverage: None,
+                    test_links: None,
                 });
                 for (j, lh) in hunk_list.iter().enumerate() {
                     hunks.push(ModelHunk {

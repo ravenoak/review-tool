@@ -123,7 +123,7 @@ pub(crate) struct ScanOut {
     pub files: Vec<ScanFile>,
     pub incomplete: Vec<&'static str>,
     /// What the scan spent of the model-wide read counters: the candidate paths
-    /// it counted and the bytes it counted (R79). The coverage stage gets the
+    /// it counted and the bytes it counted (R79). The test-links stage gets the
     /// rest (R85).
     pub reads: (usize, u64),
 }

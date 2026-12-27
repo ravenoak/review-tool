@@ -1,4 +1,4 @@
-//! Tier 1 of `likely_covers` and `coverage` (M1.5c Task 38, R82 to R84).
+//! Tier 1 of `likely_covers` and `test_links` (M1.5c Task 38, R82 to R84).
 //! Fixtures are synthetic, with invented names.
 
 use std::time::Duration;
@@ -9,8 +9,8 @@ use review_core::model::graph::{
 };
 use review_core::{Options, build_model, check_conservation, escape_text};
 use review_testkit::{
-    Scenario, TreeEnt, coverage_py_tests_dir, coverage_repeated_name, coverage_tests_dir,
-    coverage_wide_tests, tree_scenario, with_timeout,
+    Scenario, TreeEnt, test_links_py_tests_dir, test_links_repeated_name, test_links_tests_dir,
+    test_links_wide_tests, tree_scenario, with_timeout,
 };
 
 /// Two hunks: `one` and `two` change, with unchanged lines between.
@@ -129,11 +129,11 @@ fn file<'a>(m: &'a Model, path: &str) -> &'a review_core::model::ModelFile {
         .unwrap_or_else(|| panic!("no file {path}"))
 }
 
-fn coverage_of<'a>(m: &'a Model, path: &str) -> &'a review_core::model::graph::Coverage {
+fn test_links_of<'a>(m: &'a Model, path: &str) -> &'a review_core::model::graph::TestLinks {
     file(m, path)
-        .coverage
+        .test_links
         .as_ref()
-        .unwrap_or_else(|| panic!("{path} has no coverage"))
+        .unwrap_or_else(|| panic!("{path} has no test_links"))
 }
 
 fn strs(v: &[String]) -> Vec<&str> {
@@ -210,7 +210,7 @@ fn a_rust_file_with_a_matching_test_file_links_each_hunk() {
         assert_eq!(n.id, test_id(TestKind::File, n.path.as_bytes()));
         assert!(n.symbol.is_none());
     }
-    let c = coverage_of(&m, "src/a.rs");
+    let c = test_links_of(&m, "src/a.rs");
     assert_eq!(strs(&c.checked), ["in_file", "name"]);
     assert_eq!(strs(&c.incomplete), ["import_unsupported"]);
     assert_eq!(c.links, 3);
@@ -272,7 +272,7 @@ fn an_in_file_cfg_test_links_the_hunks_outside_the_test_module() {
     assert_eq!(got[0].2, 0, "the hunk outside the test module");
     let e = covers(&m)[0];
     assert_eq!(e.provenance, Provenance::Approximate);
-    let c = coverage_of(&m, "src/a.rs");
+    let c = test_links_of(&m, "src/a.rs");
     assert_eq!(strs(&c.checked), ["in_file", "name"]);
     assert_eq!(c.links, 1);
     assert_eq!(strs(&c.incomplete), ["import_unsupported"]);
@@ -288,7 +288,7 @@ fn a_hunk_inside_the_test_module_has_no_in_file_edge() {
     assert_eq!(hunk_count(&m, "src/a.rs"), 1);
     assert!(tests(&m).is_empty());
     assert!(covers(&m).is_empty());
-    let c = coverage_of(&m, "src/a.rs");
+    let c = test_links_of(&m, "src/a.rs");
     assert_eq!(c.links, 0);
     // The tier ran and found nothing, and the file still never reads "no known
     // test": Rust imports are not read.
@@ -383,7 +383,7 @@ fn a_deleted_test_file_is_no_node() {
     let m = checked(&s);
     // The deleted file is not at the head. The control is the other one.
     assert_eq!(paths(&tests(&m)), ["benches/a.rs"]);
-    assert_eq!(coverage_of(&m, "src/a.rs").links, 1);
+    assert_eq!(test_links_of(&m, "src/a.rs").links, 1);
 }
 
 #[test]
@@ -429,7 +429,7 @@ fn a_symlink_named_like_a_test_is_ignored() {
     );
     let m = checked(&s);
     assert_eq!(paths(&tests(&m)), ["benches/a.rs"]);
-    let c = coverage_of(&m, "src/a.rs");
+    let c = test_links_of(&m, "src/a.rs");
     assert_eq!(c.links, 1);
     assert_eq!(strs(&c.incomplete), ["import_unsupported"]);
 }
@@ -443,7 +443,7 @@ fn a_submodule_named_tests_is_ignored() {
     );
     let m = checked(&s);
     assert_eq!(paths(&tests(&m)), ["benches/a.rs"]);
-    let c = coverage_of(&m, "src/a.rs");
+    let c = test_links_of(&m, "src/a.rs");
     assert_eq!(strs(&c.incomplete), ["import_unsupported"]);
     // A submodule named like a test file is no test either.
     let s = with_src(OLD, NEW, &[("tests/a.rs", TreeEnt::Gitlink)]);
@@ -452,10 +452,10 @@ fn a_submodule_named_tests_is_ignored() {
 }
 
 #[test]
-fn a_blob_and_a_tree_of_one_name_say_bad_object_in_coverage() {
-    let s = coverage_repeated_name(OLD.as_bytes(), NEW.as_bytes(), TEST.as_bytes());
+fn a_blob_and_a_tree_of_one_name_say_bad_object_in_test_links() {
+    let s = test_links_repeated_name(OLD.as_bytes(), NEW.as_bytes(), TEST.as_bytes());
     let m = checked(&s);
-    let c = coverage_of(&m, "src/a.rs");
+    let c = test_links_of(&m, "src/a.rs");
     assert_eq!(strs(&c.incomplete), ["bad_object", "import_unsupported"]);
     // One entry is kept, the blob: the model is built, and the link is there.
     assert_eq!(paths(&tests(&m)), ["tests/a.rs"]);
@@ -542,7 +542,7 @@ fn a_python_file_has_its_name_tests_and_both_tiers() {
             "tests/test_m.py"
         ]
     );
-    let c = coverage_of(&m, "pkg/m.py");
+    let c = test_links_of(&m, "pkg/m.py");
     // Tier 2 (Task 39) reads the imports: both tiers ran, and none of these
     // test files imports anything.
     assert_eq!(strs(&c.checked), ["import", "name"]);
@@ -550,10 +550,10 @@ fn a_python_file_has_its_name_tests_and_both_tiers() {
     assert_eq!(c.links, 5);
 }
 
-// ---- which files have coverage ----
+// ---- which files have test_links ----
 
 #[test]
-fn a_hunk_in_a_test_file_gets_no_edge_and_the_file_has_no_coverage() {
+fn a_hunk_in_a_test_file_gets_no_edge_and_the_file_has_no_test_links() {
     let s = scenario(
         &[
             ("src/a.rs", f(OLD)),
@@ -565,7 +565,7 @@ fn a_hunk_in_a_test_file_gets_no_edge_and_the_file_has_no_coverage() {
         &[("src/a.rs", Some(f(NEW))), ("tests/b.rs", Some(f(NEW)))],
     );
     let m = checked(&s);
-    assert!(file(&m, "tests/b.rs").coverage.is_none());
+    assert!(file(&m, "tests/b.rs").test_links.is_none());
     let test_hunks: std::collections::BTreeSet<&str> = m
         .hunks
         .iter()
@@ -585,7 +585,7 @@ fn a_hunk_in_a_test_file_gets_no_edge_and_the_file_has_no_coverage() {
             .all(|e| !test_hunks.contains(e.to.as_str()))
     );
     // The control: the source file still links.
-    assert!(coverage_of(&m, "src/a.rs").links >= 1);
+    assert!(test_links_of(&m, "src/a.rs").links >= 1);
     assert_eq!(
         links(&m).iter().filter(|(_, s, _)| s == "src/a.rs").count(),
         2
@@ -593,7 +593,7 @@ fn a_hunk_in_a_test_file_gets_no_edge_and_the_file_has_no_coverage() {
 }
 
 #[test]
-fn a_go_file_has_no_coverage() {
+fn a_go_file_has_no_test_links() {
     let s = scenario(
         &[
             (
@@ -614,7 +614,7 @@ fn a_go_file_has_no_coverage() {
         ],
     );
     let m = checked(&s);
-    assert!(file(&m, "src/a.go").coverage.is_none());
+    assert!(file(&m, "src/a.go").test_links.is_none());
     assert_eq!(paths(&tests(&m)), ["tests/b.rs"]);
     // Prose and config files have none either.
     let s = scenario(
@@ -631,13 +631,13 @@ fn a_go_file_has_no_coverage() {
         ],
     );
     let m = checked(&s);
-    assert!(file(&m, "README.md").coverage.is_none());
-    assert!(file(&m, "a.toml").coverage.is_none());
-    assert!(file(&m, "src/b.rs").coverage.is_some());
+    assert!(file(&m, "README.md").test_links.is_none());
+    assert!(file(&m, "a.toml").test_links.is_none());
+    assert!(file(&m, "src/b.rs").test_links.is_some());
 }
 
 #[test]
-fn a_file_in_not_analyzed_has_no_coverage() {
+fn a_file_in_not_analyzed_has_no_test_links() {
     // `src/bad.rs` does not parse, so it is in `not_analyzed` with a reason.
     let s = scenario(
         &[
@@ -657,7 +657,7 @@ fn a_file_in_not_analyzed_has_no_coverage() {
         "{:?}",
         m.not_analyzed
     );
-    assert!(file(&m, "src/bad.rs").coverage.is_none());
+    assert!(file(&m, "src/bad.rs").test_links.is_none());
     assert_eq!(paths(&tests(&m)), ["tests/a.rs"]);
 }
 
@@ -677,7 +677,7 @@ fn a_renamed_source_uses_its_new_path() {
     let m = checked(&s);
     assert_eq!(file(&m, "src/new.rs").status, "renamed");
     assert_eq!(paths(&tests(&m)), ["tests/new.rs"]);
-    let c = coverage_of(&m, "src/new.rs");
+    let c = test_links_of(&m, "src/new.rs");
     assert_eq!(c.links, 1);
 }
 
@@ -745,7 +745,7 @@ fn the_16_test_cap_sets_tests_truncated() {
         paths(&kept),
         all[..16].iter().map(String::as_str).collect::<Vec<_>>()
     );
-    let c = coverage_of(&m, "d1/d2/d3/d4/src/a.rs");
+    let c = test_links_of(&m, "d1/d2/d3/d4/src/a.rs");
     assert_eq!(c.links, 16);
     assert_eq!(
         strs(&c.incomplete),
@@ -760,7 +760,7 @@ fn the_16_test_cap_sets_tests_truncated() {
     let m = checked(&deep_with(16, false));
     assert_eq!(tests(&m).len(), 16);
     assert_eq!(
-        strs(&coverage_of(&m, "d1/d2/d3/d4/src/a.rs").incomplete),
+        strs(&test_links_of(&m, "d1/d2/d3/d4/src/a.rs").incomplete),
         ["import_unsupported"]
     );
 }
@@ -772,7 +772,7 @@ fn the_in_file_node_is_kept_after_the_name_matches_and_dropped_past_16() {
     assert_eq!(tests(&m).len(), 16);
     assert!(tests(&m).iter().any(|(p, _)| p == "d1/d2/d3/d4/src/a.rs"));
     assert_eq!(
-        strs(&coverage_of(&m, "d1/d2/d3/d4/src/a.rs").incomplete),
+        strs(&test_links_of(&m, "d1/d2/d3/d4/src/a.rs").incomplete),
         ["import_unsupported"]
     );
     // 16 name matches fill the file: the in-file node is the one dropped.
@@ -780,7 +780,7 @@ fn the_in_file_node_is_kept_after_the_name_matches_and_dropped_past_16() {
     assert_eq!(tests(&m).len(), 16);
     assert!(!tests(&m).iter().any(|(p, _)| p == "d1/d2/d3/d4/src/a.rs"));
     assert_eq!(
-        strs(&coverage_of(&m, "d1/d2/d3/d4/src/a.rs").incomplete),
+        strs(&test_links_of(&m, "d1/d2/d3/d4/src/a.rs").incomplete),
         ["import_unsupported", "tests_truncated"]
     );
 }
@@ -792,7 +792,7 @@ fn a_tests_directory_of_249000_entries_stops_at_the_cap_and_says_dir_entries() {
     // `a.rs` is the last of 249,000 entries: past the cap of 65,536, so it is
     // never seen, and the file says why.
     let (m, found) = with_timeout(Duration::from_secs(600), "249,000 entries", || {
-        let s = coverage_wide_tests(
+        let s = test_links_wide_tests(
             249_000,
             248_999,
             OLD.as_bytes(),
@@ -801,17 +801,17 @@ fn a_tests_directory_of_249000_entries_stops_at_the_cap_and_says_dir_entries() {
         );
         let m = model_of(&s);
         let first =
-            coverage_wide_tests(249_000, 0, OLD.as_bytes(), NEW.as_bytes(), TEST.as_bytes());
+            test_links_wide_tests(249_000, 0, OLD.as_bytes(), NEW.as_bytes(), TEST.as_bytes());
         (m, model_of(&first))
     });
-    let c = coverage_of(&m, "src/a.rs");
+    let c = test_links_of(&m, "src/a.rs");
     assert_eq!(strs(&c.incomplete), ["dir_entries", "import_unsupported"]);
     assert_eq!(c.links, 0);
     assert!(tests(&m).is_empty());
     // The model is whole: the cut is a fact about this file, not the graph's.
     assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
     // Found among the first entries, the test links, and the cut is still said.
-    let c = coverage_of(&found, "src/a.rs");
+    let c = test_links_of(&found, "src/a.rs");
     assert_eq!(strs(&c.incomplete), ["dir_entries", "import_unsupported"]);
     assert_eq!(c.links, 1);
 }
@@ -827,10 +827,10 @@ fn output_is_identical_across_runs_and_tree_order() {
         ("a.rs2.rs", TEST.as_bytes()),
     ];
     let json = |as_given: bool| {
-        let s = coverage_tests_dir(&files, OLD.as_bytes(), NEW.as_bytes(), as_given);
+        let s = test_links_tests_dir(&files, OLD.as_bytes(), NEW.as_bytes(), as_given);
         let m = checked(&s);
-        let coverage: Vec<_> = m.files.iter().map(|f| &f.coverage).collect();
-        serde_json::to_string(&(&m.nodes, &m.edges, &m.graph, coverage)).expect("serializes")
+        let test_links: Vec<_> = m.files.iter().map(|f| &f.test_links).collect();
+        serde_json::to_string(&(&m.nodes, &m.edges, &m.graph, test_links)).expect("serializes")
     };
     let (sorted, again, unsorted) = (json(false), json(false), json(true));
     assert_eq!(sorted, again, "two runs");
@@ -870,7 +870,7 @@ fn non_utf8_and_control_character_test_paths_are_escaped_with_exact_hex() {
 }
 
 #[test]
-fn a_model_with_coverage_passes_check() {
+fn a_model_with_test_links_passes_check() {
     // A name match, an in-file node, a changed test file, an added test file and
     // a symlink in one model.
     let s = scenario(
@@ -892,11 +892,11 @@ fn a_model_with_coverage_passes_check() {
     assert!(!covers(&m).is_empty());
     assert!(tests(&m).iter().any(|(_, st)| *st == DocState::Added));
     assert!(tests(&m).iter().any(|(_, st)| *st == DocState::Modified));
-    // The files that have coverage are the two source files.
+    // The files that have test_links are the two source files.
     let with: Vec<&str> = m
         .files
         .iter()
-        .filter(|f| f.coverage.is_some())
+        .filter(|f| f.test_links.is_some())
         .filter_map(|f| f.new_path.as_deref())
         .collect();
     assert_eq!(with, ["src/a.rs", "src/b.rs"]);
@@ -915,7 +915,7 @@ fn a_rust_file_never_says_no_known_test() {
     for s in cases {
         let m = checked(&s);
         for f in &m.files {
-            if let Some(c) = &f.coverage {
+            if let Some(c) = &f.test_links {
                 assert!(
                     c.incomplete.iter().any(|r| r == "import_unsupported"),
                     "{:?}: {c:?}",
@@ -923,7 +923,7 @@ fn a_rust_file_never_says_no_known_test() {
                 );
             }
         }
-        assert!(m.files.iter().any(|f| f.coverage.is_some()));
+        assert!(m.files.iter().any(|f| f.test_links.is_some()));
     }
 }
 
@@ -990,7 +990,7 @@ fn a_test_that_imports_the_module_is_linked_inferred() {
         .expect("a node");
     assert_eq!(n.id, test_id(TestKind::File, b"tests/test_other.py"));
     assert_eq!(n.state, DocState::Unchanged);
-    let c = coverage_of(&m, "pkg/m.py");
+    let c = test_links_of(&m, "pkg/m.py");
     assert_eq!(strs(&c.checked), ["import", "name"]);
     assert!(c.incomplete.is_empty(), "{:?}", c.incomplete);
     assert_eq!(c.links, 1);
@@ -1016,7 +1016,7 @@ fn a_name_match_wins_over_an_import_match() {
         provenance_of(&m, "tests/test_o.py"),
         [Provenance::Inferred, Provenance::Inferred]
     );
-    let c = coverage_of(&m, "pkg/m.py");
+    let c = test_links_of(&m, "pkg/m.py");
     assert_eq!(c.links, 2);
     assert!(c.incomplete.is_empty());
 }
@@ -1030,7 +1030,7 @@ fn a_relative_import_is_skipped() {
     let m = checked(&s);
     assert!(tests(&m).is_empty());
     assert!(covers(&m).is_empty());
-    let c = coverage_of(&m, "pkg/m.py");
+    let c = test_links_of(&m, "pkg/m.py");
     // A relative import is no cut: the scan read all of the file.
     assert_eq!(strs(&c.checked), ["import", "name"]);
     assert!(c.incomplete.is_empty(), "{:?}", c.incomplete);
@@ -1052,7 +1052,7 @@ fn an_item_import_reaches_the_module() {
         paths(&tests(&m)),
         ["tests/test_a.py", "tests/test_b.py", "tests/test_c.py"]
     );
-    assert_eq!(coverage_of(&m, "pkg/m.py").links, 3);
+    assert_eq!(test_links_of(&m, "pkg/m.py").links, 3);
 }
 
 #[test]
@@ -1094,7 +1094,7 @@ fn an_import_of_a_package_reaches_its_init() {
         by_source("app/src/zed/__init__.py"),
         ["tests/test_e.py", "tests/test_f.py"]
     );
-    assert_eq!(coverage_of(&m, "pkg/__init__.py").links, 2);
+    assert_eq!(test_links_of(&m, "pkg/__init__.py").links, 2);
 }
 
 #[test]
@@ -1117,7 +1117,7 @@ fn a_1_mib_single_import_line_says_imports_truncated() {
     assert!(early.len() < 1 << 20 && late.len() < 1 << 20);
     for (body, linked) in [(&early, 1), (&late, 0)] {
         let m = checked(&py_with(&[("tests/test_big.py", f(body))]));
-        let c = coverage_of(&m, "pkg/m.py");
+        let c = test_links_of(&m, "pkg/m.py");
         assert_eq!(c.links, linked);
         assert_eq!(strs(&c.incomplete), ["imports_truncated"]);
     }
@@ -1138,11 +1138,11 @@ fn a_file_of_100000_import_lines_is_cut_at_4096() {
     };
     let (early, late) = (lines(100), lines(5_000));
     let m = checked(&py_with(&[("tests/test_many.py", f(&early))]));
-    let c = coverage_of(&m, "pkg/m.py");
+    let c = test_links_of(&m, "pkg/m.py");
     assert_eq!(c.links, 1);
     assert_eq!(strs(&c.incomplete), ["imports_truncated"]);
     let m = checked(&py_with(&[("tests/test_many.py", f(&late))]));
-    let c = coverage_of(&m, "pkg/m.py");
+    let c = test_links_of(&m, "pkg/m.py");
     assert_eq!(c.links, 0, "past the 4,096th line");
     assert_eq!(strs(&c.incomplete), ["imports_truncated"]);
 }
@@ -1156,10 +1156,10 @@ fn an_unsorted_tree_gives_the_same_links() {
         ("x_test.py", b"from pkg import m\n"),
     ];
     let json = |as_given: bool| {
-        let s = coverage_py_tests_dir(&files, PY_OLD.as_bytes(), PY_NEW.as_bytes(), as_given);
+        let s = test_links_py_tests_dir(&files, PY_OLD.as_bytes(), PY_NEW.as_bytes(), as_given);
         let m = checked(&s);
-        let coverage: Vec<_> = m.files.iter().map(|f| &f.coverage).collect();
-        serde_json::to_string(&(&m.nodes, &m.edges, &m.graph, coverage)).expect("serializes")
+        let test_links: Vec<_> = m.files.iter().map(|f| &f.test_links).collect();
+        serde_json::to_string(&(&m.nodes, &m.edges, &m.graph, test_links)).expect("serializes")
     };
     let (sorted, again, unsorted) = (json(false), json(false), json(true));
     assert_eq!(sorted, again, "two runs");
@@ -1170,13 +1170,13 @@ fn an_unsorted_tree_gives_the_same_links() {
 #[test]
 fn a_python_file_with_no_links_and_no_incomplete_says_so_in_the_model() {
     let m = checked(&py_with(&[("tests/test_z.py", f("import os\n"))]));
-    let c = coverage_of(&m, "pkg/m.py");
+    let c = test_links_of(&m, "pkg/m.py");
     assert_eq!(strs(&c.checked), ["import", "name"]);
     assert!(c.incomplete.is_empty());
     assert_eq!(c.links, 0);
     // That is what the JSON says, and it is the only state in which the words
     // "no known test (checked: import, name)" are true.
-    let json = serde_json::to_string(&file(&m, "pkg/m.py").coverage).expect("serializes");
+    let json = serde_json::to_string(&file(&m, "pkg/m.py").test_links).expect("serializes");
     assert_eq!(
         json,
         r#"{"checked":["import","name"],"incomplete":[],"links":0}"#
@@ -1243,11 +1243,11 @@ fn a_model_with_import_links_passes_check() {
             ("tests/test_o.py".to_owned(), DocState::Modified),
         ]
     );
-    assert_eq!(coverage_of(&m, "pkg/m.py").links, 2);
-    assert_eq!(coverage_of(&m, "pkg/n.py").links, 2);
-    // A hunk in a test file gets nothing, and the file has no coverage.
-    assert!(file(&m, "tests/test_o.py").coverage.is_none());
-    assert!(file(&m, "tests/test_new.py").coverage.is_none());
+    assert_eq!(test_links_of(&m, "pkg/m.py").links, 2);
+    assert_eq!(test_links_of(&m, "pkg/n.py").links, 2);
+    // A hunk in a test file gets nothing, and the file has no test_links.
+    assert!(file(&m, "tests/test_o.py").test_links.is_none());
+    assert!(file(&m, "tests/test_new.py").test_links.is_none());
     assert!(
         covers(&m)
             .iter()
@@ -1261,7 +1261,7 @@ fn a_model_with_import_links_passes_check() {
 /// scenario, run `check` and compare with the I1 oracle cover it.
 #[test]
 fn the_m1_5c_fixtures_are_in_the_registries() {
-    for name in ["coverage", "coverage_py"] {
+    for name in ["test_links", "test_links_py"] {
         assert!(
             review_testkit::openable_scenarios()
                 .iter()
@@ -1282,8 +1282,8 @@ fn the_m1_5c_fixtures_are_in_the_registries() {
 #[test]
 fn the_m1_5c_fixtures_model_and_pass_check() {
     for (name, s, files) in [
-        ("coverage", review_testkit::coverage(), 4),
-        ("coverage_py", review_testkit::coverage_py(), 3),
+        ("test_links", review_testkit::test_links(), 4),
+        ("test_links_py", review_testkit::test_links_py(), 3),
     ] {
         let m = checked(&s);
         assert_eq!(m.files.len(), files, "{name}");
@@ -1291,16 +1291,16 @@ fn the_m1_5c_fixtures_model_and_pass_check() {
         assert!(!tests(&m).is_empty(), "{name}: no test node");
         assert!(!covers(&m).is_empty(), "{name}: no likely_covers edge");
         assert!(
-            m.files.iter().any(|f| f.coverage.is_some()),
-            "{name}: no coverage"
+            m.files.iter().any(|f| f.test_links.is_some()),
+            "{name}: no test_links"
         );
         assert!(m.graph.incomplete.is_empty(), "{name}");
     }
 }
 
 #[test]
-fn the_coverage_fixture_links_what_its_comment_says() {
-    let m = checked(&review_testkit::coverage());
+fn the_test_links_fixture_links_what_its_comment_says() {
+    let m = checked(&review_testkit::test_links());
     // A name match, an in-file node, and the changed test file as a modified node.
     assert_eq!(
         tests(&m),
@@ -1322,7 +1322,7 @@ fn the_coverage_fixture_links_what_its_comment_says() {
     assert_eq!(by_test("tests/a.rs"), ["src/a.rs"; 3]);
     assert_eq!(by_test("src/a.rs"), ["src/a.rs"; 2]);
     assert_eq!(by_test("tests/b.rs"), ["src/b.rs"]);
-    let c = |p: &str| coverage_of(&m, p).clone();
+    let c = |p: &str| test_links_of(&m, p).clone();
     assert_eq!((c("src/a.rs").links, c("src/b.rs").links), (2, 1));
     // `lib.rs` has no name match, and no test module.
     assert_eq!(c("src/lib.rs").links, 0);
@@ -1330,16 +1330,16 @@ fn the_coverage_fixture_links_what_its_comment_says() {
         assert_eq!(strs(&c(p).checked), ["in_file", "name"], "{p}");
         assert_eq!(strs(&c(p).incomplete), ["import_unsupported"], "{p}");
     }
-    // A test file has no coverage of its own.
-    assert!(file(&m, "tests/b.rs").coverage.is_none());
+    // A test file has no test_links of its own.
+    assert!(file(&m, "tests/b.rs").test_links.is_none());
     for e in covers(&m) {
         assert_eq!(e.provenance, Provenance::Approximate);
     }
 }
 
 #[test]
-fn the_coverage_py_fixture_links_what_its_comment_says() {
-    let m = checked(&review_testkit::coverage_py());
+fn the_test_links_py_fixture_links_what_its_comment_says() {
+    let m = checked(&review_testkit::test_links_py());
     assert_eq!(
         paths(&tests(&m)),
         [
@@ -1372,7 +1372,7 @@ fn the_coverage_py_fixture_links_what_its_comment_says() {
         [Provenance::Approximate]
     );
     for p in ["pantry/rates.py", "pantry/items.py", "pantry/inner/deep.py"] {
-        let c = coverage_of(&m, p);
+        let c = test_links_of(&m, p);
         assert_eq!(strs(&c.checked), ["import", "name"], "{p}");
         assert!(c.incomplete.is_empty(), "{p}: {:?}", c.incomplete);
         assert_eq!(c.links, 1, "{p}");
