@@ -912,9 +912,10 @@ fn deep_rust_nesting_followed_by_many_uses_is_linear() {
         (s, m)
     })
     .1;
-    // `f` keeps 64 edges, from the constants that have the smallest ids.
+    // `f` keeps 64 edges. Only the first 20,000 constants are admitted as
+    // affected nodes, and the 64 are the smallest ids among them.
     assert_eq!(uses_edges(&m).len(), 64);
-    assert_eq!(m.graph.incomplete, ["uses_edges_per_node"]);
+    assert_eq!(m.graph.incomplete, ["symbols_nodes", "uses_edges_per_node"]);
 }
 
 /// 500 nested classes and then 200,000 calls at the top level, and one in a

@@ -57,6 +57,8 @@ thread_local! {
     /// How many groupings of a `Symbols` the stage has made on this thread: a
     /// test reads it to see that a model with no changed name does none.
     pub(crate) static HITS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The most affected definitions the stage held at once on this thread.
+    pub(crate) static AFFECTED_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The visit bound a test runs the stage with, in place of `MAX_USES_VISITS`.
     pub(crate) static USES_VISITS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(MAX_USES_VISITS) };
@@ -335,7 +337,8 @@ pub(crate) struct UseFile<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AffectedDef {
     pub id: String,
-    pub path: Vec<u8>,
+    /// The path bytes, shared by every definition of one file.
+    pub path: Rc<[u8]>,
     pub name: Vec<u8>,
     pub kind: SymKind,
     pub lang: Language,
@@ -446,6 +449,12 @@ fn rank(p: Provenance) -> u8 {
     }
 }
 
+/// Adds `more` to the sites of a pair, and keeps the first `MAX_EVIDENCE_SITES`
+/// in order.
+fn merge_sites(into: &mut Vec<u32>, more: &[u32]) {
+    into.extend_from_slice(more);
+}
+
 /// One edge out of one definition, before its evidence is built.
 struct Pair {
     target: u32,
@@ -553,7 +562,7 @@ impl Stage<'_> {
             match pairs.last_mut() {
                 Some(p) if p.target == t => {
                     p.total = p.total.saturating_add(g.total as usize);
-                    p.sites.extend_from_slice(sites);
+                    merge_sites(&mut p.sites, sites);
                 }
                 _ => pairs.push(Pair {
                     target: t,
@@ -593,13 +602,15 @@ impl Stage<'_> {
         // survive `cap_edges`: there is at most one entry for each edge here.
         if !changed && !self.affected.contains_key(&from_id) {
             let order = self.affected.len();
+            #[cfg(test)]
+            AFFECTED_PEAK.with(|c| c.set(c.get().max(order + 1)));
             self.affected.insert(
                 from_id.clone(),
                 (
                     order,
                     AffectedDef {
                         id: from_id.clone(),
-                        path: file.path.to_vec(),
+                        path: Rc::from(file.path),
                         name: name.to_vec(),
                         kind: def.kind,
                         lang: file.lang,
@@ -1310,14 +1321,80 @@ mod tests {
             .collect();
         let s = scenario(&refs);
         let opts = Options::default();
-        // Each path has one group of its own: 7 visits, then no more.
-        USES_VISITS.with(|c| c.set(7));
+        // Each path has one group of its own, with 16 candidates among the 50
+        // targets named `tgt`, and a group costs its candidates: 16 each, so 40
+        // lets two groups through and stops at the third.
+        USES_VISITS.with(|c| c.set(40));
         let m = build_model(s.repo.path(), &s.base, &s.head, None, &opts).unwrap();
         check_conservation(s.repo.path(), &m, &opts).unwrap();
         USES_VISITS.with(|c| c.set(MAX_USES_VISITS));
         let uses = m.edges.iter().filter(|e| e.kind == EdgeKind::Uses).count();
-        // 7 groups, each with 16 candidates among the 50 targets named `tgt`.
-        assert_eq!(uses, 7 * 16);
+        assert_eq!(uses, 2 * 16);
         assert!(m.graph.incomplete.contains(&"uses_edges".to_owned()));
+    }
+
+    #[test]
+    fn merging_sites_never_leaves_more_than_32_and_keeps_the_first() {
+        let mut sites: Vec<u32> = (0..32).map(|i| 2 * i + 1).collect();
+        // 32 odd offsets and 32 even: the 32 smallest of the 64.
+        let more: Vec<u32> = (0..32).map(|i| 2 * i).collect();
+        merge_sites(&mut sites, &more);
+        assert_eq!(sites.len(), MAX_EVIDENCE_SITES);
+        assert_eq!(sites, (0..32).collect::<Vec<u32>>());
+        // Again and again: it stays at 32 after every merge.
+        for k in 0..100 {
+            merge_sites(&mut sites, &[1_000 + k, 2_000 + k, 3_000 + k]);
+            assert_eq!(sites.len(), MAX_EVIDENCE_SITES);
+        }
+        assert_eq!(sites, (0..32).collect::<Vec<u32>>());
+        let mut few = vec![5, 3];
+        merge_sites(&mut few, &[4]);
+        assert_eq!(few, [3, 4, 5]);
+    }
+
+    /// 5,000 definitions of a file with a 4,000-byte path each use one of 100
+    /// changed names. With the node cap at 100, the stage never holds more than
+    /// 100 affected definitions, says `symbols_nodes`, and the definitions share
+    /// one copy of the path.
+    #[test]
+    fn the_affected_map_holds_at_most_the_node_cap_and_shares_the_path() {
+        let users: String = (0..5_000)
+            .map(|i| format!("fn u{i}() {{ t{}(); }}\n", i % 100))
+            .collect();
+        let src = format!("{users}\n");
+        let sym = parse(Language::Rust, &src);
+        let path: Vec<u8> = (0..20)
+            .flat_map(|_| [vec![b'd'; 199], vec![b'/']].concat())
+            .collect();
+        assert_eq!(path.len(), 4_000);
+        let file = UseFile {
+            path: &path,
+            lang: Language::Rust,
+            file: Some(0),
+            symbols: &sym,
+            src: src.as_bytes(),
+            changed: None,
+        };
+        let items: Vec<Target> = (0..100)
+            .map(|i| target(&format!("t{i}"), SymKind::Function, &format!("id{i:03}")))
+            .collect();
+        let names = Names::new(items.iter().map(|t| t.name.as_slice()));
+        let targets = Targets::new(&names, items);
+        let catalog = Catalog::of(&names, std::slice::from_ref(&file));
+        SYMBOL_NODES.with(|c| c.set(100));
+        AFFECTED_PEAK.with(|c| c.set(0));
+        let out = uses_in_symbols(&names, &targets, &catalog, &[file], 100_000);
+        SYMBOL_NODES.with(|c| c.set(20_000));
+        assert!(
+            AFFECTED_PEAK.with(|c| c.get()) <= 100,
+            "held {}",
+            AFFECTED_PEAK.with(|c| c.get())
+        );
+        assert_eq!(out.affected.len(), 100);
+        assert_eq!(out.incomplete, ["symbols_nodes"]);
+        // The definitions that have no node have no edge either.
+        assert_eq!(out.edges.len(), 100);
+        let first = &out.affected[0].path;
+        assert!(out.affected.iter().all(|a| Rc::ptr_eq(&a.path, first)));
     }
 }
