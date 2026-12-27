@@ -1,10 +1,42 @@
 //! Tier 2 of `likely_covers` for Python: which test files import a changed
 //! module (R85, ADR 0026).
 //!
-//! RED stub (Task 39): reads nothing and finds nothing. The real stage comes
-//! with the tests that need it.
-use std::rc::Rc;
+//! The caller (`coverage.rs`) collects the test files, in path order, from the
+//! directories that tier 1 read. This stage reads them, one blob at a time, and
+//! matches what they import against the changed Python modules.
+//!
+//! * Counters. The reads are counted against what the `uses` scan (R79) left of
+//!   `max_graph_read_files` and `max_graph_read_bytes`, the way that scan counts
+//!   them: a file is counted for each path, before anything is read; its size
+//!   comes from the object header, and a blob over `max_blob_bytes` is skipped
+//!   without a read; a blob that would pass the byte cap stops the stage; bytes
+//!   are counted once for a blob that sits at many paths, which is read and
+//!   scanned once. A stop leaves every later file unread, and the caller says
+//!   `read_files` or `read_bytes` on every Python source: any of them could have
+//!   been imported by a file that was not read. A skipped blob says `read_bytes`
+//!   in the same way, and an object that cannot be read says `bad_object`.
+//! * Imports. `python_imports` reads each blob once, as bytes: a blob that is not
+//!   UTF-8, or not text, gives the names of its import lines and nothing else.
+//!   A bound that cut a scan (4,096 import lines, 256 names in a line, the
+//!   bytes of the names) says `imports_truncated` on every Python source: the
+//!   names that were cut could have been any of them.
+//! * Matching. A source is indexed by the last component of its module, so a
+//!   name is tried against the sources that end like it and not against all
+//!   of them. A name reaches a source by the suffix rule of `import_reaches`,
+//!   computed on the path (`path_reached_by`), so no list of components is built.
+//!   A source that has 17 test files is full: it is dropped from the index and
+//!   asks for no more, because a 17th test already means `tests_truncated`
+//!   whatever comes after. A blob's sources are found once, so a blob at 5,000
+//!   paths costs one matching and 5,000 short walks over what it reaches. The
+//!   work is counted (`MAX_MATCH_WORK`, a count of names, sources tried and name
+//!   parts, never a clock). When it is spent the stage stops and says
+//!   `imports_truncated`.
+//! * A known false link. The scan reads lines, not Python, so an import line in a
+//!   docstring or a string is an import. The edge is `inferred` and costs one
+//!   extra link under the cap of 16.
+use std::collections::BTreeMap;
 
+use super::coverage_rules::{module_last, path_reached_by, python_imports};
 use crate::Repo;
 
 /// The work the matching of imports may do in one model, in units: one for each
@@ -13,9 +45,13 @@ use crate::Repo;
 /// not depend on the machine (I5).
 pub(crate) const MAX_MATCH_WORK: usize = 1 << 24;
 
-/// The names of test directories the stage may look at in one model while it
-/// collects the test files to read.
+/// The names of test files the stage may look at in one model while it collects
+/// the files to read (one for each name, and one for each directory).
 pub(crate) const MAX_COLLECT_WORK: usize = 1 << 22;
+
+/// The test files kept for one source: one more than the 16 a source may link,
+/// so that a 17th is known.
+pub(crate) const KEEP: usize = 17;
 
 #[cfg(test)]
 thread_local! {
@@ -26,7 +62,7 @@ thread_local! {
     pub(crate) static COLLECT_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_COLLECT_WORK) };
 }
 
-pub(crate) fn match_work() -> usize {
+fn match_work() -> usize {
     #[cfg(test)]
     return MATCH_WORK.with(std::cell::Cell::get);
     #[cfg(not(test))]
@@ -58,7 +94,7 @@ pub(crate) struct Limits {
 #[derive(Default)]
 pub(crate) struct Tier2 {
     /// For each source, in the order given: the indexes in `files` of the first
-    /// 17 test files that import it, in path order.
+    /// `KEEP` test files that import it, in path order.
     pub found: Vec<Vec<usize>>,
     pub read_files: bool,
     pub read_bytes: bool,
@@ -66,18 +102,158 @@ pub(crate) struct Tier2 {
     pub bad_object: bool,
 }
 
-/// Reads `files` in order, each within `limits`, and finds the sources (by path)
-/// that each one imports.
+/// The sources that the names of one blob reach, sorted, each once; `None` when
+/// the work is spent. A source that is full is dropped from `by_last` as it is
+/// met. `seen` marks the sources of this blob (by `stamp`).
+struct Matcher<'a> {
+    by_last: BTreeMap<&'a [u8], Vec<u32>>,
+    sources: &'a [&'a [u8]],
+    full: Vec<bool>,
+    seen: Vec<u32>,
+    work: usize,
+    cap: usize,
+}
+
+impl Matcher<'_> {
+    fn reach(&mut self, mut names: Vec<Vec<u8>>, stamp: u32) -> Option<Vec<u32>> {
+        names.sort_unstable();
+        names.dedup();
+        let mut hit: Vec<u32> = Vec::new();
+        for name in &names {
+            self.work = self.work.saturating_add(1);
+            if self.work > self.cap {
+                return None;
+            }
+            let parts = name.iter().filter(|&&b| b == b'.').count() + 1;
+            let last = name.rsplit(|&b| b == b'.').next().unwrap_or_default();
+            let Some(bucket) = self.by_last.get_mut(last) else {
+                continue;
+            };
+            let mut i = 0;
+            while i < bucket.len() {
+                self.work = self.work.saturating_add(1 + parts);
+                if self.work > self.cap {
+                    return None;
+                }
+                let s = bucket[i] as usize;
+                if self.full[s] {
+                    bucket.swap_remove(i);
+                    continue;
+                }
+                i += 1;
+                if self.seen[s] != stamp && path_reached_by(name, self.sources[s]) {
+                    self.seen[s] = stamp;
+                    hit.push(bucket[i - 1]);
+                }
+            }
+        }
+        hit.sort_unstable();
+        Some(hit)
+    }
+}
+
+/// Reads `files` in order, each within `limits`, and finds the `sources` (by
+/// path) that each one imports.
 pub(crate) fn read_imports(
-    _repo: &Repo,
-    _limits: &Limits,
-    _files: &[Rc<TestFile>],
+    repo: &Repo,
+    limits: &Limits,
+    files: &[TestFile],
     sources: &[&[u8]],
 ) -> Tier2 {
-    Tier2 {
+    let mut out = Tier2 {
         found: vec![Vec::new(); sources.len()],
         ..Tier2::default()
+    };
+    let mut by_last: BTreeMap<&[u8], Vec<u32>> = BTreeMap::new();
+    for (i, path) in sources.iter().enumerate() {
+        if let (Some(last), Ok(i)) = (module_last(path), u32::try_from(i)) {
+            by_last.entry(last).or_default().push(i);
+        }
     }
+    // No source can be imported (a root `__init__.py`): nothing to look for.
+    if by_last.is_empty() {
+        return out;
+    }
+    let mut matcher = Matcher {
+        by_last,
+        sources,
+        full: vec![false; sources.len()],
+        seen: vec![0; sources.len()],
+        work: 0,
+        cap: match_work(),
+    };
+    let (mut files_used, mut bytes_used) = (0usize, 0u64);
+    // By blob: the sources it reaches, or `None` for a blob that was skipped.
+    let mut probes: BTreeMap<gix::ObjectId, Option<Vec<u32>>> = BTreeMap::new();
+    for (t, file) in files.iter().enumerate() {
+        if files_used >= limits.files_left {
+            out.read_files = true;
+            break;
+        }
+        files_used += 1;
+        if !probes.contains_key(&file.oid) {
+            // The size comes from the header: a blob over the cap is never read.
+            let size = match repo.blob_size(file.oid) {
+                Ok(size) => size,
+                Err(_) => {
+                    out.bad_object = true;
+                    probes.insert(file.oid, None);
+                    continue;
+                }
+            };
+            if size > limits.max_blob_bytes {
+                out.read_bytes = true;
+                probes.insert(file.oid, None);
+                continue;
+            }
+            if bytes_used.saturating_add(size) > limits.bytes_left {
+                out.read_bytes = true;
+                break;
+            }
+            bytes_used = bytes_used.saturating_add(size);
+            let Ok(src) = repo.read_blob(file.oid) else {
+                out.bad_object = true;
+                probes.insert(file.oid, None);
+                continue;
+            };
+            #[cfg(test)]
+            READS.with(|c| c.set(c.get() + 1));
+            // A header that lied about the size: the bytes are not trusted.
+            let len = u64::try_from(src.len()).unwrap_or(u64::MAX);
+            if len > limits.max_blob_bytes {
+                out.bad_object = true;
+                probes.insert(file.oid, None);
+                continue;
+            }
+            bytes_used = bytes_used.saturating_add(len.saturating_sub(size));
+            let (names, cut) = python_imports(&src);
+            drop(src);
+            out.imports_truncated |= cut;
+            let stamp = u32::try_from(probes.len() + 1).unwrap_or(u32::MAX);
+            let Some(reached) = matcher.reach(names, stamp) else {
+                out.imports_truncated = true;
+                break;
+            };
+            probes.insert(file.oid, Some(reached));
+        }
+        let Some(Some(reached)) = probes.get_mut(&file.oid) else {
+            continue;
+        };
+        // Each source this blob reaches takes the path, until it is full. A file
+        // is never its own test.
+        reached.retain(|&s| {
+            let s = s as usize;
+            if matcher.full[s] {
+                return false;
+            }
+            if sources[s] != file.path.as_slice() {
+                out.found[s].push(t);
+                matcher.full[s] = out.found[s].len() >= KEEP;
+            }
+            !matcher.full[s]
+        });
+    }
+    out
 }
 
 #[cfg(test)]

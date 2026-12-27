@@ -266,9 +266,10 @@ pub(crate) mod changed;
 pub(crate) mod classify;
 pub(crate) mod content;
 pub(crate) mod coverage;
-// Tier 2 (Python imports, `import_reaches` and the import scan) has no caller
-// until M1.5c Task 39.
 pub(crate) mod coverage_imports;
+// `module_components` and `import_reaches` state the rule of tier 2 on lists of
+// components. The stage applies it to paths (`module_last`, `path_reached_by`),
+// and a test holds the two to the same answer.
 #[allow(dead_code)]
 pub(crate) mod coverage_rules;
 mod facts;

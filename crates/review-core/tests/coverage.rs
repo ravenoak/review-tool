@@ -516,7 +516,7 @@ fn a_file_with_a_directory_of_its_name_finds_its_tests_rs() {
 }
 
 #[test]
-fn a_python_file_has_its_name_tests_and_no_import_tier_yet() {
+fn a_python_file_has_its_name_tests_and_both_tiers() {
     let old = "def one():\n    return 1\n\n\n\n\ndef two():\n    return 2\n";
     let new = "def one():\n    return 10\n\n\n\n\ndef two():\n    return 20\n";
     let s = scenario(
@@ -543,9 +543,10 @@ fn a_python_file_has_its_name_tests_and_no_import_tier_yet() {
         ]
     );
     let c = coverage_of(&m, "pkg/m.py");
-    assert_eq!(strs(&c.checked), ["name"]);
-    // Until tier 2 (Task 39), the imports are not read.
-    assert_eq!(strs(&c.incomplete), ["import_unsupported"]);
+    // Tier 2 (Task 39) reads the imports: both tiers ran, and none of these
+    // test files imports anything.
+    assert_eq!(strs(&c.checked), ["import", "name"]);
+    assert!(c.incomplete.is_empty(), "{:?}", c.incomplete);
     assert_eq!(c.links, 5);
 }
 

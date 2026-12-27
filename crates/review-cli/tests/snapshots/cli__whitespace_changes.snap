@@ -47,11 +47,10 @@ expression: redact(out.stdout_text())
       "similarity_percent": null,
       "coverage": {
         "checked": [
+          "import",
           "name"
         ],
-        "incomplete": [
-          "import_unsupported"
-        ],
+        "incomplete": [],
         "links": 0
       }
     },

@@ -442,7 +442,11 @@ pub(crate) fn module_components(path: &[u8]) -> Option<Vec<Vec<u8>>> {
 /// parts, each non-empty, equal the last parts of `components` (R85). `p.q`
 /// reaches `[p, q]` and `[src, p, q]`, and does not reach `[p, q, m]`.
 pub(crate) fn import_reaches(import: &[u8], components: &[Vec<u8>]) -> bool {
-    let mut from_end = components.iter().rev();
+    reaches(import, components.iter().rev().map(Vec::as_slice))
+}
+
+/// The rule of `import_reaches`, over the components of a file from the last.
+fn reaches<'a>(import: &[u8], mut from_end: impl Iterator<Item = &'a [u8]>) -> bool {
     import
         .rsplit(|&b| b == b'.')
         .all(|part| !part.is_empty() && from_end.next().is_some_and(|c| c == part))
@@ -451,16 +455,40 @@ pub(crate) fn import_reaches(import: &[u8], components: &[Vec<u8>]) -> bool {
 /// The last component of the module a Python file is: the same answer as
 /// `module_components(path)` and its `last`, without building the list, so a
 /// path 1,024 deep costs no allocation for each component (R85).
-// RED stub (Task 39): the real rule comes with the tier.
-pub(crate) fn module_last(_path: &[u8]) -> Option<&[u8]> {
-    None
+pub(crate) fn module_last(path: &[u8]) -> Option<&[u8]> {
+    if language_for_path(path) != Some(Language::Python) {
+        return None;
+    }
+    let (dir, name, directories) = split_path(path);
+    let stem = stem_of(name)?;
+    if stem != b"__init__" {
+        return Some(stem);
+    }
+    // A package is its directory; the root has none.
+    (directories > 0).then(|| dir.rsplit(|&b| b == b'/').next().unwrap_or_default())
 }
 
 /// `import_reaches(import, &module_components(path)?)` without building the
-/// list: the same answer for every input (R85).
-// RED stub (Task 39): the real rule comes with the tier.
-pub(crate) fn path_reached_by(_import: &[u8], _path: &[u8]) -> bool {
-    false
+/// list: the same answer for every input (R85). It reads at most as many
+/// components of the path as the name has parts.
+pub(crate) fn path_reached_by(import: &[u8], path: &[u8]) -> bool {
+    if language_for_path(path) != Some(Language::Python) {
+        return false;
+    }
+    let (dir, name, directories) = split_path(path);
+    let Some(stem) = stem_of(name) else {
+        return false;
+    };
+    let package = stem == b"__init__";
+    if package && directories == 0 {
+        return false;
+    }
+    let own = (!package).then_some(stem);
+    let above = (directories > 0)
+        .then(|| dir.rsplit(|&b| b == b'/'))
+        .into_iter()
+        .flatten();
+    reaches(import, own.into_iter().chain(above))
 }
 
 #[cfg(test)]

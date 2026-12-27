@@ -52,13 +52,32 @@
 //!   is inside when its point, the start of the line that follows it, is strictly
 //!   inside a range: a deletion before the attribute of a module, or after its
 //!   closing brace, is outside it.
+//! * Imports (Python, R85). One more pass over the same directories, once for all
+//!   the Python sources: the test files `test_*.py` and `*_test.py` of the
+//!   directory of each Python source and of the `tests`, `test` and `__tests__`
+//!   of each of its ancestors, in path order (the first `left + 1` of them, `left`
+//!   being what the `uses` scan left of `max_graph_read_files`). `coverage_imports`
+//!   reads them against what `uses` left of the two read counters, and finds
+//!   the sources each one imports. A test file is matched against every Python
+//!   source, not only the ones whose directories name it: an import is a sign
+//!   wherever the test sits. A bound that stops the stage (`read_files`,
+//!   `read_bytes`, a scan cut at its line or name bound, an unreadable blob, a
+//!   directory the first pass could not read, a name that is too long for a node)
+//!   is said on every Python source, because any of them could have been imported
+//!   by what was not seen: `read_files`, `read_bytes`, `imports_truncated`,
+//!   `bad_object` and `dir_entries`. Nothing is skipped without one of them.
+//!   A test reached by import only is `inferred`; one reached by name too keeps
+//!   its name match (`approximate`), whatever the import says. The scan reads
+//!   lines, not Python: an import in a docstring or a string links (a known false
+//!   link, `inferred`).
 //! * Caps (R82). At most 16 test nodes for one source file, kept in the order:
-//!   name matches by path bytes, then the in-file node; a file that had more
-//!   says `tests_truncated`. At most `MAX_TEST_NODES` nodes and `min(16 * hunks,
-//!   100,000)` edges in a model; past either nothing more is made, the edges of
-//!   an unadmitted node are dropped, `graph.incomplete` says `coverage_edges`,
-//!   and a file that lost a test says `tests_truncated`, so it never reads "no
-//!   known test". A test node exists only if an edge uses it.
+//!   name matches by path bytes, then import matches by path bytes, then the
+//!   in-file node; a file that had more says `tests_truncated`. At most
+//!   `MAX_TEST_NODES` nodes and `min(16 * hunks, 100,000)` edges in a model; past
+//!   either nothing more is made, the edges of an unadmitted node are dropped,
+//!   `graph.incomplete` says `coverage_edges`, and a file that lost a test says
+//!   `tests_truncated`, so it never reads "no known test". A test node exists
+//!   only if an edge uses it.
 //! * State of a test node. `added` if a changed file has its path as its new
 //!   path and status `added`, `modified` if one has it as its new path and its
 //!   blob changed, else `unchanged`. A deleted test file is not at the head, so
@@ -68,6 +87,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use super::coverage_imports::{Limits, TestFile, collect_work, read_imports};
 use super::coverage_rules::{Cand, Rel, python_candidates, rust_candidates};
 use super::governs::{FilePaths, MAX_DIR_ENTRIES, NO_PARENT, Row, Trie, one_per_name};
 use super::graph::{
@@ -78,6 +98,7 @@ use super::language::{Language, language_for_path};
 use super::unchanged::pass_order;
 use super::whitespace::line_starts;
 use super::{ContentKind, ModelFile, ModelHunk};
+use crate::changes::MAX_PATH_BYTES;
 use crate::linediff::LineHunk;
 use crate::repo::MAX_TREE_BYTES;
 use crate::{EntryKind, Options, Repo, escape_text};
@@ -274,6 +295,9 @@ struct DirScan {
     kids: BTreeMap<Vec<u8>, gix::ObjectId>,
     /// The regular files named `*.rs` or `*.py`, sorted by name, a name once.
     blobs: Vec<(Box<[u8]>, gix::ObjectId)>,
+    /// The places in `blobs` of the Python test files: `test_*.py` and
+    /// `*_test.py` (R85).
+    tests: Vec<usize>,
 }
 
 /// Scans tree `id` for at most `max` entries. It keeps the child trees that
@@ -288,6 +312,7 @@ fn scan_dir(repo: &Repo, id: gix::ObjectId, max: usize, child_names: &BTreeSet<&
         cut: false,
         kids: BTreeMap::new(),
         blobs: Vec::new(),
+        tests: Vec::new(),
     };
     // The size is read from the header, before the tree is loaded.
     let Some(size) = repo.tree_size(id) else {
@@ -334,6 +359,9 @@ fn scan_dir(repo: &Repo, id: gix::ObjectId, max: usize, child_names: &BTreeSet<&
             // object store: neither is a candidate.
             EntryKind::Blob => {
                 if name.ends_with(b".rs") || name.ends_with(b".py") {
+                    if is_python_test(&name) {
+                        scan.tests.push(scan.blobs.len());
+                    }
                     scan.blobs.push((name.into_boxed_slice(), oid));
                 }
             }
@@ -341,6 +369,11 @@ fn scan_dir(repo: &Repo, id: gix::ObjectId, max: usize, child_names: &BTreeSet<&
         }
     }
     scan
+}
+
+/// A Python test file by name (R85): `test_*.py` or `*_test.py`.
+fn is_python_test(name: &[u8]) -> bool {
+    name.ends_with(b".py") && (name.starts_with(b"test_") || name.ends_with(b"_test.py"))
 }
 
 /// The blob of `name` in a scan, by exact bytes.
@@ -566,7 +599,121 @@ pub(crate) fn cover(input: &CoverIn<'_>) -> CoverOut {
     let mut admitted: BTreeSet<String> = BTreeSet::new();
     let mut capped = false;
 
-    for s in &sources {
+    // Tier 2 (Python): the test files of the directories tier 1 read, and what
+    // they import. It runs once for all the Python sources, so that a test file
+    // is read once, whichever sources it imports (R85).
+    let py: Vec<usize> = (0..sources.len())
+        .filter(|&i| sources[i].lang == Language::Python)
+        .collect();
+    let mut place: Vec<Option<usize>> = vec![None; sources.len()];
+    for (at, &i) in py.iter().enumerate() {
+        place[i] = Some(at);
+    }
+    let mut dirs_read = 0u8;
+    let mut collected: Vec<TestFile> = Vec::new();
+    let mut tier2: Option<super::coverage_imports::Tier2> = None;
+    if !py.is_empty() {
+        let (left_files, left_bytes) = (
+            input
+                .opts
+                .max_graph_read_files
+                .saturating_sub(input.reads.0),
+            input
+                .opts
+                .max_graph_read_bytes
+                .saturating_sub(input.reads.1),
+        );
+        // The directories: the one of each Python source, and the `tests`, `test`
+        // and `__tests__` of each of its ancestors. A flag of any of them goes to
+        // every Python source: a test file that was not seen there could import
+        // any of them.
+        let mut offered = vec![false; count];
+        let mut walked = vec![false; count];
+        let mut dirs: Vec<usize> = Vec::new();
+        for &i in &py {
+            let dir = sources[i].dir;
+            if !std::mem::replace(&mut offered[dir], true) {
+                dirs.push(dir);
+            }
+            let mut d = dir;
+            while d != NO_PARENT && !std::mem::replace(&mut walked[d], true) {
+                dirs_read |= own[d];
+                for k in [0, 1, 3] {
+                    let kid = kids4.get(d).map_or(none, |kids| kids[k]);
+                    if kid != none {
+                        dirs_read |= own[kid];
+                        if !std::mem::replace(&mut offered[kid], true) {
+                            dirs.push(kid);
+                        }
+                    }
+                }
+                d = trie.parent[d];
+            }
+        }
+        // The first `left_files + 1` test files in path order, one more than are
+        // read, so that a further file is known. The names of a directory
+        // ascend, and so do its paths: once one is past the last kept path, so
+        // are the rest.
+        let limit = left_files.saturating_add(1);
+        let mut top: BTreeMap<Vec<u8>, gix::ObjectId> = BTreeMap::new();
+        let (mut work, work_cap) = (0usize, collect_work());
+        'dirs: for node in dirs {
+            let Some(scan) = usable(node).filter(|scan| !scan.tests.is_empty()) else {
+                continue;
+            };
+            work = work.saturating_add(1);
+            let dir = dir_paths[node]
+                .get_or_insert_with(|| Rc::from(trie.path_of(node)))
+                .clone();
+            for &at in &scan.tests {
+                work = work.saturating_add(1);
+                if work > work_cap {
+                    dirs_read |= CUT;
+                    break 'dirs;
+                }
+                let (name, oid) = &scan.blobs[at];
+                let sep = usize::from(!dir.is_empty());
+                // A path longer than a changed path may be cannot be a node (the
+                // verifier bounds it, R38): it is not read, and the file says
+                // that an entry of a directory was left out.
+                if dir.len().saturating_add(sep).saturating_add(name.len()) > MAX_PATH_BYTES {
+                    dirs_read |= CUT;
+                    continue;
+                }
+                let mut path = Vec::with_capacity(dir.len() + sep + name.len());
+                path.extend_from_slice(&dir);
+                if sep == 1 {
+                    path.push(b'/');
+                }
+                path.extend_from_slice(name);
+                if top.len() >= limit && top.last_key_value().is_some_and(|(last, _)| path >= *last)
+                {
+                    break;
+                }
+                top.insert(path, *oid);
+                if top.len() > limit {
+                    top.pop_last();
+                }
+            }
+        }
+        collected = top
+            .into_iter()
+            .map(|(path, oid)| TestFile { path, oid })
+            .collect();
+        let found = read_imports(
+            input.repo,
+            &Limits {
+                max_blob_bytes: input.opts.max_blob_bytes,
+                files_left: left_files,
+                bytes_left: left_bytes,
+            },
+            &collected,
+            &py.iter().map(|&i| sources[i].path).collect::<Vec<_>>(),
+        );
+        tier2 = Some(found);
+    }
+
+    for (index, s) in sources.iter().enumerate() {
         let mut flags = chain[s.dir] | tests_chain[s.dir];
         if let Some(c) = s.stem_dir {
             flags |= own[c];
@@ -654,13 +801,45 @@ pub(crate) fn cover(input: &CoverIn<'_>) -> CoverOut {
         }
 
         // The tests in order: name matches by path, then the in-file node.
-        let mut tests: Vec<(TestKind, Vec<u8>, Vec<usize>)> = Vec::new();
+        let mut tests: Vec<(TestKind, Vec<u8>, Vec<usize>, Provenance)> = Vec::new();
         let (first, last) = span[s.file].unwrap_or((0, 0));
         let of_file: Vec<usize> = (first..=last)
             .filter(|&i| input.hunks.get(i).is_some_and(|h| h.file == s.file))
             .collect();
         for path in &hits {
-            tests.push((TestKind::File, path.clone(), of_file.clone()));
+            tests.push((
+                TestKind::File,
+                path.clone(),
+                of_file.clone(),
+                Provenance::Approximate,
+            ));
+        }
+        // Python: the test files that import the module and are not a name match,
+        // in path order. A test reached both ways keeps the name match.
+        let mut extra: BTreeSet<&str> = BTreeSet::new();
+        if let (Some(t2), Some(at)) = (tier2.as_ref(), place[index]) {
+            flags |= dirs_read;
+            flags |= if t2.bad_object { BAD } else { 0 };
+            for (reason, on) in [
+                ("read_files", t2.read_files),
+                ("read_bytes", t2.read_bytes),
+                ("imports_truncated", t2.imports_truncated),
+            ] {
+                if on {
+                    extra.insert(reason);
+                }
+            }
+            for &file in &t2.found[at] {
+                let path = &collected[file].path;
+                if !hits.contains(path) {
+                    tests.push((
+                        TestKind::File,
+                        path.clone(),
+                        of_file.clone(),
+                        Provenance::Inferred,
+                    ));
+                }
+            }
         }
         let mut ranges_cut = false;
         if let Some(info) = info {
@@ -673,7 +852,12 @@ pub(crate) fn cover(input: &CoverIn<'_>) -> CoverOut {
                     .map(|(_, &i)| i)
                     .collect();
                 if !outside.is_empty() {
-                    tests.push((TestKind::InFile, s.path.to_vec(), outside));
+                    tests.push((
+                        TestKind::InFile,
+                        s.path.to_vec(),
+                        outside,
+                        Provenance::Approximate,
+                    ));
                 }
             }
         }
@@ -681,7 +865,7 @@ pub(crate) fn cover(input: &CoverIn<'_>) -> CoverOut {
         tests.truncate(MAX_TESTS_PER_FILE);
 
         let mut links = 0usize;
-        'tests: for (kind, path, hunk_ids) in tests {
+        'tests: for (kind, path, hunk_ids, provenance) in tests {
             let id = test_id(kind, &path);
             let mut linked = false;
             for i in hunk_ids {
@@ -728,7 +912,7 @@ pub(crate) fn cover(input: &CoverIn<'_>) -> CoverOut {
                     EdgeKind::LikelyCovers,
                     id.clone(),
                     h.id.clone(),
-                    Provenance::Approximate,
+                    provenance,
                     vec![hunk_span(h, input.files)],
                     1,
                     None,
@@ -740,9 +924,11 @@ pub(crate) fn cover(input: &CoverIn<'_>) -> CoverOut {
             }
         }
 
-        let mut incomplete: BTreeSet<&str> = BTreeSet::new();
-        // Python imports are not read yet (Task 39), and Rust imports never are.
-        incomplete.insert("import_unsupported");
+        let mut incomplete: BTreeSet<&str> = extra;
+        // Rust imports are never read (R83).
+        if s.lang == Language::Rust {
+            incomplete.insert("import_unsupported");
+        }
         if flags & BAD != 0 {
             incomplete.insert("bad_object");
         }
@@ -757,7 +943,7 @@ pub(crate) fn cover(input: &CoverIn<'_>) -> CoverOut {
         }
         let checked: &[&str] = match s.lang {
             Language::Rust => &["in_file", "name"],
-            Language::Python => &["name"],
+            Language::Python => &["import", "name"],
         };
         out.coverage[s.file] = Some(Coverage {
             checked: checked.iter().map(|c| (*c).to_owned()).collect(),
