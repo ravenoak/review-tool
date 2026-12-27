@@ -12,9 +12,11 @@
 //! run (I2).
 //!
 //! * Directories. The parent directories, in the head tree, of the new path of
-//!   each changed file that has one. The pass is the one of `governs`: a trie of
-//!   the directories, one top-down walk, one scan for each tree object whatever
-//!   directories name it, the shallowest first, and a total of entries
+//!   each changed file that has one, and of the old path of each file that was
+//!   deleted or renamed (a caller of a symbol that left with its file sits there;
+//!   a directory that is gone at the head is empty). The pass is the one of
+//!   `governs`: a trie of the directories, one top-down walk, one scan for each
+//!   tree object whatever directories name it, the shallowest first, and a total of entries
 //!   (`MAX_SCAN_ENTRIES_TOTAL`) that the deepest directories go without when it
 //!   runs out. A directory is scanned for at most `MAX_DIR_ENTRIES` entries. A
 //!   tree is never trusted to be sorted, and a lying or corrupt one gives no
@@ -48,7 +50,7 @@ use super::language::{Language, language_for_path};
 use super::symbols::{Class, NO_ENCLOSING, Symbols, collect};
 use super::uses::Names;
 use crate::Options;
-use crate::changes::MAX_PATH_BYTES;
+use crate::changes::{FileChange, MAX_PATH_BYTES, Status};
 use crate::parse::{Limits, MAX_PARSE_SIDE_BYTES, Parsers, Verdict};
 use crate::repo::{EntryKind, MAX_TREE_BYTES, Repo};
 
@@ -447,12 +449,35 @@ struct Kept<'a> {
     hits: u32,
 }
 
+/// What the changed files add to the directories of the scan beyond the new
+/// path of each (R79).
+#[derive(Default)]
+pub(crate) struct ScanScope<'a> {
+    /// The old path of each deleted or renamed file: its directory is scanned,
+    /// for a caller of a symbol that left with the file. A copy keeps its source
+    /// where it was, so it is not here.
+    pub gone: Vec<&'a [u8]>,
+}
+
+impl<'a> ScanScope<'a> {
+    pub(crate) fn of(changes: &'a [FileChange]) -> Self {
+        ScanScope {
+            gone: changes
+                .iter()
+                .filter(|c| matches!(c.status, Status::Deleted | Status::Renamed))
+                .filter_map(|c| c.old_path.as_deref())
+                .collect(),
+        }
+    }
+}
+
 /// The unchanged files of the directories of the changed files, at the head
 /// (R79). With no name in N nothing is listed or read.
 pub(crate) fn scan_unchanged(
     repo: &Repo,
     head: gix::ObjectId,
     paths: &[FilePaths<'_>],
+    scope: &ScanScope<'_>,
     names: &Names,
     opts: &Options,
     meters: &mut Meters<'_>,
@@ -464,12 +489,18 @@ pub(crate) fn scan_unchanged(
     let mut flags: BTreeSet<&'static str> = BTreeSet::new();
 
     // The trie of the directories, from the new path of each file that has one,
-    // and the names of the changed files in each (they are not candidates).
+    // and the names of the changed files in each (they are not candidates). The
+    // old directory of a file that left is scanned too; its old name is no
+    // candidate to skip, for nothing of that name need be there.
     let mut trie = Trie::new();
     let mut changed: BTreeMap<usize, BTreeSet<&[u8]>> = BTreeMap::new();
     for new in paths.iter().filter_map(|(_, new)| *new) {
         let (dir, last) = trie.dir_of(new);
         changed.entry(dir).or_default().insert(last);
+    }
+    for old in &scope.gone {
+        let (dir, _) = trie.dir_of(old);
+        changed.entry(dir).or_default();
     }
     if changed.is_empty() {
         return out;
@@ -1733,6 +1764,7 @@ mod tests {
             &repo,
             head,
             &paths,
+            &ScanScope::default(),
             &names_of(names),
             opts,
             &mut Meters {
@@ -1981,7 +2013,8 @@ mod tests {
         let r = scan(&s, &["src/lib.rs"], &["tgt"], &Options::default(), FRESH);
         assert_eq!(paths_of(&r), ["src/caller.rs"]);
         assert_eq!(counts().1, 1);
-        // A deleted file has no new path: it names no directory.
+        // A deleted file has no new path: it names no directory by `paths`. Its
+        // old directory is in the scope.
         let repo = Repo::open(s.repo.path()).expect("opens");
         let head = repo.resolve_commit(&s.head).expect("head");
         let mut parsers = Parsers::new();
@@ -1990,6 +2023,7 @@ mod tests {
             &repo,
             head,
             &[(Some(b"src/gone.rs"), None)],
+            &ScanScope::default(),
             &names_of(&["tgt"]),
             &Options::default(),
             &mut Meters {

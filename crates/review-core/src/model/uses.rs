@@ -49,7 +49,7 @@ use super::graph::{
 };
 use super::language::Language;
 use super::symbols::{Class, MAX_NAME_BYTES, NO_ENCLOSING, Pos, SymKind, Symbols};
-use super::unchanged::{Meters, scan_unchanged};
+use super::unchanged::{Meters, ScanScope, scan_unchanged};
 use super::whitespace::line_starts;
 use crate::repo::Repo;
 use crate::{Options, escape_text};
@@ -842,6 +842,7 @@ pub(crate) struct ScanInput<'a, 'm> {
     pub repo: &'a Repo,
     pub head: gix::ObjectId,
     pub opts: &'a Options,
+    pub scope: ScanScope<'a>,
     pub meters: Meters<'m>,
 }
 
@@ -869,6 +870,7 @@ pub(crate) fn add_uses(
         scan.repo,
         scan.head,
         paths,
+        &scan.scope,
         &names,
         scan.opts,
         &mut scan.meters,

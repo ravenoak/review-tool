@@ -1123,6 +1123,7 @@ pub(crate) fn build_model_inner(
         repo: &repo,
         head: head_id,
         opts,
+        scope: super::unchanged::ScanScope::of(&changes),
         meters: super::unchanged::Meters {
             parsers: &mut work.parsers,
             parse_used: &mut work.parse_used,
