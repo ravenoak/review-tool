@@ -635,6 +635,63 @@ mod tests {
         assert_eq!(work(&deep), 1 + 1 + 2);
     }
 
+    /// G1: the matcher does not check the language of a source again. A source
+    /// reaches `by_last` only after `module_last` has checked it, and the check
+    /// of an extension that a filesystem folds (`.py` and a dotless i, which is
+    /// `.pyi`) scans and copies the whole path, which no unit of work paid for.
+    /// The count is `FOLDED`, a deterministic counter, not a clock. 1,000 names
+    /// tried against 100 such sources must fold nothing (the names sort before the
+    /// one that reaches them, so none is skipped as seen).
+    #[test]
+    fn the_matcher_does_not_fold_the_path_of_a_source_it_tries() {
+        let long = [b"d/".repeat(2_040), "m.py\u{131}".as_bytes().to_vec()].concat();
+        let sources: Vec<&[u8]> = vec![long.as_slice(); 100];
+        let mut by_last: BTreeMap<&[u8], Vec<u32>> = BTreeMap::new();
+        let before = crate::config::FOLDED.with(std::cell::Cell::get);
+        for (i, source) in sources.iter().enumerate() {
+            let last = module_last(source).expect("the dotless i makes it `.pyi`");
+            by_last
+                .entry(last)
+                .or_default()
+                .push(u32::try_from(i).expect("small"));
+        }
+        // The check of `module_last` does fold: the counter works.
+        assert!(crate::config::FOLDED.with(std::cell::Cell::get) > before);
+        let mut matcher = Matcher {
+            by_last,
+            sources: &sources,
+            full: vec![false; 100],
+            seen: vec![0; 100],
+            work: 0,
+            cap: usize::MAX,
+        };
+        let mut names: Vec<Vec<u8>> = (0..1_000).map(|i| format!("a{i}.m").into_bytes()).collect();
+        names.push(b"d.m".to_vec());
+        let before = crate::config::FOLDED.with(std::cell::Cell::get);
+        let hit = matcher.reach(names, 1).expect("under the cap");
+        assert_eq!(
+            crate::config::FOLDED.with(std::cell::Cell::get),
+            before,
+            "the matcher folded the path of a source it tried"
+        );
+        // And the answer is right: `d.m` reaches every source, the others none.
+        assert_eq!(hit, (0..100).collect::<Vec<u32>>());
+    }
+
+    /// G1, end to end: a source whose extension is folded (`.py` and a dotless i)
+    /// is a Python module, and a test that imports it links it.
+    #[test]
+    fn a_source_with_a_folded_extension_is_linked_by_the_test_that_imports_it() {
+        let base: Vec<(&[u8], TreeEnt)> = vec![
+            ("pkg/m.py\u{131}".as_bytes(), f(PY_OLD)),
+            (b"tests/test_x.py", f("import pkg.m\n")),
+        ];
+        let s = tree_scenario(&base, &[("pkg/m.py\u{131}".as_bytes(), Some(f(PY_NEW)))]);
+        let m = model(&s, &Options::default());
+        assert_eq!(test_nodes(&m), ["tests/test_x.py"]);
+        assert_eq!(cov(&m, "pkg/m.py\u{131}").links, 1);
+    }
+
     /// A symlink and a submodule named like tests are never read.
     #[test]
     fn a_symlink_named_test_x_py_is_never_read() {
