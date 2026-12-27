@@ -65,12 +65,21 @@ pub(crate) struct Cand {
     pub name: Arc<[u8]>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The bytes of directory parts that `split_path` has counted `/` in, on this
+    /// thread: a test says that a function does not count them (F5).
+    pub(crate) static COUNTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The directory part and the file name of a path, and how many directory
 /// components the path has (see the module comment).
 fn split_path(path: &[u8]) -> (&[u8], &[u8], usize) {
     match path.iter().rposition(|&b| b == b'/') {
         Some(i) => {
             let dir = &path[..i];
+            #[cfg(test)]
+            COUNTED.with(|c| c.set(c.get() + dir.len()));
             let components = dir.iter().filter(|&&b| b == b'/').count() + 1;
             (dir, &path[i + 1..], components)
         }
@@ -1474,17 +1483,86 @@ mod tests {
             b"d\xff.m\xfe",
             b"m\xfe",
         ];
-        for path in paths {
+        // Paths up to 4,096 bytes with up to 2,000 directories, and names of many
+        // parts: the shortcuts read the same as the lists.
+        let deep = |dirs: usize, tail: &str| format!("{}{tail}", "d/".repeat(dirs)).into_bytes();
+        let long: Vec<Vec<u8>> = vec![
+            deep(2_000, "m.py"),
+            deep(2_000, "__init__.py"),
+            deep(1_000, "pkg/__init__.py"),
+            deep(1_000, "pkg/m.py"),
+            [b"/".as_slice(), &deep(1_500, "m.py")].concat(),
+        ];
+        let long_imports: Vec<Vec<u8>> = [
+            "m".to_owned(),
+            "d.m".to_owned(),
+            format!("{}m", "d.".repeat(5)),
+            format!("{}m", "d.".repeat(1_999)),
+            format!("{}m", "d.".repeat(2_000)),
+            format!("{}d", "d.".repeat(1_998)),
+            format!("{}d", "d.".repeat(1_999)),
+            "pkg".to_owned(),
+            format!("{}pkg", "d.".repeat(1_000)),
+            format!("{}pkg.m", "d.".repeat(1_000)),
+            format!("x.{}m", "d.".repeat(1_000)),
+        ]
+        .into_iter()
+        .map(String::into_bytes)
+        .collect();
+        let all_paths: Vec<&[u8]> = paths
+            .iter()
+            .copied()
+            .chain(long.iter().map(Vec::as_slice))
+            .collect();
+        let all_imports: Vec<&[u8]> = imports
+            .iter()
+            .copied()
+            .chain(long_imports.iter().map(Vec::as_slice))
+            .collect();
+        for path in all_paths {
             let comps = module_components(path);
             assert_eq!(
                 module_last(path),
                 comps.as_ref().and_then(|c| c.last()).map(Vec::as_slice),
                 "{path:?}"
             );
-            for import in imports {
+            for import in &all_imports {
                 let want = comps.as_ref().is_some_and(|c| import_reaches(import, c));
                 assert_eq!(path_reached_by(import, path), want, "{import:?} {path:?}");
             }
         }
+    }
+
+    /// F5: the shortcuts the stage calls for each source it tries read from the end
+    /// of the path as far as the name has parts. They do not count the `/` of
+    /// the whole path, so their cost does not follow the length of the path. The
+    /// count is `COUNTED`, a deterministic counter, not a clock.
+    #[test]
+    fn module_last_and_path_reached_by_do_not_count_the_components_of_the_path() {
+        let long = [b"d/".repeat(2_000), b"m.py".to_vec()].concat();
+        assert_eq!(long.len(), 4_004);
+        let deep_package = [b"d/".repeat(2_000), b"__init__.py".to_vec()].concat();
+        let imports: [&[u8]; 5] = [b"m", b"d.m", b"d.d.m", b"x.m", b"d"];
+        let start = COUNTED.with(std::cell::Cell::get);
+        for path in [&long, &deep_package] {
+            let _ = module_last(path);
+            for import in imports {
+                let _ = path_reached_by(import, path);
+            }
+        }
+        assert_eq!(
+            COUNTED.with(std::cell::Cell::get),
+            start,
+            "they counted the components of a 4,004-byte path"
+        );
+        // The counter works: the list of components does count them.
+        let _ = module_components(&long);
+        assert_eq!(COUNTED.with(std::cell::Cell::get), start + 4_003);
+        // And the answers are the right ones for these paths.
+        assert_eq!(module_last(&long), Some(&b"m"[..]));
+        assert_eq!(module_last(&deep_package), Some(&b"d"[..]));
+        assert!(path_reached_by(b"d.d.m", &long));
+        assert!(!path_reached_by(b"x.m", &long));
+        assert!(path_reached_by(b"d.d", &deep_package));
     }
 }
