@@ -106,19 +106,19 @@ Three new codes and four widened ones. See ADR 0017, Update of M1.5b, and below.
 - No edge ranks, hides or collapses anything.
 
 ## Known limits
-Each limit has an open issue, where one exists. A limit with no number has no issue yet.
+Each limit has an open issue, named by its number.
 - **Names are exact bytes (#96).** NFC and NFD spellings are two names. Python folds identifiers to NFKC, so a use spelled in another normalization form is a missed edge. Both the prefilter and the walk miss it, so they agree.
 - **Format captures (#95).** A Rust `"{name}"` in a format string is a use that the walk cannot see. No edge. The prefilter keeps the file, and the walk misses the capture.
 - **Names built by macro expansion (#97).** `paste` and `concat_idents` build a name from pieces. review-tool never expands a macro (I2), so no edge. A use inside a macro token tree is seen and is `inferred`.
 - **Shadowing by locals (#100).** A local that is named like a changed function gives no edge at its binding, and a later read of it is `inferred` at most. Spike U3 measured 7 percent of Rust hits as a read of a name that is also bound locally. The engine does not check scopes, so some reads that are not uses stay `inferred`. The fixture `symbols` has one.
-- **A decorator on a top-level function gives no edge.** The decorator is outside the function it decorates, so it belongs to no definition, and a use outside every definition has no node to start from. A decorator on a method belongs to its class. No issue yet.
-- **Dynamic access.** `getattr(obj, "name")`, `obj.__dict__`, a name in a string, and any dispatch by value give no edge. No issue yet.
-- **Definitions outside the read scope.** The unchanged files read are those in the directories of the changed files, at the head, under the file, byte and parse caps. A second definition of a name that lives elsewhere is not seen, so an `approximate` edge may have a twin the engine did not count. A caller in another directory is not found. No issue yet.
+- **A decorator on a top-level function gives no edge.** The decorator is outside the function it decorates, so it belongs to no definition, and a use outside every definition has no node to start from. A decorator on a method belongs to its class (#104).
+- **Dynamic access.** `getattr(obj, "name")`, `obj.__dict__`, a name in a string, and any dispatch by value give no edge (#105).
+- **Definitions outside the read scope.** The unchanged files read are those in the directories of the changed files, at the head, under the file, byte and parse caps. A second definition of a name that lives elsewhere is not seen, so an `approximate` edge may have a twin the engine did not count. A caller in another directory is not found (#106).
 - **One reviewer wrote the class rules (#98).** The class table, the position rules and the provenance rule were written and checked by one person against 300 rows for each language. The approximate shares of 9.6 and 0.8 percent are a floor, and an error in the table is an edge of the wrong provenance, or a missing edge.
 - **Deduplicated edge counts are not measured (#99).** The spike counted occurrences. How often the 64-edge and 16-candidate caps fire on real repositories is not known.
 - **A changed file with no line hunks is not scanned as a caller (#103).** A file that only changed mode, or was renamed with no edit, is a changed path, so the unchanged scan skips it, and `uses` reads only files with hunks.
-- **The ordinal search leaves ids to the recompute.** The verifier's search for the ordinal of an id stops at 200,000 hashes in all. An id it did not reach is checked by the recompute only. A forged id passes the model-only check in that case, and fails the recompute.
-- **`graph_uses_text` proves bytes on a line and not a use.** A definition line, a comment or a longer name that holds the bytes passes. The recompute decides whether the edge should exist.
+- **The ordinal search leaves ids to the recompute (#107).** The verifier's search for the ordinal of an id stops at 200,000 hashes in all. An id it did not reach is checked by the recompute only. A forged id passes the model-only check in that case, and fails the recompute.
+- **`graph_uses_text` proves bytes on a line and not a use (#108).** A definition line, a comment or a longer name that holds the bytes passes. The recompute decides whether the edge should exist.
 - **Languages (#101).** Rust and Python only.
 - **A lying blob header (#102).** The testkit has no zlib writer, so the scan is tested with entries that name a tree, a missing object and a corrupt object, and not with an object whose header size disagrees with its content. The code drops a blob longer than `max_blob_bytes` after the read.
 - **Timings.** Linux, x86_64 and debug-build timings of the scan are not measured (extends #90).
