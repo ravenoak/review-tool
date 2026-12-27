@@ -16,6 +16,7 @@ use crate::RepoBuilder;
 
 mod changes;
 mod config;
+mod coverage;
 mod flags;
 mod governs;
 mod hostile;
@@ -31,6 +32,7 @@ mod uses;
 
 pub use changes::*;
 pub use config::*;
+pub use coverage::*;
 pub use flags::*;
 pub use governs::*;
 pub use hostile::*;

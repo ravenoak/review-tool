@@ -270,6 +270,10 @@ pub(crate) const MAX_COVERS_PER_HUNK: usize = 16;
 /// The most `likely_covers` edges in all (R82).
 pub(crate) const MAX_COVERS_EDGES: usize = 100_000;
 
+/// The most `test` nodes in a model (R82). Past it no more are made and
+/// `graph.incomplete` says `coverage_edges`.
+pub(crate) const MAX_TEST_NODES: usize = 20_000;
+
 /// The part of the graph the engine did not finish (R73). The codes are sorted
 /// and have no repeats.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]

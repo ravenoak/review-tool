@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use super::changed::{Changes, FileChanged, HunkRange, MAX_MODEL_LINKS, changed_symbols};
 use super::classify::{Flag, classify_files, finish_config, hunk_flags, with_content_flags};
+use super::coverage::{CoverIn, TestInfo, cover, hunks_in_tests};
 use super::facts::{self, SideFacts};
 use super::flags::{
     LockBaselineBudget, MAX_LOCK_BASELINE_BYTES, baseline_is_old, empty_baseline_flag,
@@ -911,6 +912,9 @@ pub(crate) fn build_model_inner(
     let mut move_items: Vec<Item> = Vec::new();
     // The changed symbols of each file that has any (R76), for the nodes.
     let mut changed_files: Vec<FileChanged> = Vec::new();
+    // The in-file test facts of each Rust file (R84), by file index, for the
+    // coverage stage.
+    let mut test_infos: Vec<Option<TestInfo>> = Vec::with_capacity(changes.len());
     // Whether each file has the content it had (a mode change or an exact
     // rename). Its head content is scanned like an unchanged file (R79).
     let mut same_content: Vec<bool> = Vec::with_capacity(changes.len());
@@ -1045,6 +1049,25 @@ pub(crate) fn build_model_inner(
                 idents_cut: parsed.idents_cut,
             }));
         }
+        // The tests inside a Rust file (R84): which of its hunks lie wholly in
+        // a test range of the head side. A file with no test range has none.
+        test_infos.push(
+            (!zero_line && language_for_path(display_path(c)) == Some(Language::Rust))
+                .then(|| match parsed.new_symbols.as_deref() {
+                    Some(s) if !s.test_ranges.is_empty() || s.test_ranges_cut => Some(TestInfo {
+                        cut: s.test_ranges_cut,
+                        inside: hunks_in_tests(&new, &s.test_ranges, &line_hunks),
+                    }),
+                    // The walk of the head side failed (`symbols_walk`): the
+                    // test ranges are unknown, which is a cut.
+                    None if parsed.symbols_walk => Some(TestInfo {
+                        cut: true,
+                        inside: Vec::new(),
+                    }),
+                    _ => None,
+                })
+                .flatten(),
+        );
         for (j, ((h, fingerprint), id)) in line_hunks.iter().zip(fingerprints).zip(ids).enumerate()
         {
             let mut extra = content_flags.get(j).cloned().unwrap_or_default();
@@ -1099,6 +1122,14 @@ pub(crate) fn build_model_inner(
     // file, so the index never changes the order.
     not_analyzed.sort();
     not_analyzed.dedup();
+    // Whether a file has a reason in `not_analyzed`: such a file has no coverage
+    // (R83).
+    let mut has_reason = vec![false; files.len()];
+    for (_, _, i) in &not_analyzed {
+        if let Some(flag) = has_reason.get_mut(*i) {
+            *flag = true;
+        }
+    }
     let not_analyzed = not_analyzed
         .into_iter()
         .map(|(path, reason, file)| NotAnalyzed {
@@ -1156,12 +1187,28 @@ pub(crate) fn build_model_inner(
     };
     super::uses::add_uses(&mut symbols, &relations.changed, &paths, &mut scan);
     edges.extend(symbols.edges);
+    // The tests that may cover each source file (R82 to R84), at the head.
+    let covered = cover(&CoverIn {
+        repo: &repo,
+        head: head_id,
+        paths: &paths,
+        files: &files,
+        hunks: &hunks,
+        has_reason: &has_reason,
+        tests: &test_infos,
+    });
+    edges.extend(covered.edges);
+    for (file, coverage) in files.iter_mut().zip(covered.coverage) {
+        file.coverage = coverage;
+    }
     let mut nodes = found.nodes;
     nodes.extend(symbols.nodes);
+    nodes.extend(covered.nodes);
     let (nodes, edges) = super::graph::finish(nodes, edges);
     // Each code once, sorted (R68). A bound that cut the graph adds its code.
     let mut incomplete: Vec<String> = found.incomplete.iter().map(|c| (*c).to_owned()).collect();
     incomplete.extend(symbols.incomplete.iter().map(|c| (*c).to_owned()));
+    incomplete.extend(covered.incomplete.iter().map(|c| (*c).to_owned()));
     if work.symbols_walk {
         incomplete.push("symbols_walk".to_owned());
     }

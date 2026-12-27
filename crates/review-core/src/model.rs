@@ -265,7 +265,9 @@ mod builder;
 pub(crate) mod changed;
 pub(crate) mod classify;
 pub(crate) mod content;
-// Nothing calls the rules until the stage of M1.5c Tasks 38 and 39 (`coverage.rs`).
+pub(crate) mod coverage;
+// Tier 2 (Python imports, `import_reaches` and the import scan) has no caller
+// until M1.5c Task 39.
 #[allow(dead_code)]
 pub(crate) mod coverage_rules;
 mod facts;
