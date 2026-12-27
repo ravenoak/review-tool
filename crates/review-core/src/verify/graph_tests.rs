@@ -2646,3 +2646,35 @@ fn the_id_of_a_symbol_in_an_unchanged_file_is_shaped_as_a_sha256_by_the_model_al
         );
     }
 }
+
+#[test]
+fn the_language_of_a_removed_symbol_is_the_one_of_the_new_path_of_a_renamed_file() {
+    // `x.rs` becomes `x.py` with the text of a Python function changed: the engine
+    // parses both sides as Python, the language of the new path (R57), so the
+    // removed `alpha` is at the old path `x.rs` and its language is Python.
+    let mut repo = RepoBuilder::new();
+    let body = "    value = 1\n    other = 2\n    third = 3\n    return value + other + third\n";
+    repo.write("x.rs", format!("def alpha():\n{body}").as_bytes());
+    let base = repo.commit("base");
+    repo.remove("x.rs");
+    repo.write("x.py", format!("def beta():\n{body}").as_bytes());
+    let head = repo.commit("head");
+    let f = fx(Scenario { repo, base, head });
+    assert_eq!(f.m.files.len(), 1, "one renamed file: {:?}", f.m.files);
+    assert_eq!(f.m.files[0].status, "renamed");
+    let at = symbol_node(&f.m, "alpha");
+    let n = &f.m.nodes[at];
+    let s = n.symbol.as_ref().expect("fields");
+    assert_eq!(
+        (n.path.as_str(), s.lang, s.side),
+        ("x.rs", Language::Python, SpanSide::Old)
+    );
+    f.passes(&f.m);
+    // A language the old path alone would give is refused.
+    let m = retouch(&f.m, "alpha", |n| fields(n).lang = Language::Rust);
+    let got = f.fails(&m, "graph_symbol");
+    assert_eq!(
+        got,
+        format!("graph_symbol (node {}: language)", symbol_node(&m, "alpha"))
+    );
+}
