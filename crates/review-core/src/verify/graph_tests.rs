@@ -3172,13 +3172,39 @@ fn a_test_node_path_hex_of_10_mb_is_refused_before_it_is_decoded() {
         let got = f.fails(&m, "graph_test_node");
         assert_eq!(got, format!("graph_test_node (node {at}: path_bytes_hex)"));
     }
-    // At the limit the hex is decoded, and the text is what is wrong.
+    // At the limit (a path of `MAX_PATH_BYTES`) the hex is decoded, and the text
+    // is what is wrong.
     let m = retest(&f.m, "tests/a.rs", |n| {
-        n.path_bytes_hex = "a".repeat(2 * 2 * 4096);
+        n.path_bytes_hex = "a".repeat(2 * 4096);
     });
     let at = test_node(&m, "tests/a.rs");
     let got = f.fails(&m, "graph_test_node");
     assert_eq!(got, format!("graph_test_node (node {at}: path)"));
+}
+
+/// A test node path is at most `MAX_PATH_BYTES` (ADR 0026): a changed path may
+/// not be longer (R38), and the stage never makes a test node from a longer
+/// one. An honest node of 4,096 bytes passes, and one of 4,097 does not, though
+/// its id, its text and its hex all agree.
+#[test]
+fn a_test_node_path_over_the_path_limit_is_graph_test_node() {
+    let f = cover();
+    let node_of = |len: usize| {
+        let path = vec![b'x'; len];
+        retest(&f.m, "tests/a.rs", |n| {
+            n.id = test_id(TestKind::File, &path);
+            set_path(n, &path);
+        })
+    };
+    graph_only(&node_of(4096)).expect("a path at the limit");
+    let m = node_of(4097);
+    let at = m
+        .nodes
+        .iter()
+        .position(|n| n.kind == NodeKind::Test && n.path.len() == 4097)
+        .expect("the node");
+    let got = f.fails(&m, "graph_test_node");
+    assert_eq!(got, format!("graph_test_node (node {at}: path_bytes_hex)"));
 }
 
 #[test]

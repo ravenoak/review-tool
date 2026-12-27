@@ -1293,6 +1293,42 @@ mod tests {
         );
     }
 
+    /// A source path of `MAX_PATH_BYTES` has the tests beside it in a directory:
+    /// a test path is a test node only if it fits the bound too, as in tier 2. A
+    /// longer one is not a node, and the file says `dir_entries`. A path at the
+    /// bound is a node.
+    #[test]
+    fn a_tier_1_test_path_over_the_path_limit_is_no_node_and_says_dir_entries() {
+        // `tests/test_a.rs` is 15 bytes past the directory: with 4,081 bytes of
+        // directories the test path is exactly 4,096, with 4,082 it is 4,097.
+        // The source path is `<dirs>a.rs`, 4 bytes past them.
+        // 1,001 directories (the limit is 1,024), one of them with a longer name.
+        let dirs = |n: usize| format!("{}{}/", "ddd/".repeat(1_000), "e".repeat(n - 4_001));
+        for (len, node) in [(4_081, true), (4_082, false)] {
+            let d = dirs(len);
+            assert_eq!(d.len(), len);
+            let (src, test) = (format!("{d}a.rs"), format!("{d}tests/test_a.rs"));
+            assert_eq!(test.len(), len + 15);
+            let s = scenario(
+                &[(src.as_str(), f(OLD)), (test.as_str(), f(TEST))],
+                &[(src.as_str(), Some(f(NEW)))],
+            );
+            let m = with_timeout(Duration::from_secs(600), "a deep path", move || {
+                model_of(&s)
+            });
+            let nodes = m.nodes.iter().filter(|n| n.kind == NodeKind::Test).count();
+            if node {
+                assert_eq!(nodes, 1, "a test path of 4,096 bytes is a node");
+                assert_eq!(links(&m, &src), 1);
+                assert_eq!(incomplete(&m, &src), ["import_unsupported"]);
+            } else {
+                assert_eq!(nodes, 0, "a test path of 4,097 bytes is no node");
+                assert_eq!(links(&m, &src), 0);
+                assert_eq!(incomplete(&m, &src), ["dir_entries", "import_unsupported"]);
+            }
+        }
+    }
+
     /// The entries the stage may list in all: past them a directory is not read,
     /// and every file that needed it says `dir_entries`.
     #[test]
