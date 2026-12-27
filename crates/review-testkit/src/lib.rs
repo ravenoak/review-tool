@@ -23,7 +23,7 @@ pub use deadline::with_timeout;
 
 pub use scenarios::{
     BAD_CONFIG_CODES, BASIC_HEAD_BYTES, BASIC_PATH, BIDI_PATH, CONFIG_AT_BASE, CONFIG_AT_FORK,
-    CONFIG_AT_HEAD, CONFIG_MOVED_ON_BASE, CONFIG_PATH, EMPTY_BLOB_OID, GITLINK_OID,
+    CONFIG_AT_HEAD, CONFIG_MOVED_ON_BASE, CONFIG_PATH, EMPTY_BLOB_OID, Ent, GITLINK_OID,
     GOVERNANCE_CONFIG_AT_BASE, GOVERNANCE_CONFIG_AT_HEAD, HOSTILE_CONFIG_PATH, HOSTILE_DIR_ENTRY,
     HOSTILE_FILE_ENTRY, LOCKFILE_UNPROVABLE_CAP, LYING_DIR_PATH, LYING_FILE_PATH,
     LYING_MOVED_INNER, LYING_MOVED_PATH, LYING_RULES_CONFIG, Lie, MARKER_ATTRIBUTES, ODD_DIR_ADDED,
@@ -46,8 +46,8 @@ pub use scenarios::{
     lockfile_new_source, lockfile_unprovable, long_path, lying_commit_graph,
     lying_dir_modifications, lying_rules, lying_siblings, many_directories, many_renames,
     mechanical_group_with_deviant, mode_and_edit, mode_only, mode_spellings, moved_items, non_utf8,
-    odd_modes, odd_paths, parse_reasons, poisoned, poisoned_in, poisoned_paths, raw_byte_path,
-    reftable, rename_edit, rename_pure, replace_ref, rules_union, sha256, shallow,
+    odd_modes, odd_paths, ordered_root, parse_reasons, poisoned, poisoned_in, poisoned_paths,
+    raw_byte_path, reftable, rename_edit, rename_pure, replace_ref, rules_union, sha256, shallow,
     shared_blob_pair, shared_rules, shared_sibling_dirs, siblings_in_order, stack, submodule_added,
     symbols, symlink_added, tree_scenario, unrelated, unsorted_tree, uses, whitespace_changes,
     wide_directory, wide_siblings, with_alternates, with_grafts,

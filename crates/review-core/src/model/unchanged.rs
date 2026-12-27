@@ -820,9 +820,9 @@ mod tests {
     use std::time::Duration;
 
     use review_testkit::{
-        Repeat, RepoBuilder, SIBLINGS_CHANGED, Scenario, TreeEnt, duplicate_names,
-        duplicate_siblings, lying_siblings, shared_sibling_dirs, siblings_in_order, tree_scenario,
-        wide_siblings, with_timeout,
+        Ent, Repeat, RepoBuilder, SIBLINGS_CHANGED, Scenario, TreeEnt, duplicate_names,
+        duplicate_siblings, lying_siblings, ordered_root, shared_sibling_dirs, siblings_in_order,
+        tree_scenario, wide_siblings, with_timeout,
     };
 
     use super::*;
@@ -1616,6 +1616,28 @@ mod tests {
         let s = duplicate_names(Repeat::Dir);
         let r = scan(&s, &["src/code.rs"], &["tgt"], &Options::default(), FRESH);
         assert_eq!(r.out.incomplete, ["bad_object"]);
+    }
+
+    /// Two directories of one name, with different ids: the scan follows the one
+    /// with the smaller object id, whichever comes first in the tree. `with` has
+    /// a caller and `without` has none, and the id of `without` is the smaller
+    /// (an id is a hash of bytes that the test fixes, so it is the same on every
+    /// run).
+    #[test]
+    fn a_directory_name_that_repeats_keeps_the_smaller_id_in_either_order() {
+        let (caller, edited) = (("caller.rs", Ent::File(CALLER.as_bytes())), Ent::Edited);
+        let with: &[(&str, Ent)] = &[caller, ("lib.rs", edited)];
+        let without: &[(&str, Ent)] = &[("other.rs", Ent::File(b"// nothing\n"))];
+        let run = |order: [&[(&str, Ent)]; 2]| {
+            let root = [("src", Ent::Dir(order[0])), ("src", Ent::Dir(order[1]))];
+            let s = ordered_root(&root, OLD.as_bytes(), NEW.as_bytes());
+            let m = checked(&s, &Options::default());
+            assert!(incomplete(&m, "bad_object"), "{:?}", m.graph.incomplete);
+            (affected_paths(&m).join(","), format!("{:?}", m.edges))
+        };
+        let (first, other) = (run([with, without]), run([without, with]));
+        assert_eq!(first, other, "the entry order decided");
+        assert_eq!(first.0, "", "the larger id was kept");
     }
 
     #[test]
