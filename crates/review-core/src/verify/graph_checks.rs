@@ -467,6 +467,11 @@ impl Drop for Caps {
     }
 }
 
+/// RED stub (Task 34): finds nothing.
+pub(super) fn find_end(_hay: &[u8], _needle: &[u8]) -> Option<usize> {
+    None
+}
+
 /// `graph_move_bytes`: the old span and the new span of each item pair of a
 /// `moved_from` edge hold the same bytes once ASCII white space is trimmed at
 /// both ends (R71, R74). The bytes come from the blobs, each read once for a

@@ -2510,3 +2510,63 @@ fn a_text_check_reads_each_side_of_a_file_once_for_moves_symbols_and_uses() {
     // of the new side of each, and none for the old sides.
     assert_eq!(reads, 2, "{reads} blob reads");
 }
+
+// ---- the search for a name on a line ----
+
+#[test]
+fn find_end_is_the_offset_past_the_first_occurrence_and_agrees_with_a_naive_search() {
+    let naive = |hay: &[u8], needle: &[u8]| {
+        hay.windows(needle.len())
+            .position(|w| w == needle)
+            .map(|p| p + needle.len())
+    };
+    // Every string of a and b up to 11 bytes against every needle up to 6.
+    let word = |bits: u32, len: u32| -> Vec<u8> {
+        (0..len)
+            .map(|i| if bits >> i & 1 == 0 { b'a' } else { b'b' })
+            .collect()
+    };
+    let mut checked = 0usize;
+    for hl in 0..=11u32 {
+        for hb in 0..(1u32 << hl) {
+            let hay = word(hb, hl);
+            for nl in 1..=6u32 {
+                for nb in 0..(1u32 << nl) {
+                    let needle = word(nb, nl);
+                    assert_eq!(
+                        graph_checks::find_end(&hay, &needle),
+                        naive(&hay, &needle),
+                        "{:?} in {:?}",
+                        String::from_utf8_lossy(&needle),
+                        String::from_utf8_lossy(&hay)
+                    );
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert!(checked > 100_000, "{checked} pairs");
+    // No needle, a needle over 256 bytes, and one of exactly 256.
+    assert_eq!(graph_checks::find_end(b"abc", b""), None);
+    let long = vec![b'a'; 257];
+    assert_eq!(graph_checks::find_end(&long, &long), None);
+    assert_eq!(graph_checks::find_end(&long, &long[..256]), Some(256));
+    // Bytes that are not text.
+    assert_eq!(graph_checks::find_end(b"x\xff\x00y", b"\xff\x00"), Some(3));
+}
+
+#[test]
+fn find_end_is_linear_on_the_input_that_makes_a_naive_search_quadratic() {
+    // 255 `a` and a `b`, in 32 MiB of `a`: a naive search compares 255 bytes at
+    // each of 32 million places. The needle is not there.
+    let hay = vec![b'a'; 32 * 1024 * 1024];
+    let mut needle = vec![b'a'; 255];
+    needle.push(b'b');
+    let t = std::time::Instant::now();
+    assert_eq!(graph_checks::find_end(&hay, &needle), None);
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        t.elapsed()
+    );
+}
