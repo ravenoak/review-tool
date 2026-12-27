@@ -131,25 +131,26 @@ One new `graph.incomplete` code, `coverage_edges`, for the node cap and the edge
 - No edge ranks, hides or collapses anything.
 
 ## Known limits
-Each limit that has an issue names it. Where it says "no issue yet", the maintainer files it.
+Each limit that has an issue names it. Each has an issue.
 - **Rust imports and re-exports (#89).** A Rust test that reaches the source by `use my_crate::Thing` is not linked. The module of `Thing` is unknown without a re-export map and `Cargo.toml`. A Rust file says `import_unsupported`.
-- **The text scan of Python imports (no issue yet).** A name inside a string or a docstring gives an `inferred` link. The cost is one extra link under the cap of 16.
-- **Relative imports (no issue yet).** `from . import x` and `from .a import b` are skipped.
-- **`conftest.py` (no issue yet).** A fixture file is not read. A test that reaches the source only through a fixture is not linked.
-- **`importlib` and dynamic imports (no issue yet).** A module named by a string is invisible.
-- **`#[path]` (no issue yet).** A Rust `mod` attribute that points at a file by path is not followed. A test module in a file with another name is not matched by name.
-- **A Python source root is unknown (no issue yet).** The suffix rule has no `src` or package root, so `p.q.m` can link a test to a different package of the same dotted tail. The edge is `inferred`.
+- **The text scan of Python imports (#112).** A name inside a string or a docstring gives an `inferred` link. The cost is one extra link under the cap of 16.
+- **Relative imports (#113).** `from . import x` and `from .a import b` are skipped.
+- **`conftest.py` (#114).** A fixture file is not read. A test that reaches the source only through a fixture is not linked.
+- **`importlib` and dynamic imports (#115).** A module named by a string is invisible.
+- **`#[path]` (#116).** A Rust `mod` attribute that points at a file by path is not followed. A test module in a file with another name is not matched by name.
+- **A Python source root is unknown (#117).** The suffix rule has no `src` or package root, so `p.q.m` can link a test to a different package of the same dotted tail. The edge is `inferred`.
 - **Other languages (#101).** Rust and Python only. A Go or TypeScript file has no `coverage`.
-- **One test node for a file, not for a test (no issue yet).** A node does not say which test function is about a hunk.
-- **`cfg(test)` is read by tree for the head side only (no issue yet).** The base side has no test ranges. A hunk that is a pure deletion is placed by the line that follows it.
-- **A test path over the path limit reports `dir_entries` (no issue yet).** This holds in both tiers. It reuses the code of a directory that was cut. A reader cannot tell the two apart. A separate reason would be clearer.
-- **A stop sets the reason on every Python source (no issue yet).** Tier 2 does not know which source a file it did not read would have imported, so every Python source says `read_files` or `read_bytes`. The flag is coarse.
-- **Nested test directories are not read (no issue yet).** Only the children `tests`, `test`, `benches` and `__tests__` of each ancestor `D` are read by tier 1. Tier 2 for Python reads the directory of each source and `D/tests/`, `D/test/` and `D/__tests__/`; `D/benches/` is for Rust candidates only. A file in a subdirectory of them, such as `tests/unit/test_m.py`, is never found by tier 1 or tier 2.
-- **A compound statement on one line is missed (no issue yet).** The scan reads a statement only when `import` or `from` is its first word, so a clause before it hides it: `if True: import pkg.m` and `try: import a` give no names. With the `;` split, `if x: import a; import b` gives only `b`. The result is a missed link, silently.
-- **A dotted name is read only when it is written without breaks (no issue yet).** Python reads `import a.\` with `b` on the next line, and `import a. b`, as `a.b`. The scan gives no names for either. For `import a . b` and `import a .b` it gives `a`, not `a.b`, so a link to the module `a.b` is missed. Every case is a missed link.
-- **The `;` split is a text scan (no issue yet).** A `;` inside a string can start a spurious statement, so `s = 'a; import b'` gives the name `b`. A `#` inside a string hides the rest of its line, so `s = '#'; import a` gives nothing. The first case gives an `inferred` link under the cap of 16, the second a missed link.
-- **Backslash handling (no issue yet).** A backslash before a line end continues an `import` or `from` statement, under the line and name bounds, and is not reported as a cut. A backslash continuation in the middle of a statement that is not an import is not followed, so an import that starts on the continued line is read as a statement of its own. A backslash that is followed by anything but a line end is not a continuation.
-- **The JSON key `coverage` is a name, not line coverage (no issue yet).** It says which tiers ran and what they could not do. It may be renamed before schema 1.
+- **One test node for a file, not for a test (#118).** A node does not say which test function is about a hunk.
+- **`cfg(test)` is read by tree for the head side only (#119).** The base side has no test ranges. A hunk that is a pure deletion is placed by the line that follows it.
+- **A test path over the path limit reports `dir_entries` (#120).** This holds in both tiers. It reuses the code of a directory that was cut. A reader cannot tell the two apart. A separate reason would be clearer.
+- **A stop sets the reason on every Python source (#120).** Tier 2 does not know which source a file it did not read would have imported, so every Python source says `read_files` or `read_bytes`. The flag is coarse.
+- **Nested test directories are not read (#121).** Only the children `tests`, `test`, `benches` and `__tests__` of each ancestor `D` are read by tier 1. Tier 2 for Python reads the directory of each source and `D/tests/`, `D/test/` and `D/__tests__/`; `D/benches/` is for Rust candidates only. A file in a subdirectory of them, such as `tests/unit/test_m.py`, is never found by tier 1 or tier 2.
+- **A compound statement on one line is missed (#112).** The scan reads a statement only when `import` or `from` is its first word, so a clause before it hides it: `if True: import pkg.m` and `try: import a` give no names. With the `;` split, `if x: import a; import b` gives only `b`. The result is a missed link, silently.
+- **A dotted name is read only when it is written without breaks (#112).** Python reads `import a.\` with `b` on the next line, and `import a. b`, as `a.b`. The scan gives no names for either. For `import a . b` and `import a .b` it gives `a`, not `a.b`, so a link to the module `a.b` is missed. Every case is a missed link.
+- **The `;` split is a text scan (#112).** A `;` inside a string can start a spurious statement, so `s = 'a; import b'` gives the name `b`. A `#` inside a string hides the rest of its line, so `s = '#'; import a` gives nothing. The first case gives an `inferred` link under the cap of 16, the second a missed link.
+- **Backslash handling (#112).** A backslash before a line end continues an `import` or `from` statement, under the line and name bounds, and is not reported as a cut. A backslash continuation in the middle of a statement that is not an import is not followed, so an import that starts on the continued line is read as a statement of its own. A backslash that is followed by anything but a line end is not a continuation.
+- **The JSON key `coverage` is a name, not line coverage (#122).** It says which tiers ran and what they could not do. It may be renamed before schema 1.
+- **The path bound of doc nodes is looser than ADR 0025 says (#123).** M1.5c tightened it for test nodes only.
 - **Timings (extends #90).** Linux, x86_64 and debug-build timings of the stage are not measured.
 
 ## The verifier
