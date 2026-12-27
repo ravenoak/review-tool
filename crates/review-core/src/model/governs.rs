@@ -53,6 +53,39 @@ fn dir_entries_total() -> usize {
 /// The old and the new path of one file.
 pub(crate) type FilePaths<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
 
+/// One entry of a directory: its name, its kind and its object id.
+pub(super) type Row = (Vec<u8>, EntryKind, gix::ObjectId);
+
+/// Where a kind stands when one name has entries of more than one kind: a file
+/// first (a file is what both passes read: a doc, a candidate), then a
+/// directory, a symlink and a submodule.
+fn kind_rank(kind: EntryKind) -> u8 {
+    match kind {
+        EntryKind::Blob => 0,
+        EntryKind::Tree => 1,
+        EntryKind::Link => 2,
+        EntryKind::Commit => 3,
+    }
+}
+
+/// The entries of one directory with one entry for each name, in name order, and
+/// whether a name occurred more than once (review G1). Names compare by exact
+/// bytes, whatever the kind: a blob and a tree of one name are a repeat. A tree
+/// is never trusted to be sorted or to be free of repeats, so the entry kept is
+/// the first by (kind rank, object id), and does not depend on the order of the
+/// entries (I5). A repeat is a malformed tree, and the caller says `bad_object`.
+pub(super) fn one_per_name(mut rows: Vec<Row>) -> (Vec<Row>, bool) {
+    rows.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| kind_rank(a.1).cmp(&kind_rank(b.1)))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let before = rows.len();
+    rows.dedup_by(|later, first| later.0 == first.0);
+    let repeated = rows.len() != before;
+    (rows, repeated)
+}
+
 /// What the pass found.
 pub(crate) struct Governs {
     pub nodes: Vec<Node>,
@@ -161,16 +194,15 @@ struct TreeScan {
     charge: usize,
     /// The tree was not a tree, did not decode or could not be read (R34).
     failed: bool,
-    /// An entry with a file mode named no blob, or the tree failed:
-    /// `bad_object`.
+    /// An entry with a file mode named no blob, a name occurs twice, or the tree
+    /// failed: `bad_object`.
     bad: bool,
     /// The tree has more entries than the scan could take: `dir_entries`.
     cut: bool,
-    /// The child trees whose names some directory of the trie has: first one
-    /// wins, as in tree order.
+    /// The child trees whose names some directory of the trie has.
     kids: BTreeMap<Vec<u8>, gix::ObjectId>,
-    /// The blobs of the names a `[[governs]]` entry wants, in tree order.
-    blobs: BTreeMap<Vec<u8>, Vec<gix::ObjectId>>,
+    /// The blobs of the names a `[[governs]]` entry wants.
+    blobs: BTreeMap<Vec<u8>, gix::ObjectId>,
     /// The names of the docs, sorted, without repeats, at most one more than a
     /// hunk may take.
     kept: Vec<Vec<u8>>,
@@ -208,35 +240,12 @@ fn scan_once(
     }
     let by_size = usize::try_from(size.div_ceil(64)).unwrap_or(usize::MAX);
     let mut visited = 0usize;
-    let mut found: Vec<(usize, Vec<u8>, gix::ObjectId)> = Vec::new();
+    // Every entry is kept for the length of the scan: a repeated name is found
+    // only by comparing all of them, whatever their kind (G1).
+    let mut rows: Vec<Row> = Vec::new();
     let scanned = repo.scan_tree(id, max, |name, kind, oid| {
         visited += 1;
-        match kind {
-            EntryKind::Tree => {
-                if child_names.contains(name) {
-                    // A name that repeats keeps the first, as in tree order, and
-                    // the tree is malformed: the model says so.
-                    match scan.kids.entry(name.to_vec()) {
-                        Entry::Occupied(_) => scan.bad = true,
-                        Entry::Vacant(slot) => {
-                            slot.insert(oid);
-                        }
-                    }
-                }
-            }
-            EntryKind::Blob => {
-                if let Some(rank) = doc_rank(name) {
-                    found.push((rank, name.to_vec(), oid));
-                }
-                if wanted_names.contains(name) {
-                    let seen = scan.blobs.entry(name.to_vec()).or_default();
-                    // The same name twice: one is used, the tree is malformed.
-                    scan.bad |= !seen.is_empty();
-                    seen.push(oid);
-                }
-            }
-            EntryKind::Link | EntryKind::Commit => {}
-        }
+        rows.push((name.to_vec(), kind, oid));
     });
     scan.charge = visited.max(by_size).max(1);
     match scanned {
@@ -253,14 +262,33 @@ fn scan_once(
             return scan;
         }
     }
-    // By name, then by bytes, so the order does not depend on the tree's. One
-    // more than a hunk may take, so a hunk that lost a doc knows it.
+    // One entry for each name, the same one whatever the order of the tree's. A
+    // name that repeats is a malformed tree: the model says so.
+    let (rows, repeated) = one_per_name(rows);
+    scan.bad |= repeated;
+    let mut found: Vec<(usize, Vec<u8>, gix::ObjectId)> = Vec::new();
+    for (name, kind, oid) in rows {
+        match kind {
+            EntryKind::Tree => {
+                if child_names.contains(name.as_slice()) {
+                    scan.kids.insert(name, oid);
+                }
+            }
+            EntryKind::Blob => {
+                if let Some(rank) = doc_rank(&name) {
+                    found.push((rank, name.clone(), oid));
+                }
+                if wanted_names.contains(name.as_slice()) {
+                    scan.blobs.insert(name, oid);
+                }
+            }
+            EntryKind::Link | EntryKind::Commit => {}
+        }
+    }
+    // By doc rank, then by name, so the order does not depend on the tree's. One
+    // more than a hunk may take, so a hunk that lost a doc knows it. (A name is
+    // there once, so there is nothing to drop.)
     found.sort();
-    let before = found.len();
-    found.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
-    // The same doc name twice (not a case variant: that is another name): one is
-    // used, the tree is malformed, and the model says so.
-    scan.bad |= found.len() != before;
     // An entry with a file mode must name a blob: one that names anything else is
     // no doc (R34).
     for (_, name, oid) in found {
@@ -432,7 +460,7 @@ pub(crate) fn governs(
             // entries (a name that is not `AGENTS.md` or `CLAUDE.md`) at the end.
             let want = wanted.remove(&dir).unwrap_or_default();
             for (&name, js) in &want {
-                for &oid in scan.blobs.get(name).map_or(&[][..], Vec::as_slice) {
+                if let Some(&oid) = scan.blobs.get(name) {
                     for &j in js {
                         if entry_doc[j].is_some() {
                             continue;
