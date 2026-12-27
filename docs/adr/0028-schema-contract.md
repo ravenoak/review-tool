@@ -57,8 +57,9 @@ Where the derive lives:
   - Renaming a field.
   - Changing what a field means, its type or its range.
   - Adding a field that is always written, which is a `required` name that every older model lacks.
+  - Adding a value to an enum. The printed schema lists every value, so a saved copy rejects a model that holds a new one. This is stricter than the reading of an open enum, and it is a decision of M1.7 (R93).
 
-  The snapshot of the printed schema and the 14 snapshots of the model JSON show every such change as a reviewed diff. A new value of an enum is not covered by these words (see Known limits).
+  The snapshot of the printed schema and the 14 snapshots of the model JSON show every such change as a reviewed diff. The snapshot of the printed schema shows a new enum value too.
 - **The subcommand.** `review-tool schema` and `rvt schema` print `model_schema()` on stdout and nothing else, with exit 0. They take no argument. They read no repository and no stdin, build no model and print no provenance line. A write error gets the neutral text of the other subcommands (a closed pipe is quiet, with exit 2). R95, written with ADR 0029, records the command.
 
 ## Bounds
@@ -85,7 +86,7 @@ Each limit has an issue (the numbers are filled in when the issues are filed).
 - **The schema is for output only (issue #NNN).** Nothing reads a model back, and no type has `Deserialize`. A reader that wants one would need hand-written `Deserialize` impls, and the schema would then need a check against them.
 - **Draft-07 consumers (issue #NNN).** Draft 2020-12 allows `description` next to `$ref`, and the schema uses it. A tool that knows draft-07 only ignores the siblings of a `$ref`. schemars has a `RemoveRefSiblings` transform. It was not tried.
 - **A schemars upgrade may change the bytes (issue #NNN).** The version is pinned with `=`, and the snapshot `cli__schema` is a reviewed diff. A change that comes from a new transitive feature (such as `preserve_order`) shows up the same way. The spike ran on schemars 1.2.3 only.
-- **A new enum value is not covered by the freeze words (issue #NNN).** ADR 0012 says "only grows by adding fields". A saved schema rejects a model that holds a value it does not list. This ADR does not rule on it.
+- **A new enum value bumps the version (issue #NNN).** ADR 0012 says "only grows by adding fields" and does not mention enums. This ADR rules that a new value bumps `schema_version`, because a saved schema rejects a model that holds a value it does not list. The cost is a bump for each new `Reason` or symbol kind. Undo: say in the ADR that a consumer must treat an unknown value as unknown, and mark the enums open in the schema.
 - **Numbers carry no range beyond the type (issue #NNN).** `confidence_milli` is 0 to 1000 in the doc comment, and the schema says `integer`, 0 to 65,535. `usize` fields have no maximum.
 - **Five enums read oddly (issue #NNN).** `ChangeKind`, `DocState`, `EdgeKind`, `NodeKind` and `Reason` come out as a `oneOf` of one `enum` and several `const`s, because some variants have a doc comment. It is valid. It is hard to read.
 
