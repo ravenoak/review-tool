@@ -616,6 +616,14 @@ pub(crate) fn path_reach(import: &[u8], path: &[u8]) -> (bool, usize) {
     if language_for_path(path) != Some(Language::Python) {
         return (false, 0);
     }
+    path_reach_python(import, path)
+}
+
+/// `path_reach` for a path that is known to be a Python file: it does not check
+/// the extension again. The check of an extension that a filesystem folds scans
+/// and copies the whole path, and no unit of match work pays for that, so the
+/// matcher calls this for a source that `module_last` has already checked (G1).
+pub(crate) fn path_reach_python(import: &[u8], path: &[u8]) -> (bool, usize) {
     let (dir, name) = split_last(path);
     let Some(stem) = stem_of(name) else {
         return (false, name.len());
@@ -1580,6 +1588,35 @@ mod tests {
     /// of the path as far as the name has parts. They do not count the `/` of
     /// the whole path, so their cost does not follow the length of the path. The
     /// count is `COUNTED`, a deterministic counter, not a clock.
+    /// G1: the version without the language check gives the same answer as
+    /// `path_reach` on every Python path, a folded extension included.
+    #[test]
+    fn path_reach_python_agrees_with_path_reach_on_a_python_path() {
+        let paths: [&[u8]; 8] = [
+            b"m.py",
+            b"p/q/m.py",
+            b"p/q/__init__.py",
+            b"p/m.pyi",
+            b"__init__.py",
+            b"p/m.py\xc4\xb1",
+            b"a//b.py",
+            b"p/.py",
+        ];
+        let imports: [&[u8]; 7] = [b"m", b"q.m", b"p.q.m", b"p.q", b"p", b"", b"b"];
+        for path in paths {
+            if language_for_path(path) != Some(Language::Python) {
+                continue;
+            }
+            for import in imports {
+                assert_eq!(
+                    path_reach_python(import, path),
+                    path_reach(import, path),
+                    "{import:?} {path:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn module_last_and_path_reached_by_do_not_count_the_components_of_the_path() {
         let long = [b"d/".repeat(2_000), b"m.py".to_vec()].concat();

@@ -23,7 +23,7 @@
 //! * Matching. A source is indexed by the last component of its module, so a
 //!   name is tried against the sources that end like it and not against all
 //!   of them. A name reaches a source by the suffix rule of `import_reaches`,
-//!   computed on the path (`path_reach`), so no list of components is built.
+//!   computed on the path (`path_reach_python`), so no list of components is built.
 //!   A source that has 17 test files is full: it is dropped from the index and
 //!   asks for no more, because a 17th test already means `tests_truncated`
 //!   whatever comes after. A blob's sources are found once, so a blob at 5,000
@@ -39,7 +39,7 @@
 //!   extra link under the cap of 16.
 use std::collections::BTreeMap;
 
-use super::coverage_rules::{module_last, path_reach, python_imports};
+use super::coverage_rules::{module_last, path_reach_python, python_imports};
 use crate::Repo;
 
 /// The work the matching of imports may do in one model, in units: one for each
@@ -152,7 +152,8 @@ impl Matcher<'_> {
                 }
                 i += 1;
                 if self.seen[s] != stamp {
-                    let (reached, read) = path_reach(name, self.sources[s]);
+                    // `module_last` checked the language of this source when it was indexed.
+                    let (reached, read) = path_reach_python(name, self.sources[s]);
                     // The bytes of the path that were read are work too.
                     self.work = self.work.saturating_add(read / BYTES_PER_UNIT);
                     if self.work > self.cap {
