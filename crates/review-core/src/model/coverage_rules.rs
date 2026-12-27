@@ -325,6 +325,22 @@ impl<'a> Cursor<'a> {
         )
     }
 
+    /// Past the rest of the statement: up to and including its `;`, or its line
+    /// end, or, at a `#`, the rest of the line. A text scan: a `;` or a `#` in a
+    /// string counts (the first can start a spurious statement, the second hides
+    /// the rest of its line), which is the same known limit as an import in a
+    /// docstring.
+    fn skip_statement(&mut self) {
+        while let Some(b) = self.peek() {
+            self.i += 1;
+            match b {
+                b';' | b'\n' | b'\r' => return,
+                b'#' => return self.skip_line(),
+                _ => {}
+            }
+        }
+    }
+
     /// Whether a line end starts at byte `at`.
     fn line_end_at(&self, at: usize) -> bool {
         matches!(self.src.get(at), Some(b'\n' | b'\r'))
@@ -453,7 +469,8 @@ fn from_names(cur: &mut Cursor, out: &mut Names) {
 
 /// The dotted names that the import lines of a Python file can mean (R85),
 /// in file order. A line is an import line if its first word is `import`, or
-/// `from` followed by an absolute module and `import`. A statement goes on over
+/// `from` followed by an absolute module and `import`, and each statement
+/// after a `;` starts as a line does. A statement goes on over
 /// a backslash before a line end, and a `from` list in parentheses goes on over
 /// line ends, blank lines and comments up to its `)`. The scan is one pass
 /// over the bytes, reads no string (so an import in a docstring is accepted: a
@@ -484,7 +501,7 @@ pub(crate) fn python_imports(src: &[u8]) -> (Vec<Vec<u8>>, bool) {
         } else if cur.keyword(b"from") {
             from_names(&mut cur, &mut out);
         }
-        cur.skip_line();
+        cur.skip_statement();
     }
     (out.names, out.cut)
 }
