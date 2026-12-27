@@ -579,6 +579,44 @@ mod tests {
         assert_eq!(cov(&m, "pkg/m.py").links, 0);
     }
 
+    /// F5: a try of a name against a source is charged for the bytes of the path
+    /// it reads, one unit for each 16, on top of the name and its parts. A path
+    /// of 4,005 bytes whose directory is one long component is read whole to
+    /// say that `a` is not that component, and costs 250 units more than a short
+    /// path does. Without the charge, the work bound would allow millions of such
+    /// tries.
+    #[test]
+    fn a_try_on_a_long_path_is_charged_for_the_bytes_it_reads() {
+        let work = |source: &[u8]| {
+            let sources: Vec<&[u8]> = vec![source];
+            let mut by_last: BTreeMap<&[u8], Vec<u32>> = BTreeMap::new();
+            by_last.insert(b"m", vec![0]);
+            let mut matcher = Matcher {
+                by_last,
+                sources: &sources,
+                full: vec![false],
+                seen: vec![0],
+                work: 0,
+                cap: usize::MAX,
+            };
+            let hit = matcher
+                .reach(vec![b"a.m".to_vec()], 1)
+                .expect("under the cap");
+            assert!(hit.is_empty(), "`a.m` is not `x.../m.py`");
+            matcher.work
+        };
+        // One unit for the name, then one for the source and 2 for the parts of
+        // `a.m`. `x/m.py` is 6 bytes, so no unit for them.
+        assert_eq!(work(b"x/m.py"), 1 + 1 + 2);
+        let long = [vec![b'x'; 4_000], b"/m.py".to_vec()].concat();
+        assert_eq!(long.len(), 4_005);
+        assert_eq!(work(&long), 1 + 1 + 2 + 4_005 / 16);
+        // A deep path of short components is read only as far as the name has
+        // parts: `m` and `d`, 6 bytes.
+        let deep = [b"d/".repeat(2_000), b"m.py".to_vec()].concat();
+        assert_eq!(work(&deep), 1 + 1 + 2);
+    }
+
     /// A symlink and a submodule named like tests are never read.
     #[test]
     fn a_symlink_named_test_x_py_is_never_read() {
