@@ -72,7 +72,7 @@ pub(crate) fn symbol_edge_cap() -> usize {
 
 /// The kind of a node other than a hunk, in the order of the rank that sorts
 /// them (R77, R82): `doc` 0, `changed_symbol` 1, `affected_symbol` 2, `test` 3.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeKind {
     Doc,
@@ -88,7 +88,7 @@ pub enum NodeKind {
 /// `modified` or `removed` when it is a changed symbol and `unchanged` when it
 /// is an affected one (R77). The name is the M1.5a one, kept so the doc tests
 /// keep reading it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DocState {
     Unchanged,
@@ -102,7 +102,7 @@ pub enum DocState {
 
 /// The fields a symbol node adds to a doc node's (R77). They serialize after
 /// `state`, in this order, and are left out of a doc node.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 pub struct SymbolFields {
     /// `escape_text` of the name bytes.
     pub name: String,
@@ -118,7 +118,7 @@ pub struct SymbolFields {
 }
 
 /// A node that is not a hunk. The fields serialize in the order declared here.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 pub struct Node {
     pub kind: NodeKind,
     /// Lowercase hex SHA-256 from `doc_id` or `symbol_id`.
@@ -135,7 +135,7 @@ pub struct Node {
 
 /// The kind of an edge. The variants are declared in rank order (R68), so the
 /// derived order is the sort order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EdgeKind {
     MovedFrom,
@@ -169,7 +169,7 @@ impl EdgeKind {
 }
 
 /// How an edge is known. There is no default (R69).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Provenance {
     Deterministic,
@@ -178,7 +178,7 @@ pub enum Provenance {
 }
 
 /// Why a doc governs a hunk (R72). Present on `governs` edges only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Scope {
     Directory,
@@ -186,7 +186,7 @@ pub enum Scope {
 }
 
 /// Which side of a file a span is on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SpanSide {
     Old,
@@ -205,7 +205,7 @@ impl SpanSide {
 
 /// A run of lines of one side of one file: 0-based start and a count, like a
 /// hunk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 pub struct Span {
     /// Index into `files`.
     pub file: usize,
@@ -217,7 +217,7 @@ pub struct Span {
 /// A fact that relates two nodes. Build one with `Edge::new`:
 /// `non_exhaustive` stops a struct literal in another crate. The fields
 /// serialize in the order declared here, and `scope` is left out when `None`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 #[non_exhaustive]
 pub struct Edge {
     pub kind: EdgeKind,
@@ -230,6 +230,7 @@ pub struct Edge {
     /// The exact number of evidence items before the cap.
     pub evidence_total: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Scope")]
     pub scope: Option<Scope>,
 }
 
@@ -238,7 +239,7 @@ pub struct Edge {
 /// coverage. `checked` and `incomplete` are sorted and have no repeats, and each
 /// entry is in the closed set below. `links` is the number of test nodes linked
 /// to a hunk of the file, at most 16.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct TestLinks {
     pub checked: Vec<String>,
     pub incomplete: Vec<String>,
@@ -273,7 +274,7 @@ pub(crate) const MAX_TEST_NODES: usize = 20_000;
 
 /// The part of the graph the engine did not finish (R73). The codes are sorted
 /// and have no repeats.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Graph {
     pub incomplete: Vec<String>,
 }

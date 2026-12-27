@@ -24,7 +24,9 @@ pub const GLOB_WORK_EXCEEDED: &str = "glob_work_exceeded";
 
 /// How much attention a path needs: `T0` the most, `T3` the least (R40).
 /// `T0 < T1 < T2 < T3`, so the smaller value is the higher tier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Tier {
     T0,

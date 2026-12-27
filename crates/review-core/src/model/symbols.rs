@@ -47,7 +47,9 @@ pub(crate) const NO_ENCLOSING: u32 = u32::MAX;
 
 /// What a definition is (R75, R77). It serializes as the `symbol_kind` of a
 /// symbol node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum SymKind {
     Function,

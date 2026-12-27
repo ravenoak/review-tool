@@ -11,7 +11,7 @@ pub use content::ContentKind;
 pub const SCHEMA_VERSION: u32 = 0;
 
 /// The revisions the model is a function of, as full lowercase hex ids.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Revisions {
     pub base: String,
     pub head: String,
@@ -20,7 +20,7 @@ pub struct Revisions {
 }
 
 /// Where the rules came from (ADR 0010, R41).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Rules {
     /// True if the caller named the rules commit, false if it defaulted to `base`.
     pub explicit: bool,
@@ -31,7 +31,7 @@ pub struct Rules {
 }
 
 /// The config file in the rules commit (ADR 0020).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Config {
     /// `"rules"` if the rules commit has the file (whether `--rules` was explicit
     /// or defaulted to `base`), else `"builtin"`.
@@ -42,6 +42,7 @@ pub struct Config {
     /// `too_large` today: the config blob is over `max_blob_bytes`, and
     /// `source` is then `"builtin"`. Absent from the JSON otherwise (R26).
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Reason")]
     pub reason: Option<Reason>,
     /// Why the config at the rules commit is not applied although it exists
     /// (R42): one of the codes of `ConfigError` (`parse_error`,
@@ -53,6 +54,7 @@ pub struct Config {
     /// and every later file is `t0`. Absent when there is no error; `too_large`
     /// stays in `reason` (R26).
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
     pub error: Option<String>,
 }
 
@@ -60,7 +62,7 @@ pub struct Config {
 /// valid text whatever the name holds. The `_bytes_hex` fields carry the exact
 /// bytes (lowercase hex), for tools that must open the file or compare raw
 /// names: the escaped form is for people.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct ModelFile {
     /// `added`, `deleted`, `modified`, `renamed`, `copied` or `type_change`.
     pub status: String,
@@ -81,6 +83,7 @@ pub struct ModelFile {
     /// source file has it. Absent from the JSON otherwise, so every
     /// other entry is byte-identical to before.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "graph::TestLinks")]
     pub test_links: Option<graph::TestLinks>,
 }
 
@@ -89,7 +92,9 @@ pub struct ModelFile {
 /// `mechanical` are labels on an eligible hunk with lines (R61 to R65): a
 /// statement about bytes, proved by the engine and checked again by the
 /// recompute. A kind never hides a hunk, and nothing collapses in M1 (P4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ChangeKind {
     Edit,
@@ -132,7 +137,7 @@ pub(crate) fn change_kind_of(file: &ModelFile, zero_line: bool) -> ChangeKind {
 
 /// One hunk. Line numbers are 0-based offsets and counts. A hunk with no lines
 /// is all zeros (a pure rename, a mode change, a file that is not analyzed).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct ModelHunk {
     pub id: String,
     pub fingerprint: String,
@@ -154,6 +159,7 @@ pub struct ModelHunk {
     /// 0 to 1000, on `mechanical` hunks only (R65). Absent from the JSON
     /// otherwise, so a model without that kind has the same output as before.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u16")]
     pub confidence_milli: Option<u16>,
 }
 
@@ -169,7 +175,7 @@ pub struct ModelHunk {
 ///
 /// `max_hunks` bounds line hunks only. Zero-line hunks are one per file that
 /// has no line hunks, and are not counted against it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
     Binary,
@@ -213,7 +219,7 @@ pub enum Reason {
 /// One file that is not fully analyzed, and why. The fields serialize in the
 /// order they are declared here: `file`, `path`, `path_bytes_hex`, `reason`.
 /// The list is sorted by the raw path bytes, then by reason.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct NotAnalyzed {
     /// Index into `files`: the join key. The escaped `path` is for people.
     pub file: usize,
@@ -228,8 +234,9 @@ pub struct NotAnalyzed {
 
 /// The review model: a pure function of the two commits, the rules commit and
 /// the analyzer version (ADR 0012).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Model {
+    #[schemars(extend("const" = SCHEMA_VERSION))]
     pub schema_version: u32,
     pub analyzer_version: String,
     pub revisions: Revisions,

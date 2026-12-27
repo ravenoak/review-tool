@@ -22,7 +22,9 @@ use crate::{GLOB_WORK_EXCEEDED, RuleSet, Tier, WorkMeter};
 /// `Ord` is the name order and `flags` sorted by `Ord` is sorted by name.
 /// `flag_declaration_order_is_name_order` pins that. M1.1 emits `ConfigError`
 /// and `RulesChanged`; M1.2 adds the other five.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Flag {
     Bidi,

@@ -12,7 +12,9 @@ use crate::config::{ascii_fold_map, trim_leading_slashes};
 ///
 /// The variants are in the order of R46's precedence, except that `Code` is the
 /// default and comes last.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ContentKind {
     Governance,
