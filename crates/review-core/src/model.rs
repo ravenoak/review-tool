@@ -272,6 +272,10 @@ pub(crate) mod coverage_imports;
 // and a test holds the two to the same answer.
 #[allow(dead_code)]
 pub(crate) mod coverage_rules;
+// `cohort_order` has no caller until the stage of Task 42 (R88, R89). Remove
+// the attribute there.
+#[allow(dead_code)]
+mod cohorts;
 mod facts;
 pub(crate) mod flags;
 pub(crate) mod governs;
