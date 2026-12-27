@@ -27,8 +27,8 @@
 //! Work. Each distinct `Symbols` (paths that hold one pair of blobs share it) is
 //! grouped once: its occurrences are sorted into groups of (enclosing
 //! definition, name, class, position) with a count and the first 32 sites. A
-//! path then visits groups, not occurrences, and the visits of a model are
-//! bounded by `MAX_USES_VISITS`. The enclosing definition of an occurrence was
+//! path then visits groups, not occurrences, and the work of a model (a group
+//! costs its candidates) is bounded by `MAX_USES_VISITS`. The enclosing definition of an occurrence was
 //! found by the walk's stack of open definitions (R75): there is no parent call
 //! here and no search.
 //!
@@ -81,12 +81,13 @@ pub(crate) const MAX_EDGES_PER_NODE_DIR: usize = 64;
 /// The most use sites an edge shows as evidence (R78). `evidence_total` is exact.
 pub(crate) const MAX_EVIDENCE_SITES: usize = 32;
 
-/// The most groups of all files that one model visits (R78). A group is the
-/// uses of one name inside one definition. Paths that hold one pair of blobs
-/// share their groups but each path visits them, so 5,000 paths of a 250,000-use
-/// pair would visit a billion without it. Equal to `Options::max_index_records`,
-/// so one pass over a full index fits. Past it the stage stops and says
-/// `uses_edges`.
+/// The most work of all files that one model does (R78), counted in groups and
+/// candidates: a group is the uses of one name inside one definition and costs
+/// its candidates, at least one. Paths that hold one pair of blobs share their
+/// groups but each path visits them, so 5,000 paths of a 250,000-use pair would
+/// visit a billion without it. Equal to `Options::max_index_records`, so one pass
+/// over a full index of single-candidate groups fits. Past it the stage stops and
+/// says `uses_edges`.
 pub(crate) const MAX_USES_VISITS: usize = 2_000_000;
 
 /// How many targets of a name and position are kept for the candidates of a
@@ -453,6 +454,8 @@ fn rank(p: Provenance) -> u8 {
 /// in order.
 fn merge_sites(into: &mut Vec<u32>, more: &[u32]) {
     into.extend_from_slice(more);
+    into.sort_unstable();
+    into.truncate(MAX_EVIDENCE_SITES);
 }
 
 /// One edge out of one definition, before its evidence is built.
@@ -471,8 +474,11 @@ struct Stage<'a> {
     visits: usize,
     out: UsesOut,
     flags: BTreeSet<&'static str>,
-    /// By id, with the order of first use: file order, then definition order.
-    affected: BTreeMap<String, (usize, AffectedDef)>,
+    /// By id. At most `symbol_node_cap()`: past it a definition is not admitted.
+    affected: BTreeMap<String, AffectedDef>,
+    /// The path of the file being read, shared by its affected definitions: the
+    /// address of the `UseFile` it belongs to, and the copy.
+    path: Option<(usize, Rc<[u8]>)>,
     hits: HashMap<*const Symbols, Rc<Hits>>,
     ords: HashMap<*const Symbols, Rc<Vec<u32>>>,
     lines: HashMap<*const Symbols, Rc<Vec<u32>>>,
@@ -495,6 +501,13 @@ impl Stage<'_> {
         let mut from_id: Option<String> = None;
         let mut cands: Vec<(u32, Provenance, usize)> = Vec::new();
         for (gi, g) in run.iter().enumerate() {
+            // A group costs its candidates, at least one: a group with 16 makes
+            // 16 pairs and a sort. The first is charged here, the others below.
+            self.visits = self.visits.saturating_add(1);
+            if self.visits > visit_cap() {
+                self.flags.insert("uses_edges");
+                return false;
+            }
             let Some(fit) = self
                 .targets
                 .fit
@@ -539,8 +552,15 @@ impl Stage<'_> {
                     break;
                 }
                 taken += 1;
+                if taken > 1 {
+                    self.visits = self.visits.saturating_add(1);
+                }
                 cands.push((t, prov, gi));
             }
+        }
+        if self.visits > visit_cap() {
+            self.flags.insert("uses_edges");
+            return false;
         }
         let Some(from_id) = from_id.filter(|_| !cands.is_empty()) else {
             return true;
@@ -598,29 +618,38 @@ impl Stage<'_> {
             return more;
         }
         // An enclosing definition that is not a changed symbol is an affected
-        // one. The node cap is applied at the end, to the nodes whose edges
-        // survive `cap_edges`: there is at most one entry for each edge here.
+        // one, and at most `symbol_node_cap()` are admitted, the first in file
+        // order. One that is not has no node, so its edges are not made.
         if !changed && !self.affected.contains_key(&from_id) {
-            let order = self.affected.len();
-            #[cfg(test)]
-            AFFECTED_PEAK.with(|c| c.set(c.get().max(order + 1)));
+            if self.affected.len() >= symbol_node_cap() {
+                self.flags.insert("symbols_nodes");
+                return more;
+            }
+            let at = file as *const UseFile<'_> as usize;
+            let path = match &self.path {
+                Some((a, p)) if *a == at => Rc::clone(p),
+                _ => {
+                    let p: Rc<[u8]> = Rc::from(file.path);
+                    self.path = Some((at, Rc::clone(&p)));
+                    p
+                }
+            };
             self.affected.insert(
                 from_id.clone(),
-                (
-                    order,
-                    AffectedDef {
-                        id: from_id.clone(),
-                        path: Rc::from(file.path),
-                        name: name.to_vec(),
-                        kind: def.kind,
-                        lang: file.lang,
-                        start: def.first_row as usize,
-                        len: (def.last_row as usize)
-                            .saturating_sub(def.first_row as usize)
-                            .saturating_add(1),
-                    },
-                ),
+                AffectedDef {
+                    id: from_id.clone(),
+                    path,
+                    name: name.to_vec(),
+                    kind: def.kind,
+                    lang: file.lang,
+                    start: def.first_row as usize,
+                    len: (def.last_row as usize)
+                        .saturating_sub(def.first_row as usize)
+                        .saturating_add(1),
+                },
             );
+            #[cfg(test)]
+            AFFECTED_PEAK.with(|c| c.set(c.get().max(self.affected.len())));
         }
         let starts = file.file.map(|_| {
             Rc::clone(
@@ -681,11 +710,11 @@ pub(crate) fn uses_in_symbols(
         out: UsesOut::default(),
         flags: BTreeSet::new(),
         affected: BTreeMap::new(),
+        path: None,
         hits: HashMap::new(),
         ords: HashMap::new(),
         lines: HashMap::new(),
     };
-    let visit_cap = visit_cap();
     'files: for file in files {
         let key = Rc::as_ptr(file.symbols);
         let hits = Rc::clone(
@@ -701,11 +730,6 @@ pub(crate) fn uses_in_symbols(
                 .iter()
                 .take_while(|g| g.enclosing == enclosing)
                 .count();
-            stage.visits = stage.visits.saturating_add(len);
-            if stage.visits > visit_cap {
-                stage.flags.insert("uses_edges");
-                break 'files;
-            }
             if !stage.definition(file, &hits, &hits.groups[i..i + len]) {
                 break 'files;
             }
@@ -726,24 +750,12 @@ pub(crate) fn uses_in_symbols(
     if total {
         flags.insert("uses_edges");
     }
-    // An affected symbol is a node only if an edge that was kept uses it, and
-    // there are at most `symbol_node_cap()` of them, the first in file order. An
-    // edge out of one that has no node goes with it.
+    // An affected symbol is a node only if an edge that was kept uses it.
     let used: HashSet<&str> = edges.iter().map(|e| e.from.as_str()).collect();
-    let mut kept: Vec<(usize, AffectedDef)> = affected
+    let affected: Vec<AffectedDef> = affected
         .into_values()
-        .filter(|(_, a)| used.contains(a.id.as_str()))
+        .filter(|a| used.contains(a.id.as_str()))
         .collect();
-    kept.sort_unstable_by_key(|&(order, _)| order);
-    let mut edges = edges;
-    let cap = symbol_node_cap();
-    if kept.len() > cap {
-        flags.insert("symbols_nodes");
-        let gone: HashSet<String> = kept.drain(cap..).map(|(_, a)| a.id).collect();
-        edges.retain(|e| !gone.contains(&e.from));
-    }
-    let mut affected: Vec<AffectedDef> = kept.into_iter().map(|(_, a)| a).collect();
-    affected.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     UsesOut {
         edges,
         affected,
