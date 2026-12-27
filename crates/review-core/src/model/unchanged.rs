@@ -25,9 +25,10 @@
 //! * Candidates. A regular blob (never a symlink, a submodule or a tree) whose
 //!   name has the extension of Rust or Python and whose path is at most
 //!   `MAX_PATH_BYTES` long, as a changed path is (a longer one is not scanned and
-//!   `uses_paths` says so), and which is not the path of a changed file with line
-//!   hunks. A changed path with no line hunks (a mode change, a pure rename) has
-//!   the content it had, and nothing else reads it, so it is a candidate. Only
+//!   `uses_paths` says so), and which is not the path of a changed file. A
+//!   changed path whose blob is the one it had (a mode change, an exact rename,
+//!   with no not-analyzed reason) is a candidate, for nothing else reads it. A
+//!   file with no hunks because it is binary or over a cap did change, and is not. Only
 //!   the first `max_graph_read_files + 1` in path order are kept while the
 //!   directories are scanned, so the memory is bounded by that and not by the
 //!   directories.
@@ -460,19 +461,21 @@ pub(crate) struct ScanScope<'a> {
     /// for a caller of a symbol that left with the file. A copy keeps its source
     /// where it was, so it is not here.
     pub gone: Vec<&'a [u8]>,
-    /// The new path of each changed file with no line hunks (a mode change, a
-    /// pure rename). It holds the content it had, and no other stage reads it,
-    /// so the scan treats it as an unchanged candidate (F2).
-    pub hunkless: BTreeSet<&'a [u8]>,
+    /// The new path of each changed file whose content is what it was (a mode
+    /// change or an exact rename: equal blobs, and no not-analyzed reason). No
+    /// other stage reads it, so the scan treats it as an unchanged candidate
+    /// (F2). A file with no hunks for another reason (binary, over a cap)
+    /// changed, and is not here.
+    pub same_content: BTreeSet<&'a [u8]>,
 }
 
 impl<'a> ScanScope<'a> {
-    /// `no_lines[i]` says whether `changes[i]` has no line hunks.
-    pub(crate) fn of(changes: &'a [FileChange], no_lines: &[bool]) -> Self {
+    /// `same_content[i]` says whether `changes[i]` has the content it had.
+    pub(crate) fn of(changes: &'a [FileChange], same_content: &[bool]) -> Self {
         ScanScope {
-            hunkless: changes
+            same_content: changes
                 .iter()
-                .zip(no_lines)
+                .zip(same_content)
                 .filter(|&(_, &none)| none)
                 .filter_map(|(c, _)| c.new_path.as_deref())
                 .collect(),
@@ -511,8 +514,8 @@ pub(crate) fn scan_unchanged(
     for new in paths.iter().filter_map(|(_, new)| *new) {
         let (dir, last) = trie.dir_of(new);
         let skip = changed.entry(dir).or_default();
-        // A path with no line hunks is read here, like an unchanged one.
-        if !scope.hunkless.contains(new) {
+        // A path whose content is what it was is read here, like an unchanged one.
+        if !scope.same_content.contains(new) {
             skip.insert(last);
         }
     }
@@ -1784,7 +1787,7 @@ mod tests {
         assert_eq!((listings, reads), (1, 0));
     }
 
-    // ---- a changed path with no line hunks has the content it had (F2) ----
+    // ---- a changed path with the content it had is a candidate (F2) ----
 
     const TWIN: &str = "pub fn tgt() -> u8 {\n    9\n}\n";
 

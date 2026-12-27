@@ -910,10 +910,9 @@ pub(crate) fn build_model_inner(
     let mut move_items: Vec<Item> = Vec::new();
     // The changed symbols of each file that has any (R76), for the nodes.
     let mut changed_files: Vec<FileChanged> = Vec::new();
-    // Whether each file has no line hunks: a mode change, a pure rename, or a
-    // file that was not analyzed. Its head content is scanned like an unchanged
-    // file (R79).
-    let mut no_lines: Vec<bool> = Vec::with_capacity(changes.len());
+    // Whether each file has the content it had (a mode change or an exact
+    // rename). Its head content is scanned like an unchanged file (R79).
+    let mut same_content: Vec<bool> = Vec::with_capacity(changes.len());
     let mut work = Work {
         lock_budget: LockBaselineBudget::new(lock_cap),
         parsers: Parsers::new(),
@@ -944,7 +943,17 @@ pub(crate) fn build_model_inner(
 
         let file = model_file(c);
         let zero_line = unit.hunks.is_empty();
-        no_lines.push(zero_line);
+        // The content is the same on both sides: both blobs exist and are equal
+        // (a mode change or an exact rename), and nothing kept the file from
+        // being analyzed. A file with no hunks for any other reason (binary, over
+        // a cap, unreadable) did change, and stays a changed path.
+        same_content.push(
+            zero_line
+                && unit.reasons.is_empty()
+                && parsed.reason.is_none()
+                && c.old_oid.is_some()
+                && c.old_oid == c.new_oid,
+        );
         // A `Cargo.lock` that was not compared is flagged too (R50).
         let lock_flag = unit.lock_new_source
             || (zero_line && lock_not_compared(c.new_path.as_deref(), &c.old_oid, &c.new_oid));
@@ -1128,7 +1137,7 @@ pub(crate) fn build_model_inner(
         repo: &repo,
         head: head_id,
         opts,
-        scope: super::unchanged::ScanScope::of(&changes, &no_lines),
+        scope: super::unchanged::ScanScope::of(&changes, &same_content),
         meters: super::unchanged::Meters {
             parsers: &mut work.parsers,
             parse_used: &mut work.parse_used,
