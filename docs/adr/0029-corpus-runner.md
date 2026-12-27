@@ -89,14 +89,14 @@ How a manifest is read:
 
 ## Known limits
 Each limit has an issue (the numbers are filled in when the issues are filed).
-- **No calibration (issue #NNN).** #71 and the weights of R65 stay uncalibrated. See above.
-- **A stack overflow aborts the whole run (issue #NNN).** The checks run in the main thread of one process. `catch_unwind` does not catch a stack overflow, an abort or an out-of-memory. The labels printed before it stay on stdout. The engine is written not to recurse on input, and its tests cover that in places (ADR 0027 for cohorts), so this is a defense in depth that is not built. A thread for each change would not help: an overflow in any thread aborts the process.
-- **A symlinked `repo` is followed (issue #NNN).** Said above. A manifest that lists a symlink to a repository the owner did not mean would run on that repository. The owner writes the manifest.
-- **The time and memory of one very large repository are not bounded by the runner (issue #NNN).** The engine's own bounds apply (ADR 0009, ADR 0022), and a change over 250,000 entries is `build`. The runner has no timeout and no memory cap.
-- **The manifest cannot pick options (issue #NNN).** Every change runs with `Options::default()` and rules from the base. A change that the owner reviews with a flag cannot be run that way.
-- **`build` is a coarse category (issue #NNN).** A refused change (too many entries, a path over the bound) and an unexpected error give the same word. To see the message, the owner runs `review-tool check` on that change by hand, which prints text for the owner's eyes.
-- **The code of a conservation failure is not a closed list in the runner (issue #NNN).** It is the first word of the verifier's message, checked only for its shape. A new code in `review-core` shows up as it is. A word that is not shaped like a code prints as `conservation`.
-- **The size check has two layers and a test sees one (issue #NNN).** A mutation that drops only the `metadata` size check passes every test, because the bounded read refuses the file at once. The `metadata` check is there so a huge file is not read at all. A test that a refused file is not read would need an I/O counter.
+- **No calibration (#145).** #71 and the weights of R65 stay uncalibrated. See above.
+- **A stack overflow aborts the whole run (#146).** The checks run in the main thread of one process. `catch_unwind` does not catch a stack overflow, an abort or an out-of-memory. The labels printed before it stay on stdout. The engine is written not to recurse on input, and its tests cover that in places (ADR 0027 for cohorts), so this is a defense in depth that is not built. A thread for each change would not help: an overflow in any thread aborts the process.
+- **A symlinked `repo` is followed (#147).** Said above. A manifest that lists a symlink to a repository the owner did not mean would run on that repository. The owner writes the manifest.
+- **The time and memory of one very large repository are not bounded by the runner (#148).** The engine's own bounds apply (ADR 0009, ADR 0022), and a change over 250,000 entries is `build`. The runner has no timeout and no memory cap.
+- **The manifest cannot pick options (#149).** Every change runs with `Options::default()` and rules from the base. A change that the owner reviews with a flag cannot be run that way.
+- **`build` is a coarse category (#150).** A refused change (too many entries, a path over the bound) and an unexpected error give the same word. To see the message, the owner runs `review-tool check` on that change by hand, which prints text for the owner's eyes.
+- **The code of a conservation failure is not a closed list in the runner (#151).** It is the first word of the verifier's message, checked only for its shape. A new code in `review-core` shows up as it is. A word that is not shaped like a code prints as `conservation`.
+- **The size check has two layers and a test sees one (#152).** A mutation that drops only the `metadata` size check passes every test, because the bounded read refuses the file at once. The `metadata` check is there so a huge file is not read at all. A test that a refused file is not read would need an I/O counter.
 - **`task` echoes its command line.** `task corpus -- PATH` shows `PATH` in the terminal, as every shell does. Run it without an argument, or without pasting the terminal, when the path is private.
 
 ## Consequences
