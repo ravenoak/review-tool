@@ -112,7 +112,7 @@ Invariant tests exist from M0 and each is written first and seen to fail:
 
 **Poisoned fixture.** The repo config is written last, by a plain file write, so fixture building runs nothing. It sets `core.fsmonitor`, `core.hooksPath`, `filter.*.{smudge,clean,process}`, `diff.*.{textconv,command}`, `merge.*.driver`, `core.{sshCommand,pager,gitProxy,alternateRefsCommand}`, `credential.helper`, `protocol.ext.allow`, `core.askPass`, `diff.external`, `gpg.program`, `uploadpack.packObjectsHook`, `url.*.insteadOf`, and `include.path` and `includeIf` pointing at a file with the same keys. It also has `.git/info/attributes`, worktree and head `.gitattributes`, a replace ref, and `.gitmodules` with an `ext::` URL. Each payload touches a sentinel file. The sentinel is deleted before the engine runs and must not exist after. It is excluded from the git-oracle comparison.
 
-**Corpus.** Fixtures are synthetic. Real changes run only from `~/.config/review-tool/corpus.toml` (outside the repo), never through `insta`, with reports written outside the repo.
+**Corpus.** Fixtures are synthetic. Real changes run only on the owner's machine, by `task corpus`, from `~/.config/review-tool/corpus.toml` (outside the repo), never through `insta` and never in `task ci` or hosted CI. The runner builds the model and runs the conservation check in process. It prints one line for each change (the label, then `ok` or `FAILED` and a short fixed code) and a last line, and no path, revision, count, time or error text. It writes no report and no file (ADR 0029).
 
 ## Milestones
 

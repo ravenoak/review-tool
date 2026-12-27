@@ -252,6 +252,15 @@ fn a_valid_manifest_parses_with_every_field() {
 }
 
 #[test]
+fn the_example_manifest_follows_the_layout() {
+    // Parsed only: no repository is opened, and the paths are invented.
+    let example = include_str!("../../../corpus/manifest.example.toml");
+    let changes = parse_manifest(example).expect("the example manifest");
+    let labels: Vec<&str> = changes.iter().map(|c| c.label.as_str()).collect();
+    assert_eq!(labels, ["C1", "C2"]);
+}
+
+#[test]
 fn an_unknown_key_is_refused() {
     let in_table = format!("{}extra = 1\n", valid());
     assert_eq!(refused(&in_table), "invalid");
