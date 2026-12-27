@@ -1633,52 +1633,63 @@ async def coro(): pass
             (
                 "a cfg(test) module",
                 "fn f() {}\n#[cfg(test)]\nmod tests { fn a() {} }\nfn g() {}\n",
-                &["mod tests { fn a() {} }"],
+                &["#[cfg(test)]\nmod tests { fn a() {} }"],
             ),
             (
                 "a test function",
                 "#[test]\nfn t() {}\nfn other() {}\n",
-                &["fn t() {}"],
+                &["#[test]\nfn t() {}"],
             ),
             (
                 "two modules",
                 "#[cfg(test)]\nmod a { fn x() {} }\nfn mid() {}\n#[cfg(test)]\nmod b {}\n",
-                &["mod a { fn x() {} }", "mod b {}"],
+                &[
+                    "#[cfg(test)]\nmod a { fn x() {} }",
+                    "#[cfg(test)]\nmod b {}",
+                ],
             ),
             (
                 "an impl method",
                 "impl S {\n    #[test]\n    fn t() {}\n    fn u() {}\n}\n",
-                &["fn t() {}"],
+                &["#[test]\n    fn t() {}"],
             ),
             (
                 "a test module that is a file",
                 "#[cfg(test)]\nmod tests;\n",
-                &["mod tests;"],
+                &["#[cfg(test)]\nmod tests;"],
             ),
             (
                 "attributes and comments between the attribute and the item",
                 "#[cfg(test)]\n#[allow(dead_code)]\n// note\n/* more */\nmod t {}\nfn after() {}\n",
-                &["mod t {}"],
+                &["#[cfg(test)]\n#[allow(dead_code)]\n// note\n/* more */\nmod t {}"],
             ),
             (
                 "both attributes name one item",
                 "#[cfg(test)]\n#[test]\nfn t() {}\n",
-                &["fn t() {}"],
+                &["#[cfg(test)]\n#[test]\nfn t() {}"],
             ),
             (
                 "a test in a test module is inside the outer range",
                 "#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() {}\n    #[test]\n    fn b() {}\n}\n",
-                &["mod tests {\n    #[test]\n    fn a() {}\n    #[test]\n    fn b() {}\n}"],
+                &[
+                    "#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() {}\n    #[test]\n    fn b() {}\n}",
+                ],
             ),
             (
                 "a test module inside code is a range",
                 "mod outer {\n    #[cfg(test)]\n    mod t {}\n    fn code() {}\n}\n",
-                &["mod t {}"],
+                &["#[cfg(test)]\n    mod t {}"],
             ),
             (
                 "crlf",
                 "#[test]\r\nfn t() {}\r\nfn u() {}\r\n",
-                &["fn t() {}"],
+                &["#[test]\r\nfn t() {}"],
+            ),
+            // The range starts at the test attribute, not at an attribute before it.
+            (
+                "another attribute before the test one",
+                "#[ignore]\n#[test]\nfn t() {}\n",
+                &["#[test]\nfn t() {}"],
             ),
             // Only the two spellings of R84 count.
             ("cfg(not(test))", "#[cfg(not(test))]\nmod m {}\n", &[]),
@@ -1724,10 +1735,10 @@ async def coro(): pass
             .collect();
         let got = test_texts(&src);
         assert_eq!(got.len(), MAX_TEST_RANGES);
-        assert_eq!(got[0], "fn t0() {}");
+        assert_eq!(got[0], "#[test]\nfn t0() {}");
         assert_eq!(
             got[MAX_TEST_RANGES - 1],
-            format!("fn t{}() {{}}", MAX_TEST_RANGES - 1)
+            format!("#[test]\nfn t{}() {{}}", MAX_TEST_RANGES - 1)
         );
         // Exactly at the bound.
         let at: String = (0..MAX_TEST_RANGES)
@@ -1739,6 +1750,21 @@ async def coro(): pass
         assert!(s.test_ranges.windows(2).all(|w| w[0].1 <= w[1].0));
         // 2,000 definitions are all still found: the cut is on ranges only.
         assert_eq!(s.defs.len(), 2_000);
+    }
+
+    #[test]
+    fn a_range_starts_at_the_test_attribute() {
+        // A hunk on the attribute line is test code (R84), so the range starts
+        // at the attribute and not at the item after it.
+        for (src, attr) in [
+            ("fn f() {}\n#[cfg(test)]\nmod t {}\n", "#[cfg(test)]"),
+            ("fn f() {}\n    #[test]\n    fn t() {}\n", "#[test]"),
+        ] {
+            let s = symbols(Language::Rust, src);
+            assert_eq!(s.test_ranges.len(), 1, "{src:?}");
+            assert_eq!(s.test_ranges[0].0 as usize, src.find(attr).expect("attr"));
+            assert_eq!(s.test_ranges[0].1 as usize, src.trim_end().len());
+        }
     }
 
     #[test]
@@ -1769,7 +1795,7 @@ async def coro(): pass
             assert_eq!(s.test_ranges.len(), 1);
             assert_eq!(
                 s.test_ranges[0].0 as usize,
-                deep.find("mod a").expect("a module")
+                deep.find("#[cfg(test)]").expect("an attribute")
             );
         });
     }
