@@ -1856,6 +1856,61 @@ mod tests {
         twin_edge_is_inferred(Touch::Rename, "renamed");
     }
 
+    /// `a.rs` changes `tgt`, `c.rs` calls it, and `b.rs` holds a twin definition
+    /// of `tgt` and CHANGES between the commits, but the diff gives it no line
+    /// hunks (it is binary, or over the size cap). Its content changed, so it is
+    /// a changed path and never an unchanged candidate: its definitions stay out
+    /// of the catalog and the scan does not read it.
+    fn changed_without_hunks(base_b: &str, head_b: &str) -> Scenario {
+        let mut repo = RepoBuilder::new();
+        repo.write("a.rs", OLD.as_bytes());
+        repo.write("b.rs", base_b.as_bytes());
+        repo.write("c.rs", CALLER.as_bytes());
+        let base = repo.commit("base");
+        repo.write("a.rs", NEW.as_bytes());
+        repo.write("b.rs", head_b.as_bytes());
+        let head = repo.commit("head");
+        Scenario { repo, base, head }
+    }
+
+    /// The edge `user -> tgt` is `approximate` when `a.rs` is the one definition
+    /// of `tgt` that the scan may count.
+    fn only_a_defines_tgt(m: &Model) {
+        assert_eq!(affected_paths(m), ["c.rs"]);
+        assert_eq!(uses(m).len(), 1);
+        assert_eq!(uses(m)[0].provenance, Provenance::Approximate);
+        assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
+    }
+
+    #[test]
+    fn a_binary_file_that_changed_is_not_an_unchanged_candidate() {
+        let (old, new) = (format!("// \0 1\n{TWIN}"), format!("// \0 2\n{TWIN}"));
+        let s = changed_without_hunks(&old, &new);
+        let m = checked(&s, &Options::default());
+        let b = m
+            .files
+            .iter()
+            .position(|f| f.new_path.as_deref() == Some("b.rs"));
+        let bare = m.hunks.iter().filter(|h| Some(h.file) == b);
+        assert_eq!(bare.map(|h| h.old_len + h.new_len).collect::<Vec<_>>(), [0]);
+        assert!(m.not_analyzed.iter().any(|n| n.path == "b.rs"), "binary");
+        only_a_defines_tgt(&m);
+    }
+
+    #[test]
+    fn an_oversize_file_that_changed_is_not_an_unchanged_candidate() {
+        let pad = "x".repeat(400);
+        let (old, new) = (format!("{TWIN}// {pad} 1\n"), format!("{TWIN}// {pad} 2\n"));
+        let s = changed_without_hunks(&old, &new);
+        let opts = Options {
+            max_blob_bytes: 300,
+            ..Options::default()
+        };
+        let m = checked(&s, &opts);
+        assert!(m.not_analyzed.iter().any(|n| n.path == "b.rs"), "too big");
+        only_a_defines_tgt(&m);
+    }
+
     /// A caller that only changed its mode is read like any unchanged file.
     #[test]
     fn a_caller_that_only_changed_its_mode_is_scanned() {
