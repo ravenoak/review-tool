@@ -35,6 +35,13 @@ const IN_TEST_ATTR: &str = "pub fn one() -> u8 {\n    1\n}\n\n#[cfg(test)]\nmod 
 /// of the module. It starts outside the test range and ends inside it.
 const IN_STRADDLE: &str = "pub fn one() -> u8 {\n    1\n} // end\n// note\n#[cfg(test)] // t\nmod tests {\n    #[test]\n    fn t() {\n        assert_eq!(super::one(), 1);\n    }\n}\n";
 
+/// The test module is followed by code. The tail is one run of changed lines
+/// that starts inside the test range (its closing brace) and ends outside it.
+const TAIL_OLD: &str = "pub fn one() -> u8 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {}\n}\n\npub fn after() -> u8 {\n    3\n}\n";
+const TAIL_STRADDLE: &str = "pub fn one() -> u8 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {}\n} // end\n// note\npub fn after() -> u8 { // x\n    3\n}\n";
+/// The same file with a line inside the module changed: wholly inside.
+const TAIL_INSIDE: &str = "pub fn one() -> u8 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { }\n}\n\npub fn after() -> u8 {\n    3\n}\n";
+
 fn f(s: &str) -> TreeEnt<'_> {
     TreeEnt::File(s.as_bytes())
 }
@@ -160,6 +167,9 @@ fn a_rust_file_with_a_matching_test_file_links_each_hunk() {
             ("tests/A.rs", f(TEST)),
             ("tests/a.py", f(TEST)),
             ("src/a_tester.rs", f(TEST)),
+            // A name that starts with a candidate that is not there.
+            ("tests/test_a.rs.rs", f(TEST)),
+            ("src/a_tests.rs.bak.rs", f(TEST)),
         ],
     );
     let m = checked(&s);
@@ -305,6 +315,15 @@ fn a_hunk_that_straddles_the_start_of_a_test_range_has_an_in_file_edge() {
     let m = checked(&with_src(IN_OLD, IN_STRADDLE, &[]));
     assert_eq!(hunk_count(&m, "src/a.rs"), 1);
     assert_eq!(covers(&m).len(), 1);
+    // It is the same at the end of the range: a run that starts in the module
+    // and ends in the code after it.
+    let m = checked(&with_src(TAIL_OLD, TAIL_STRADDLE, &[]));
+    assert_eq!(hunk_count(&m, "src/a.rs"), 1);
+    assert_eq!(covers(&m).len(), 1);
+    // The control: a line inside the module alone is inside.
+    let m = checked(&with_src(TAIL_OLD, TAIL_INSIDE, &[]));
+    assert_eq!(hunk_count(&m, "src/a.rs"), 1);
+    assert!(covers(&m).is_empty());
 }
 
 #[test]
@@ -688,9 +707,17 @@ fn deep_with(n: usize, in_file: bool) -> Scenario {
     } else {
         (OLD, NEW)
     };
-    let mut base = vec![("d1/d2/d3/d4/src/a.rs", f(old))];
+    // A second changed file with two hunks and no tests: the edge cap of the
+    // model (16 for each hunk) is then no tighter than the cap of the file.
+    let mut base = vec![("d1/d2/d3/d4/src/a.rs", f(old)), ("zz/b.rs", f(OLD))];
     base.extend(ents);
-    scenario(&base, &[("d1/d2/d3/d4/src/a.rs", Some(f(new)))])
+    scenario(
+        &base,
+        &[
+            ("d1/d2/d3/d4/src/a.rs", Some(f(new))),
+            ("zz/b.rs", Some(f(NEW))),
+        ],
+    )
 }
 
 #[test]
