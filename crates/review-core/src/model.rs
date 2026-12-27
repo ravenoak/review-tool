@@ -268,6 +268,7 @@ pub(crate) mod content;
 pub(crate) mod coverage;
 // Tier 2 (Python imports, `import_reaches` and the import scan) has no caller
 // until M1.5c Task 39.
+pub(crate) mod coverage_imports;
 #[allow(dead_code)]
 pub(crate) mod coverage_rules;
 mod facts;

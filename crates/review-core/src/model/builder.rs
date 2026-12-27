@@ -1198,6 +1198,8 @@ pub(crate) fn build_model_inner(
         hunks: &hunks,
         has_reason: &has_reason,
         tests: &test_infos,
+        opts,
+        reads: symbols.reads,
     });
     edges.extend(covered.edges);
     for (file, coverage) in files.iter_mut().zip(covered.coverage) {

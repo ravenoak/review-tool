@@ -80,7 +80,7 @@ use super::whitespace::line_starts;
 use super::{ContentKind, ModelFile, ModelHunk};
 use crate::linediff::LineHunk;
 use crate::repo::MAX_TREE_BYTES;
-use crate::{EntryKind, Repo, escape_text};
+use crate::{EntryKind, Options, Repo, escape_text};
 
 /// Most test nodes that cover one source file (R82).
 pub(crate) const MAX_TESTS_PER_FILE: usize = MAX_COVERS_PER_HUNK;
@@ -160,6 +160,11 @@ pub(crate) struct CoverIn<'a> {
     pub has_reason: &'a [bool],
     /// For each file: the test facts of its head side (Rust only).
     pub tests: &'a [Option<TestInfo>],
+    pub opts: &'a Options,
+    /// What the `uses` scan spent of `max_graph_read_files` and
+    /// `max_graph_read_bytes` (R79 runs first): the Python import tier reads
+    /// from the rest (R85).
+    pub reads: (usize, u64),
 }
 
 pub(crate) struct CoverOut {

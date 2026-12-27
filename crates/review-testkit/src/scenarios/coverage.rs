@@ -71,6 +71,58 @@ pub fn coverage_tests_dir(
     Scenario { repo, base, head }
 }
 
+/// `pkg/m.py` changes from `old` to `new`. The root also has `tests/`, which
+/// holds the files of `tests` (name, bytes), for the Python import tier (R85).
+/// With `as_given` the entries of `tests` and of the root are in the order given
+/// (the root puts `tests` before `pkg`): trees that no git client writes, whose
+/// entries mean the same.
+///
+/// Not git-safe (R17b): exported by name only. It runs no program, and git is
+/// not called after the last write.
+pub fn coverage_py_tests_dir(
+    tests: &[(&str, &[u8])],
+    old: &[u8],
+    new: &[u8],
+    as_given: bool,
+) -> Scenario {
+    let mut repo = RepoBuilder::new();
+    let mut blobs = BTreeMap::new();
+    let (old, new) = (
+        blob_of(&mut repo, &mut blobs, old),
+        blob_of(&mut repo, &mut blobs, new),
+    );
+    let ids: Vec<(&str, String)> = tests
+        .iter()
+        .map(|(n, b)| (*n, blob_of(&mut repo, &mut blobs, b)))
+        .collect();
+    let mut rows: Vec<(&str, &str, &str)> = ids
+        .iter()
+        .map(|(n, id)| ("100644", *n, id.as_str()))
+        .collect();
+    if !as_given {
+        rows.sort_by(|a, b| a.1.as_bytes().cmp(b.1.as_bytes()));
+    }
+    let dir = literal_tree(&mut repo, &rows);
+    let mut root = |m: &str| {
+        let pkg = literal_tree(&mut repo, &[("100644", "m.py", m)]);
+        if as_given {
+            literal_tree(
+                &mut repo,
+                &[("40000", "tests", &dir), ("40000", "pkg", &pkg)],
+            )
+        } else {
+            literal_tree(
+                &mut repo,
+                &[("40000", "pkg", &pkg), ("40000", "tests", &dir)],
+            )
+        }
+    };
+    let (before, after) = (root(&old), root(&new));
+    let base = commit_tree(&mut repo, &before, None, "base");
+    let head = commit_tree(&mut repo, &after, Some(&base), "head");
+    Scenario { repo, base, head }
+}
+
 /// `src/a.rs` changes. `tests/` holds the name `a.rs` twice, as a blob (`test`)
 /// and as a tree: a tree that git would refuse as a duplicate entry. The blob
 /// comes first.

@@ -419,6 +419,9 @@ pub(crate) struct SymbolGraph {
     /// The changed symbols that have a node, in the order of `nodes`: what a
     /// `uses` edge can point at (R78).
     pub targets: Vec<Target>,
+    /// What the scan of the unchanged files spent of the read counters: files and
+    /// bytes (R79). The coverage stage reads from what is left (R85).
+    pub reads: (usize, u64),
 }
 
 /// The ordinal of every definition of `symbols` among the definitions of equal

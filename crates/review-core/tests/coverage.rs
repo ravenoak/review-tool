@@ -9,8 +9,8 @@ use review_core::model::graph::{
 };
 use review_core::{Options, build_model, check_conservation, escape_text};
 use review_testkit::{
-    Scenario, TreeEnt, coverage_repeated_name, coverage_tests_dir, coverage_wide_tests,
-    tree_scenario, with_timeout,
+    Scenario, TreeEnt, coverage_py_tests_dir, coverage_repeated_name, coverage_tests_dir,
+    coverage_wide_tests, tree_scenario, with_timeout,
 };
 
 /// Two hunks: `one` and `two` change, with unchanged lines between.
@@ -924,4 +924,332 @@ fn a_rust_file_never_says_no_known_test() {
         }
         assert!(m.files.iter().any(|f| f.coverage.is_some()));
     }
+}
+
+// ---- tier 2: Python imports (R85) ----
+
+/// Two hunks: `one` and `two` change, with unchanged lines between.
+const PY_OLD: &str = "def one():\n    return 1\n\n\n\n\ndef two():\n    return 2\n";
+const PY_NEW: &str = "def one():\n    return 10\n\n\n\n\ndef two():\n    return 20\n";
+
+/// `pkg/m.py` changes, and `others` are in both commits.
+fn py_with(others: &[(&str, TreeEnt)]) -> Scenario {
+    let mut base = vec![("pkg/m.py", f(PY_OLD))];
+    base.extend_from_slice(others);
+    scenario(&base, &[("pkg/m.py", Some(f(PY_NEW)))])
+}
+
+/// The provenance of each edge from the test node at `path`, sorted.
+fn provenance_of(m: &Model, path: &str) -> Vec<Provenance> {
+    let id = m
+        .nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::Test && n.path == path)
+        .unwrap_or_else(|| panic!("no test node {path}"))
+        .id
+        .clone();
+    let mut v: Vec<Provenance> = covers(m)
+        .into_iter()
+        .filter(|e| e.from == id)
+        .map(|e| e.provenance)
+        .collect();
+    v.sort_by_key(|p| format!("{p:?}"));
+    v
+}
+
+#[test]
+fn a_test_that_imports_the_module_is_linked_inferred() {
+    let s = py_with(&[
+        ("tests/test_other.py", f("import os\nimport pkg.m\n")),
+        // None of these reaches `pkg.m`: another module, another package, a
+        // longer name (an item of a module is no module) and a near name.
+        (
+            "tests/test_unrelated.py",
+            f("import pkg.z\nimport other.m\nimport pkg.m.extra\nimport pkg.mm\n"),
+        ),
+        ("tests/test_prefix.py", f("from pkg import mm\nimport pk\n")),
+    ]);
+    let m = checked(&s);
+    assert_eq!(paths(&tests(&m)), ["tests/test_other.py"]);
+    assert_eq!(hunk_count(&m, "pkg/m.py"), 2);
+    assert_eq!(covers(&m).len(), 2, "one test, two hunks");
+    // An import is a weaker sign than a name: `inferred`, and no more.
+    assert_eq!(
+        provenance_of(&m, "tests/test_other.py"),
+        [Provenance::Inferred, Provenance::Inferred]
+    );
+    for e in covers(&m) {
+        assert_eq!(e.evidence_total, 1);
+        assert_eq!(e.evidence.len(), 1);
+    }
+    let n = m
+        .nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::Test)
+        .expect("a node");
+    assert_eq!(n.id, test_id(TestKind::File, b"tests/test_other.py"));
+    assert_eq!(n.state, DocState::Unchanged);
+    let c = coverage_of(&m, "pkg/m.py");
+    assert_eq!(strs(&c.checked), ["import", "name"]);
+    assert!(c.incomplete.is_empty(), "{:?}", c.incomplete);
+    assert_eq!(c.links, 1);
+    assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
+}
+
+#[test]
+fn a_name_match_wins_over_an_import_match() {
+    let s = py_with(&[
+        ("tests/test_m.py", f("import pkg.m\n")),
+        ("tests/test_o.py", f("import pkg.m\n")),
+    ]);
+    let m = checked(&s);
+    assert_eq!(paths(&tests(&m)), ["tests/test_m.py", "tests/test_o.py"]);
+    // One node for a test file, whichever tier found it, and one edge for each
+    // hunk: the name match is kept and the import adds nothing.
+    assert_eq!(covers(&m).len(), 4);
+    assert_eq!(
+        provenance_of(&m, "tests/test_m.py"),
+        [Provenance::Approximate, Provenance::Approximate]
+    );
+    assert_eq!(
+        provenance_of(&m, "tests/test_o.py"),
+        [Provenance::Inferred, Provenance::Inferred]
+    );
+    let c = coverage_of(&m, "pkg/m.py");
+    assert_eq!(c.links, 2);
+    assert!(c.incomplete.is_empty());
+}
+
+#[test]
+fn a_relative_import_is_skipped() {
+    let s = py_with(&[(
+        "tests/test_r.py",
+        f("from . import m\nfrom .m import one\nfrom .. import pkg\nfrom ..pkg.m import two\n"),
+    )]);
+    let m = checked(&s);
+    assert!(tests(&m).is_empty());
+    assert!(covers(&m).is_empty());
+    let c = coverage_of(&m, "pkg/m.py");
+    // A relative import is no cut: the scan read all of the file.
+    assert_eq!(strs(&c.checked), ["import", "name"]);
+    assert!(c.incomplete.is_empty(), "{:?}", c.incomplete);
+    assert_eq!(c.links, 0);
+}
+
+#[test]
+fn an_item_import_reaches_the_module() {
+    let s = py_with(&[
+        ("tests/test_a.py", f("from pkg import m\n")),
+        ("tests/test_b.py", f("from pkg.m import one, two\n")),
+        ("tests/test_c.py", f("from pkg.m import (\n    one,\n)\n")),
+        // `one` is an item of `pkg`: `pkg.one` is no module, and `pkg` itself is
+        // no file here.
+        ("tests/test_d.py", f("from pkg import one\n")),
+    ]);
+    let m = checked(&s);
+    assert_eq!(
+        paths(&tests(&m)),
+        ["tests/test_a.py", "tests/test_b.py", "tests/test_c.py"]
+    );
+    assert_eq!(coverage_of(&m, "pkg/m.py").links, 3);
+}
+
+#[test]
+fn an_import_of_a_package_reaches_its_init() {
+    let init_old = "VERSION = 1\n\n\n\n\nNAME = 'x'\n";
+    let init_new = "VERSION = 2\n\n\n\n\nNAME = 'y'\n";
+    let s = scenario(
+        &[
+            ("pkg/__init__.py", f(init_old)),
+            ("app/src/zed/__init__.py", f(init_old)),
+            ("tests/test_a.py", f("import pkg\n")),
+            ("tests/test_b.py", f("from pkg import thing\n")),
+            // `pkg.sub` is a module of the package, not the package.
+            ("tests/test_c.py", f("import pkg.sub\n")),
+            ("tests/test_d.py", f("import other.pkg\n")),
+            ("tests/test_e.py", f("import zed\n")),
+            ("tests/test_f.py", f("import src.zed\n")),
+        ],
+        &[
+            ("pkg/__init__.py", Some(f(init_new))),
+            ("app/src/zed/__init__.py", Some(f(init_new))),
+        ],
+    );
+    let m = checked(&s);
+    let by_source = |source: &str| -> Vec<String> {
+        let mut v: Vec<String> = links(&m)
+            .into_iter()
+            .filter(|(_, s, _)| s == source)
+            .map(|(t, _, _)| t)
+            .collect();
+        v.dedup();
+        v
+    };
+    assert_eq!(
+        by_source("pkg/__init__.py"),
+        ["tests/test_a.py", "tests/test_b.py"]
+    );
+    assert_eq!(
+        by_source("app/src/zed/__init__.py"),
+        ["tests/test_e.py", "tests/test_f.py"]
+    );
+    assert_eq!(coverage_of(&m, "pkg/__init__.py").links, 2);
+}
+
+#[test]
+fn a_1_mib_single_import_line_says_imports_truncated() {
+    // One line of about a million bytes and thousands of names: the first 256 are
+    // kept, the rest are not read, and the file says so.
+    let list = |first: &str, last: &str| {
+        let mut line = format!("import {first}");
+        let mut i = 0;
+        while line.len() < 1_000_000 {
+            line.push_str(&format!(", n{i}"));
+            i += 1;
+        }
+        line.push_str(last);
+        line.push('\n');
+        line
+    };
+    let early = list("pkg.m", "");
+    let late = list("os", ", pkg.m");
+    assert!(early.len() < 1 << 20 && late.len() < 1 << 20);
+    for (body, linked) in [(&early, 1), (&late, 0)] {
+        let m = checked(&py_with(&[("tests/test_big.py", f(body))]));
+        let c = coverage_of(&m, "pkg/m.py");
+        assert_eq!(c.links, linked);
+        assert_eq!(strs(&c.incomplete), ["imports_truncated"]);
+    }
+}
+
+#[test]
+fn a_file_of_100000_import_lines_is_cut_at_4096() {
+    let lines = |at: usize| -> String {
+        (0..100_000)
+            .map(|i| {
+                if i == at {
+                    "import pkg.m\n"
+                } else {
+                    "import a\n"
+                }
+            })
+            .collect()
+    };
+    let (early, late) = (lines(100), lines(5_000));
+    let m = checked(&py_with(&[("tests/test_many.py", f(&early))]));
+    let c = coverage_of(&m, "pkg/m.py");
+    assert_eq!(c.links, 1);
+    assert_eq!(strs(&c.incomplete), ["imports_truncated"]);
+    let m = checked(&py_with(&[("tests/test_many.py", f(&late))]));
+    let c = coverage_of(&m, "pkg/m.py");
+    assert_eq!(c.links, 0, "past the 4,096th line");
+    assert_eq!(strs(&c.incomplete), ["imports_truncated"]);
+}
+
+#[test]
+fn an_unsorted_tree_gives_the_same_links() {
+    let files: [(&str, &[u8]); 4] = [
+        ("test_d.py", b"import pkg.m\n"),
+        ("test_m.py", b"import os\n"),
+        ("test_b.py", b"import pkg.m\n"),
+        ("x_test.py", b"from pkg import m\n"),
+    ];
+    let json = |as_given: bool| {
+        let s = coverage_py_tests_dir(&files, PY_OLD.as_bytes(), PY_NEW.as_bytes(), as_given);
+        let m = checked(&s);
+        let coverage: Vec<_> = m.files.iter().map(|f| &f.coverage).collect();
+        serde_json::to_string(&(&m.nodes, &m.edges, &m.graph, coverage)).expect("serializes")
+    };
+    let (sorted, again, unsorted) = (json(false), json(false), json(true));
+    assert_eq!(sorted, again, "two runs");
+    assert_eq!(sorted, unsorted, "two orders of the entries of one tree");
+    assert!(sorted.contains("inferred") && sorted.contains("approximate"));
+}
+
+#[test]
+fn a_python_file_with_no_links_and_no_incomplete_says_so_in_the_model() {
+    let m = checked(&py_with(&[("tests/test_z.py", f("import os\n"))]));
+    let c = coverage_of(&m, "pkg/m.py");
+    assert_eq!(strs(&c.checked), ["import", "name"]);
+    assert!(c.incomplete.is_empty());
+    assert_eq!(c.links, 0);
+    // That is what the JSON says, and it is the only state in which the words
+    // "no known test (checked: import, name)" are true.
+    let json = serde_json::to_string(&file(&m, "pkg/m.py").coverage).expect("serializes");
+    assert_eq!(
+        json,
+        r#"{"checked":["import","name"],"incomplete":[],"links":0}"#
+    );
+}
+
+#[test]
+fn an_import_inside_a_docstring_gives_an_inferred_link_and_is_documented() {
+    // KNOWN FALSE LINK (R85, ADR 0026): the scan reads lines, not Python, so an
+    // import in a docstring or a string is taken as an import. The edge is
+    // `inferred`, and it costs one extra link under the cap of 16.
+    let body = "\"\"\"Notes.\n\nimport pkg.m\n\"\"\"\n";
+    let m = checked(&py_with(&[("tests/test_doc.py", f(body))]));
+    assert_eq!(paths(&tests(&m)), ["tests/test_doc.py"]);
+    assert_eq!(
+        provenance_of(&m, "tests/test_doc.py"),
+        [Provenance::Inferred, Provenance::Inferred]
+    );
+}
+
+#[test]
+fn the_same_model_twice_is_byte_identical() {
+    let s = py_with(&[
+        ("tests/test_m.py", f("import pkg.m\n")),
+        ("tests/test_o.py", f("from pkg import m\n")),
+        ("tests/test_p.py", f("import pkg.m\n")),
+    ]);
+    let json = || serde_json::to_vec(&model_of(&s)).expect("serializes");
+    let (a, b) = (json(), json());
+    assert_eq!(a, b);
+    assert!(String::from_utf8(a).expect("utf-8").contains("inferred"));
+}
+
+#[test]
+fn a_model_with_import_links_passes_check() {
+    // A name match, an import match, a relative import, a changed test file that
+    // imports, an added test file that imports, and a symlink in one model.
+    let s = scenario(
+        &[
+            ("pkg/m.py", f(PY_OLD)),
+            ("pkg/n.py", f(PY_OLD)),
+            ("tests/test_m.py", f("import pkg.m\n")),
+            ("tests/test_o.py", f("import pkg.n\n# one\n")),
+            ("tests/test_r.py", f("from . import m\n")),
+            ("tests/test_s.py", TreeEnt::Symlink("import pkg.m")),
+        ],
+        &[
+            ("pkg/m.py", Some(f(PY_NEW))),
+            ("pkg/n.py", Some(f(PY_NEW))),
+            (
+                "tests/test_o.py",
+                Some(f("import pkg.n\nimport pkg.m\n# two\n")),
+            ),
+            ("tests/test_new.py", Some(f("from pkg import n\n"))),
+        ],
+    );
+    let m = checked(&s);
+    let nodes = tests(&m);
+    assert_eq!(
+        nodes,
+        [
+            ("tests/test_m.py".to_owned(), DocState::Unchanged),
+            ("tests/test_new.py".to_owned(), DocState::Added),
+            ("tests/test_o.py".to_owned(), DocState::Modified),
+        ]
+    );
+    assert_eq!(coverage_of(&m, "pkg/m.py").links, 2);
+    assert_eq!(coverage_of(&m, "pkg/n.py").links, 2);
+    // A hunk in a test file gets nothing, and the file has no coverage.
+    assert!(file(&m, "tests/test_o.py").coverage.is_none());
+    assert!(file(&m, "tests/test_new.py").coverage.is_none());
+    assert!(
+        covers(&m)
+            .iter()
+            .all(|e| m.hunks.iter().any(|h| h.id == e.to && h.file < 2))
+    );
 }

@@ -448,6 +448,21 @@ pub(crate) fn import_reaches(import: &[u8], components: &[Vec<u8>]) -> bool {
         .all(|part| !part.is_empty() && from_end.next().is_some_and(|c| c == part))
 }
 
+/// The last component of the module a Python file is: the same answer as
+/// `module_components(path)` and its `last`, without building the list, so a
+/// path 1,024 deep costs no allocation for each component (R85).
+// RED stub (Task 39): the real rule comes with the tier.
+pub(crate) fn module_last(_path: &[u8]) -> Option<&[u8]> {
+    None
+}
+
+/// `import_reaches(import, &module_components(path)?)` without building the
+/// list: the same answer for every input (R85).
+// RED stub (Task 39): the real rule comes with the tier.
+pub(crate) fn path_reached_by(_import: &[u8], _path: &[u8]) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -1103,5 +1118,65 @@ mod tests {
         assert!(!import_reaches(b"caf\xc3\xa9", &bytes));
         // No components: nothing is reached.
         assert!(!import_reaches(b"a", &[]));
+    }
+
+    /// The two shortcuts that the stage uses agree with the lists on every path
+    /// and import of a corpus (R85).
+    #[test]
+    fn module_last_and_path_reached_by_agree_with_the_vectors() {
+        let paths: &[&[u8]] = &[
+            b"m.py",
+            b"p/q/m.py",
+            b"src/p/q/m.py",
+            b"p/q/__init__.py",
+            b"p/__init__.pyi",
+            b"p/m.pyi",
+            b"p/M.PY",
+            b"a.b/c.py",
+            b"__init__.py",
+            b"a.rs",
+            b"Makefile",
+            b"p/m.py.orig",
+            b".py",
+            b"p/.py",
+            b"p/",
+            b"",
+            b"a//__init__.py",
+            b"a//b.py",
+            b"d\xff/m\xfe.py",
+            b"caf\xe9/__init__.py",
+        ];
+        let imports: &[&[u8]] = &[
+            b"m",
+            b"q.m",
+            b"p.q.m",
+            b"p.q",
+            b"q",
+            b"p",
+            b"a.b.c",
+            b"a",
+            b"b",
+            b"a..b",
+            b"x.p.q.m",
+            b"P.Q.M",
+            b"",
+            b".",
+            b"m.",
+            b"caf\xe9",
+            b"d\xff.m\xfe",
+            b"m\xfe",
+        ];
+        for path in paths {
+            let comps = module_components(path);
+            assert_eq!(
+                module_last(path),
+                comps.as_ref().and_then(|c| c.last()).map(Vec::as_slice),
+                "{path:?}"
+            );
+            for import in imports {
+                let want = comps.as_ref().is_some_and(|c| import_reaches(import, c));
+                assert_eq!(path_reached_by(import, path), want, "{import:?} {path:?}");
+            }
+        }
     }
 }
