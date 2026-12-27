@@ -649,7 +649,8 @@ fn exactly_the_cap_is_not_incomplete() {
 use review_core::escape_text;
 use review_core::model::graph::{DocState, Scope};
 use review_testkit::{
-    Repeat, TreeEnt, WIDE_CHANGED, duplicate_names, tree_scenario, unsorted_tree, wide_directory,
+    Ent, Repeat, TreeEnt, WIDE_CHANGED, duplicate_names, ordered_root, tree_scenario,
+    unsorted_tree, wide_directory,
 };
 
 const RULES: TreeEnt = TreeEnt::File(b"rules\n");
@@ -1133,6 +1134,132 @@ fn a_repeated_directory_name_in_the_rules_tree_says_bad_object() {
 #[test]
 fn a_repeated_name_of_a_doc_a_governs_entry_names_says_bad_object() {
     repeated_name_says_bad_object(Repeat::Named);
+}
+
+/// A rules tree with entries of one name in more than one kind (review G1). The
+/// root is written as given and then in the reverse order, and both models must
+/// be the same.
+fn across_orders(root: &[(&str, Ent)]) -> Model {
+    let (one, two) = (&b"one\n"[..], &b"one\ntwo\n"[..]);
+    let forward = ordered_root(root, one, two);
+    let mut reversed = root.to_vec();
+    reversed.reverse();
+    let backward = ordered_root(&reversed, one, two);
+    let (a, b) = (model_of(&forward), model_of(&backward));
+    check(&forward, &a);
+    check(&backward, &b);
+    let shape = |m: &Model| serde_json::to_string(&(&m.nodes, &m.edges, &m.graph)).expect("json");
+    assert_eq!(shape(&a), shape(&b), "the order of the entries decided");
+    a
+}
+
+const SRC: &[(&str, Ent)] = &[("x.txt", Ent::Edited)];
+
+/// A name used by a blob and by an entry of another kind is a malformed tree:
+/// the blob is kept, whatever the order, and the graph says `bad_object`.
+fn doc_and(other: Ent) {
+    let m = across_orders(&[
+        ("AGENTS.md", Ent::File(b"rules\n")),
+        ("AGENTS.md", other),
+        ("src", Ent::Dir(SRC)),
+    ]);
+    assert_eq!(m.graph.incomplete, ["bad_object"]);
+    assert_eq!(governing(&m, "src/x.txt"), dir(&["AGENTS.md"]));
+}
+
+#[test]
+fn a_doc_name_used_by_a_blob_and_a_tree_says_bad_object_and_keeps_the_blob() {
+    doc_and(Ent::Dir(&[("inner.md", Ent::File(b"inner\n"))]));
+}
+
+#[test]
+fn a_doc_name_used_by_a_blob_and_a_symlink_says_bad_object() {
+    doc_and(Ent::Symlink("elsewhere.md"));
+}
+
+#[test]
+fn a_doc_name_used_by_a_blob_and_a_submodule_says_bad_object() {
+    doc_and(Ent::Submodule);
+}
+
+#[test]
+fn a_directory_name_used_by_a_tree_and_a_submodule_says_bad_object_and_follows_the_tree() {
+    let with_doc: &[(&str, Ent)] = &[("x.txt", Ent::Edited), ("AGENTS.md", Ent::File(b"rules\n"))];
+    let m = across_orders(&[("src", Ent::Dir(with_doc)), ("src", Ent::Submodule)]);
+    assert_eq!(m.graph.incomplete, ["bad_object"]);
+    assert_eq!(governing(&m, "src/x.txt"), dir(&["src/AGENTS.md"]));
+}
+
+/// Two `src` trees of different ids: the smaller id is followed, whichever comes
+/// first. `with` has a doc and `without` has none, and the id of `without` is
+/// the smaller (an id is a hash of fixed bytes, so it is the same on every run).
+#[test]
+fn a_directory_name_that_repeats_keeps_the_smaller_id_in_either_order() {
+    let with: &[(&str, Ent)] = &[("x.txt", Ent::Edited), ("AGENTS.md", Ent::File(b"rules\n"))];
+    let without: &[(&str, Ent)] = &[("other.txt", Ent::File(b"other\n"))];
+    let m = across_orders(&[("src", Ent::Dir(with)), ("src", Ent::Dir(without))]);
+    assert_eq!(m.graph.incomplete, ["bad_object"]);
+    assert_eq!(
+        governing(&m, "src/x.txt"),
+        dir(&[]),
+        "the larger id was kept"
+    );
+}
+
+/// A name that no doc, directory or `[[governs]]` entry wants counts too: any
+/// name that repeats in a directory is a malformed tree.
+#[test]
+fn a_name_nobody_wants_that_repeats_across_kinds_says_bad_object() {
+    let inner: &[(&str, Ent)] = &[("a.txt", Ent::File(b"a\n"))];
+    for other in [Ent::Dir(inner), Ent::Symlink("t"), Ent::Submodule] {
+        let m = across_orders(&[
+            ("notes.txt", Ent::File(b"notes\n")),
+            ("notes.txt", other),
+            ("src", Ent::Dir(SRC)),
+        ]);
+        assert_eq!(m.graph.incomplete, ["bad_object"]);
+    }
+    let m = across_orders(&[
+        ("notes.txt", Ent::File(b"one\n")),
+        ("notes.txt", Ent::File(b"two\n")),
+        ("src", Ent::Dir(SRC)),
+    ]);
+    assert_eq!(m.graph.incomplete, ["bad_object"]);
+}
+
+/// The doc a `[[governs]]` entry names, used by a blob and by a tree.
+#[test]
+fn a_governs_doc_used_by_a_blob_and_a_tree_says_bad_object_and_keeps_the_blob() {
+    const CONFIG: &[u8] =
+        b"version = 1\n[[governs]]\ndoc = \"docs/STYLE.md\"\npaths = [\"src/**\"]\n";
+    let rules_dir: &[(&str, Ent)] = &[("config.toml", Ent::File(CONFIG))];
+    let docs: &[(&str, Ent)] = &[
+        ("STYLE.md", Ent::File(b"style\n")),
+        ("STYLE.md", Ent::Dir(&[("inner.md", Ent::File(b"inner\n"))])),
+    ];
+    let m = across_orders(&[
+        (".review-tool", Ent::Dir(rules_dir)),
+        ("docs", Ent::Dir(docs)),
+        ("src", Ent::Dir(SRC)),
+    ]);
+    assert_eq!(m.graph.incomplete, ["bad_object"]);
+    assert_eq!(
+        governing(&m, "src/x.txt"),
+        vec![("docs/STYLE.md".to_owned(), Scope::Glob)]
+    );
+}
+
+/// Names compare by exact bytes: `agents.md` is not `AGENTS.md`, so two such
+/// entries are not a repeat. Each is a doc under the ASCII fold (ADR 0021).
+#[test]
+fn names_that_differ_in_case_are_two_docs_and_no_repeat() {
+    let m = across_orders(&[
+        ("AGENTS.md", Ent::File(b"rules\n")),
+        ("agents.md", Ent::File(b"rules two\n")),
+        ("src", Ent::Dir(SRC)),
+    ]);
+    assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
+    assert_eq!(governing(&m, "src/x.txt"), dir(&["AGENTS.md", "agents.md"]));
 }
 
 // ---- [[governs]] entries ----

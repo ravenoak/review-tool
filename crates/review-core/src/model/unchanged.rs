@@ -1640,6 +1640,126 @@ mod tests {
         assert_eq!(first.0, "", "the larger id was kept");
     }
 
+    // ---- a name used by entries of more than one kind (review G1) ----
+
+    const CALLER_B: &str = "pub fn user_b() {\n    let _ = tgt();\n}\n";
+
+    /// What the scan found in a root tree written as given and in the reverse
+    /// order: the paths of the files it kept and its `graph.incomplete` codes.
+    /// `changed` is the path of `lib.rs`. The scan is called on its own, so the
+    /// `governs` pass, which reads the same names, cannot give its codes. The two
+    /// orders must give the same answer.
+    fn across_orders(root: &[(&str, Ent)], changed: &str) -> (Vec<String>, Vec<&'static str>) {
+        let run = |root: &[(&str, Ent)]| {
+            let s = ordered_root(root, OLD.as_bytes(), NEW.as_bytes());
+            let r = scan(&s, &[changed], &["tgt"], &Options::default(), FRESH);
+            (paths_of(&r), r.out.incomplete)
+        };
+        let mut reversed = root.to_vec();
+        reversed.reverse();
+        let found = run(root);
+        assert_eq!(found, run(&reversed), "the order of the entries decided");
+        found
+    }
+
+    /// A blob and an entry of another kind with one name: the blob is kept (a
+    /// file is what the scan reads), and the scan says `bad_object`.
+    fn caller_and(other: Ent) {
+        let (paths, incomplete) = across_orders(
+            &[
+                ("c.rs", Ent::File(CALLER.as_bytes())),
+                ("c.rs", other),
+                ("lib.rs", Ent::Edited),
+            ],
+            "lib.rs",
+        );
+        assert_eq!(incomplete, ["bad_object"]);
+        assert_eq!(paths, ["c.rs"], "the blob was not kept");
+    }
+
+    #[test]
+    fn a_file_name_used_by_a_blob_and_a_tree_says_bad_object_and_keeps_the_blob() {
+        caller_and(Ent::Dir(&[("z.rs", Ent::File(CALLER_B.as_bytes()))]));
+    }
+
+    #[test]
+    fn a_file_name_used_by_a_blob_and_a_symlink_says_bad_object_and_keeps_the_blob() {
+        caller_and(Ent::Symlink("elsewhere.rs"));
+    }
+
+    #[test]
+    fn a_file_name_used_by_a_blob_and_a_submodule_says_bad_object_and_keeps_the_blob() {
+        caller_and(Ent::Submodule);
+    }
+
+    #[test]
+    fn a_directory_name_used_by_a_tree_and_a_submodule_says_bad_object_and_follows_the_tree() {
+        let src: &[(&str, Ent)] = &[
+            ("caller.rs", Ent::File(CALLER.as_bytes())),
+            ("lib.rs", Ent::Edited),
+        ];
+        let root = [("src", Ent::Dir(src)), ("src", Ent::Submodule)];
+        let (paths, incomplete) = across_orders(&root, "src/lib.rs");
+        assert_eq!(incomplete, ["bad_object"]);
+        assert_eq!(paths, ["src/caller.rs"]);
+    }
+
+    /// The blob comes before the tree, so a directory that a blob shares its name
+    /// with is not followed.
+    #[test]
+    fn a_directory_name_used_by_a_blob_too_is_not_followed() {
+        let src: &[(&str, Ent)] = &[
+            ("caller.rs", Ent::File(CALLER.as_bytes())),
+            ("lib.rs", Ent::Edited),
+        ];
+        let root = [("src", Ent::Dir(src)), ("src", Ent::File(b"x\n"))];
+        let (paths, incomplete) = across_orders(&root, "src/lib.rs");
+        assert_eq!(incomplete, ["bad_object"]);
+        assert!(paths.is_empty(), "{paths:?}");
+    }
+
+    /// Any name counts, also one the scan keeps nothing of.
+    #[test]
+    fn a_name_nobody_wants_that_repeats_across_kinds_says_bad_object() {
+        let inner: &[(&str, Ent)] = &[("a.txt", Ent::File(b"a\n"))];
+        for other in [
+            Ent::Dir(inner),
+            Ent::Symlink("t"),
+            Ent::Submodule,
+            Ent::File(b"two\n"),
+        ] {
+            let root = [
+                ("notes.txt", Ent::File(b"one\n")),
+                ("notes.txt", other),
+                ("lib.rs", Ent::Edited),
+            ];
+            let (_, incomplete) = across_orders(&root, "lib.rs");
+            assert_eq!(incomplete, ["bad_object"], "{other:?}");
+        }
+    }
+
+    /// Names compare by exact bytes: a case variant is another name, so neither
+    /// `C.rs` and `c.rs` nor `AGENTS.md` and `agents.md` is a repeat.
+    #[test]
+    fn names_that_differ_in_case_are_no_repeat() {
+        // Each pair is next to each other in name order, with a caller in each.
+        let root = [
+            ("c.rs", Ent::File(CALLER.as_bytes())),
+            ("C.rs", Ent::File(CALLER_B.as_bytes())),
+            ("lib.rs", Ent::Edited),
+        ];
+        let (paths, incomplete) = across_orders(&root, "lib.rs");
+        assert!(incomplete.is_empty(), "{incomplete:?}");
+        assert_eq!(paths, ["C.rs", "c.rs"]);
+        let root = [
+            ("AGENTS.md", Ent::File(b"rules\n")),
+            ("agents.md", Ent::File(b"rules\n")),
+            ("lib.rs", Ent::Edited),
+        ];
+        let (_, incomplete) = across_orders(&root, "lib.rs");
+        assert!(incomplete.is_empty(), "{incomplete:?}");
+    }
+
     #[test]
     fn a_file_with_a_syntax_error_is_unparsed_and_the_rest_goes_on() {
         let s = repo_of(&[
