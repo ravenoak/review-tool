@@ -25,17 +25,18 @@ use crate::changes::MAX_PATH_BYTES;
 use crate::escape_text;
 use crate::model::governs::MAX_DOCS_PER_HUNK;
 use crate::model::graph::{
-    DocState, Edge, EdgeKind, Language, MAX_NAME_BYTES, MAX_SYMBOL_EDGES, MAX_SYMBOL_NODES, Node,
-    NodeKind, Span, SpanSide, SymKind, SymbolFields, doc_id, provenance_allowed, span_side,
-    symbol_id,
+    DocState, Edge, EdgeKind, Language, MAX_COVERS_EDGES, MAX_COVERS_PER_HUNK, MAX_NAME_BYTES,
+    MAX_SYMBOL_EDGES, MAX_SYMBOL_NODES, Node, NodeKind, Span, SpanSide, SymKind, SymbolFields,
+    doc_id, provenance_allowed, span_side, symbol_id,
 };
 use crate::model::items::{MAX_EVIDENCE_ITEMS, MAX_MOVE_ITEMS, trimmed_lines};
 use crate::model::uses::{MAX_EDGES_PER_NODE_DIR, MAX_EVIDENCE_SITES};
 use crate::model::whitespace::line_starts;
 
-/// The codes `graph.incomplete` may hold (R73, R81), in order.
-const KNOWN_INCOMPLETE: [&str; 17] = [
+/// The codes `graph.incomplete` may hold (R73, R81, R87), in order.
+const KNOWN_INCOMPLETE: [&str; 18] = [
     "bad_object",
+    "coverage_edges",
     "dir_entries",
     "docs_per_hunk",
     "move_items",
@@ -77,11 +78,15 @@ const MAX_SPANS: usize = 2 * MAX_EVIDENCE_ITEMS;
 ///   each symbol node, and the engine keeps at most `MAX_SYMBOL_EDGES` of
 ///   `defines` and `uses` together. The bound is the sum of the two bounds: the
 ///   count of each kind is read in the loop.
+/// - A `likely_covers` edge runs into a hunk and a hunk has at most
+///   `MAX_COVERS_PER_HUNK` of them, and the engine keeps at most
+///   `MAX_COVERS_EDGES` (R82). The term is worked out from the hunks, so it is
+///   read before any node or edge.
 fn edge_cap(model: &Model) -> usize {
     let symbols = model
         .nodes
         .iter()
-        .filter(|n| n.kind != NodeKind::Doc)
+        .filter(|n| matches!(n.kind, NodeKind::ChangedSymbol | NodeKind::AffectedSymbol))
         .count();
     let defines = symbols
         .saturating_mul(model.hunks.len())
@@ -101,6 +106,13 @@ fn edge_cap(model: &Model) -> usize {
         .saturating_add(moves)
         .saturating_add(defines)
         .saturating_add(uses)
+        .saturating_add(
+            model
+                .hunks
+                .len()
+                .saturating_mul(MAX_COVERS_PER_HUNK)
+                .min(MAX_COVERS_EDGES),
+        )
 }
 
 /// Most item pairs of all `moved_from` edges together: each pair spends two of
@@ -217,6 +229,21 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
         }
     }
 
+    // At most `MAX_COVERS_PER_HUNK` `likely_covers` edges into a hunk (R82,
+    // R86), counted before any other walk of the edges, on the same terms: the
+    // map holds at most one entry for each edge.
+    let mut covers: HashMap<&str, usize> = HashMap::new();
+    for e in edges.iter().filter(|e| e.kind == EdgeKind::LikelyCovers) {
+        let n = covers.entry(e.to.as_str()).or_insert(0);
+        *n += 1;
+        if *n > MAX_COVERS_PER_HUNK {
+            return Err(fail(
+                "graph_edge_count",
+                format!("{n} likely_covers edges to a hunk, at most {MAX_COVERS_PER_HUNK}"),
+            ));
+        }
+    }
+
     // Order: strictly increasing, which is sorted and without repeats.
     if !incomplete.windows(2).all(|w| w[0] < w[1])
         || !incomplete
@@ -268,11 +295,13 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
         }
 
         // Endpoints: hunk to hunk, except that `governs` is from a doc node,
-        // `defines` is from a hunk to a changed symbol and `uses` is from a
-        // changed or an affected symbol to a changed symbol. `scope` belongs to
-        // `governs` alone.
+        // `defines` is from a hunk to a changed symbol, `uses` is from a
+        // changed or an affected symbol to a changed symbol and `likely_covers`
+        // is from a test node to a hunk. A test node is an endpoint of no other
+        // kind. `scope` belongs to `governs` alone.
         let governs = e.kind == EdgeKind::Governs;
         let defines = e.kind == EdgeKind::Defines;
+        let likely = e.kind == EdgeKind::LikelyCovers;
         if e.scope.is_some() != governs {
             return Err(fail("graph_endpoint", format!("edge {i}: scope")));
         }
@@ -296,6 +325,9 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
                 &[NodeKind::ChangedSymbol, NodeKind::AffectedSymbol],
                 "from",
             )?;
+            None
+        } else if likely {
+            node_of(&e.from, &[NodeKind::Test], "from")?;
             None
         } else {
             let Some(&h) = hunks.get(e.from.as_str()) else {

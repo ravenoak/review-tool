@@ -1637,19 +1637,20 @@ fn a_symbol_edge_must_keep_its_evidence_inside_its_hunk() {
 #[test]
 fn the_edge_cap_counts_defines_edges_by_the_symbol_nodes_and_hunks() {
     let f = symbols();
-    // Two hunks, two symbol nodes: at most hunks * 9 + 2 * 2 edges of the other
+    // Two hunks, two symbol nodes: at most hunks * 9 + 2 * 2 + 16 * hunks edges of the other
     // kinds, and 2 * 64 of `uses` (R78, R80). A model with more is refused by
     // count, before any edge is read.
     let mut m = f.m.clone();
     let at = kind_at(&m, EdgeKind::Defines);
-    let cap = m.hunks.len() * 9 + m.nodes.len() * m.hunks.len() + m.nodes.len() * 64;
+    let cap =
+        m.hunks.len() * 9 + m.nodes.len() * m.hunks.len() + m.nodes.len() * 64 + m.hunks.len() * 16;
     m.edges = vec![m.edges[at].clone(); cap + 10];
     let got = f.fails(&m, "graph_span");
     assert!(got.contains("edges, at most"), "{got}");
     // With no symbol node the extra room is not there.
     let d = docs();
     let before: usize =
-        d.m.hunks.len() * 9 + d.m.hunks.iter().map(|h| h.old_len / 2).sum::<usize>();
+        d.m.hunks.len() * (9 + 16) + d.m.hunks.iter().map(|h| h.old_len / 2).sum::<usize>();
     let mut m = d.m.clone();
     let any = m.edges[0].clone();
     m.edges = vec![any; before + 1];
@@ -2790,10 +2791,12 @@ fn a_likely_covers_edge_must_run_from_a_test_node_to_a_hunk() {
         m.edges[at].from = new_from;
         f.fails(&sorted(m), "graph_endpoint");
     }
-    // To a doc, to a symbol, to the test node itself (a hunk it is not), to
-    // nothing.
-    for new_to in [doc.clone(), symbol.clone(), from.clone(), "00".to_owned()] {
+    // To a doc, to a symbol, to another test node, to nothing.
+    let other_test = forged_test_node("tests/other.rs", TestKind::File).id;
+    for new_to in [doc.clone(), symbol.clone(), other_test, "00".to_owned()] {
         let mut m = honest.clone();
+        m.nodes
+            .push(forged_test_node("tests/other.rs", TestKind::File));
         m.edges[at].to = new_to;
         let got = f.fails(&sorted(m), "graph_endpoint");
         assert!(got.contains("to"), "{got}");

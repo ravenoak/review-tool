@@ -263,6 +263,13 @@ pub(crate) const COVERAGE_INCOMPLETE: [&str; 8] = [
     "tests_truncated",
 ];
 
+/// The most `likely_covers` edges into one hunk (R82, R86): a source file has
+/// at most 16 test nodes, and each links every hunk of it.
+pub(crate) const MAX_COVERS_PER_HUNK: usize = 16;
+
+/// The most `likely_covers` edges in all (R82).
+pub(crate) const MAX_COVERS_EDGES: usize = 100_000;
+
 /// The part of the graph the engine did not finish (R73). The codes are sorted
 /// and have no repeats.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -280,8 +287,10 @@ pub fn provenance_allowed(kind: EdgeKind, provenance: Provenance) -> bool {
         ),
         // Never deterministic: a name is not a binding (R78).
         EdgeKind::Uses => matches!(provenance, Provenance::Approximate | Provenance::Inferred),
-        // RED stub (Task 37): fails closed, nothing is allowed.
-        EdgeKind::LikelyCovers => false,
+        // A name or an import points at the file: never a proof (R82).
+        EdgeKind::LikelyCovers => {
+            matches!(provenance, Provenance::Approximate | Provenance::Inferred)
+        }
         EdgeKind::MovedFrom | EdgeKind::SameEditAs | EdgeKind::Governs => {
             provenance == Provenance::Deterministic
         }
@@ -346,10 +355,22 @@ pub enum TestKind {
     InFile,
 }
 
-/// The id of a `test` node (R82). RED stub (Task 37): an empty id.
+/// The id of a `test` node (R82): lowercase hex SHA-256 over the domain `tst1`,
+/// then one kind byte (0 for a test file, 1 for the in-file tests of a source
+/// file, the raw byte and not the digit), then the path bytes, each part framed
+/// by its length as `u64` little-endian (ADR 0013). The kind is in the hash, so
+/// the tests of one path under the two kinds are two nodes.
 pub fn test_id(kind: TestKind, path: &[u8]) -> String {
-    let _ = (kind, path, TEST_DOMAIN);
-    String::new()
+    let kind = [match kind {
+        TestKind::File => 0u8,
+        TestKind::InFile => 1u8,
+    }];
+    let mut sha = Sha256::new();
+    for part in [TEST_DOMAIN, &kind[..], path] {
+        sha.update((part.len() as u64).to_le_bytes());
+        sha.update(part);
+    }
+    sha.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The id of a symbol node (R77): lowercase hex SHA-256 over the domain `sym1`,
