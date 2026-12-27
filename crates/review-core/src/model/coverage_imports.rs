@@ -532,6 +532,38 @@ mod tests {
         assert_eq!(incomplete(&m, "pkg/m.py"), ["read_files"]);
     }
 
+    /// R85: a `from` list in parentheses is read across lines, so a test that
+    /// imports its module that way is linked, and nothing is said. A list that
+    /// never closes is read as far as it goes and says `imports_truncated`.
+    #[test]
+    fn a_parenthesized_from_list_across_lines_links_the_module() {
+        let s = with_module(&[("tests/test_other.py", f("from pkg import (\n    m,\n)\n"))]);
+        let (m, reads) = reads_of(&s, &Options::default());
+        assert_eq!(reads, 1);
+        assert_eq!(test_nodes(&m), ["tests/test_other.py"]);
+        assert_eq!(cov(&m, "pkg/m.py").links, 1);
+        assert!(incomplete(&m, "pkg/m.py").is_empty());
+        // Comments, a trailing comma and an alias on later lines.
+        let s = with_module(&[(
+            "tests/test_other.py",
+            f("from pkg import (  # the module\n    n as x,  # not it\n    m as y,\n)\n"),
+        )]);
+        let m = model(&s, &Options::default());
+        assert_eq!(cov(&m, "pkg/m.py").links, 1);
+        assert!(incomplete(&m, "pkg/m.py").is_empty());
+        // A parenthesis that never closes: the names read are used, and the file
+        // says the scan was cut.
+        let s = with_module(&[("tests/test_other.py", f("from pkg import (\n    m,\n"))]);
+        let m = model(&s, &Options::default());
+        assert_eq!(cov(&m, "pkg/m.py").links, 1);
+        assert_eq!(incomplete(&m, "pkg/m.py"), ["imports_truncated"]);
+        // A backslash continues the statement.
+        let s = with_module(&[("tests/test_other.py", f("import os, \\\n    pkg.m\n"))]);
+        let m = model(&s, &Options::default());
+        assert_eq!(cov(&m, "pkg/m.py").links, 1);
+        assert!(incomplete(&m, "pkg/m.py").is_empty());
+    }
+
     /// A symlink and a submodule named like tests are never read.
     #[test]
     fn a_symlink_named_test_x_py_is_never_read() {

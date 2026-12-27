@@ -797,10 +797,14 @@ mod tests {
             ("from a.b import c, d\n", &["a.b", "a.b.c", "a.b.d"]),
             ("from a import b as c, d\n", &["a", "a.b", "a.d"]),
             ("from a import *\n", &["a"]),
-            // A list that continues on the next line gives what the first line has.
-            ("from a.b import (c,\n    d)\n", &["a.b", "a.b.c"]),
-            ("from a.b import (\n    c,\n    d,\n)\n", &["a.b"]),
-            ("from a.b import c, \\\n    d\n", &["a.b", "a.b.c"]),
+            // A list in parentheses is read across lines up to its `)`, and a
+            // backslash before a line end goes on to the next line (R85).
+            ("from a.b import (c,\n    d)\n", &["a.b", "a.b.c", "a.b.d"]),
+            (
+                "from a.b import (\n    c,\n    d,\n)\n",
+                &["a.b", "a.b.c", "a.b.d"],
+            ),
+            ("from a.b import c, \\\n    d\n", &["a.b", "a.b.c", "a.b.d"]),
             ("from a.b import (c, d)\n", &["a.b", "a.b.c", "a.b.d"]),
             ("from a import(b)\n", &["a", "a.b"]),
             // Relative imports are skipped.
@@ -848,6 +852,113 @@ mod tests {
             // No case of the table reaches a bound.
             assert!(!cut(src), "{src:?}");
         }
+    }
+
+    /// R85: a list in parentheses is read across lines until its `)`, with
+    /// comments, blank lines, a trailing comma and aliases, and a backslash
+    /// before a line end goes on to the next line.
+    #[test]
+    fn a_parenthesized_list_is_read_across_lines() {
+        let table: &[(&str, &[&str])] = &[
+            (
+                "from a import (  # lead\n    b,  # one\n    # whole line\n    c as d,  # two\n)\nimport z\n",
+                &["a", "a.b", "a.c", "z"],
+            ),
+            (
+                "from a import (\n\n    b,\n\n    c\n\n)\n",
+                &["a", "a.b", "a.c"],
+            ),
+            ("from a import (b, c,)\n", &["a", "a.b", "a.c"]),
+            (
+                "from a import (\r\n    b,\r\n    c,\r\n)\r\nimport z\r\n",
+                &["a", "a.b", "a.c", "z"],
+            ),
+            (
+                "from a import (\r    b,\r    c,\r)\rimport z\r",
+                &["a", "a.b", "a.c", "z"],
+            ),
+            (
+                "from a import (b as\n    x,\n    c)\n",
+                &["a", "a.b", "a.c"],
+            ),
+            ("from a import (b)\nimport z\n", &["a", "a.b", "z"]),
+            // The list ends at its `)`: what follows is another statement.
+            ("from a import (b)\nc\nimport z\n", &["a", "a.b", "z"]),
+            // A backslash before a line end continues the statement.
+            ("import a, \\\n    b\n", &["a", "b"]),
+            ("import \\\n    a\n", &["a"]),
+            (
+                "from a import b, \\\n    c, \\\n    d\n",
+                &["a", "a.b", "a.c", "a.d"],
+            ),
+            ("from \\\n    a import b\n", &["a", "a.b"]),
+            ("from a import \\\r\n    b\r\n", &["a", "a.b"]),
+            // A backslash that is not before a line end is no continuation.
+            ("import a \\ b\nimport z\n", &["a", "z"]),
+            ("import a, \\", &["a"]),
+        ];
+        for (src, want) in table {
+            assert_eq!(imports(src), strs(want), "{src:?}");
+            assert!(!cut(src), "{src:?}");
+        }
+    }
+
+    /// A `(` that does not close before the end of the file says so: the flag is
+    /// the caller's `imports_truncated`. The names read so far are kept.
+    #[test]
+    fn a_parenthesis_that_never_closes_is_a_cut() {
+        let table: &[(&str, &[&str])] = &[
+            ("from a import (b,\n", &["a", "a.b"]),
+            ("from a import (\n", &["a"]),
+            ("from a import (", &["a"]),
+            ("from a import (b,\n    c  # no end\n", &["a", "a.b", "a.c"]),
+            ("from a import (b c)\n", &["a", "a.b"]),
+        ];
+        for (src, want) in table {
+            assert_eq!(imports(src), strs(want), "{src:?}");
+            assert!(cut(src), "{src:?}");
+        }
+        // The same lists, closed, are not a cut.
+        assert!(!cut("from a import (b,\n)\n"));
+        assert!(!cut("from a import (b,\n    c)\n"));
+    }
+
+    /// The bounds hold across lines: 4,096 physical lines for a file (each line
+    /// of a list or of a backslash continuation counts), and 256 names for a
+    /// statement.
+    #[test]
+    fn the_line_and_name_bounds_hold_across_lines() {
+        // The first line of the statement is one, and each line end crossed is
+        // one more: `K` blank lines are 1 + K.
+        let blank = |k: usize| format!("from a import ({}b)\n", "\n".repeat(k));
+        assert_eq!(imports(&blank(MAX_IMPORT_LINES - 1)), strs(&["a", "a.b"]));
+        assert!(!cut(&blank(MAX_IMPORT_LINES - 1)));
+        assert_eq!(imports(&blank(MAX_IMPORT_LINES)), strs(&["a"]));
+        assert!(cut(&blank(MAX_IMPORT_LINES)));
+        let slashes = |k: usize| format!("import a,{}b\n", "\\\n".repeat(k));
+        assert_eq!(imports(&slashes(MAX_IMPORT_LINES - 1)), strs(&["a", "b"]));
+        assert!(!cut(&slashes(MAX_IMPORT_LINES - 1)));
+        assert_eq!(imports(&slashes(MAX_IMPORT_LINES)), strs(&["a"]));
+        assert!(cut(&slashes(MAX_IMPORT_LINES)));
+        // Lines of an earlier statement count too.
+        let both = format!("{}{}", "import a\n".repeat(4_000), blank(100));
+        assert_eq!(imports(&both).len(), 4_000);
+        assert!(cut(&both));
+        // 300 names over 300 lines: the module and 255 items.
+        let list: String = (0..300).map(|i| format!("    a{i},\n")).collect();
+        let src = format!("from m import (\n{list})\n");
+        let got = imports(&src);
+        assert_eq!(got.len(), MAX_NAMES_PER_LINE);
+        assert_eq!(got[255], "m.a254");
+        assert!(cut(&src));
+        // The count is per statement: the next one starts again.
+        let two = format!("{src}import b\n");
+        assert_eq!(imports(&two).len(), MAX_NAMES_PER_LINE + 1);
+        // 1 MiB of nothing but line ends inside an open list: bounded.
+        let src = format!("from a import ({}", "\n".repeat(1 << 20));
+        let got = within("1 MiB of line ends", move || python_imports(src.as_bytes()));
+        assert_eq!(got.0, vec![b"a".to_vec()]);
+        assert!(got.1);
     }
 
     /// An import that sits in a docstring is accepted: the scan reads lines and
