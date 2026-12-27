@@ -245,13 +245,9 @@ pub struct Coverage {
 }
 
 /// The tiers `Coverage::checked` may name (R83), sorted.
-// Read by the stage of Tasks 38 and 39 and by `graph_coverage` (Task 40).
-#[allow(dead_code)]
 pub(crate) const COVERAGE_CHECKED: [&str; 3] = ["import", "in_file", "name"];
 
 /// The reasons `Coverage::incomplete` may name (R83), sorted.
-// Read by the stage of Tasks 38 and 39 and by `graph_coverage` (Task 40).
-#[allow(dead_code)]
 pub(crate) const COVERAGE_INCOMPLETE: [&str; 8] = [
     "bad_object",
     "dir_entries",

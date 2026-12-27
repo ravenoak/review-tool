@@ -184,7 +184,11 @@ fn independent_checks_with_lock_cap(
     // After `check_files`: a file that lost its hunks to a claim is refused there
     // first, with the code it always had.
     check_parse_reasons(model)?;
-    check_classification(repo, model, opts, &content)
+    check_classification(repo, model, opts, &content)?;
+    // Last of the model-only checks: `coverage` is judged against the files, the
+    // hunks and the reasons that the checks above have vouched for, and a model
+    // that fails one of them says that code first.
+    graph_checks::check_coverage(model)
 }
 
 /// Step 5: the rule sources, the tiers, the flags and `config.error` (R40 to
@@ -2046,6 +2050,9 @@ mod tests {
         };
         m.not_analyzed.push(entry);
         m.not_analyzed.sort_by(|a, b| a.path.cmp(&b.path));
+        // A file with a reason has no `coverage` (R83, `graph_coverage`): the
+        // engine never gives it one, so a claim that is well formed clears it.
+        m.files[file].coverage = None;
     }
 
     /// The file's line hunks replaced by its one zero-line hunk.

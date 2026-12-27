@@ -16,18 +16,20 @@
 //! really has, and whether a line that holds the name of a symbol is a use of it.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::changes::MAX_PATH_BYTES;
 use crate::escape_text;
+use crate::model::ContentKind;
 use crate::model::governs::MAX_DOCS_PER_HUNK;
 use crate::model::graph::{
-    DocState, Edge, EdgeKind, Language, MAX_COVERS_EDGES, MAX_COVERS_PER_HUNK, MAX_NAME_BYTES,
-    MAX_SYMBOL_EDGES, MAX_SYMBOL_NODES, MAX_TEST_NODES, Node, NodeKind, Span, SpanSide, SymKind,
-    SymbolFields, doc_id, provenance_allowed, span_side, symbol_id,
+    COVERAGE_CHECKED, COVERAGE_INCOMPLETE, DocState, Edge, EdgeKind, Language, MAX_COVERS_EDGES,
+    MAX_COVERS_PER_HUNK, MAX_NAME_BYTES, MAX_SYMBOL_EDGES, MAX_SYMBOL_NODES, MAX_TEST_NODES, Node,
+    NodeKind, Span, SpanSide, SymKind, SymbolFields, TestKind, doc_id, provenance_allowed,
+    span_side, symbol_id, test_id,
 };
 use crate::model::items::{MAX_EVIDENCE_ITEMS, MAX_MOVE_ITEMS, trimmed_lines};
 use crate::model::uses::{MAX_EDGES_PER_NODE_DIR, MAX_EVIDENCE_SITES};
@@ -146,7 +148,8 @@ fn inside(s: &Span, h: &ModelHunk) -> bool {
 
 /// The checks that read the model alone: `graph_order`, `graph_self_edge`,
 /// `graph_provenance`, `graph_endpoint`, `graph_span`, `graph_edge_count`,
-/// `graph_doc` and `graph_symbol`.
+/// `graph_doc`, `graph_symbol` and `graph_test_node`. `graph_coverage` is
+/// `check_coverage`, which runs after the checks of the files.
 ///
 /// Linear in the nodes, the edges and their spans, each of which is bounded
 /// before it is walked. The work holds no allocation sized by a model value but
@@ -177,13 +180,22 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
     // No more symbol nodes of a kind than the engine makes (R77), counted before
     // any node is read: there is one pass over the nodes, none of which is
     // decoded.
-    let (mut changed, mut affected) = (0usize, 0usize);
+    let (mut changed, mut affected, mut tests) = (0usize, 0usize, 0usize);
     for n in nodes {
         match n.kind {
             NodeKind::ChangedSymbol => changed += 1,
             NodeKind::AffectedSymbol => affected += 1,
-            NodeKind::Doc | NodeKind::Test => {}
+            NodeKind::Test => tests += 1,
+            NodeKind::Doc => {}
         }
+    }
+    // The test nodes too (R82, R86): at most `MAX_TEST_NODES`, counted before any
+    // node is decoded.
+    if tests > MAX_TEST_NODES {
+        return Err(fail(
+            "graph_test_node",
+            format!("{tests} test nodes, at most {MAX_TEST_NODES}"),
+        ));
     }
     for (count, what) in [(changed, "changed_symbol"), (affected, "affected_symbol")] {
         if count > MAX_SYMBOL_NODES {
@@ -371,6 +383,18 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
             continue;
         }
 
+        // A `likely_covers` edge shows the one span of the hunk it runs into, and
+        // its total is one (R82, R86).
+        if likely && (spans != 1 || e.evidence_total != 1) {
+            return Err(fail(
+                "graph_span",
+                format!(
+                    "edge {i}: likely_covers has {spans} spans, total {}, wants one of one",
+                    e.evidence_total
+                ),
+            ));
+        }
+
         // Evidence.
         let moved = e.kind == EdgeKind::MovedFrom;
         if spans == 0 || (moved && spans % 2 != 0) {
@@ -465,13 +489,20 @@ impl<'a> Homes<'a> {
 /// adds its own name, so twice the bound is more than any node holds. A `doc`
 /// node's id is the hash of its path bytes, and its state follows the files
 /// (R72). A symbol node has its R77 fields, and its state is one of the symbol
-/// ones; `check_symbol` takes it from there.
+/// ones; `check_symbol` takes it from there. A test node has its own code and its
+/// own checks, `check_test_node`.
 fn check_docs(model: &Model, used: &[bool]) -> Result<(), Error> {
     if model.nodes.is_empty() {
         return Ok(());
     }
     let homes = Homes::new(model);
     for (i, n) in model.nodes.iter().enumerate() {
+        if n.kind == NodeKind::Test {
+            // R82, R86: the fields, the id, the state and the path of a test node.
+            // They have a code of their own, so none of the checks below runs.
+            check_test_node(model, &homes, i, n, used.get(i).copied().unwrap_or(false))?;
+            continue;
+        }
         let bad = |what: &str| fail("graph_doc", format!("node {i}: {what}"));
         if !used.get(i).copied().unwrap_or(false) {
             return Err(bad("no edge"));
@@ -484,21 +515,6 @@ fn check_docs(model: &Model, used: &[bool]) -> Result<(), Error> {
         };
         if n.path != escape_text(&bytes) {
             return Err(bad("path"));
-        }
-        if n.kind == NodeKind::Test {
-            // R82: a test node has no symbol fields, and is `unchanged`, `modified`
-            // or `added` (a deleted test file is not at the head, so it is no
-            // test). The id, the kind of the node and the rest are `graph_test_node`
-            // (Task 40); the recompute judges what should exist.
-            if n.symbol.is_some()
-                || !matches!(
-                    n.state,
-                    DocState::Unchanged | DocState::Modified | DocState::Added
-                )
-            {
-                return Err(bad("test node"));
-            }
-            continue;
         }
         if n.kind != NodeKind::Doc {
             // A changed symbol is `added`, `modified` or `removed`, an affected
@@ -533,6 +549,217 @@ fn check_docs(model: &Model, used: &[bool]) -> Result<(), Error> {
         };
         if n.state != state {
             return Err(bad("state"));
+        }
+    }
+    Ok(())
+}
+
+/// `graph_test_node`, from the model alone (R82, R86). A test node is used by an
+/// edge, has no symbol fields, and its state is `unchanged`, `modified` or
+/// `added`: a deleted test file is no test at the head. The hex of its path is
+/// bounded before it is decoded, as for a doc, and its text is the escape of the
+/// bytes (I3). Its id is the hash of its own fields for one of the two kinds: the
+/// kind is not in the node, so the check hashes the path under each and takes the
+/// one that matches. Then the kind says where the path may be: the in-file tests
+/// of a source file are at the path of a changed file, and a test file is at no
+/// path that the model lists as deleted. Whether the test node should exist at
+/// all is the recompute's to say.
+fn check_test_node(
+    model: &Model,
+    homes: &Homes,
+    i: usize,
+    n: &Node,
+    used: bool,
+) -> Result<(), Error> {
+    let bad = |what: &str| fail("graph_test_node", format!("node {i}: {what}"));
+    if !used {
+        return Err(bad("no edge"));
+    }
+    if n.symbol.is_some() {
+        return Err(bad("symbol fields"));
+    }
+    if !matches!(
+        n.state,
+        DocState::Unchanged | DocState::Modified | DocState::Added
+    ) {
+        return Err(bad("state"));
+    }
+    if n.path_bytes_hex.len() > 2 * MAX_NODE_PATH_BYTES {
+        return Err(bad("path_bytes_hex"));
+    }
+    let Some(bytes) = unhex(&n.path_bytes_hex).filter(|b| !b.is_empty()) else {
+        return Err(bad("path_bytes_hex"));
+    };
+    if n.path != escape_text(&bytes) {
+        return Err(bad("path"));
+    }
+    let kind = if n.id == test_id(TestKind::File, &bytes) {
+        TestKind::File
+    } else if n.id == test_id(TestKind::InFile, &bytes) {
+        TestKind::InFile
+    } else {
+        return Err(bad("id"));
+    };
+    match kind {
+        TestKind::InFile => {
+            // The head side of a source file that changed: its new path.
+            if !homes.new.contains_key(n.path_bytes_hex.as_str()) {
+                return Err(bad("in-file path is not a changed file"));
+            }
+        }
+        TestKind::File => {
+            let deleted = homes
+                .old
+                .get(n.path_bytes_hex.as_str())
+                .and_then(|&k| model.files.get(k))
+                .is_some_and(|f| f.status == "deleted");
+            if deleted {
+                return Err(bad("path is a deleted file"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `graph_coverage`, from the model alone (R83, R86). For each file:
+///
+/// - It has `coverage` only if it could have had it: it has a new path, the path
+///   is Rust or Python, the content kind of its hunks is `code`, and
+///   `not_analyzed` gives it no reason. A file without `coverage` has no
+///   `likely_covers` edge into its hunks.
+/// - `checked` and `incomplete` are at most as long as their closed sets (read
+///   before either is walked), in the set, sorted and without repeats. `checked`
+///   is the two tiers of the language: `["in_file", "name"]` for Rust and
+///   `["import", "name"]` for Python. `incomplete` has `import_unsupported` for a
+///   Rust file (its imports are never read) and not for a Python file.
+/// - `links` is at most 16 (the cap of a source file) and equals the number of
+///   distinct test nodes that have a `likely_covers` edge into a hunk of the
+///   file.
+///
+/// It runs after `check_graph` (the edges and the nodes are well formed: each
+/// edge ends at a hunk) and after the checks of the files and of their
+/// classification, so a model that lost its hunks to a claim is refused there
+/// first, with the code it always had. What a file's `incomplete` should hold
+/// beyond that, and whether a link should exist, is the recompute's. The loops
+/// are over the files, the hunks and the edges of the model, which steps 1 and
+/// `check_graph` have bounded, and over lists whose length is read first.
+pub(super) fn check_coverage(model: &Model) -> Result<(), Error> {
+    // The test nodes that link each file: one pair for each (file, test node), at
+    // most one for each edge.
+    let by_id: HashMap<&str, usize> = model
+        .hunks
+        .iter()
+        .map(|h| (h.id.as_str(), h.file))
+        .collect();
+    let mut linked: HashSet<(usize, &str)> = HashSet::new();
+    for e in model
+        .edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::LikelyCovers)
+    {
+        if let Some(&file) = by_id.get(e.to.as_str()) {
+            linked.insert((file, e.from.as_str()));
+        }
+    }
+    let mut links = vec![0usize; model.files.len()];
+    for &(file, _) in &linked {
+        if let Some(n) = links.get_mut(file) {
+            *n += 1;
+        }
+    }
+    // The content kind of each file, from its first hunk (the engine's own
+    // rule), and whether `not_analyzed` gives it a reason.
+    let mut code = vec![false; model.files.len()];
+    let mut seen = vec![false; model.files.len()];
+    for h in &model.hunks {
+        if let (Some(c), Some(done)) = (code.get_mut(h.file), seen.get_mut(h.file))
+            && !std::mem::replace(done, true)
+        {
+            *c = h.content_kind == ContentKind::Code;
+        }
+    }
+    let mut reason = vec![false; model.files.len()];
+    for n in &model.not_analyzed {
+        if let Some(r) = reason.get_mut(n.file) {
+            *r = true;
+        }
+    }
+    for (i, f) in model.files.iter().enumerate() {
+        let bad = |what: &str| fail("graph_coverage", format!("file {i}: {what}"));
+        let linking = links.get(i).copied().unwrap_or(0);
+        let Some(c) = &f.coverage else {
+            if linking > 0 {
+                return Err(bad("no coverage, and a test node links it"));
+            }
+            continue;
+        };
+        // The language of the new path (R57), which a file that is deleted lacks.
+        let Some(hex) = f.new_path_bytes_hex.as_deref() else {
+            return Err(bad("no new path"));
+        };
+        if hex.len() > 2 * MAX_PATH_BYTES {
+            return Err(bad("path_bytes_hex"));
+        }
+        let lang = unhex(hex).and_then(|p| language_for_path(&p));
+        let Some(lang) = lang else {
+            return Err(bad("not a Rust or Python path"));
+        };
+        if !code.get(i).copied().unwrap_or(false) {
+            return Err(bad("content kind is not code"));
+        }
+        if reason.get(i).copied().unwrap_or(false) {
+            return Err(bad("not analyzed, and it has coverage"));
+        }
+        for (list, set, what) in [
+            (&c.checked, &COVERAGE_CHECKED[..], "checked"),
+            (&c.incomplete, &COVERAGE_INCOMPLETE[..], "incomplete"),
+        ] {
+            if list.len() > set.len() {
+                return Err(bad(&format!(
+                    "{what}, {} entries, at most {}",
+                    list.len(),
+                    set.len()
+                )));
+            }
+            if !list.windows(2).all(|w| w[0] < w[1])
+                || !list.iter().all(|c| set.contains(&c.as_str()))
+            {
+                return Err(bad(&format!("{what} is not sorted, known and unique")));
+            }
+        }
+        let tiers: &[&str] = match lang {
+            Language::Rust => &["in_file", "name"],
+            Language::Python => &["import", "name"],
+        };
+        if !c
+            .checked
+            .iter()
+            .map(String::as_str)
+            .eq(tiers.iter().copied())
+        {
+            return Err(bad("checked is not the tiers of its language"));
+        }
+        let unsupported = c.incomplete.iter().any(|r| r == "import_unsupported");
+        match lang {
+            Language::Rust if !unsupported => {
+                return Err(bad("a Rust file says import_unsupported"));
+            }
+            Language::Python if unsupported => {
+                return Err(bad("a Python file does not say import_unsupported"));
+            }
+            _ => {}
+        }
+        if c.links > MAX_COVERS_PER_HUNK {
+            return Err(bad(&format!(
+                "links {}, at most {MAX_COVERS_PER_HUNK}",
+                c.links
+            )));
+        }
+        if c.links != linking {
+            return Err(bad(&format!(
+                "links {}, test nodes that link it {linking}",
+                c.links
+            )));
         }
     }
     Ok(())

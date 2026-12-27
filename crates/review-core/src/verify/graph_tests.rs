@@ -3348,7 +3348,7 @@ fn an_honest_coverage_passes_and_so_do_the_sets_of_the_other_tiers() {
     let m = recoverage(&f.m, "src/a.rs", |c| {
         c.incomplete = strs(&["bad_object", "import_unsupported", "tests_truncated"]);
     });
-    graph_only(&m).expect("sorted and known");
+    graph_checks::check_coverage(&m).expect("sorted and known");
 }
 
 #[test]
