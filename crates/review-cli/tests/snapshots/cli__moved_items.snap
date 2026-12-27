@@ -32,7 +32,17 @@ expression: redact(out.stdout_text())
       "new_mode": "100644",
       "old_oid": "6870e16bd024bb22403b3b2a0ee9b64daca788de",
       "new_oid": "0803314f700088b91cc2021c891af30d19878712",
-      "similarity_percent": null
+      "similarity_percent": null,
+      "coverage": {
+        "checked": [
+          "in_file",
+          "name"
+        ],
+        "incomplete": [
+          "import_unsupported"
+        ],
+        "links": 0
+      }
     },
     {
       "status": "modified",
@@ -44,7 +54,17 @@ expression: redact(out.stdout_text())
       "new_mode": "100644",
       "old_oid": "a6c94a91ebd1f55d09326857d6f93bbc6ac97dc7",
       "new_oid": "ec6b60f9e55f2f4af92a1d679a4e8606748134fa",
-      "similarity_percent": null
+      "similarity_percent": null,
+      "coverage": {
+        "checked": [
+          "in_file",
+          "name"
+        ],
+        "incomplete": [
+          "import_unsupported"
+        ],
+        "links": 0
+      }
     },
     {
       "status": "modified",
@@ -56,7 +76,17 @@ expression: redact(out.stdout_text())
       "new_mode": "100644",
       "old_oid": "b08d8bb2d6efebdfd620323dcde9dcf06eabfd2d",
       "new_oid": "2dff36cb49ebe3763b47e1908a148ec2beddb2c0",
-      "similarity_percent": null
+      "similarity_percent": null,
+      "coverage": {
+        "checked": [
+          "in_file",
+          "name"
+        ],
+        "incomplete": [
+          "import_unsupported"
+        ],
+        "links": 0
+      }
     },
     {
       "status": "modified",
@@ -80,7 +110,16 @@ expression: redact(out.stdout_text())
       "new_mode": "100644",
       "old_oid": "7071d61831b5dad3892b8cb2efa5e66e4ba13682",
       "new_oid": "d095ffe89d04823b28c6928cdcdf4807afffbe8d",
-      "similarity_percent": null
+      "similarity_percent": null,
+      "coverage": {
+        "checked": [
+          "name"
+        ],
+        "incomplete": [
+          "import_unsupported"
+        ],
+        "links": 0
+      }
     },
     {
       "status": "modified",
@@ -92,7 +131,16 @@ expression: redact(out.stdout_text())
       "new_mode": "100644",
       "old_oid": "1cc42b89182d3eb445bf5a9b4dd4854d77b82bf7",
       "new_oid": "c21ec576b3ac6cbf2114fe7334a86464e236a524",
-      "similarity_percent": null
+      "similarity_percent": null,
+      "coverage": {
+        "checked": [
+          "name"
+        ],
+        "incomplete": [
+          "import_unsupported"
+        ],
+        "links": 0
+      }
     },
     {
       "status": "modified",
@@ -104,7 +152,17 @@ expression: redact(out.stdout_text())
       "new_mode": "100644",
       "old_oid": "ef4e5fc8c504e12be9b92c47acd6e68b65b1cec5",
       "new_oid": "a5a778cb6bf764c7167a79d7811ee6ed92f5992c",
-      "similarity_percent": null
+      "similarity_percent": null,
+      "coverage": {
+        "checked": [
+          "in_file",
+          "name"
+        ],
+        "incomplete": [
+          "import_unsupported"
+        ],
+        "links": 0
+      }
     },
     {
       "status": "modified",
@@ -116,7 +174,17 @@ expression: redact(out.stdout_text())
       "new_mode": "100644",
       "old_oid": "8c7748879285440bb83591b4a9c9b7bc7077e083",
       "new_oid": "f8aad717e898d4ee488e8eddb6071906904f3efd",
-      "similarity_percent": null
+      "similarity_percent": null,
+      "coverage": {
+        "checked": [
+          "in_file",
+          "name"
+        ],
+        "incomplete": [
+          "import_unsupported"
+        ],
+        "links": 0
+      }
     },
     {
       "status": "modified",
@@ -128,7 +196,17 @@ expression: redact(out.stdout_text())
       "new_mode": "100644",
       "old_oid": "e54a4d13b93d5cc97c2f317145236a64cb4777e1",
       "new_oid": "0c28dc82390959ffc14dbf29f4f9439eb43fc8a2",
-      "similarity_percent": null
+      "similarity_percent": null,
+      "coverage": {
+        "checked": [
+          "in_file",
+          "name"
+        ],
+        "incomplete": [
+          "import_unsupported"
+        ],
+        "links": 0
+      }
     },
     {
       "status": "modified",
@@ -140,7 +218,17 @@ expression: redact(out.stdout_text())
       "new_mode": "100644",
       "old_oid": "fcec07f66b2b4e2bc8f0e340877401ba6a80138e",
       "new_oid": "c7f5b3afdefcb1f68b2a4be9599b863d1dc4333f",
-      "similarity_percent": null
+      "similarity_percent": null,
+      "coverage": {
+        "checked": [
+          "in_file",
+          "name"
+        ],
+        "incomplete": [
+          "import_unsupported"
+        ],
+        "links": 0
+      }
     },
     {
       "status": "modified",
@@ -152,7 +240,17 @@ expression: redact(out.stdout_text())
       "new_mode": "100644",
       "old_oid": "a4ab6df6a2bc0c3ad90d24a453935f8008491e5f",
       "new_oid": "87f6e93e22c7cd5cf7e30aa4954649db811751df",
-      "similarity_percent": null
+      "similarity_percent": null,
+      "coverage": {
+        "checked": [
+          "in_file",
+          "name"
+        ],
+        "incomplete": [
+          "import_unsupported"
+        ],
+        "links": 0
+      }
     },
     {
       "status": "modified",
@@ -164,7 +262,17 @@ expression: redact(out.stdout_text())
       "new_mode": "100644",
       "old_oid": "89637400006a05546ac3d2d2cbef8e65f815acbd",
       "new_oid": "42b7b613cf58600d536b8977430cde30e5aefd88",
-      "similarity_percent": null
+      "similarity_percent": null,
+      "coverage": {
+        "checked": [
+          "in_file",
+          "name"
+        ],
+        "incomplete": [
+          "import_unsupported"
+        ],
+        "links": 0
+      }
     },
     {
       "status": "modified",
@@ -176,7 +284,17 @@ expression: redact(out.stdout_text())
       "new_mode": "100644",
       "old_oid": "e3732e0e7ef6b1418f5b0a10b6416b0a8ec0ad6f",
       "new_oid": "3f35fca1156e1512b7b3c74af90a776b2ce82426",
-      "similarity_percent": null
+      "similarity_percent": null,
+      "coverage": {
+        "checked": [
+          "in_file",
+          "name"
+        ],
+        "incomplete": [
+          "import_unsupported"
+        ],
+        "links": 0
+      }
     }
   ],
   "hunks": [

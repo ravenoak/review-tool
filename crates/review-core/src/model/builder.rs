@@ -1055,12 +1055,14 @@ pub(crate) fn build_model_inner(
             (!zero_line && language_for_path(display_path(c)) == Some(Language::Rust))
                 .then(|| match parsed.new_symbols.as_deref() {
                     Some(s) if !s.test_ranges.is_empty() || s.test_ranges_cut => Some(TestInfo {
+                        ranges: !s.test_ranges.is_empty(),
                         cut: s.test_ranges_cut,
                         inside: hunks_in_tests(&new, &s.test_ranges, &line_hunks),
                     }),
                     // The walk of the head side failed (`symbols_walk`): the
                     // test ranges are unknown, which is a cut.
                     None if parsed.symbols_walk => Some(TestInfo {
+                        ranges: false,
                         cut: true,
                         inside: Vec::new(),
                     }),

@@ -127,7 +127,7 @@ impl<'a> Trie<'a> {
         }
     }
 
-    fn child(&mut self, parent: usize, name: &'a [u8]) -> usize {
+    pub(super) fn child(&mut self, parent: usize, name: &'a [u8]) -> usize {
         if let Some(&id) = self.index.get(&(parent, name)) {
             return id;
         }

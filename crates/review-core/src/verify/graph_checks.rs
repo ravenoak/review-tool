@@ -26,8 +26,8 @@ use crate::escape_text;
 use crate::model::governs::MAX_DOCS_PER_HUNK;
 use crate::model::graph::{
     DocState, Edge, EdgeKind, Language, MAX_COVERS_EDGES, MAX_COVERS_PER_HUNK, MAX_NAME_BYTES,
-    MAX_SYMBOL_EDGES, MAX_SYMBOL_NODES, Node, NodeKind, Span, SpanSide, SymKind, SymbolFields,
-    doc_id, provenance_allowed, span_side, symbol_id,
+    MAX_SYMBOL_EDGES, MAX_SYMBOL_NODES, MAX_TEST_NODES, Node, NodeKind, Span, SpanSide, SymKind,
+    SymbolFields, doc_id, provenance_allowed, span_side, symbol_id,
 };
 use crate::model::items::{MAX_EVIDENCE_ITEMS, MAX_MOVE_ITEMS, trimmed_lines};
 use crate::model::uses::{MAX_EDGES_PER_NODE_DIR, MAX_EVIDENCE_SITES};
@@ -155,11 +155,12 @@ fn inside(s: &Span, h: &ModelHunk) -> bool {
 pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
     let (nodes, edges) = (&model.nodes, &model.edges);
 
-    // Counts first. No model has more nodes than twice the cap of a kind, and the
-    // docs that its hunks allow (R72, R77): the length alone refuses the rest,
-    // before any node is read, even to be counted.
-    let most =
-        (2 * MAX_SYMBOL_NODES).saturating_add(model.hunks.len().saturating_mul(MAX_DOCS_PER_HUNK));
+    // Counts first. No model has more nodes than twice the cap of a symbol kind,
+    // the test nodes (R82) and the docs that its hunks allow (R72, R77): the
+    // length alone refuses the rest, before any node is read, even to be counted.
+    let most = (2 * MAX_SYMBOL_NODES)
+        .saturating_add(MAX_TEST_NODES)
+        .saturating_add(model.hunks.len().saturating_mul(MAX_DOCS_PER_HUNK));
     if nodes.len() > most {
         return Err(fail(
             "graph_doc",
@@ -483,6 +484,21 @@ fn check_docs(model: &Model, used: &[bool]) -> Result<(), Error> {
         };
         if n.path != escape_text(&bytes) {
             return Err(bad("path"));
+        }
+        if n.kind == NodeKind::Test {
+            // R82: a test node has no symbol fields, and is `unchanged`, `modified`
+            // or `added` (a deleted test file is not at the head, so it is no
+            // test). The id, the kind of the node and the rest are `graph_test_node`
+            // (Task 40); the recompute judges what should exist.
+            if n.symbol.is_some()
+                || !matches!(
+                    n.state,
+                    DocState::Unchanged | DocState::Modified | DocState::Added
+                )
+            {
+                return Err(bad("test node"));
+            }
+            continue;
         }
         if n.kind != NodeKind::Doc {
             // A changed symbol is `added`, `modified` or `removed`, an affected

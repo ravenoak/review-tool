@@ -1,22 +1,98 @@
 //! The coverage stage: which test files may cover a changed source file, at the
-//! head (R82 to R84, ADR 0026). RED stub: it finds nothing.
+//! head (R82 to R84, ADR 0026).
+//!
+//! A *test node* is a test file, or the in-file tests of a source file. An edge
+//! `likely_covers` runs from a test node to each hunk of the source file it may
+//! cover, `approximate`, never `deterministic`: it says a name points at the
+//! file, not that the test runs, passes or covers a line. The stage reads the
+//! head tree through gix as data. Nothing in it is run (I2).
+//!
+//! * Files. A file gets `coverage` when its new path is Rust or Python, its
+//!   content kind is `code`, and it has no reason in `not_analyzed` (R83). A
+//!   deleted file has no new path, and a test file or a file of another
+//!   language is not asked: each of these stays in `files`, and `not_analyzed`
+//!   or its content kind says why it has no `coverage` (I6).
+//! * Directories. The directories are the ancestors of the new path of each
+//!   covered file, and their children `tests`, `test`, `benches` and
+//!   `__tests__`, and for Rust the child named like the file's stem. They are
+//!   the nodes of the `governs` trie, read in one top-down pass, one scan for
+//!   each distinct tree object, whatever directories name it (the tree-id
+//!   cache), at most `MAX_DIR_ENTRIES` entries each and `MAX_COVER_ENTRIES_TOTAL`
+//!   in all. The shallowest directories come first, so the ones a spent budget
+//!   leaves unread are the deepest. A tree is never trusted to be sorted. A name
+//!   that repeats in a directory is `bad_object`, and one entry is kept (a blob
+//!   first). A directory that is missing is empty, which is no error. A scan
+//!   keeps only the regular blobs whose names end in `.rs` or `.py`, sorted, so a
+//!   candidate is a binary search by exact name, and never a scan or a prefix.
+//!   No directory is listed in full.
+//! * What a directory says about a file. A directory that failed, was cut or was
+//!   not read for lack of budget puts `bad_object` or `dir_entries` into
+//!   `coverage.incomplete` of every file whose lookups include it: its ancestors
+//!   (the way down to a `tests` directory goes through them), their test
+//!   directories and its own stem directory. The flags are summed once for each
+//!   directory, from its parent, so a file costs one read of an array. A cut never
+//!   blocks the model.
+//! * Candidates. The rules (`coverage_rules`) give one candidate for each
+//!   ancestor. The stage asks them for the last two components of the path
+//!   and applies each `Under` candidate to each ancestor that has the test
+//!   directory, which gives the same set (a test pins it) without a list as
+//!   long as the path is deep. A candidate counts only if the head entry is a
+//!   regular blob (never a symlink, a submodule or a tree) and its object is a
+//!   blob (a lying entry is `bad_object`). A file is never its own test.
+//! * Lookups. At most `MAX_COVER_PROBES` in a model. A file that does not fit
+//!   what is left is not looked up, and neither is any later one: each says
+//!   `dir_entries`. The cost of a file is worked out from counters before any
+//!   lookup.
+//! * In-file tests (Rust). When the head side has test ranges, one test node of
+//!   kind `in_file` with the source path links each hunk of the file that is NOT
+//!   wholly inside a test range. A hunk that straddles the edge of a range has
+//!   code outside it and is linked. A hunk with lines is inside when the range
+//!   that starts at or before its first byte of code (white space at both ends
+//!   does not count) ends at or after its last. A pure deletion has no lines and
+//!   is inside when its point, the start of the line that follows it, is strictly
+//!   inside a range: a deletion before the attribute of a module, or after its
+//!   closing brace, is outside it.
+//! * Caps (R82). At most 16 test nodes for one source file, kept in the order:
+//!   name matches by path bytes, then the in-file node; a file that had more
+//!   says `tests_truncated`. At most `MAX_TEST_NODES` nodes and `min(16 * hunks,
+//!   100,000)` edges in a model; past either nothing more is made, the edges of
+//!   an unadmitted node are dropped, `graph.incomplete` says `coverage_edges`,
+//!   and a file that lost a test says `tests_truncated`, so it never reads "no
+//!   known test". A test node exists only if an edge uses it.
+//! * State of a test node. `added` if a changed file has its path as its new
+//!   path and status `added`, `modified` if one has it as its new path and its
+//!   blob changed, else `unchanged`. A deleted test file is not at the head, so
+//!   it is never found and never a node.
+//! * Output. Files are taken in order, test paths in byte order, the trees in the
+//!   order of the pass: nothing depends on a hash or on the order of a tree (I5).
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
-use super::coverage_rules::Cand;
-use super::governs::FilePaths;
-use super::graph::{Coverage, Edge, MAX_COVERS_EDGES, MAX_TEST_NODES, Node};
-use super::language::Language;
-use super::{ModelFile, ModelHunk};
-use crate::Repo;
+use super::coverage_rules::{Cand, Rel, python_candidates, rust_candidates};
+use super::governs::{FilePaths, MAX_DIR_ENTRIES, NO_PARENT, Row, Trie, one_per_name};
+use super::graph::{
+    Coverage, DocState, Edge, EdgeKind, MAX_COVERS_EDGES, MAX_COVERS_PER_HUNK, MAX_TEST_NODES,
+    Node, NodeKind, Provenance, TestKind, hex, hunk_span, test_id,
+};
+use super::language::{Language, language_for_path};
+use super::unchanged::pass_order;
+use super::whitespace::line_starts;
+use super::{ContentKind, ModelFile, ModelHunk};
 use crate::linediff::LineHunk;
+use crate::repo::MAX_TREE_BYTES;
+use crate::{EntryKind, Repo, escape_text};
 
 /// Most test nodes that cover one source file (R82).
-pub(crate) const MAX_TESTS_PER_FILE: usize = 16;
+pub(crate) const MAX_TESTS_PER_FILE: usize = MAX_COVERS_PER_HUNK;
 
 /// Most entries of directories the stage lists in one model (R84): 16 directories
-/// of the cap of one.
+/// of the cap of one. The retained names are bounded by it. A round bound, not a
+/// measured limit.
 pub(crate) const MAX_COVER_ENTRIES_TOTAL: usize = 1_048_576;
 
-/// Most lookups of a name in a directory in one model.
+/// Most lookups of a name in a directory in one model. A round bound: a lookup is
+/// a binary search, and a model with 250,000 files that each find a few directories
+/// stays under it.
 pub(crate) const MAX_COVER_PROBES: usize = 4_194_304;
 
 #[cfg(test)]
@@ -24,7 +100,7 @@ thread_local! {
     /// How many tree objects the stage listed on this thread.
     pub(crate) static LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The caps a test runs the stage with, on this thread, in place of the real
-    /// ones.
+    /// ones: a test cannot afford 20,000 nodes or 4 million entries each time.
     pub(crate) static TEST_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_TEST_NODES) };
     pub(crate) static COVER_EDGES: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_COVERS_EDGES) };
     pub(crate) static ENTRIES_TOTAL: std::cell::Cell<usize> =
@@ -32,9 +108,42 @@ thread_local! {
     pub(crate) static PROBES_TOTAL: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_COVER_PROBES) };
 }
 
+fn node_cap() -> usize {
+    #[cfg(test)]
+    return TEST_NODES.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    MAX_TEST_NODES
+}
+
+/// The most edges: `min(16 * hunks, 100,000)`.
+fn edge_cap(hunks: usize) -> usize {
+    let cap = hunks.saturating_mul(MAX_COVERS_PER_HUNK);
+    #[cfg(test)]
+    return cap.min(COVER_EDGES.with(std::cell::Cell::get));
+    #[cfg(not(test))]
+    cap.min(MAX_COVERS_EDGES)
+}
+
+fn entries_total() -> usize {
+    #[cfg(test)]
+    return ENTRIES_TOTAL.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    MAX_COVER_ENTRIES_TOTAL
+}
+
+fn probes_total() -> usize {
+    #[cfg(test)]
+    return PROBES_TOTAL.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    MAX_COVER_PROBES
+}
+
 /// What the builder knows about the tests inside one Rust file (R84).
 pub(crate) struct TestInfo {
-    /// The head side had more test items than the ranges hold, or its walk failed.
+    /// The head side has at least one test range.
+    pub ranges: bool,
+    /// The head side had more test items than the ranges hold, or its walk failed:
+    /// `test_ranges_truncated`.
     pub cut: bool,
     /// For each hunk of the file, in order: it lies wholly in a test range.
     pub inside: Vec<bool>,
@@ -43,45 +152,618 @@ pub(crate) struct TestInfo {
 pub(crate) struct CoverIn<'a> {
     pub repo: &'a Repo,
     pub head: gix::ObjectId,
+    /// The old and the new path of each file.
     pub paths: &'a [FilePaths<'a>],
     pub files: &'a [ModelFile],
     pub hunks: &'a [ModelHunk],
+    /// For each file: it has a reason in `not_analyzed`.
     pub has_reason: &'a [bool],
+    /// For each file: the test facts of its head side (Rust only).
     pub tests: &'a [Option<TestInfo>],
 }
 
 pub(crate) struct CoverOut {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
+    /// By file index.
     pub coverage: Vec<Option<Coverage>>,
+    /// `graph.incomplete` codes: `coverage_edges`.
     pub incomplete: Vec<&'static str>,
 }
 
-/// The hunks of a file that lie wholly in a test range.
-pub(crate) fn hunks_in_tests(_src: &[u8], _ranges: &[(u32, u32)], hunks: &[LineHunk]) -> Vec<bool> {
-    vec![false; hunks.len()]
+/// The hunks of a file that lie wholly in a test range, one answer for each hunk
+/// (see the module comment). `src` is the head side of the file, `ranges` are the
+/// byte ranges of its test items, in order and disjoint, and each hunk's new side
+/// is the one that is read. No input panics.
+pub(crate) fn hunks_in_tests(src: &[u8], ranges: &[(u32, u32)], hunks: &[LineHunk]) -> Vec<bool> {
+    if ranges.is_empty() {
+        return vec![false; hunks.len()];
+    }
+    let starts = line_starts(src);
+    let at = |line: usize| {
+        starts
+            .get(line)
+            .map_or(src.len(), |&s| usize::try_from(s).unwrap_or(src.len()))
+            .min(src.len())
+    };
+    let end_of = |i: usize| usize::try_from(ranges[i].1).unwrap_or(usize::MAX);
+    hunks
+        .iter()
+        .map(|h| {
+            if h.new_len == 0 {
+                // A pure deletion: its point must be strictly inside a range.
+                let point = at(h.new_start);
+                let before = ranges.partition_point(|&(s, _)| (s as usize) < point);
+                return before > 0 && point < end_of(before - 1);
+            }
+            if h.new_start >= starts.len() {
+                return false;
+            }
+            let (first, last) = (at(h.new_start), at(h.new_start.saturating_add(h.new_len)));
+            let text = src.get(first..last).unwrap_or_default();
+            let lead = text.iter().take_while(|b| b.is_ascii_whitespace()).count();
+            // White space at the ends is not code; a hunk of nothing else is
+            // taken as it is.
+            let (from, to) = if lead == text.len() {
+                (first, last)
+            } else {
+                let trail = text
+                    .iter()
+                    .rev()
+                    .take_while(|b| b.is_ascii_whitespace())
+                    .count();
+                (first + lead, last - trail)
+            };
+            let start_before = ranges.partition_point(|&(s, _)| (s as usize) <= from);
+            start_before > 0 && to <= end_of(start_before - 1)
+        })
+        .collect()
 }
 
-/// The candidates of a file with the ancestors left open.
-fn templates(_lang: Language, _path: &[u8]) -> Vec<Cand> {
-    Vec::new()
+/// The test directories a source file may have in each ancestor (R84).
+const TEST_DIRS: [&[u8]; 4] = [b"tests", b"test", b"benches", b"__tests__"];
+
+/// The place of a test directory name in `TEST_DIRS`.
+fn dir_index(child: &[u8]) -> Option<usize> {
+    TEST_DIRS.iter().position(|d| *d == child)
+}
+
+/// The last two components of a path (the whole path when it has fewer).
+fn last_two(path: &[u8]) -> &[u8] {
+    let Some(last) = path.iter().rposition(|&b| b == b'/') else {
+        return path;
+    };
+    match path[..last].iter().rposition(|&b| b == b'/') {
+        Some(before) => &path[before + 1..],
+        None => path,
+    }
+}
+
+/// The candidates of a file with the ancestors left open: the rules' list for
+/// the last two components, with the `Under` candidates of depth 0 only. Each
+/// of them applies to every ancestor that has the directory (the rules repeat
+/// the same names at each depth), and the others are as the rules give them.
+fn templates(lang: Language, path: &[u8]) -> Vec<Cand> {
+    let short = last_two(path);
+    let all = match lang {
+        Language::Rust => rust_candidates(short),
+        Language::Python => python_candidates(short),
+    };
+    all.into_iter()
+        .filter(|c| !matches!(c.dir, Rel::Under { depth, .. } if depth > 0))
+        .collect()
+}
+
+/// What a directory read gave: the child trees that some directory of the trie
+/// names, and the blobs that can be a candidate.
+struct DirScan {
+    /// What the scan costs the budget: the entries it visited, at least 1, and the
+    /// size of the tree over 64 bytes.
+    charge: usize,
+    /// The tree was not a tree, did not decode or could not be read (R34).
+    failed: bool,
+    /// The tree failed, or a name occurs twice in it: `bad_object`.
+    bad: bool,
+    /// The tree has more entries than the scan could take: `dir_entries`.
+    cut: bool,
+    kids: BTreeMap<Vec<u8>, gix::ObjectId>,
+    /// The regular files named `*.rs` or `*.py`, sorted by name, a name once.
+    blobs: Vec<(Box<[u8]>, gix::ObjectId)>,
+}
+
+/// Scans tree `id` for at most `max` entries. It keeps the child trees that
+/// `child_names` names and the candidate blobs.
+fn scan_dir(repo: &Repo, id: gix::ObjectId, max: usize, child_names: &BTreeSet<&[u8]>) -> DirScan {
+    #[cfg(test)]
+    LISTINGS.with(|c| c.set(c.get() + 1));
+    let mut scan = DirScan {
+        charge: 1,
+        failed: false,
+        bad: false,
+        cut: false,
+        kids: BTreeMap::new(),
+        blobs: Vec::new(),
+    };
+    // The size is read from the header, before the tree is loaded.
+    let Some(size) = repo.tree_size(id) else {
+        scan.failed = true;
+        scan.bad = true;
+        return scan;
+    };
+    if size > MAX_TREE_BYTES {
+        // Too big to load: a cut directory, with no entries.
+        scan.failed = true;
+        scan.cut = true;
+        return scan;
+    }
+    let by_size = usize::try_from(size.div_ceil(64)).unwrap_or(usize::MAX);
+    let mut visited = 0usize;
+    // Every entry is kept for the length of the scan: a repeated name is found
+    // only by comparing all of them, whatever their kind.
+    let mut rows: Vec<Row> = Vec::new();
+    let scanned = repo.scan_tree(id, max, |name, kind, oid| {
+        visited += 1;
+        rows.push((name.to_vec(), kind, oid));
+    });
+    scan.charge = visited.max(by_size).max(1);
+    match scanned {
+        Ok(Some(more)) => scan.cut = more,
+        // A directory mode that names no tree, a tree that does not decode, or an
+        // object that cannot be read: no entries, and the model says so (R34).
+        Ok(None) | Err(_) => {
+            scan.failed = true;
+            scan.bad = true;
+            return scan;
+        }
+    }
+    let (rows, repeated) = one_per_name(rows);
+    scan.bad |= repeated;
+    for (name, kind, oid) in rows {
+        match kind {
+            EntryKind::Tree => {
+                if child_names.contains(name.as_slice()) {
+                    scan.kids.insert(name, oid);
+                }
+            }
+            // A symlink is never read and a submodule's commit is not in the
+            // object store: neither is a candidate.
+            EntryKind::Blob => {
+                if name.ends_with(b".rs") || name.ends_with(b".py") {
+                    scan.blobs.push((name.into_boxed_slice(), oid));
+                }
+            }
+            EntryKind::Link | EntryKind::Commit => {}
+        }
+    }
+    scan
+}
+
+/// The blob of `name` in a scan, by exact bytes.
+fn find(scan: &DirScan, name: &[u8]) -> Option<gix::ObjectId> {
+    scan.blobs
+        .binary_search_by(|(n, _)| n.as_ref().cmp(name))
+        .ok()
+        .map(|i| scan.blobs[i].1)
+}
+
+/// What the read of a directory said, as bits.
+const BAD: u8 = 1;
+const CUT: u8 = 2;
+
+/// A source file that is asked for tests.
+struct Source<'a> {
+    file: usize,
+    lang: Language,
+    path: &'a [u8],
+    /// The directory of the file, and, for Rust, the directory named like its stem.
+    dir: usize,
+    stem_dir: Option<usize>,
+}
+
+/// The state of a test node whose path is the new path of `file` (R82).
+fn state_of(file: &ModelFile) -> DocState {
+    if file.status == "added" {
+        DocState::Added
+    } else if file.old_oid != file.new_oid {
+        DocState::Modified
+    } else {
+        DocState::Unchanged
+    }
 }
 
 pub(crate) fn cover(input: &CoverIn<'_>) -> CoverOut {
-    let _ = (
-        MAX_TESTS_PER_FILE,
-        MAX_COVER_ENTRIES_TOTAL,
-        MAX_COVER_PROBES,
-        MAX_COVERS_EDGES,
-        MAX_TEST_NODES,
-        templates(Language::Rust, b""),
-    );
-    CoverOut {
+    let n = input.files.len();
+    let mut out = CoverOut {
         nodes: Vec::new(),
         edges: Vec::new(),
-        coverage: vec![None; input.files.len()],
+        coverage: vec![None; n],
         incomplete: Vec::new(),
+    };
+
+    // The hunks of each file: the first and the last index (a file's hunks are
+    // together; the loop below still checks each one's file).
+    let mut span: Vec<Option<(usize, usize)>> = vec![None; n];
+    for (i, h) in input.hunks.iter().enumerate() {
+        if let Some(slot) = span.get_mut(h.file) {
+            *slot = Some(slot.map_or((i, i), |(first, _)| (first, i)));
+        }
     }
+
+    // The files that are asked for tests (R83). Every `continue` here is a file
+    // that has no `coverage` by rule: it is still in `files`, and `not_analyzed`,
+    // its content kind or its language says why.
+    let mut trie = Trie::new();
+    let mut sources: Vec<Source<'_>> = Vec::new();
+    for (file, &lines) in span.iter().enumerate() {
+        // A deleted file has no new path, and is not at the head.
+        let Some(path) = input.paths.get(file).and_then(|p| p.1) else {
+            continue;
+        };
+        // Go, TypeScript, prose, config: no grammar, so no tier.
+        let Some(lang) = language_for_path(path) else {
+            continue;
+        };
+        // A file with a reason in `not_analyzed` says why it was not analyzed.
+        if input.has_reason.get(file).copied().unwrap_or(true) {
+            continue;
+        }
+        // A test file, a generated file and so on: its hunks have no
+        // `likely_covers`.
+        let Some((first, _)) = lines else {
+            continue;
+        };
+        if input.hunks[first].content_kind != ContentKind::Code {
+            continue;
+        }
+        let (dir, _) = trie.dir_of(path);
+        sources.push(Source {
+            file,
+            lang,
+            path,
+            dir,
+            stem_dir: None,
+        });
+    }
+    if sources.is_empty() {
+        return out;
+    }
+
+    // The test directories of every ancestor, and the stem directory of a Rust
+    // file. Every directory that matters is a node of the trie.
+    let dirs = trie.parent.len();
+    let none = usize::MAX;
+    let mut kids4: Vec<[usize; 4]> = vec![[none; 4]; dirs];
+    for (dir, kids) in kids4.iter_mut().enumerate() {
+        for (kid, name) in kids.iter_mut().zip(TEST_DIRS) {
+            *kid = trie.child(dir, name);
+        }
+    }
+    for s in &mut sources {
+        if s.lang != Language::Rust {
+            continue;
+        }
+        // The last component of the path, which `dir_of` has already walked.
+        let last = s.path.rsplit(|&b| b == b'/').next().unwrap_or_default();
+        // The rules name the directory by its stem, a prefix of the file name.
+        let stem = templates(s.lang, s.path)
+            .into_iter()
+            .find_map(|c| match c.dir {
+                Rel::Child(name) => Some(name),
+                _ => None,
+            });
+        if let Some(name) = stem
+            && last.get(..name.len()) == Some(&name[..])
+        {
+            s.stem_dir = Some(trie.child(s.dir, &last[..name.len()]));
+        }
+    }
+
+    // One top-down pass, one scan for each distinct tree object.
+    let count = trie.parent.len();
+    let child_names: BTreeSet<&[u8]> = trie.name.iter().skip(1).copied().collect();
+    let mut tree: Vec<Option<gix::ObjectId>> = vec![None; count];
+    let mut own: Vec<u8> = vec![0; count];
+    match input.repo.tree_id_of(input.head) {
+        Ok(root) => tree[0] = Some(root),
+        // The head has no tree we can read: every file says so.
+        Err(_) => own[0] |= BAD,
+    }
+    let mut scan_of: Vec<Option<Rc<DirScan>>> = vec![None; count];
+    let mut scans: BTreeMap<gix::ObjectId, Rc<DirScan>> = BTreeMap::new();
+    let mut budget = entries_total();
+    for dir in pass_order(&trie) {
+        // A directory that is not there (or that the read of its parent did not
+        // find) is empty. That is no error and nothing is said.
+        let Some(id) = tree[dir] else { continue };
+        let scan = if let Some(done) = scans.get(&id) {
+            Rc::clone(done)
+        } else {
+            // The budget is spent: this directory is not read, and neither are
+            // the ones under it, whose trees only a read of it would name. Every
+            // file that needs it says `dir_entries`.
+            if budget == 0 {
+                own[dir] |= CUT;
+                continue;
+            }
+            let scan = Rc::new(scan_dir(
+                input.repo,
+                id,
+                MAX_DIR_ENTRIES.min(budget),
+                &child_names,
+            ));
+            // What the scan visited is spent, whether or not it succeeded.
+            budget = budget.saturating_sub(scan.charge);
+            scans.insert(id, Rc::clone(&scan));
+            scan
+        };
+        if scan.bad {
+            own[dir] |= BAD;
+        }
+        if scan.cut {
+            own[dir] |= CUT;
+        }
+        if !scan.failed {
+            for (&(_, name), &child) in trie.index.range((dir, &[][..])..(dir + 1, &[][..])) {
+                if let Some(&oid) = scan.kids.get(name) {
+                    tree[child] = Some(oid);
+                }
+            }
+        }
+        scan_of[dir] = Some(scan);
+    }
+    drop(scans);
+    let usable = |d: usize| {
+        scan_of
+            .get(d)
+            .and_then(Option::as_ref)
+            .filter(|s| !s.failed)
+    };
+
+    // The sums over the way down from the root, taken from the parent (a parent
+    // has the smaller index): the flags of the directories a file reads, the
+    // flags of their test directories, how many ancestors have each test
+    // directory, and the nearest ancestor that has one.
+    let mut chain = vec![0u8; count];
+    let mut tests_chain = vec![0u8; count];
+    let mut have: [Vec<u32>; 4] = std::array::from_fn(|_| vec![0u32; count]);
+    let mut near = vec![none; count];
+    for d in 0..count {
+        let p = trie.parent[d];
+        let up = |v: &[u8]| if p == NO_PARENT { 0 } else { v[p] };
+        chain[d] = up(&chain) | own[d];
+        tests_chain[d] = up(&tests_chain);
+        near[d] = if p == NO_PARENT { none } else { near[p] };
+        for per_level in &mut have {
+            per_level[d] = if p == NO_PARENT { 0 } else { per_level[p] };
+        }
+        if let Some(kids) = kids4.get(d) {
+            for (k, &c) in kids.iter().enumerate() {
+                if c == none {
+                    continue;
+                }
+                tests_chain[d] |= own[c];
+                if usable(c).is_some() {
+                    have[k][d] += 1;
+                    near[d] = d;
+                }
+            }
+        }
+    }
+
+    // The files of the model by new path, for the state of a test node. Built
+    // when the first test is found.
+    let mut by_new: Option<BTreeMap<&[u8], usize>> = None;
+    // The path of a directory, once.
+    let mut dir_paths: Vec<Option<Rc<[u8]>>> = vec![None; count];
+    let (node_cap, edge_cap) = (node_cap(), edge_cap(input.hunks.len()));
+    let (mut probes_used, probes_cap) = (0usize, probes_total());
+    let mut probes_spent = false;
+    let mut admitted: BTreeSet<String> = BTreeSet::new();
+    let mut capped = false;
+
+    for s in &sources {
+        let mut flags = chain[s.dir] | tests_chain[s.dir];
+        if let Some(c) = s.stem_dir {
+            flags |= own[c];
+        }
+        let info = input.tests.get(s.file).and_then(Option::as_ref);
+        let mut hits: BTreeSet<Vec<u8>> = BTreeSet::new();
+
+        // The lookups of the file, counted before any is made.
+        let tmpl = templates(s.lang, s.path);
+        let mut needed = 0usize;
+        let mut under: Vec<(usize, &Cand)> = Vec::new();
+        for c in &tmpl {
+            match &c.dir {
+                Rel::Same => needed += usize::from(usable(s.dir).is_some()),
+                Rel::Child(_) => {
+                    needed += usize::from(s.stem_dir.is_some_and(|d| usable(d).is_some()));
+                }
+                Rel::Under { child, .. } => {
+                    if let Some(k) = dir_index(child) {
+                        needed = needed.saturating_add(have[k][s.dir] as usize);
+                        under.push((k, c));
+                    }
+                }
+            }
+        }
+        if probes_spent || probes_used.saturating_add(needed) > probes_cap {
+            // Past the budget: no lookup for this file or a later one.
+            probes_spent = true;
+            flags |= CUT;
+        } else {
+            probes_used += needed;
+            let mut lying = false;
+            let mut look = |node: usize, name: &[u8]| {
+                let Some(blob) = usable(node).and_then(|scan| find(scan, name)) else {
+                    return;
+                };
+                // An entry with a file mode must name a blob (R34).
+                if !input.repo.is_blob(blob) {
+                    lying = true;
+                    return;
+                }
+                let dir = dir_paths[node].get_or_insert_with(|| Rc::from(trie.path_of(node)));
+                let mut path = Vec::with_capacity(dir.len() + 1 + name.len());
+                path.extend_from_slice(dir);
+                if !path.is_empty() {
+                    path.push(b'/');
+                }
+                path.extend_from_slice(name);
+                // A file is not its own test. Only the first 17 paths are kept.
+                if path != s.path {
+                    hits.insert(path);
+                    if hits.len() > MAX_TESTS_PER_FILE + 1 {
+                        hits.pop_last();
+                    }
+                }
+            };
+            for c in &tmpl {
+                match &c.dir {
+                    Rel::Same => look(s.dir, &c.name),
+                    Rel::Child(_) => {
+                        if let Some(d) = s.stem_dir {
+                            look(d, &c.name);
+                        }
+                    }
+                    Rel::Under { .. } => {}
+                }
+            }
+            // The ancestors that have a test directory, nearest first.
+            let mut d = near[s.dir];
+            while d != none {
+                for &(k, c) in &under {
+                    if let Some(&kid) = kids4.get(d).map(|kids| &kids[k]) {
+                        look(kid, &c.name);
+                    }
+                }
+                d = if d == 0 || trie.parent[d] == NO_PARENT {
+                    none
+                } else {
+                    near[trie.parent[d]]
+                };
+            }
+            if lying {
+                flags |= BAD;
+            }
+        }
+
+        // The tests in order: name matches by path, then the in-file node.
+        let mut tests: Vec<(TestKind, Vec<u8>, Vec<usize>)> = Vec::new();
+        let (first, last) = span[s.file].unwrap_or((0, 0));
+        let of_file: Vec<usize> = (first..=last)
+            .filter(|&i| input.hunks.get(i).is_some_and(|h| h.file == s.file))
+            .collect();
+        for path in &hits {
+            tests.push((TestKind::File, path.clone(), of_file.clone()));
+        }
+        let mut ranges_cut = false;
+        if let Some(info) = info {
+            ranges_cut = info.cut;
+            if info.ranges {
+                let outside: Vec<usize> = of_file
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| !info.inside.get(j).copied().unwrap_or(false))
+                    .map(|(_, &i)| i)
+                    .collect();
+                if !outside.is_empty() {
+                    tests.push((TestKind::InFile, s.path.to_vec(), outside));
+                }
+            }
+        }
+        let mut truncated = tests.len() > MAX_TESTS_PER_FILE;
+        tests.truncate(MAX_TESTS_PER_FILE);
+
+        let mut links = 0usize;
+        'tests: for (kind, path, hunk_ids) in tests {
+            let id = test_id(kind, &path);
+            let mut linked = false;
+            for i in hunk_ids {
+                let h = &input.hunks[i];
+                // Past the edge cap, or the node cap for a node that is new: no
+                // more, and the edges of a node that is not admitted are dropped.
+                if out.edges.len() >= edge_cap
+                    || (!admitted.contains(&id) && admitted.len() >= node_cap)
+                {
+                    capped = true;
+                    truncated = true;
+                    if linked {
+                        links += 1;
+                    }
+                    continue 'tests;
+                }
+                if admitted.insert(id.clone()) {
+                    let owner = match kind {
+                        TestKind::InFile => Some(s.file),
+                        TestKind::File => by_new
+                            .get_or_insert_with(|| {
+                                input
+                                    .paths
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(f, p)| Some((p.1?, f)))
+                                    .collect()
+                            })
+                            .get(path.as_slice())
+                            .copied(),
+                    };
+                    out.nodes.push(Node {
+                        kind: NodeKind::Test,
+                        id: id.clone(),
+                        path: escape_text(&path),
+                        path_bytes_hex: hex(&path),
+                        state: owner
+                            .and_then(|f| input.files.get(f))
+                            .map_or(DocState::Unchanged, state_of),
+                        symbol: None,
+                    });
+                }
+                out.edges.extend(Edge::new(
+                    EdgeKind::LikelyCovers,
+                    id.clone(),
+                    h.id.clone(),
+                    Provenance::Approximate,
+                    vec![hunk_span(h, input.files)],
+                    1,
+                    None,
+                ));
+                linked = true;
+            }
+            if linked {
+                links += 1;
+            }
+        }
+
+        let mut incomplete: BTreeSet<&str> = BTreeSet::new();
+        // Python imports are not read yet (Task 39), and Rust imports never are.
+        incomplete.insert("import_unsupported");
+        if flags & BAD != 0 {
+            incomplete.insert("bad_object");
+        }
+        if flags & CUT != 0 {
+            incomplete.insert("dir_entries");
+        }
+        if ranges_cut {
+            incomplete.insert("test_ranges_truncated");
+        }
+        if truncated {
+            incomplete.insert("tests_truncated");
+        }
+        let checked: &[&str] = match s.lang {
+            Language::Rust => &["in_file", "name"],
+            Language::Python => &["name"],
+        };
+        out.coverage[s.file] = Some(Coverage {
+            checked: checked.iter().map(|c| (*c).to_owned()).collect(),
+            incomplete: incomplete.into_iter().map(str::to_owned).collect(),
+            links,
+        });
+    }
+    if capped {
+        out.incomplete.push("coverage_edges");
+    }
+    out
 }
 
 #[cfg(test)]
@@ -396,10 +1078,13 @@ mod tests {
         for k in 0..=1024 {
             paths.push(format!("{}tests/a.rs", dirs(k)));
         }
+        // Each test file has its own bytes, so no two `tests` directories are one
+        // tree object (the cache would read them once).
+        let texts: Vec<String> = (0..paths.len()).map(|i| format!("// test {i}\n")).collect();
         let base: Vec<(&str, TreeEnt)> = paths
             .iter()
             .enumerate()
-            .map(|(i, p)| (p.as_str(), if i == 0 { f(OLD) } else { f(TEST) }))
+            .map(|(i, p)| (p.as_str(), if i == 0 { f(OLD) } else { f(&texts[i]) }))
             .collect();
         let s = scenario(&base, &[(paths[0].as_str(), Some(f(NEW)))]);
         let (m, listed) = with_timeout(Duration::from_secs(600), "1,024 deep", move || {

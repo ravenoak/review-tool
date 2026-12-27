@@ -1703,7 +1703,9 @@ fn the_new_incomplete_codes_are_known_and_a_removed_edge_or_node_fails_the_recom
 // is that the values agree with each other and with the path.
 
 use super::graph_checks::Caps;
-use crate::model::graph::{Language, MAX_SYMBOL_NODES, SymKind, SymbolFields, hex, symbol_id};
+use crate::model::graph::{
+    Language, MAX_SYMBOL_NODES, MAX_TEST_NODES, SymKind, SymbolFields, hex, symbol_id,
+};
 
 /// The model passes the checks of the model alone (no blob is read).
 fn graph_only(m: &Model) -> Result<(), Error> {
@@ -2609,11 +2611,12 @@ fn find_end_is_linear_on_the_input_that_makes_a_naive_search_quadratic() {
 
 #[test]
 fn a_list_of_nodes_longer_than_any_model_can_hold_is_refused_by_its_length_alone() {
-    // No model has more nodes than twice the cap of a kind and the 8 docs of each
-    // hunk. The refusal reads the length: no node is counted or decoded first. The
-    // model has no JSON reader, so 100,000 nodes are built, not 10 million.
+    // No model has more nodes than twice the cap of a symbol kind, the test nodes
+    // (R82) and the 8 docs of each hunk. The refusal reads the length: no node is
+    // counted or decoded first. The model has no JSON reader, so 100,000 nodes are
+    // built, not 10 million.
     let f = symbols();
-    let most = 2 * MAX_SYMBOL_NODES + f.m.hunks.len() * 8;
+    let most = 2 * MAX_SYMBOL_NODES + MAX_TEST_NODES + f.m.hunks.len() * 8;
     let mut m = f.m.clone();
     m.nodes = (0..100_000)
         .map(|i| forged_symbol(i, NodeKind::ChangedSymbol, DocState::Modified))

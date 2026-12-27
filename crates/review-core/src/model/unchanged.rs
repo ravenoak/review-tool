@@ -395,7 +395,7 @@ fn scan_tree_once(
 /// The directories in the order of the pass: shallowest first, and inside a
 /// depth by the order of the parent and then by name, so the order depends only
 /// on the paths, never on the order of the changed files or of a tree.
-fn pass_order(trie: &Trie<'_>) -> Vec<usize> {
+pub(super) fn pass_order(trie: &Trie<'_>) -> Vec<usize> {
     let count = trie.parent.len();
     let mut depth = vec![0usize; count];
     let mut levels: Vec<Vec<usize>> = Vec::new();

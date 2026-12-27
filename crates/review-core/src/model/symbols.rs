@@ -184,13 +184,9 @@ pub(crate) struct Symbols {
     /// of the item that follows it, in source order, disjoint (an item inside an
     /// earlier range is not listed again), at most `MAX_TEST_RANGES`. Python has
     /// none.
-    // Read by the tier-1 stage of `coverage.rs` (M1.5c Task 38).
-    #[allow(dead_code)]
     pub test_ranges: Vec<(u32, u32)>,
     /// Rust only (R83): the side had more than `MAX_TEST_RANGES` test items, so
     /// later test code may get in-file edges (`test_ranges_truncated`).
-    // Read by the tier-1 stage of `coverage.rs` (M1.5c Task 38).
-    #[allow(dead_code)]
     pub test_ranges_cut: bool,
 }
 

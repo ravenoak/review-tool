@@ -44,7 +44,16 @@ expression: redact(out.stdout_text())
       "new_mode": "100644",
       "old_oid": "9b4765cd7a2fcafda427a8d6566084dfd0024214",
       "new_oid": "65acad315ccca25416c165374a8356d5c0bbe9da",
-      "similarity_percent": null
+      "similarity_percent": null,
+      "coverage": {
+        "checked": [
+          "name"
+        ],
+        "incomplete": [
+          "import_unsupported"
+        ],
+        "links": 0
+      }
     },
     {
       "status": "modified",
@@ -56,7 +65,17 @@ expression: redact(out.stdout_text())
       "new_mode": "100644",
       "old_oid": "59949b5df74cc6bae3888e54ae5fce6c57f190de",
       "new_oid": "2195ea2fc63b5932de4ee4302753500fd77190ac",
-      "similarity_percent": null
+      "similarity_percent": null,
+      "coverage": {
+        "checked": [
+          "in_file",
+          "name"
+        ],
+        "incomplete": [
+          "import_unsupported"
+        ],
+        "links": 0
+      }
     },
     {
       "status": "modified",
@@ -68,7 +87,17 @@ expression: redact(out.stdout_text())
       "new_mode": "100644",
       "old_oid": "27a28c2b7bad62db282862d5ab89e476ae66e570",
       "new_oid": "e447c1fbe1bd592324882c1a923cdc411c570766",
-      "similarity_percent": null
+      "similarity_percent": null,
+      "coverage": {
+        "checked": [
+          "in_file",
+          "name"
+        ],
+        "incomplete": [
+          "import_unsupported"
+        ],
+        "links": 0
+      }
     },
     {
       "status": "modified",
@@ -92,7 +121,17 @@ expression: redact(out.stdout_text())
       "new_mode": "100644",
       "old_oid": "27a28c2b7bad62db282862d5ab89e476ae66e570",
       "new_oid": "59c30db5223d5caf756e8761acfc9ae2c8caf6ac",
-      "similarity_percent": null
+      "similarity_percent": null,
+      "coverage": {
+        "checked": [
+          "in_file",
+          "name"
+        ],
+        "incomplete": [
+          "import_unsupported"
+        ],
+        "links": 0
+      }
     }
   ],
   "hunks": [
