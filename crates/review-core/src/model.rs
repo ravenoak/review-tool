@@ -349,9 +349,11 @@ mod tests {
         });
         let json = serde_json::to_string(&f).expect("json");
         // After `similarity_percent`, in the order checked, incomplete, links.
+        // The old key name, `coverage`, is gone (R94): it read as line coverage.
+        assert!(!json.contains(r#""coverage""#), "{json}");
         assert!(
             json.ends_with(
-                r#""similarity_percent":null,"coverage":{"checked":["in_file","name"],"incomplete":["import_unsupported"],"links":2}}"#
+                r#""similarity_percent":null,"test_links":{"checked":["in_file","name"],"incomplete":["import_unsupported"],"links":2}}"#
             ),
             "{json}"
         );
@@ -364,7 +366,7 @@ mod tests {
         let json = serde_json::to_string(&f).expect("json");
         assert!(
             json.ends_with(
-                r#""coverage":{"checked":["import","name"],"incomplete":[],"links":0}}"#
+                r#""test_links":{"checked":["import","name"],"incomplete":[],"links":0}}"#
             ),
             "{json}"
         );

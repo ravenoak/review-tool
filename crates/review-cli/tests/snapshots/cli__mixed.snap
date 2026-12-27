@@ -57,7 +57,7 @@ expression: redact(out.stdout_text())
       "old_oid": null,
       "new_oid": "fa66fb2738ab0a3bf1c9d3b261897661de5f9d32",
       "similarity_percent": null,
-      "coverage": {
+      "test_links": {
         "checked": [
           "in_file",
           "name"

@@ -33,7 +33,7 @@ expression: redact(out.stdout_text())
       "old_oid": "41cfd25ad6b79fa1764e960694334a24a44032a6",
       "new_oid": "dec3982285f697c27303d3483e20d8255defc6e8",
       "similarity_percent": null,
-      "coverage": {
+      "test_links": {
         "checked": [
           "in_file",
           "name"
@@ -55,7 +55,7 @@ expression: redact(out.stdout_text())
       "old_oid": "6ce775667c6c96b22bc820242da19fce390f9c1c",
       "new_oid": "36c3a29440d4e9c282352f7a3bad88146b03a3c5",
       "similarity_percent": null,
-      "coverage": {
+      "test_links": {
         "checked": [
           "in_file",
           "name"
@@ -77,7 +77,7 @@ expression: redact(out.stdout_text())
       "old_oid": "16b09728af2c04b3e99a9436001b6c50968cb7d5",
       "new_oid": "ce5a02da4051420b44edbfeebfaa0d373ed4a098",
       "similarity_percent": null,
-      "coverage": {
+      "test_links": {
         "checked": [
           "in_file",
           "name"

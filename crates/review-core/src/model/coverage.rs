@@ -1205,7 +1205,7 @@ mod tests {
         // The first two in the order of the paths; the third has no node, and so
         // none of its edges.
         assert_eq!(nodes.len(), 2, "{nodes:?}");
-        assert_eq!(m.graph.incomplete, ["coverage_edges"]);
+        assert_eq!(m.graph.incomplete, ["test_link_edges"]);
         let covers: Vec<_> = m
             .edges
             .iter()
@@ -1243,7 +1243,7 @@ mod tests {
             m.nodes.iter().filter(|n| n.kind == NodeKind::Test).count(),
             2
         );
-        assert_eq!(m.graph.incomplete, ["coverage_edges"]);
+        assert_eq!(m.graph.incomplete, ["test_link_edges"]);
         assert_eq!(links(&m, "src/a.rs"), 2);
         assert_eq!(
             incomplete(&m, "src/a.rs"),
