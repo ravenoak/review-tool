@@ -1457,6 +1457,22 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_file_at_the_root_scans_the_root_and_its_paths_have_no_leading_slash() {
+        let mut repo = RepoBuilder::new();
+        repo.write("lib.rs", OLD.as_bytes());
+        repo.write("caller.rs", CALLER.as_bytes());
+        repo.write("sub/deep.rs", CALLER.as_bytes());
+        let base = repo.commit("base");
+        repo.write("lib.rs", NEW.as_bytes());
+        let head = repo.commit("head");
+        let s = Scenario { repo, base, head };
+        let (m, (listings, reads, _, _)) = counted(&s, &Options::default());
+        // Only the root: `sub/` holds no changed file.
+        assert_eq!((listings, reads), (1, 1));
+        assert_eq!(affected_paths(&m), ["caller.rs"]);
+    }
+
+    #[test]
     fn every_directory_of_a_changed_file_is_scanned_and_only_those() {
         // `a/` and `b/c/` hold changed files; `b/` and `z/` do not.
         let mut repo = RepoBuilder::new();
