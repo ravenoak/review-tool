@@ -1290,7 +1290,9 @@ fn the_edge_cap_adds_64_uses_edges_for_each_symbol_node() {
     // 3 symbol nodes, 2 hunks: 2 * 9 + 3 * 2 + 3 * 64 in all.
     let cap = f.m.hunks.len() * 9 + 3 * f.m.hunks.len() + 3 * 64;
     assert_eq!(cap, honest_edge_bound(&f.m));
-    let at = kind_at(&f.m, EdgeKind::Uses);
+    // A `defines` edge over and over: the `uses` edges are counted for each node
+    // before the order is read, and a copy of one would say `graph_edge_count`.
+    let at = kind_at(&f.m, EdgeKind::Defines);
     let mut m = f.m.clone();
     m.edges = vec![m.edges[at].clone(); cap + 1];
     let got = f.fails(&m, "graph_span");

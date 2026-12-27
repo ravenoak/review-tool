@@ -272,7 +272,7 @@ mod moves;
 mod not_analyzed;
 pub(crate) mod rules;
 mod symbols;
-mod uses;
+pub(crate) mod uses;
 mod version;
 pub(crate) mod whitespace;
 

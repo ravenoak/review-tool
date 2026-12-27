@@ -129,6 +129,9 @@ impl Pos {
     /// How many positions there are, for tables indexed by `Pos as usize`.
     pub(crate) const COUNT: usize = 4;
 
+    /// Every position, in the order of `Pos as usize`.
+    pub(crate) const ALL: [Pos; Pos::COUNT] = [Pos::Call, Pos::Type, Pos::Macro, Pos::Mention];
+
     /// Whether a use at this position can name a definition of `kind`: a call to
     /// a `struct` or a type position naming a `fn` is no edge (R78).
     pub(crate) fn fits(self, kind: SymKind) -> bool {
@@ -449,10 +452,65 @@ pub(crate) fn class_of(lang: Language, site: &Site) -> Class {
         .map_or(Other, |r| r.class)
 }
 
-/// The position of an identifier leaf (R78), by the same site as `class_of`.
+/// The position of an identifier leaf (R78), by the same site as `class_of`: a
+/// callee, a type position, the name of a macro call, or anything else. The
+/// path segment of a call (`m::f()`, `S::new()`) is a mention, because the
+/// walk cannot tell which segment is the callee.
 pub(crate) fn pos_of(lang: Language, site: &Site) -> Pos {
-    let _ = (lang, site);
-    Pos::Mention
+    match lang {
+        Language::Rust => {
+            if site.leaf == "type_identifier" {
+                Pos::Type
+            } else if site.parent == "macro_invocation" && site.field == "macro" {
+                Pos::Macro
+            } else if site.field == "function"
+                && matches!(site.parent, "call_expression" | "generic_function")
+            {
+                Pos::Call
+            } else {
+                Pos::Mention
+            }
+        }
+        Language::Python => {
+            if (site.parent == "call" && site.field == "function") || site.parent == "decorator" {
+                Pos::Call
+            } else if matches!(site.parent, "type" | "generic_type")
+                || (site.parent == "argument_list" && site.grand == "class_definition")
+            {
+                Pos::Type
+            } else {
+                Pos::Mention
+            }
+        }
+    }
+}
+
+/// The kind names and field names `pos_of` reads, for the test that pins them
+/// against the grammars.
+#[cfg(test)]
+fn pos_names(lang: Language) -> (&'static [&'static str], &'static [&'static str]) {
+    match lang {
+        Language::Rust => (
+            &[
+                "type_identifier",
+                "macro_invocation",
+                "call_expression",
+                "generic_function",
+            ],
+            &["macro", "function"],
+        ),
+        Language::Python => (
+            &[
+                "call",
+                "decorator",
+                "type",
+                "generic_type",
+                "argument_list",
+                "class_definition",
+            ],
+            &["function"],
+        ),
+    }
 }
 
 /// The definition kinds of a language, by the grammar's kind name.
@@ -501,6 +559,9 @@ fn table_names(lang: Language) -> (Vec<&'static str>, Vec<&'static str>) {
     let mut kinds: Vec<&'static str> = def_kinds(lang).iter().map(|d| d.0).collect();
     kinds.extend(ident_kinds(lang));
     let mut fields = vec!["name", "body"];
+    let (pos_kinds, pos_fields) = pos_names(lang);
+    kinds.extend(pos_kinds);
+    fields.extend(pos_fields);
     for r in rules {
         let (k, f) = r.names();
         kinds.extend(k);

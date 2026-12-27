@@ -23,10 +23,11 @@ use crate::model::graph::{
     provenance_allowed, span_side,
 };
 use crate::model::items::{MAX_EVIDENCE_ITEMS, MAX_MOVE_ITEMS, trimmed_lines};
+use crate::model::uses::{MAX_EDGES_PER_NODE_DIR, MAX_EVIDENCE_SITES};
 use crate::model::whitespace::line_starts;
 
-/// The codes `graph.incomplete` may hold (R73), in order.
-const KNOWN_INCOMPLETE: [&str; 8] = [
+/// The codes `graph.incomplete` may hold (R73, R81), in order.
+const KNOWN_INCOMPLETE: [&str; 12] = [
     "bad_object",
     "dir_entries",
     "docs_per_hunk",
@@ -35,6 +36,10 @@ const KNOWN_INCOMPLETE: [&str; 8] = [
     "symbols_names",
     "symbols_nodes",
     "symbols_walk",
+    "uses_candidates",
+    "uses_edges",
+    "uses_edges_per_node",
+    "uses_records",
 ];
 
 /// Most spans of one edge: two for each of at most 32 item pairs (R69).
@@ -54,7 +59,12 @@ const MAX_SPANS: usize = 2 * MAX_EVIDENCE_ITEMS;
 ///   its old lines, and the edges in all are at most `MAX_PAIRS`.
 /// - A `defines` edge is one (hunk, symbol node) pair, so there are at most
 ///   hunks times symbol nodes of them, and the engine keeps at most
-///   `MAX_SYMBOL_EDGES` (R77). R80 adds a bound per node in Task 34.
+///   `MAX_SYMBOL_EDGES` (R77).
+/// - A `uses` edge leaves a symbol node and a node has at most
+///   `MAX_EDGES_PER_NODE_DIR` of them (R78), so there are at most that many for
+///   each symbol node, and the engine keeps at most `MAX_SYMBOL_EDGES` of
+///   `defines` and `uses` together. The bound is the sum of the two bounds: the
+///   count of each kind is read in the loop.
 fn edge_cap(model: &Model) -> usize {
     let symbols = model
         .nodes
@@ -63,6 +73,9 @@ fn edge_cap(model: &Model) -> usize {
         .count();
     let defines = symbols
         .saturating_mul(model.hunks.len())
+        .min(MAX_SYMBOL_EDGES);
+    let uses = symbols
+        .saturating_mul(MAX_EDGES_PER_NODE_DIR)
         .min(MAX_SYMBOL_EDGES);
     let moves = model
         .hunks
@@ -75,6 +88,7 @@ fn edge_cap(model: &Model) -> usize {
         .saturating_mul(1 + MAX_DOCS_PER_HUNK)
         .saturating_add(moves)
         .saturating_add(defines)
+        .saturating_add(uses)
 }
 
 /// Most item pairs of all `moved_from` edges together: each pair spends two of
@@ -143,6 +157,27 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
         ));
     }
 
+    // At most `MAX_EDGES_PER_NODE_DIR` `uses` edges out of a node and into a
+    // node (R78, R80), counted before any other walk of the edges. The maps hold
+    // at most one entry for each edge, which the cap above has bounded.
+    let (mut out_of, mut into): (HashMap<&str, usize>, HashMap<&str, usize>) =
+        (HashMap::new(), HashMap::new());
+    for e in edges.iter().filter(|e| e.kind == EdgeKind::Uses) {
+        for (counts, what, id) in [
+            (&mut out_of, "from a node", &e.from),
+            (&mut into, "to a node", &e.to),
+        ] {
+            let n = counts.entry(id.as_str()).or_insert(0);
+            *n += 1;
+            if *n > MAX_EDGES_PER_NODE_DIR {
+                return Err(fail(
+                    "graph_edge_count",
+                    format!("{n} uses edges {what}, at most {MAX_EDGES_PER_NODE_DIR}"),
+                ));
+            }
+        }
+    }
+
     // Order: strictly increasing, which is sorted and without repeats.
     if !incomplete.windows(2).all(|w| w[0] < w[1])
         || !incomplete
@@ -175,12 +210,15 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
     let mut pairs = 0usize;
 
     for (i, e) in edges.iter().enumerate() {
-        // The length of the evidence, before a span of it is read.
+        // The length of the evidence, before a span of it is read. A `uses`
+        // edge shows at most one span for each of 32 sites (R78).
         let spans = e.evidence.len();
-        if spans > MAX_SPANS {
+        let uses = e.kind == EdgeKind::Uses;
+        let most = if uses { MAX_EVIDENCE_SITES } else { MAX_SPANS };
+        if spans > most {
             return Err(fail(
                 "graph_span",
-                format!("edge {i}: {spans} spans, at most {MAX_SPANS}"),
+                format!("edge {i}: {spans} spans, at most {most}"),
             ));
         }
         if e.from == e.to {
@@ -190,22 +228,19 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
             return Err(fail("graph_provenance", format!("edge {i}")));
         }
 
-        // Endpoints: hunk to hunk, except that `governs` is from a doc node and
-        // `defines` is from a hunk to a changed symbol. `scope` belongs to
-        // `governs` alone. A `uses` edge needs a symbol node at both ends and no
-        // stage emits one yet, so none is accepted (R78, Task 32).
+        // Endpoints: hunk to hunk, except that `governs` is from a doc node,
+        // `defines` is from a hunk to a changed symbol and `uses` is from a
+        // changed or an affected symbol to a changed symbol. `scope` belongs to
+        // `governs` alone.
         let governs = e.kind == EdgeKind::Governs;
         let defines = e.kind == EdgeKind::Defines;
         if e.scope.is_some() != governs {
             return Err(fail("graph_endpoint", format!("edge {i}: scope")));
         }
-        if e.kind == EdgeKind::Uses {
-            return Err(fail("graph_endpoint", format!("edge {i}: uses")));
-        }
-        // A node of the kind the edge needs, and it is used.
-        let mut node_of = |id: &str, kind: NodeKind, what: &str| match node_at
+        // A node of one of the kinds the edge needs, and it is used.
+        let mut node_of = |id: &str, kinds: &[NodeKind], what: &str| match node_at
             .get(id)
-            .filter(|&&n| nodes[n].kind == kind)
+            .filter(|&&n| kinds.contains(&nodes[n].kind))
         {
             Some(&n) => {
                 used[n] = true;
@@ -214,7 +249,14 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
             None => Err(fail("graph_endpoint", format!("edge {i}: {what}"))),
         };
         let from_hunk = if governs {
-            node_of(&e.from, NodeKind::Doc, "from")?;
+            node_of(&e.from, &[NodeKind::Doc], "from")?;
+            None
+        } else if uses {
+            node_of(
+                &e.from,
+                &[NodeKind::ChangedSymbol, NodeKind::AffectedSymbol],
+                "from",
+            )?;
             None
         } else {
             let Some(&h) = hunks.get(e.from.as_str()) else {
@@ -222,8 +264,8 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
             };
             Some(h)
         };
-        let to_hunk = if defines {
-            node_of(&e.to, NodeKind::ChangedSymbol, "to")?;
+        let to_hunk = if defines || uses {
+            node_of(&e.to, &[NodeKind::ChangedSymbol], "to")?;
             None
         } else {
             let Some(&h) = hunks.get(e.to.as_str()) else {
@@ -231,6 +273,31 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
             };
             Some(h)
         };
+
+        // Evidence of a `uses` edge: one one-line span on the new side of a
+        // changed file for each of at most 32 sites, and no more than the total.
+        // A site in an unchanged file has no span, so none is fine. The exact
+        // line is the recompute's to say.
+        if uses {
+            if e.evidence_total == 0 || spans > e.evidence_total {
+                return Err(fail(
+                    "graph_span",
+                    format!("edge {i}: {spans} spans, total {}", e.evidence_total),
+                ));
+            }
+            for (j, s) in e.evidence.iter().enumerate() {
+                let fits = s.side == SpanSide::New
+                    && s.len == 1
+                    && model
+                        .files
+                        .get(s.file)
+                        .is_some_and(|f| f.new_path_bytes_hex.is_some());
+                if !fits {
+                    return Err(fail("graph_span", format!("edge {i}, span {j}: use site")));
+                }
+            }
+            continue;
+        }
 
         // Evidence.
         let moved = e.kind == EdgeKind::MovedFrom;

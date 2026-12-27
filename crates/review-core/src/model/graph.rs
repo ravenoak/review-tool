@@ -51,7 +51,7 @@ thread_local! {
         const { std::cell::Cell::new(MAX_SYMBOL_EDGES) };
 }
 
-fn symbol_node_cap() -> usize {
+pub(crate) fn symbol_node_cap() -> usize {
     #[cfg(test)]
     return SYMBOL_NODES.with(|c| c.get());
     #[cfg(not(test))]

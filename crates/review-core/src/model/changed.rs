@@ -90,6 +90,16 @@ pub(crate) struct Changes {
 }
 
 impl Changes {
+    /// Whether definition `def` of the new side is a changed symbol (R76). The
+    /// new-side entries come first and in definition order, so it is a binary
+    /// search over them.
+    pub(crate) fn new_side_has(&self, def: u32) -> bool {
+        let new_side = self.changed.partition_point(|c| c.side != Side::Removed);
+        self.changed[..new_side]
+            .binary_search_by_key(&def, |c| c.def)
+            .is_ok()
+    }
+
     /// How many (hunk, definition) links there are.
     pub(crate) fn links(&self) -> usize {
         self.changed.iter().map(|c| c.hunks.len()).sum()

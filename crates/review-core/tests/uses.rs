@@ -48,7 +48,7 @@ fn names(m: &Model) -> BTreeMap<&str, &str> {
 }
 
 /// `(from name, to name, provenance)` of the `uses` edges, sorted.
-fn uses(m: &Model) -> Vec<(String, String, Provenance)> {
+fn uses(m: &Model) -> Vec<Use> {
     let by_id = names(m);
     let mut v: Vec<_> = m
         .edges
@@ -73,11 +73,20 @@ fn uses_edges(m: &Model) -> Vec<&review_core::model::graph::Edge> {
         .collect()
 }
 
-fn edge(from: &str, to: &str, p: Provenance) -> Vec<(String, String, Provenance)> {
+fn edge(from: &str, to: &str, p: Provenance) -> Vec<Use> {
     vec![(from.to_owned(), to.to_owned(), p)]
 }
 
-const NONE: Vec<(String, String, Provenance)> = Vec::new();
+/// `(from name, to name, provenance)`.
+type Use = (String, String, Provenance);
+
+/// A case of the table: what it is, the code before `user`, the use, the edges.
+type Case4 = (&'static str, &'static str, &'static str, Vec<Use>);
+
+/// A case with no code before `user`.
+type Case3 = (&'static str, &'static str, Vec<Use>);
+
+const NONE: Vec<Use> = Vec::new();
 
 // ---- the table ----
 
@@ -110,7 +119,7 @@ fn py_class_case(use_: &str) -> Model {
 #[test]
 fn uses_table_rust() {
     let dup = "mod other {\n    pub fn tgt() {}\n}\n\n";
-    let cases: Vec<(&str, &str, &str, Vec<(String, String, Provenance)>)> = vec![
+    let cases: Vec<Case4> = vec![
         ("free call", "", "tgt();", edge("user", "tgt", Approximate)),
         (
             "generic call",
@@ -191,7 +200,7 @@ fn uses_table_rust() {
 
 #[test]
 fn uses_table_rust_types_and_kinds() {
-    let cases: Vec<(&str, &str, Vec<(String, String, Provenance)>)> = vec![
+    let cases: Vec<Case3> = vec![
         (
             "a type annotation",
             "let _x: Option<Tgt> = None;",
@@ -222,7 +231,7 @@ fn uses_table_rust_types_and_kinds() {
 #[test]
 fn uses_table_python() {
     let dup = "def other():\n    def tgt():\n        pass\n\n";
-    let cases: Vec<(&str, &str, &str, Vec<(String, String, Provenance)>)> = vec![
+    let cases: Vec<Case4> = vec![
         ("free call", "", "tgt()", edge("user", "tgt", Approximate)),
         (
             "import in a body",
@@ -272,7 +281,7 @@ fn uses_table_python() {
         let m = py_case(extra, use_);
         assert_eq!(uses(&m), want, "{what}: {use_}");
     }
-    let class_cases: Vec<(&str, &str, Vec<(String, String, Provenance)>)> = vec![
+    let class_cases: Vec<Case3> = vec![
         ("a call", "Tgt()", edge("user", "Tgt", Approximate)),
         (
             "an annotation",
@@ -331,6 +340,27 @@ fn recursion_is_no_edge() {
     };
     let m = checked(&two_commits(&[("src/lib.rs", &rs(1), &rs(2))]));
     assert_eq!(uses(&m), edge("inner", "tgt", Approximate));
+}
+
+/// Twenty changed functions named `new`, each calling `new`: a definition's own
+/// id is not one of its 16 candidates, so each keeps exactly 16 edges, none to
+/// itself.
+#[test]
+fn a_definition_never_counts_itself_among_its_16_candidates() {
+    let text = |v: u8| {
+        (0..20)
+            .map(|_| format!("fn new() {{ new(); {v}; }}\n"))
+            .collect::<String>()
+    };
+    let m = checked(&two_commits(&[("src/lib.rs", &text(1), &text(2))]));
+    let mut per_from: BTreeMap<&str, usize> = BTreeMap::new();
+    for e in uses_edges(&m) {
+        assert_ne!(e.from, e.to);
+        *per_from.entry(e.from.as_str()).or_default() += 1;
+    }
+    assert_eq!(per_from.len(), 20);
+    assert!(per_from.values().all(|&n| n == 16), "{per_from:?}");
+    assert_eq!(m.graph.incomplete, ["uses_candidates"]);
 }
 
 #[test]
