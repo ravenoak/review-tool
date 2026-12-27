@@ -50,21 +50,197 @@ struct Components {
     edges: Vec<(u32, u32)>,
 }
 
-fn components(n: usize, joins: &[(u32, u32)], order: &[(u32, u32)]) -> Components {
-    let _ = (n, joins, order);
-    Components {
-        comp_of: Vec::new(),
-        count: 0,
-        edges: Vec::new(),
+/// The root of the set of `x`, shortening the walk as it goes (path halving).
+/// Roots are the smallest item of their set, because `union` hangs the larger
+/// root under the smaller.
+fn find(parent: &mut [u32], mut x: u32) -> u32 {
+    loop {
+        tick(1);
+        let p = parent[x as usize];
+        if p == x {
+            return x;
+        }
+        let g = parent[p as usize];
+        parent[x as usize] = g;
+        x = g;
     }
+}
+
+fn union(parent: &mut [u32], a: u32, b: u32) {
+    let (ra, rb) = (find(parent, a), find(parent, b));
+    if ra != rb {
+        parent[ra.max(rb) as usize] = ra.min(rb);
+    }
+}
+
+/// `count` nodes and `edges` as an adjacency in compressed form: the targets of
+/// node `v` are `targets[offsets[v]..offsets[v + 1]]`, in the order of `edges`.
+fn adjacency(count: usize, edges: &[(u32, u32)]) -> (Vec<usize>, Vec<u32>) {
+    let mut offsets = vec![0usize; count + 1];
+    for &(from, _) in edges {
+        offsets[from as usize + 1] += 1;
+    }
+    for v in 0..count {
+        offsets[v + 1] += offsets[v];
+    }
+    let mut next = offsets.clone();
+    let mut targets = vec![0u32; edges.len()];
+    for &(from, to) in edges {
+        tick(1);
+        targets[next[from as usize]] = to;
+        next[from as usize] += 1;
+    }
+    (offsets, targets)
+}
+
+fn components(n: usize, joins: &[(u32, u32)], order: &[(u32, u32)]) -> Components {
+    // The caller's cap on items is far below `u32::MAX`; clamp so that every
+    // index fits a `u32`.
+    let n = n.min(u32::MAX as usize);
+    let inside = |&&(a, b): &&(u32, u32)| (a as usize) < n && (b as usize) < n;
+    let mut parent: Vec<u32> = (0..n as u32).collect();
+    // Pairs that name an item out of range are ignored.
+    for &(a, b) in joins.iter().filter(inside) {
+        union(&mut parent, a, b);
+    }
+    // A root is the smallest item of its set and is never above an item of the
+    // set, so one pass numbers the sets by smallest item.
+    let mut dense = vec![0u32; n];
+    let mut comp_of = vec![0u32; n];
+    let mut count = 0usize;
+    for i in 0..n {
+        let r = find(&mut parent, i as u32);
+        if r as usize == i {
+            dense[i] = count as u32;
+            count += 1;
+        }
+        comp_of[i] = dense[r as usize];
+    }
+    let mut edges: Vec<(u32, u32)> = order
+        .iter()
+        .filter(inside)
+        .map(|&(a, b)| (comp_of[a as usize], comp_of[b as usize]))
+        .filter(|(x, y)| x != y)
+        .collect();
+    tick(order.len());
+    // The one sort: it makes the repeats adjacent so `dedup` can drop them.
+    edges.sort_unstable();
+    edges.dedup();
+    Components {
+        comp_of,
+        count,
+        edges,
+    }
+}
+
+const UNSET: u32 = u32::MAX;
+
+/// The strongly connected components of a graph of `count` nodes (Tarjan, with
+/// an explicit stack so that no input can deepen the call stack). Returns the
+/// component of each node and the number of components.
+fn strong_components(count: usize, edges: &[(u32, u32)]) -> (Vec<u32>, usize) {
+    let (offsets, targets) = adjacency(count, edges);
+    let mut index = vec![UNSET; count];
+    let mut low = vec![0u32; count];
+    let mut on_stack = vec![false; count];
+    let mut next: Vec<usize> = offsets[..count].to_vec();
+    let mut scc_of = vec![UNSET; count];
+    let mut found = 0u32;
+    let mut counter = 0u32;
+    let mut stack: Vec<u32> = Vec::new();
+    let mut calls: Vec<u32> = Vec::new();
+    for start in 0..count {
+        if index[start] != UNSET {
+            continue;
+        }
+        calls.push(start as u32);
+        index[start] = counter;
+        low[start] = counter;
+        counter += 1;
+        stack.push(start as u32);
+        on_stack[start] = true;
+        while let Some(&v) = calls.last() {
+            tick(1);
+            let vi = v as usize;
+            if next[vi] < offsets[vi + 1] {
+                let w = targets[next[vi]];
+                next[vi] += 1;
+                let wi = w as usize;
+                if index[wi] == UNSET {
+                    index[wi] = counter;
+                    low[wi] = counter;
+                    counter += 1;
+                    stack.push(w);
+                    on_stack[wi] = true;
+                    calls.push(w);
+                } else if on_stack[wi] {
+                    low[vi] = low[vi].min(index[wi]);
+                }
+            } else {
+                calls.pop();
+                if low[vi] == index[vi] {
+                    while let Some(w) = stack.pop() {
+                        on_stack[w as usize] = false;
+                        scc_of[w as usize] = found;
+                        if w == v {
+                            break;
+                        }
+                    }
+                    found += 1;
+                }
+                if let Some(&parent) = calls.last() {
+                    low[parent as usize] = low[parent as usize].min(low[vi]);
+                }
+            }
+        }
+    }
+    (scc_of, found as usize)
 }
 
 /// The cohorts of `n` items, in order (see the module comment). Each cohort is
 /// a sorted list of items, and every item is in exactly one cohort.
 pub(crate) fn cohort_order(n: usize, joins: &[(u32, u32)], order: &[(u32, u32)]) -> Vec<Vec<u32>> {
-    let _ = (joins, order);
-    let _ = (BinaryHeap::<Reverse<u32>>::new(), tick as fn(usize));
-    (0..n).map(|i| vec![i as u32]).collect()
+    let c = components(n, joins, order);
+    let (scc_of, scc_count) = strong_components(c.count, &c.edges);
+    // Items in ascending order, so each member list is sorted.
+    let mut members: Vec<Vec<u32>> = vec![Vec::new(); scc_count];
+    for (item, &comp) in c.comp_of.iter().enumerate() {
+        members[scc_of[comp as usize] as usize].push(item as u32);
+    }
+    // The graph between cohorts has no cycle. Two cycle members may point at
+    // one cohort, so an edge can repeat. Each copy is counted in `waiting` and
+    // released once, so the counts agree.
+    let dag: Vec<(u32, u32)> = c
+        .edges
+        .iter()
+        .map(|&(x, y)| (scc_of[x as usize], scc_of[y as usize]))
+        .filter(|(x, y)| x != y)
+        .collect();
+    let (offsets, targets) = adjacency(scc_count, &dag);
+    let mut waiting = vec![0u32; scc_count];
+    for &(_, to) in &dag {
+        waiting[to as usize] += 1;
+    }
+    // Ready cohorts, by their smallest member. Members are never empty.
+    let mut ready: BinaryHeap<Reverse<(u32, u32)>> = (0..scc_count)
+        .filter(|&s| waiting[s] == 0)
+        .map(|s| Reverse((members[s][0], s as u32)))
+        .collect();
+    let mut out = Vec::with_capacity(scc_count);
+    while let Some(Reverse((_, s))) = ready.pop() {
+        tick(1);
+        let si = s as usize;
+        out.push(std::mem::take(&mut members[si]));
+        for &t in &targets[offsets[si]..offsets[si + 1]] {
+            tick(1);
+            let ti = t as usize;
+            waiting[ti] -= 1;
+            if waiting[ti] == 0 {
+                ready.push(Reverse((members[ti][0], t)));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
