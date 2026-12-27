@@ -20,7 +20,9 @@
 //!   of entries (`MAX_SCAN_ENTRIES_TOTAL`) that the deepest directories go
 //!   without when it runs out. A directory is scanned for at most
 //!   `MAX_DIR_ENTRIES` entries. A tree is never trusted to be sorted, and a lying
-//!   or corrupt one gives no entries and `bad_object`. The model is built either
+//!   or corrupt one gives no entries and `bad_object`. A name that repeats in a
+//!   directory (a file the scan keeps, or a directory it follows) also says
+//!   `bad_object`, and the smallest object id is kept. The model is built either
 //!   way.
 //! * Candidates. A regular blob (never a symlink, a submodule or a tree) whose
 //!   name has the extension of Rust or Python and whose path is at most
@@ -45,6 +47,7 @@
 //!   options (I5): nothing here depends on the order of the entries of a tree,
 //!   and no clock is read.
 use std::cmp::Ordering;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -296,7 +299,8 @@ struct TreeScan {
     charge: usize,
     /// The tree was not a tree, did not decode or could not be read.
     failed: bool,
-    /// The tree failed, or an entry's object cannot be a tree: `bad_object`.
+    /// The tree failed, an entry's object cannot be a tree, or a name that the
+    /// scan keeps repeats: `bad_object`.
     bad: bool,
     /// The tree has more entries than the scan could take: `dir_entries`.
     cut: bool,
@@ -349,10 +353,17 @@ fn scan_tree_once(
         match kind {
             EntryKind::Tree => {
                 if child_names.contains(name) {
-                    scan.kids
-                        .entry(name.to_vec())
-                        .and_modify(|o| *o = (*o).min(oid))
-                        .or_insert(oid);
+                    // A name that repeats keeps the smallest id, and the tree
+                    // is malformed: the model says so.
+                    match scan.kids.entry(name.to_vec()) {
+                        Entry::Occupied(mut kept) => {
+                            scan.bad = true;
+                            *kept.get_mut() = (*kept.get()).min(oid);
+                        }
+                        Entry::Vacant(slot) => {
+                            slot.insert(oid);
+                        }
+                    }
                 }
             }
             // A symlink is never read and a submodule's commit is not in the
@@ -382,7 +393,11 @@ fn scan_tree_once(
     // the tree's entries is not an input (I5).
     scan.cands
         .sort_unstable_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    let before = scan.cands.len();
     scan.cands.dedup_by(|b, a| a.0 == b.0);
+    // A name that repeats is a malformed tree: one entry is kept, and the model
+    // says so (`bad_object`). Names the scan keeps nothing of are not looked at.
+    scan.bad |= scan.cands.len() != before;
     scan
 }
 

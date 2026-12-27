@@ -214,7 +214,14 @@ fn scan_once(
         match kind {
             EntryKind::Tree => {
                 if child_names.contains(name) {
-                    scan.kids.entry(name.to_vec()).or_insert(oid);
+                    // A name that repeats keeps the first, as in tree order, and
+                    // the tree is malformed: the model says so.
+                    match scan.kids.entry(name.to_vec()) {
+                        Entry::Occupied(_) => scan.bad = true,
+                        Entry::Vacant(slot) => {
+                            slot.insert(oid);
+                        }
+                    }
                 }
             }
             EntryKind::Blob => {
@@ -222,7 +229,10 @@ fn scan_once(
                     found.push((rank, name.to_vec(), oid));
                 }
                 if wanted_names.contains(name) {
-                    scan.blobs.entry(name.to_vec()).or_default().push(oid);
+                    let seen = scan.blobs.entry(name.to_vec()).or_default();
+                    // The same name twice: one is used, the tree is malformed.
+                    scan.bad |= !seen.is_empty();
+                    seen.push(oid);
                 }
             }
             EntryKind::Link | EntryKind::Commit => {}
@@ -246,7 +256,11 @@ fn scan_once(
     // By name, then by bytes, so the order does not depend on the tree's. One
     // more than a hunk may take, so a hunk that lost a doc knows it.
     found.sort();
+    let before = found.len();
     found.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+    // The same doc name twice (not a case variant: that is another name): one is
+    // used, the tree is malformed, and the model says so.
+    scan.bad |= found.len() != before;
     // An entry with a file mode must name a blob: one that names anything else is
     // no doc (R34).
     for (_, name, oid) in found {
