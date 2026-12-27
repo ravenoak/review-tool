@@ -485,9 +485,13 @@ impl<'a> Homes<'a> {
 
 /// `graph_doc`: each node is used by an edge, its path text is the escape of its
 /// path bytes, and the fields that fit its kind are present. The hex of the path
-/// is bounded before it is decoded: a path is at most `MAX_PATH_BYTES` for a
-/// changed file and for the unchanged files the engine scans (R38, R79), and a doc
-/// adds its own name, so twice the bound is more than any node holds. A `doc`
+/// is bounded before it is decoded, at `MAX_NODE_PATH_BYTES` of path (twice
+/// `MAX_PATH_BYTES`: 16,384 digits). A path is at most `MAX_PATH_BYTES` for a
+/// changed file and for the unchanged files the engine scans (R38, R79), but not
+/// for a doc: it is named for its directory, which is a parent of a changed path,
+/// so it is at most 8 bytes longer (`/AGENTS.md`). A bound of `MAX_PATH_BYTES`
+/// would refuse an honest model (#123), and the longer one costs no allocation
+/// that matters. A `doc`
 /// node's id is the hash of its path bytes, and its state follows the files
 /// (R72). A symbol node has its R77 fields, and its state is one of the symbol
 /// ones; `check_symbol` takes it from there. A test node has its own code and its
@@ -559,8 +563,8 @@ fn check_docs(model: &Model, used: &[bool]) -> Result<(), Error> {
 /// edge, has no symbol fields, and its state is `unchanged`, `modified` or
 /// `added`: a deleted test file is no test at the head. The hex of its path is
 /// bounded before it is decoded, to `MAX_PATH_BYTES` of path, the same bound that
-/// the stage keeps for a test path in both tiers (a doc may be longer, it adds
-/// its own name), and its text is the escape of the bytes (I3). Its id is the hash of its own fields for one of the two kinds: the
+/// the stage keeps for a test path in both tiers (a doc may be 8 bytes longer, it
+/// is named for its directory: see `check_docs`), and its text is the escape of the bytes (I3). Its id is the hash of its own fields for one of the two kinds: the
 /// kind is not in the node, so the check hashes the path under each and takes the
 /// one that matches. Then the kind says where the path may be: the in-file tests
 /// of a source file are at the path of a changed file, and a test file is at no
@@ -963,9 +967,11 @@ const MAX_ID_HASHES: usize = 200_000;
 /// dozen bytes, is a half of this.
 const MAX_TEXT_SCAN: usize = 256 * 1024 * 1024;
 
-/// The longest path hex a node may carry, in bytes of path: twice the longest
-/// path of a changed file (R38), which the unchanged files the engine scans obey
-/// too and to which a doc adds its own name.
+/// The longest path a node may carry, in bytes of path (the hex is twice as many
+/// digits): twice the longest path of a changed file (R38), which the unchanged
+/// files the engine scans obey too. A doc may be 8 bytes longer than that, so the
+/// bound of a doc cannot be `MAX_PATH_BYTES`; it is a round bound, as the cap of
+/// a test node is not (`check_test_node`).
 const MAX_NODE_PATH_BYTES: usize = 2 * MAX_PATH_BYTES;
 
 /// `(id hashes, scan bytes)`, or what a test set.

@@ -2040,7 +2040,8 @@ fn a_name_over_256_bytes_is_refused_by_its_hex_before_it_is_decoded() {
 fn a_path_hex_over_the_limit_is_refused_before_it_is_decoded() {
     let f = symbols();
     // 100,000,000 digits is 50 MB of bytes. The limit is twice the longest path
-    // a changed file may have, and the engine names no longer one (R38).
+    // a changed file may have (R38). That is looser than any honest node: the
+    // longest is a doc, 8 bytes over `MAX_PATH_BYTES` (#123).
     let at_limit = vec![b'p'; 2 * 4096];
     let m = retouch(&f.m, "alpha", |n| set_path(n, &at_limit));
     // Not a changed file, but the bound is not what refuses it.
@@ -2051,8 +2052,26 @@ fn a_path_hex_over_the_limit_is_refused_before_it_is_decoded() {
         let got = f.fails(&m, "graph_doc");
         assert_eq!(got, format!("graph_doc (node {at}: path_bytes_hex)"));
     }
-    // A doc node is bound the same way.
+    // A doc node is bound the same way, and a doc of `MAX_PATH_BYTES + 8` bytes
+    // (the `AGENTS.md` of the directory of a changed path of `MAX_PATH_BYTES`) is
+    // not refused for its length.
     let d = docs();
+    let mut m = d.m.clone();
+    let doc = node_at(&m, "AGENTS.md");
+    let long = vec![b'd'; 4096 + 8];
+    let old = m.nodes[doc].id.clone();
+    set_path(&mut m.nodes[doc], &long);
+    m.nodes[doc].id = doc_id(&long);
+    for e in m.edges.iter_mut().filter(|e| e.from == old) {
+        e.from = m.nodes[doc].id.clone();
+    }
+    let m = sorted(m);
+    // Whatever else the forged node gets wrong, it is not its length. The engine
+    // test `a_doc_path_can_be_8_bytes_longer_than_the_longest_changed_path` has
+    // the honest model that passes `check`.
+    if let Err(e) = graph_only(&m) {
+        assert!(!e.to_string().contains("path_bytes_hex"), "{e}");
+    }
     let mut m = d.m.clone();
     let doc = node_at(&m, "AGENTS.md");
     m.nodes[doc].path_bytes_hex = "a".repeat(100_000_000);
