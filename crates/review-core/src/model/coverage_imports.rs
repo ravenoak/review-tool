@@ -649,7 +649,11 @@ mod tests {
             head.iter().map(|(p, e)| (p.as_bytes(), *e)).collect();
         let s = tree_scenario(&base, &head);
         // Measured: a few seconds in a debug build; the limit is far above.
+        // The matching is held to 150,000 units: with the full modules dropped it
+        // takes about 75,000 (17 tests try 2,000 modules at 2 units, and the
+        // 18th drops them); trying every module for every test takes 400,000.
         let (m, reads) = with_timeout(Duration::from_secs(600), "2,000 modules", move || {
+            MATCH_WORK.with(|c| c.set(150_000));
             reads_of(&s, &Options::default())
         });
         assert_eq!(reads, 100);
