@@ -203,26 +203,47 @@ struct Names {
     lines: usize,
     /// The total bound is spent: stop reading.
     full: bool,
+    /// A bound dropped or stopped something: the caller's second answer.
+    cut: bool,
 }
 
 impl Names {
+    /// Counts an import line. Returns false, and stops the scan, when it is the
+    /// 4,097th: a bound cut it.
+    fn start_line(&mut self) -> bool {
+        self.lines += 1;
+        if self.lines > MAX_IMPORT_LINES {
+            self.cut = true;
+            self.full = true;
+            return false;
+        }
+        true
+    }
+
     /// Keeps `parts` joined as one name. Returns whether the line may go on:
-    /// not after the 256th name, and not once the total is spent. A name over
-    /// `MAX_IMPORT_NAME_BYTES` is dropped, and the line goes on.
+    /// false for a 257th name of the line, and once the total is spent (both are
+    /// cuts). A name over `MAX_IMPORT_NAME_BYTES` is dropped, which is a cut, and
+    /// the line goes on.
     fn keep(&mut self, parts: &[&[u8]]) -> bool {
         let len: usize = parts.iter().map(|p| p.len()).sum();
         if len > MAX_IMPORT_NAME_BYTES {
+            self.cut = true;
             return true;
+        }
+        if self.line >= MAX_NAMES_PER_LINE {
+            self.cut = true;
+            return false;
         }
         let charge = len.saturating_add(24);
         if self.bytes.saturating_add(charge) > MAX_IMPORT_BYTES {
             self.full = true;
+            self.cut = true;
             return false;
         }
         self.bytes += charge;
         self.names.push(parts.concat());
         self.line += 1;
-        self.line < MAX_NAMES_PER_LINE
+        true
     }
 }
 
@@ -341,8 +362,7 @@ fn from_names(cur: &mut Cursor, out: &mut Names) {
     if !valid || is_reserved(module) || !cur.keyword(b"import") {
         return;
     }
-    out.lines += 1;
-    if !out.keep(&[module]) {
+    if !out.start_line() || !out.keep(&[module]) {
         return;
     }
     cur.skip_blank();
@@ -379,21 +399,22 @@ pub(crate) fn python_imports(src: &[u8]) -> (Vec<Vec<u8>>, bool) {
         line: 0,
         lines: 0,
         full: false,
+        cut: false,
     };
     let mut cur = Cursor { src, i: 0 };
-    while cur.i < src.len() && out.lines < MAX_IMPORT_LINES && !out.full {
+    while cur.i < src.len() && !out.full {
         out.line = 0;
         cur.skip_blank();
         if cur.keyword(b"import") {
-            out.lines += 1;
-            import_names(&mut cur, &mut out);
+            if out.start_line() {
+                import_names(&mut cur, &mut out);
+            }
         } else if cur.keyword(b"from") {
             from_names(&mut cur, &mut out);
         }
         cur.skip_line();
     }
-    // RED stub (Task 36 fix 2): fails closed, says every scan was cut.
-    (out.names, true)
+    (out.names, out.cut)
 }
 
 /// The dotted-path components of a Python source file: `p/q/m.py` is

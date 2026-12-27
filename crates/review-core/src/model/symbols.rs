@@ -733,8 +733,7 @@ fn walk(
         idents: Vec::new(),
         names_skipped: false,
         test_ranges: Vec::new(),
-        // RED stub (Task 36 fix 2): fails closed, says every side was cut.
-        test_ranges_cut: true,
+        test_ranges_cut: false,
     };
     let mut cut = false;
     // The open definitions, `(end byte, ordinal)`, innermost last.
@@ -777,7 +776,9 @@ fn walk(
                 .test_ranges
                 .last()
                 .is_some_and(|&(_, end)| end as usize > attr_start);
-            if !covered && out.test_ranges.len() < MAX_TEST_RANGES {
+            if !covered && out.test_ranges.len() >= MAX_TEST_RANGES {
+                out.test_ranges_cut = true;
+            } else if !covered {
                 out.test_ranges.push((
                     u32::try_from(attr_start).ok()?,
                     u32::try_from(node.end_byte()).ok()?,
