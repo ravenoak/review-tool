@@ -9,6 +9,7 @@ pub mod model;
 pub mod options;
 mod parse;
 pub mod repo;
+mod schema;
 mod text;
 #[rustfmt::skip]
 mod text_tables;
@@ -28,5 +29,6 @@ pub use linediff::{
 pub use model::{ChangeKind, ContentKind, Flag, Model, analyzer_version, build_model};
 pub use options::Options;
 pub use repo::{DirRead, EntryKind, Found, Repo};
+pub use schema::model_schema;
 pub use text::{escape_controls, escape_text, is_combining_mark};
 pub use verify::check_conservation;

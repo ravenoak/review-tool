@@ -571,6 +571,34 @@ mod tests {
         }
     }
 
+    /// `schema` writes with the same neutral text as the other commands (#24): a
+    /// closed pipe is quiet, with exit 2, and another write error is not blamed
+    /// on git. It builds no model, so nothing else is printed.
+    #[test]
+    fn a_failed_write_of_the_schema_has_neutral_wording() {
+        for (kind, quiet) in [
+            (std::io::ErrorKind::BrokenPipe, true),
+            (std::io::ErrorKind::PermissionDenied, false),
+        ] {
+            let args = vec![OsString::from("review-tool"), OsString::from("schema")];
+            let ok = |_: &Path, _: &Model, _: &Options| -> Result<(), Error> { Ok(()) };
+            let mut err = Vec::new();
+            let code = run_with(args, &mut Broken(kind), &mut err, &ok);
+            let err = String::from_utf8(err).expect("stderr is UTF-8");
+            assert_eq!(code, 2, "{kind:?}: {err}");
+            assert!(!err.contains("git:"), "{kind:?}: {err}");
+            assert_eq!(
+                err,
+                if quiet {
+                    ""
+                } else {
+                    "error: cannot write the output: the reader is gone\n"
+                },
+                "{kind:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_raw_run_that_could_not_show_every_file_exits_2_with_a_message() {
         assert!(finish_raw(0).is_ok());
