@@ -1425,6 +1425,86 @@ fn the_uses_incomplete_codes_are_known_and_shaped_by_the_checks() {
 }
 
 #[test]
+fn the_unchanged_scan_incomplete_codes_are_known_and_shaped_by_the_checks() {
+    let f = uses_fx();
+    // The four codes of the unchanged-file scan (R79, R81) pass the checks that
+    // read the model alone, and the recompute says they are not true here.
+    let known = [
+        "uses_bytes",
+        "uses_files",
+        "uses_parse_budget",
+        "uses_unparsed",
+    ];
+    let mut m = f.m.clone();
+    m.graph.incomplete = known.map(str::to_owned).to_vec();
+    f.recompute_fails(&m, "graph");
+    // Each is one of the 16 known codes alone, and out of order is refused.
+    m.graph.incomplete = vec!["uses_unparsed".to_owned(), "uses_bytes".to_owned()];
+    f.fails(&m, "graph_order");
+}
+
+/// `alpha` changes in `a.rs`, and `caller` in the unchanged `c.rs` calls it: an
+/// edge whose use site is in a file that has no entry in `files` (R79).
+fn unchanged_fx() -> Fx {
+    let mut repo = RepoBuilder::new();
+    repo.write("a.rs", b"fn alpha() -> u8 {\n    1\n}\n");
+    repo.write("c.rs", b"fn caller() {\n    alpha();\n}\n");
+    let base = repo.commit("base");
+    repo.write("a.rs", b"fn alpha() -> u8 {\n    2\n}\n");
+    let head = repo.commit("head");
+    fx(Scenario { repo, base, head })
+}
+
+#[test]
+fn an_edge_from_an_unchanged_file_has_no_span_and_the_checks_hold() {
+    let f = unchanged_fx();
+    let at = kind_at(&f.m, EdgeKind::Uses);
+    let e = &f.m.edges[at];
+    assert!(e.evidence.is_empty());
+    assert_eq!(e.evidence_total, 1);
+    assert_eq!(f.m.nodes[symbol_node(&f.m, "caller")].path, "c.rs");
+    assert_eq!(f.m.files.len(), 1, "the unchanged file has no entry");
+    f.passes(&f.m);
+    // The spans stay within min(total, 32), and the total stays at 1 or more.
+    let file = f.m.hunks[0].file;
+    let span = Span {
+        file,
+        side: SpanSide::New,
+        start: 1,
+        len: 1,
+    };
+    for (what, spans, total) in [
+        ("more spans than the total", vec![span; 2], 1),
+        ("33 spans", vec![span; 33], 100),
+        ("a total of 0", Vec::new(), 0),
+    ] {
+        let mut m = f.m.clone();
+        m.edges[at].evidence = spans;
+        m.edges[at].evidence_total = total;
+        let got = f.fails(&m, "graph_span");
+        assert!(got.starts_with("graph_span ("), "{what}: {got}");
+    }
+}
+
+#[test]
+fn a_removed_or_moved_unchanged_file_edge_fails_the_recompute() {
+    let f = unchanged_fx();
+    let at = kind_at(&f.m, EdgeKind::Uses);
+    // The edge and its node dropped: the engine would have made them.
+    let mut m = f.m.clone();
+    let from = m.edges[at].from.clone();
+    m.edges.remove(at);
+    m.nodes.retain(|n| n.id != from);
+    f.recompute_fails(&m, "nodes");
+    // The node says another path: the escape and hex agree, the engine does not.
+    let mut m = f.m.clone();
+    let i = symbol_node(&m, "caller");
+    m.nodes[i].path = escape_text(b"d.rs");
+    m.nodes[i].path_bytes_hex = crate::model::graph::hex(b"d.rs");
+    f.recompute_fails(&m, "nodes");
+}
+
+#[test]
 fn a_defines_edge_may_be_deterministic_or_approximate_and_never_inferred() {
     let f = symbols();
     let at = kind_at(&f.m, EdgeKind::Defines);

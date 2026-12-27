@@ -27,7 +27,7 @@ use crate::model::uses::{MAX_EDGES_PER_NODE_DIR, MAX_EVIDENCE_SITES};
 use crate::model::whitespace::line_starts;
 
 /// The codes `graph.incomplete` may hold (R73, R81), in order.
-const KNOWN_INCOMPLETE: [&str; 12] = [
+const KNOWN_INCOMPLETE: [&str; 16] = [
     "bad_object",
     "dir_entries",
     "docs_per_hunk",
@@ -36,10 +36,14 @@ const KNOWN_INCOMPLETE: [&str; 12] = [
     "symbols_names",
     "symbols_nodes",
     "symbols_walk",
+    "uses_bytes",
     "uses_candidates",
     "uses_edges",
     "uses_edges_per_node",
+    "uses_files",
+    "uses_parse_budget",
     "uses_records",
+    "uses_unparsed",
 ];
 
 /// Most spans of one edge: two for each of at most 32 item pairs (R69).
