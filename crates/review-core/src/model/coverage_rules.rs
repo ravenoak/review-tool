@@ -32,6 +32,8 @@
 //! path with 2,000 ancestors holds each name once and not 6,000 copies.
 use std::sync::Arc;
 
+use super::language::{Language, language_for_path};
+
 /// The longest dotted name `python_imports` keeps. A name reaches a file only if
 /// it equals the file's components joined by `.`, which is at most as long as a
 /// path (`MAX_PATH_BYTES`, R38), so a longer name can never match.
@@ -63,37 +65,363 @@ pub(crate) struct Cand {
     pub name: Arc<[u8]>,
 }
 
+/// The directory part and the file name of a path, and how many directory
+/// components the path has (see the module comment).
+fn split_path(path: &[u8]) -> (&[u8], &[u8], usize) {
+    match path.iter().rposition(|&b| b == b'/') {
+        Some(i) => {
+            let dir = &path[..i];
+            let components = dir.iter().filter(|&&b| b == b'/').count() + 1;
+            (dir, &path[i + 1..], components)
+        }
+        None => (&[], path, 0),
+    }
+}
+
+/// The stem of a file name: the bytes before the last dot. `None` for a name
+/// with no dot, and for a name that starts with its only dot.
+fn stem_of(name: &[u8]) -> Option<&[u8]> {
+    match name.iter().rposition(|&b| b == b'.') {
+        Some(dot) if dot > 0 => Some(&name[..dot]),
+        _ => None,
+    }
+}
+
+fn shared(parts: &[&[u8]]) -> Arc<[u8]> {
+    Arc::from(parts.concat())
+}
+
 /// The candidate test files of a Rust source file (R84). Empty for a path whose
 /// file name has no stem (no extension, or only an extension).
-pub(crate) fn rust_candidates(_path: &[u8]) -> Vec<Cand> {
-    Vec::new()
+pub(crate) fn rust_candidates(path: &[u8]) -> Vec<Cand> {
+    let (_, name, components) = split_path(path);
+    let mut out = Vec::new();
+    // The module directory of the file: only its `tests.rs`. These names are no
+    // stem, so there is no name match.
+    if matches!(name, b"mod.rs" | b"lib.rs" | b"main.rs") {
+        out.push(Cand {
+            dir: Rel::Same,
+            name: shared(&[b"tests.rs"]),
+        });
+        return out;
+    }
+    let Some(stem) = stem_of(name) else {
+        return out;
+    };
+    let plain = shared(&[stem, b".rs"]);
+    let prefixed = shared(&[b"test_", stem, b".rs"]);
+    out.push(Cand {
+        dir: Rel::Same,
+        name: shared(&[stem, b"_test.rs"]),
+    });
+    out.push(Cand {
+        dir: Rel::Same,
+        name: shared(&[stem, b"_tests.rs"]),
+    });
+    out.push(Cand {
+        dir: Rel::Same,
+        name: prefixed.clone(),
+    });
+    out.push(Cand {
+        dir: Rel::Child(Arc::from(stem)),
+        name: shared(&[b"tests.rs"]),
+    });
+    for depth in (0..=components).rev() {
+        let under = |child: &'static [u8], name: &Arc<[u8]>| Cand {
+            dir: Rel::Under { depth, child },
+            name: name.clone(),
+        };
+        out.push(under(b"tests", &plain));
+        out.push(under(b"tests", &prefixed));
+        out.push(under(b"benches", &plain));
+    }
+    out
 }
 
 /// The candidate test files of a Python source file (R84). Empty for a path whose
 /// file name has no stem, and for an `__init__.py` in the root.
-pub(crate) fn python_candidates(_path: &[u8]) -> Vec<Cand> {
-    Vec::new()
+pub(crate) fn python_candidates(path: &[u8]) -> Vec<Cand> {
+    let (dir, name, components) = split_path(path);
+    let Some(mut stem) = stem_of(name) else {
+        return Vec::new();
+    };
+    // A package has no stem match: the name of its directory makes the forms.
+    if stem == b"__init__" {
+        if components == 0 {
+            return Vec::new();
+        }
+        stem = dir.rsplit(|&b| b == b'/').next().unwrap_or_default();
+    }
+    if stem.is_empty() {
+        return Vec::new();
+    }
+    let prefixed = shared(&[b"test_", stem, b".py"]);
+    let suffixed = shared(&[stem, b"_test.py"]);
+    let mut out = vec![
+        Cand {
+            dir: Rel::Same,
+            name: prefixed.clone(),
+        },
+        Cand {
+            dir: Rel::Same,
+            name: suffixed.clone(),
+        },
+    ];
+    for depth in (0..=components).rev() {
+        for child in [&b"tests"[..], b"test", b"__tests__"] {
+            for name in [&prefixed, &suffixed] {
+                out.push(Cand {
+                    dir: Rel::Under { depth, child },
+                    name: name.clone(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// A byte that can be part of a Python identifier: ASCII letters, digits and
+/// `_`, and any byte of a non-ASCII character (accepted without decoding).
+fn is_ident(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+}
+
+/// The words of the import statement itself: none of them names a module or an
+/// item, so `import import` and `from from import as` give nothing.
+fn is_reserved(word: &[u8]) -> bool {
+    matches!(word, b"import" | b"from" | b"as")
+}
+
+/// The names `python_imports` has kept, and the bounds it holds them to.
+struct Names {
+    names: Vec<Vec<u8>>,
+    /// The bytes charged: each name for its length and 24.
+    bytes: usize,
+    /// The names of the current line.
+    line: usize,
+    /// The import lines started so far.
+    lines: usize,
+    /// The total bound is spent: stop reading.
+    full: bool,
+}
+
+impl Names {
+    /// Keeps `parts` joined as one name. Returns whether the line may go on:
+    /// not after the 256th name, and not once the total is spent. A name over
+    /// `MAX_IMPORT_NAME_BYTES` is dropped, and the line goes on.
+    fn keep(&mut self, parts: &[&[u8]]) -> bool {
+        let len: usize = parts.iter().map(|p| p.len()).sum();
+        if len > MAX_IMPORT_NAME_BYTES {
+            return true;
+        }
+        let charge = len.saturating_add(24);
+        if self.bytes.saturating_add(charge) > MAX_IMPORT_BYTES {
+            self.full = true;
+            return false;
+        }
+        self.bytes += charge;
+        self.names.push(parts.concat());
+        self.line += 1;
+        self.line < MAX_NAMES_PER_LINE
+    }
+}
+
+/// A forward cursor over the source. Every method advances it and nothing
+/// moves it back, so each byte is read once; `keyword` looks one byte ahead.
+struct Cursor<'a> {
+    src: &'a [u8],
+    i: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.src.get(self.i).copied()
+    }
+
+    /// Spaces, tabs and form feeds.
+    fn skip_blank(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | 0x0c)) {
+            self.i += 1;
+        }
+    }
+
+    /// Past the end of the line: `\n`, `\r` and `\r\n` all end one.
+    fn skip_line(&mut self) {
+        while let Some(b) = self.peek() {
+            self.i += 1;
+            if b == b'\n' || b == b'\r' {
+                break;
+            }
+        }
+    }
+
+    /// Consumes `word` if it is next and no identifier byte follows it.
+    fn keyword(&mut self, word: &[u8]) -> bool {
+        let Some(rest) = self.src.get(self.i..) else {
+            return false;
+        };
+        let Some(after) = rest.strip_prefix(word) else {
+            return false;
+        };
+        if after.first().copied().is_some_and(is_ident) {
+            return false;
+        }
+        self.i += word.len();
+        true
+    }
+
+    /// A run of identifier bytes (possibly empty).
+    fn ident(&mut self) -> &'a [u8] {
+        let start = self.i;
+        while self.peek().is_some_and(is_ident) {
+            self.i += 1;
+        }
+        self.src.get(start..self.i).unwrap_or_default()
+    }
+
+    /// A run of identifier bytes and dots, and whether it is a dotted name:
+    /// not empty, and no part empty. `.a`, `a.`, `a..b` and a bare `.` are not.
+    /// A relative import starts with a dot, so it is not one (R85).
+    fn dotted(&mut self) -> (&'a [u8], bool) {
+        let start = self.i;
+        // True at the start: a leading dot is an empty part.
+        let mut after_dot = true;
+        let mut valid = true;
+        while let Some(b) = self.peek() {
+            if b == b'.' {
+                valid &= !after_dot;
+                after_dot = true;
+            } else if is_ident(b) {
+                after_dot = false;
+            } else {
+                break;
+            }
+            self.i += 1;
+        }
+        (
+            self.src.get(start..self.i).unwrap_or_default(),
+            valid && !after_dot,
+        )
+    }
+
+    /// An optional `as alias`.
+    fn skip_alias(&mut self) {
+        self.skip_blank();
+        if self.keyword(b"as") {
+            self.skip_blank();
+            self.ident();
+            self.skip_blank();
+        }
+    }
+}
+
+/// One statement after its first word. `import a.b as c, d` keeps `a.b` and `d`.
+fn import_names(cur: &mut Cursor, out: &mut Names) {
+    loop {
+        cur.skip_blank();
+        let (name, valid) = cur.dotted();
+        if !valid || is_reserved(name) || !out.keep(&[name]) {
+            return;
+        }
+        cur.skip_alias();
+        if cur.peek() != Some(b',') {
+            return;
+        }
+        cur.i += 1;
+    }
+}
+
+/// One statement after `from`: `from p.q import m, n` keeps `p.q`, `p.q.m` and
+/// `p.q.n`. A list in parentheses that goes on in the next line keeps what the
+/// first line has.
+fn from_names(cur: &mut Cursor, out: &mut Names) {
+    cur.skip_blank();
+    let (module, valid) = cur.dotted();
+    cur.skip_blank();
+    if !valid || is_reserved(module) || !cur.keyword(b"import") {
+        return;
+    }
+    out.lines += 1;
+    if !out.keep(&[module]) {
+        return;
+    }
+    cur.skip_blank();
+    if cur.peek() == Some(b'(') {
+        cur.i += 1;
+    }
+    loop {
+        cur.skip_blank();
+        let item = cur.ident();
+        if item.is_empty() || is_reserved(item) || !out.keep(&[module, b".", item]) {
+            return;
+        }
+        cur.skip_alias();
+        if cur.peek() != Some(b',') {
+            return;
+        }
+        cur.i += 1;
+    }
 }
 
 /// The dotted names that the import lines of a Python file can mean (R85),
-/// in file order, within the bounds above.
-pub(crate) fn python_imports(_src: &[u8]) -> Vec<Vec<u8>> {
-    Vec::new()
+/// in file order. A line is an import line if its first word is `import`, or
+/// `from` followed by an absolute module and `import`. The scan is one pass
+/// over the bytes, reads no string or comment (so an import in a docstring is
+/// accepted: a known false link), and stops at 4,096 import lines, at 256 names
+/// in a line, and at `MAX_IMPORT_BYTES` of names in all. A relative import is
+/// skipped. A name over `MAX_IMPORT_NAME_BYTES` is dropped.
+pub(crate) fn python_imports(src: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Names {
+        names: Vec::new(),
+        bytes: 0,
+        line: 0,
+        lines: 0,
+        full: false,
+    };
+    let mut cur = Cursor { src, i: 0 };
+    while cur.i < src.len() && out.lines < MAX_IMPORT_LINES && !out.full {
+        out.line = 0;
+        cur.skip_blank();
+        if cur.keyword(b"import") {
+            out.lines += 1;
+            import_names(&mut cur, &mut out);
+        } else if cur.keyword(b"from") {
+            from_names(&mut cur, &mut out);
+        }
+        cur.skip_line();
+    }
+    out.names
 }
 
 /// The dotted-path components of a Python source file: `p/q/m.py` is
 /// `[p, q, m]`, and `p/q/__init__.py` is `[p, q]`. `None` for a path that is not
 /// a Python file by `language_for_path`, for a file with no stem, and for a root
 /// `__init__.py`.
-pub(crate) fn module_components(_path: &[u8]) -> Option<Vec<Vec<u8>>> {
-    None
+pub(crate) fn module_components(path: &[u8]) -> Option<Vec<Vec<u8>>> {
+    if language_for_path(path) != Some(Language::Python) {
+        return None;
+    }
+    let (dir, name, directories) = split_path(path);
+    let stem = stem_of(name)?;
+    let mut out: Vec<Vec<u8>> = if directories == 0 {
+        Vec::new()
+    } else {
+        dir.split(|&b| b == b'/').map(<[u8]>::to_vec).collect()
+    };
+    if stem != b"__init__" {
+        out.push(stem.to_vec());
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// Whether the dotted name `import` reaches a file with these components: its
 /// parts, each non-empty, equal the last parts of `components` (R85). `p.q`
 /// reaches `[p, q]` and `[src, p, q]`, and does not reach `[p, q, m]`.
-pub(crate) fn import_reaches(_import: &[u8], _components: &[Vec<u8>]) -> bool {
-    false
+pub(crate) fn import_reaches(import: &[u8], components: &[Vec<u8>]) -> bool {
+    let mut from_end = components.iter().rev();
+    import
+        .rsplit(|&b| b == b'.')
+        .all(|part| !part.is_empty() && from_end.next().is_some_and(|c| c == part))
 }
 
 #[cfg(test)]
@@ -355,12 +683,13 @@ mod tests {
 
     #[test]
     fn a_4096_byte_path_gives_candidates_that_share_their_names() {
-        // 2,047 directories of one byte each: 2,048 ancestors, 3 forms each.
-        let mut path = "a/".repeat(2_047).into_bytes();
+        // 2,044 directories of one byte each and a 8-byte name: 4,096 bytes, 2,045
+        // ancestors, 3 forms each.
+        let mut path = "a/".repeat(2_044).into_bytes();
         path.extend_from_slice(b"mmmmm.rs");
-        assert!(path.len() <= 4_096);
+        assert_eq!(path.len(), 4_096);
         let got = rust_candidates(&path);
-        assert_eq!(got.len(), 4 + 3 * 2_048);
+        assert_eq!(got.len(), 4 + 3 * 2_045);
         // The same bytes are one allocation, not one for each ancestor.
         assert!(Arc::ptr_eq(&got[4].name, &got[7].name));
         // A path with no extension or only a dot never panics.

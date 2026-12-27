@@ -40,7 +40,6 @@ pub(crate) const MAX_NAME_BYTES: usize = 256;
 pub(crate) const MAX_DEFS_PER_FILE: usize = 100_000;
 
 /// The most test ranges of one side (R84).
-#[allow(dead_code)] // RED stub: the walk uses it in the next commit
 pub(crate) const MAX_TEST_RANGES: usize = 1_024;
 
 /// `Ident::enclosing` for an identifier that lies outside every definition.
@@ -569,6 +568,9 @@ fn table_names(lang: Language) -> (Vec<&'static str>, Vec<&'static str>) {
     };
     let mut kinds: Vec<&'static str> = def_kinds(lang).iter().map(|d| d.0).collect();
     kinds.extend(ident_kinds(lang));
+    if lang == Language::Rust {
+        kinds.extend(["attribute_item", "line_comment", "block_comment"]);
+    }
     let mut fields = vec!["name", "body"];
     let (pos_kinds, pos_fields) = pos_names(lang);
     kinds.extend(pos_kinds);
@@ -587,6 +589,11 @@ enum Role {
     Nothing,
     Def(SymKind),
     Ident,
+    /// A Rust `attribute_item`: a test range starts after one that reads
+    /// `#[cfg(test)]` or `#[test]`.
+    Attribute,
+    /// A Rust comment: it may stand between an attribute and its item.
+    Comment,
 }
 
 /// The names and roles of the kind ids of one grammar, built once for a walk.
@@ -615,6 +622,11 @@ impl<'l> Table<'l> {
                     Role::Def(k)
                 } else if idents.contains(&name) {
                     Role::Ident
+                } else if lang == Language::Rust && name == "attribute_item" {
+                    Role::Attribute
+                } else if lang == Language::Rust && matches!(name, "line_comment" | "block_comment")
+                {
+                    Role::Comment
                 } else {
                     Role::Nothing
                 },
@@ -722,6 +734,10 @@ fn walk(
     // The ancestors of the node being visited, `(kind id, field id)`, the root
     // first. Never empty.
     let mut path: Vec<(u16, u16)> = vec![(tree.root_node().kind_id(), 0)];
+    // The depth (`path.len()`) of a test attribute whose item has not come yet
+    // (R84). The item is the next sibling that is not an attribute or a comment:
+    // a node at that depth. A node above it means the attribute had no item.
+    let mut test_attr: Option<usize> = None;
     visit(nodes, cap)?;
     let mut cursor = tree.walk();
     if !cursor.goto_first_child() {
@@ -737,8 +753,33 @@ fn walk(
         }
         let kind = node.kind_id();
         let field = cursor.field_id().map_or(0, std::num::NonZero::get);
-        match table.role(kind) {
-            Role::Nothing => {}
+        let role = table.role(kind);
+        let depth = path.len();
+        if test_attr.is_some_and(|d| depth < d) {
+            test_attr = None;
+        }
+        if test_attr == Some(depth) && !matches!(role, Role::Attribute | Role::Comment) {
+            test_attr = None;
+            // Sorted by start, so an item inside the last range is inside it.
+            let covered = out
+                .test_ranges
+                .last()
+                .is_some_and(|&(_, end)| end as usize > start);
+            if !covered && out.test_ranges.len() < MAX_TEST_RANGES {
+                out.test_ranges.push((
+                    u32::try_from(start).ok()?,
+                    u32::try_from(node.end_byte()).ok()?,
+                ));
+            }
+        }
+        match role {
+            Role::Nothing | Role::Comment => {}
+            Role::Attribute => {
+                let text = src.get(start..node.end_byte()).map(<[u8]>::trim_ascii);
+                if text == Some(b"#[cfg(test)]") || text == Some(b"#[test]") {
+                    test_attr.get_or_insert(depth);
+                }
+            }
             Role::Def(sym) => {
                 let body = node.child_by_field_id(body_field);
                 // `mod m;` only names a file.
