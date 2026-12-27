@@ -2081,6 +2081,50 @@ mod tests {
         assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
     }
 
+    // ---- an exact rename keeps its language (review G2) ----
+
+    /// `a.rs` changes `tgt`, and `from` holds `CALLER` at the base and is
+    /// renamed to `to` with no edit.
+    fn renamed_caller(from: &str, to: &str) -> Model {
+        let mut repo = RepoBuilder::new();
+        repo.write("a.rs", OLD.as_bytes());
+        repo.write(from, CALLER.as_bytes());
+        let base = repo.commit("base");
+        repo.write("a.rs", NEW.as_bytes());
+        repo.remove(from);
+        repo.write(to, CALLER.as_bytes());
+        let head = repo.commit("head");
+        let m = checked(&Scenario { repo, base, head }, &Options::default());
+        let status = |f: &&crate::model::ModelFile| f.new_path.as_deref() == Some(to);
+        let moved = m.files.iter().find(status);
+        assert_eq!(moved.map(|f| f.status.as_str()), Some("renamed"));
+        m
+    }
+
+    /// The content was not Rust (or Python) at the base, so the file is not an
+    /// unchanged caller: nothing says it called `tgt` before.
+    #[test]
+    fn a_text_file_renamed_to_rust_is_not_scanned_as_unchanged() {
+        let m = renamed_caller("notes.txt", "user.rs");
+        assert!(affected(&m).is_empty(), "{:?}", affected_paths(&m));
+        assert!(uses(&m).is_empty());
+    }
+
+    #[test]
+    fn a_python_file_renamed_to_rust_is_not_scanned_as_unchanged() {
+        let m = renamed_caller("user.py", "user.rs");
+        assert!(affected(&m).is_empty(), "{:?}", affected_paths(&m));
+        assert!(uses(&m).is_empty());
+    }
+
+    #[test]
+    fn a_rust_file_renamed_to_rust_is_scanned() {
+        let m = renamed_caller("old_user.rs", "user.rs");
+        assert_eq!(affected_paths(&m), ["user.rs"]);
+        assert_eq!(uses(&m).len(), 1);
+        assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
+    }
+
     // ---- the budgets, with the scan called directly ----
 
     struct Run {
