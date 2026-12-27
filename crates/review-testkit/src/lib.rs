@@ -48,8 +48,8 @@ pub use scenarios::{
     odd_modes, odd_paths, parse_reasons, poisoned, poisoned_in, poisoned_paths, raw_byte_path,
     reftable, rename_edit, rename_pure, replace_ref, rules_union, sha256, shallow,
     shared_blob_pair, shared_rules, shared_sibling_dirs, siblings_in_order, stack, submodule_added,
-    symlink_added, tree_scenario, unrelated, unsorted_tree, whitespace_changes, wide_directory,
-    wide_siblings, with_alternates, with_grafts,
+    symbols, symlink_added, tree_scenario, unrelated, unsorted_tree, uses, whitespace_changes,
+    wide_directory, wide_siblings, with_alternates, with_grafts,
 };
 
 const AUTHOR_NAME: &str = "Fixture Author";
@@ -314,6 +314,8 @@ pub fn openable_scenarios() -> Vec<(&'static str, Scenario)> {
         ),
         ("parse_reasons", parse_reasons()),
         ("moved_items", moved_items()),
+        ("symbols", symbols()),
+        ("uses", uses()),
     ]
 }
 
@@ -412,6 +414,8 @@ pub fn git_safe_scenarios() -> Vec<(&'static str, Scenario)> {
         ),
         ("parse_reasons", parse_reasons()),
         ("moved_items", moved_items()),
+        ("symbols", symbols()),
+        ("uses", uses()),
     ]
 }
 
