@@ -325,73 +325,145 @@ impl<'a> Cursor<'a> {
         )
     }
 
-    /// An optional `as alias`.
-    fn skip_alias(&mut self) {
-        self.skip_blank();
-        if self.keyword(b"as") {
-            self.skip_blank();
-            self.ident();
-            self.skip_blank();
+    /// Whether a line end starts at byte `at`.
+    fn line_end_at(&self, at: usize) -> bool {
+        matches!(self.src.get(at), Some(b'\n' | b'\r'))
+    }
+
+    /// Past one line end: `\r\n`, `\n` or `\r`.
+    fn skip_eol(&mut self) {
+        if self.peek() == Some(b'\r') {
+            self.i += 1;
+            if self.peek() == Some(b'\n') {
+                self.i += 1;
+            }
+        } else if self.peek() == Some(b'\n') {
+            self.i += 1;
         }
+    }
+
+    /// Blanks, and the line ends that a statement goes over: a backslash before a
+    /// line end always continues the statement, and inside a list in parentheses
+    /// (`paren`) so does any line end, a blank line and a `#` comment. Each line
+    /// end crossed is a physical line read and counts as an import line, so the
+    /// bound of `MAX_IMPORT_LINES` holds across lines. Returns false when that
+    /// bound stopped the scan.
+    fn gap(&mut self, out: &mut Names, paren: bool) -> bool {
+        loop {
+            self.skip_blank();
+            match self.peek() {
+                Some(b'\\') if self.line_end_at(self.i + 1) => self.i += 1,
+                Some(b'\n' | b'\r') if paren => {}
+                Some(b'#') if paren => {
+                    while self.peek().is_some() && !self.line_end_at(self.i) {
+                        self.i += 1;
+                    }
+                    continue;
+                }
+                _ => return true,
+            }
+            self.skip_eol();
+            if !out.start_line() {
+                return false;
+            }
+        }
+    }
+
+    /// An optional `as alias`. Returns false when the line bound stopped the scan.
+    fn alias(&mut self, out: &mut Names, paren: bool) -> bool {
+        if !self.gap(out, paren) {
+            return false;
+        }
+        if self.keyword(b"as") {
+            if !self.gap(out, paren) {
+                return false;
+            }
+            self.ident();
+            return self.gap(out, paren);
+        }
+        true
     }
 }
 
 /// One statement after its first word. `import a.b as c, d` keeps `a.b` and `d`.
+/// A backslash before a line end goes on to the next line (R85).
 fn import_names(cur: &mut Cursor, out: &mut Names) {
     loop {
-        cur.skip_blank();
+        if !cur.gap(out, false) {
+            return;
+        }
         let (name, valid) = cur.dotted();
         if !valid || is_reserved(name) || !out.keep(&[name]) {
             return;
         }
-        cur.skip_alias();
-        if cur.peek() != Some(b',') {
+        if !cur.alias(out, false) || cur.peek() != Some(b',') {
             return;
+        }
+        cur.i += 1;
+    }
+}
+
+/// The items of a `from` list. With `paren` the list is in parentheses and goes
+/// over line ends and comments up to its `)`. Returns whether the `)` was found.
+fn from_list(cur: &mut Cursor, out: &mut Names, module: &[u8], paren: bool) -> bool {
+    loop {
+        if !cur.gap(out, paren) {
+            return false;
+        }
+        let item = cur.ident();
+        if item.is_empty() {
+            return paren && cur.peek() == Some(b')');
+        }
+        if is_reserved(item) || !out.keep(&[module, b".", item]) || !cur.alias(out, paren) {
+            return false;
+        }
+        if cur.peek() != Some(b',') {
+            return paren && cur.peek() == Some(b')');
         }
         cur.i += 1;
     }
 }
 
 /// One statement after `from`: `from p.q import m, n` keeps `p.q`, `p.q.m` and
-/// `p.q.n`. A list in parentheses that goes on in the next line keeps what the
-/// first line has.
+/// `p.q.n`. A list in parentheses is read over lines until its `)`. A `(` that
+/// does not close (the end of the file, a bound, or text that is no list) is a
+/// cut: the names read so far are kept and the flag is set.
 fn from_names(cur: &mut Cursor, out: &mut Names) {
-    cur.skip_blank();
+    if !cur.gap(out, false) {
+        return;
+    }
     let (module, valid) = cur.dotted();
-    cur.skip_blank();
+    if !cur.gap(out, false) {
+        return;
+    }
     if !valid || is_reserved(module) || !cur.keyword(b"import") {
         return;
     }
-    if !out.start_line() || !out.keep(&[module]) {
+    if !out.start_line() || !out.keep(&[module]) || !cur.gap(out, false) {
         return;
     }
-    cur.skip_blank();
-    if cur.peek() == Some(b'(') {
+    let paren = cur.peek() == Some(b'(');
+    if paren {
         cur.i += 1;
     }
-    loop {
-        cur.skip_blank();
-        let item = cur.ident();
-        if item.is_empty() || is_reserved(item) || !out.keep(&[module, b".", item]) {
-            return;
-        }
-        cur.skip_alias();
-        if cur.peek() != Some(b',') {
-            return;
-        }
-        cur.i += 1;
+    if !from_list(cur, out, module, paren) && paren {
+        out.cut = true;
     }
 }
 
 /// The dotted names that the import lines of a Python file can mean (R85),
 /// in file order. A line is an import line if its first word is `import`, or
-/// `from` followed by an absolute module and `import`. The scan is one pass
-/// over the bytes, reads no string or comment (so an import in a docstring is
-/// accepted: a known false link), and stops at 4,096 import lines, at 256 names
-/// in a line, and at `MAX_IMPORT_BYTES` of names in all. A relative import is
+/// `from` followed by an absolute module and `import`. A statement goes on over
+/// a backslash before a line end, and a `from` list in parentheses goes on over
+/// line ends, blank lines and comments up to its `)`. The scan is one pass
+/// over the bytes, reads no string (so an import in a docstring is accepted: a
+/// known false link), and stops at 4,096 lines (a line end crossed in a
+/// statement counts as one), at 256 names in a statement, and at
+/// `MAX_IMPORT_BYTES` of names in all. A relative import is
 /// skipped. A name over `MAX_IMPORT_NAME_BYTES` is dropped. The flag is true
-/// when any bound cut the scan: an import line past the 4,096th, a name past the
-/// 256th of a line, a name over `MAX_IMPORT_NAME_BYTES`, or the total bound.
+/// when any bound cut the scan: a line past the 4,096th, a name past the 256th
+/// of a statement, a name over `MAX_IMPORT_NAME_BYTES`, the total bound, or a
+/// `(` that does not close before the end of the file or a bound.
 pub(crate) fn python_imports(src: &[u8]) -> (Vec<Vec<u8>>, bool) {
     let mut out = Names {
         names: Vec::new(),
@@ -942,7 +1014,8 @@ mod tests {
         assert!(cut(&slashes(MAX_IMPORT_LINES)));
         // Lines of an earlier statement count too.
         let both = format!("{}{}", "import a\n".repeat(4_000), blank(100));
-        assert_eq!(imports(&both).len(), 4_000);
+        // 4,000 names, and the module of the `from` line; the list is cut.
+        assert_eq!(imports(&both).len(), 4_001);
         assert!(cut(&both));
         // 300 names over 300 lines: the module and 255 items.
         let list: String = (0..300).map(|i| format!("    a{i},\n")).collect();
