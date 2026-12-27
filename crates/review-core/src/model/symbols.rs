@@ -187,6 +187,11 @@ pub(crate) struct Symbols {
     // Read by the tier-1 stage of `coverage.rs` (M1.5c Task 38).
     #[allow(dead_code)]
     pub test_ranges: Vec<(u32, u32)>,
+    /// Rust only (R83): the side had more than `MAX_TEST_RANGES` test items, so
+    /// later test code may get in-file edges (`test_ranges_truncated`).
+    // Read by the tier-1 stage of `coverage.rs` (M1.5c Task 38).
+    #[allow(dead_code)]
+    pub test_ranges_cut: bool,
 }
 
 /// Where an identifier leaf sits, by the grammar's names (R78).
@@ -728,6 +733,8 @@ fn walk(
         idents: Vec::new(),
         names_skipped: false,
         test_ranges: Vec::new(),
+        // RED stub (Task 36 fix 2): fails closed, says every side was cut.
+        test_ranges_cut: true,
     };
     let mut cut = false;
     // The open definitions, `(end byte, ordinal)`, innermost last.
@@ -1730,6 +1737,7 @@ async def coro(): pass
         ];
         for (what, src, want) in table {
             assert_eq!(test_texts(src), *want, "{what}");
+            assert!(!symbols(Language::Rust, src).test_ranges_cut, "{what}");
         }
     }
 
@@ -1740,6 +1748,7 @@ async def coro(): pass
             .collect();
         let got = test_texts(&src);
         assert_eq!(got.len(), MAX_TEST_RANGES);
+        assert!(symbols(Language::Rust, &src).test_ranges_cut);
         assert_eq!(got[0], "#[test]\nfn t0() {}");
         assert_eq!(
             got[MAX_TEST_RANGES - 1],
@@ -1750,6 +1759,11 @@ async def coro(): pass
             .map(|i| format!("#[test]\nfn t{i}() {{}}\n"))
             .collect();
         assert_eq!(test_texts(&at).len(), MAX_TEST_RANGES);
+        assert!(!symbols(Language::Rust, &at).test_ranges_cut);
+        // One more item is a cut.
+        let one_more = format!("{at}#[test]\nfn last() {{}}\n");
+        assert_eq!(test_texts(&one_more).len(), MAX_TEST_RANGES);
+        assert!(symbols(Language::Rust, &one_more).test_ranges_cut);
         // The ranges are sorted and disjoint, and the walk stays inside its cap.
         let s = symbols(Language::Rust, &src);
         assert!(s.test_ranges.windows(2).all(|w| w[0].1 <= w[1].0));
@@ -1776,6 +1790,7 @@ async def coro(): pass
     fn python_has_no_test_ranges() {
         let src = "#[test]\n# #[cfg(test)]\ndef test_a():\n    pass\n\nclass TestB:\n    def test_c(self):\n        pass\n";
         assert!(symbols(Language::Python, src).test_ranges.is_empty());
+        assert!(!symbols(Language::Python, src).test_ranges_cut);
     }
 
     #[test]
@@ -1798,6 +1813,8 @@ async def coro(): pass
             assert!(nodes <= walk_cap(deep.len()));
             // Every inner module is inside the first range.
             assert_eq!(s.test_ranges.len(), 1);
+            // Inner modules are inside the first range: they are no more items.
+            assert!(!s.test_ranges_cut);
             assert_eq!(
                 s.test_ranges[0].0 as usize,
                 deep.find("#[cfg(test)]").expect("an attribute")

@@ -369,8 +369,10 @@ fn from_names(cur: &mut Cursor, out: &mut Names) {
 /// over the bytes, reads no string or comment (so an import in a docstring is
 /// accepted: a known false link), and stops at 4,096 import lines, at 256 names
 /// in a line, and at `MAX_IMPORT_BYTES` of names in all. A relative import is
-/// skipped. A name over `MAX_IMPORT_NAME_BYTES` is dropped.
-pub(crate) fn python_imports(src: &[u8]) -> Vec<Vec<u8>> {
+/// skipped. A name over `MAX_IMPORT_NAME_BYTES` is dropped. The flag is true
+/// when any bound cut the scan: an import line past the 4,096th, a name past the
+/// 256th of a line, a name over `MAX_IMPORT_NAME_BYTES`, or the total bound.
+pub(crate) fn python_imports(src: &[u8]) -> (Vec<Vec<u8>>, bool) {
     let mut out = Names {
         names: Vec::new(),
         bytes: 0,
@@ -390,7 +392,8 @@ pub(crate) fn python_imports(src: &[u8]) -> Vec<Vec<u8>> {
         }
         cur.skip_line();
     }
-    out.names
+    // RED stub (Task 36 fix 2): fails closed, says every scan was cut.
+    (out.names, true)
 }
 
 /// The dotted-path components of a Python source file: `p/q/m.py` is
@@ -702,9 +705,19 @@ mod tests {
         }
     }
 
+    /// The names of `python_imports`, without its flag.
+    fn scan(src: &[u8]) -> Vec<Vec<u8>> {
+        python_imports(src).0
+    }
+
+    /// Whether `python_imports` says a bound cut the scan.
+    fn cut(src: &str) -> bool {
+        python_imports(src.as_bytes()).1
+    }
+
     /// The names of `python_imports` as lossy strings.
     fn imports(src: &str) -> Vec<String> {
-        python_imports(src.as_bytes())
+        scan(src.as_bytes())
             .into_iter()
             .map(|n| String::from_utf8_lossy(&n).into_owned())
             .collect()
@@ -768,6 +781,8 @@ mod tests {
         ];
         for (src, want) in table {
             assert_eq!(imports(src), strs(want), "{src:?}");
+            // No case of the table reaches a bound.
+            assert!(!cut(src), "{src:?}");
         }
     }
 
@@ -786,7 +801,7 @@ mod tests {
     fn python_imports_keep_exact_bytes() {
         // Non-UTF-8, a bidi override and a control character. The control
         // character ends the name; it is never inside one.
-        let got = python_imports(b"import caf\xe9.\xff, a\xe2\x80\xaeb\nimport c\x01d\n");
+        let got = scan(b"import caf\xe9.\xff, a\xe2\x80\xaeb\nimport c\x01d\n");
         // `caf\xe9.\xff` is a dotted name of two parts, kept whole.
         let want: Vec<&[u8]> = vec![b"caf\xe9.\xff", b"a\xe2\x80\xaeb", b"c"];
         assert_eq!(got, want);
@@ -795,9 +810,7 @@ mod tests {
     #[test]
     fn python_imports_stop_at_4096_lines() {
         let src = "import a.b\n".repeat(100_000);
-        let got = within("100,000 import lines", move || {
-            python_imports(src.as_bytes())
-        });
+        let got = within("100,000 import lines", move || scan(src.as_bytes()));
         assert_eq!(got.len(), MAX_IMPORT_LINES);
         // Exactly at the bound, and one past it.
         let at = "import a\n".repeat(MAX_IMPORT_LINES);
@@ -833,22 +846,22 @@ mod tests {
         within("1 MiB import lines", || {
             // One name of 1 MiB: longer than any path, so no name.
             let one = format!("import {}\n", "a".repeat(MIB));
-            assert!(python_imports(one.as_bytes()).is_empty());
+            assert!(scan(one.as_bytes()).is_empty());
             // A module of 1 MiB before the list: nothing.
             let from = format!("from {} import x, y\n", "a".repeat(MIB));
-            assert!(python_imports(from.as_bytes()).is_empty());
+            assert!(scan(from.as_bytes()).is_empty());
             // A 1 MiB list of short names: 256 names.
             let many = format!("import {}\n", "a,".repeat(MIB / 2));
-            assert_eq!(python_imports(many.as_bytes()).len(), MAX_NAMES_PER_LINE);
+            assert_eq!(scan(many.as_bytes()).len(), MAX_NAMES_PER_LINE);
             // A 1 MiB line with no newline and no closing: no panic, bounded.
             let open = format!("from a import ({}", "b, ".repeat(MIB / 3));
-            assert_eq!(python_imports(open.as_bytes()).len(), MAX_NAMES_PER_LINE);
+            assert_eq!(scan(open.as_bytes()).len(), MAX_NAMES_PER_LINE);
             // A 1 MiB line that is spaces, then a keyword.
             let spaces = format!("{}import a\n", " ".repeat(MIB));
-            assert_eq!(python_imports(spaces.as_bytes()), vec![b"a".to_vec()]);
+            assert_eq!(scan(spaces.as_bytes()), vec![b"a".to_vec()]);
             // 1 MiB of nothing but `import`.
             let words = "import ".repeat(MIB / 7);
-            assert!(python_imports(words.as_bytes()).is_empty());
+            assert!(scan(words.as_bytes()).is_empty());
         });
     }
 
@@ -862,9 +875,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join(",");
         let src = format!("from {module} import {items}\n").repeat(MAX_IMPORT_LINES);
-        let got = within("repeated long modules", move || {
-            python_imports(src.as_bytes())
-        });
+        let got = within("repeated long modules", move || scan(src.as_bytes()));
         let bytes: usize = got.iter().map(|n| n.len() + 24).sum();
         assert!(bytes <= MAX_IMPORT_BYTES, "{bytes}");
         assert!(!got.is_empty());
@@ -873,6 +884,113 @@ mod tests {
         assert_eq!(imports(&format!("import {at}\n")), vec![at]);
         let over = "a".repeat(MAX_IMPORT_NAME_BYTES + 1);
         assert!(imports(&format!("import {over}\n")).is_empty());
+    }
+
+    #[test]
+    fn the_flag_says_when_the_line_bound_cut_the_scan() {
+        // Exactly 4,096 import lines is not a cut, one more is.
+        assert!(!cut(&"import a\n".repeat(MAX_IMPORT_LINES)));
+        assert!(cut(&"import a\n".repeat(MAX_IMPORT_LINES + 1)));
+        assert!(!cut(&"from a import b\n".repeat(MAX_IMPORT_LINES)));
+        assert!(cut(&"from a import b\n".repeat(MAX_IMPORT_LINES + 1)));
+        // Lines that are no import do not count, before or after.
+        assert!(!cut(&format!(
+            "{}x = 1\n{}",
+            "import a\n".repeat(MAX_IMPORT_LINES),
+            "y = 2\n".repeat(10_000)
+        )));
+        assert!(cut(&"x = 1\nimport a\n".repeat(MAX_IMPORT_LINES + 1)));
+        // A relative import is not an import line.
+        assert!(!cut(&format!(
+            "{}from . import x\n",
+            "import a\n".repeat(MAX_IMPORT_LINES)
+        )));
+        // The names kept are the same as before the flag: 4,096 lines.
+        let over = "import a\n".repeat(MAX_IMPORT_LINES + 1);
+        assert_eq!(imports(&over).len(), MAX_IMPORT_LINES);
+    }
+
+    #[test]
+    fn the_flag_says_when_the_names_per_line_bound_cut_the_scan() {
+        let list = |n: usize| {
+            (0..n)
+                .map(|i| format!("a{i}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        // 256 names in a line is not a cut, 257 is.
+        assert!(!cut(&format!("import {}\n", list(MAX_NAMES_PER_LINE))));
+        assert!(cut(&format!("import {}\n", list(MAX_NAMES_PER_LINE + 1))));
+        // `from`: the module is the first name, so 255 items fit.
+        assert!(!cut(&format!(
+            "from m import {}\n",
+            list(MAX_NAMES_PER_LINE - 1)
+        )));
+        assert!(cut(&format!(
+            "from m import {}\n",
+            list(MAX_NAMES_PER_LINE)
+        )));
+        // The count is per line: two full lines are no cut.
+        let full = format!("import {}\n", list(MAX_NAMES_PER_LINE));
+        assert!(!cut(&format!("{full}{full}")));
+        // A trailing comma after the 256th name names nothing more.
+        assert!(!cut(&format!("import {},\n", list(MAX_NAMES_PER_LINE))));
+        // The names kept are the same as before the flag.
+        assert_eq!(imports(&format!("import {}\n", list(300))).len(), 256);
+    }
+
+    #[test]
+    fn the_flag_says_when_a_name_over_the_length_bound_was_dropped() {
+        let at = "a".repeat(MAX_IMPORT_NAME_BYTES);
+        let over = "a".repeat(MAX_IMPORT_NAME_BYTES + 1);
+        assert!(!cut(&format!("import {at}\n")));
+        assert!(cut(&format!("import {over}\n")));
+        // The dropped name does not stop the line: the next one is kept.
+        assert_eq!(imports(&format!("import {over}, b\n")), strs(&["b"]));
+        assert!(cut(&format!("import {over}, b\n")));
+        // A module over the bound drops the whole `from` line, and says so.
+        assert!(cut(&format!("from {over} import x\n")));
+        assert!(!cut(&format!("from {at} import *\n")));
+        // An item that makes the joined name too long.
+        let module = "m".repeat(MAX_IMPORT_NAME_BYTES - 2);
+        assert!(!cut(&format!("from {module} import x\n")));
+        assert!(cut(&format!("from {module} import xy\n")));
+    }
+
+    #[test]
+    fn the_flag_says_when_the_total_bound_cut_the_scan() {
+        let module = "m".repeat(4_000);
+        let items = (0..255)
+            .map(|i| format!("x{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let src = format!("from {module} import {items}\n").repeat(MAX_IMPORT_LINES);
+        let got = within("repeated long modules", move || {
+            python_imports(src.as_bytes())
+        });
+        assert!(got.1);
+        // A name is charged its length and 24: 4,000 bytes cost 4,024, so 260
+        // names fit in 1 MiB (1,046,240) and the 261st does not (1,050,264).
+        let line = format!("import {}\n", "n".repeat(4_000));
+        assert!(!cut(&line.repeat(260)));
+        assert!(cut(&line.repeat(261)));
+        assert_eq!(scan(line.repeat(261).as_bytes()).len(), 260);
+    }
+
+    #[test]
+    fn the_flag_is_set_on_the_hostile_one_mib_inputs_that_a_bound_cut() {
+        const MIB: usize = 1 << 20;
+        within("1 MiB import lines", || {
+            // One name of 1 MiB: dropped, a cut.
+            assert!(cut(&format!("import {}\n", "a".repeat(MIB))));
+            assert!(cut(&format!("from {} import x, y\n", "a".repeat(MIB))));
+            // A 1 MiB list of short names: cut at 256.
+            assert!(cut(&format!("import {}\n", "a,".repeat(MIB / 2))));
+            assert!(cut(&format!("from a import ({}", "b, ".repeat(MIB / 3))));
+            // Spaces and `import` words give no name and no cut.
+            assert!(!cut(&format!("{}import a\n", " ".repeat(MIB))));
+            assert!(!cut(&"import ".repeat(MIB / 7)));
+        });
     }
 
     fn comps(path: &str) -> Vec<Vec<u8>> {
