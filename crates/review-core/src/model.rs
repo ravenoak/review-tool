@@ -109,6 +109,19 @@ pub enum ChangeKind {
     Mechanical,
 }
 
+#[cfg(test)]
+impl ChangeKind {
+    /// Every variant, for the schema tests (Task 46). `schema::tests` checks
+    /// the list against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[ChangeKind] = &[
+        ChangeKind::Edit,
+        ChangeKind::Renamed,
+        ChangeKind::Moved,
+        ChangeKind::WhitespaceOnly,
+        ChangeKind::Mechanical,
+    ];
+}
+
 /// The change kind of a hunk of `file`, from the file's own fields (ADR 0011).
 /// Shared by the engine and the verifier, so both read the same fields.
 ///
@@ -216,6 +229,28 @@ pub enum Reason {
     /// `Options::max_total_parse_bytes`. A note:
     /// the file keeps its line hunks (R59).
     ParseBudgetExceeded,
+}
+
+#[cfg(test)]
+impl Reason {
+    /// Every variant, for the schema tests (Task 46). `schema::tests` checks
+    /// the list against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[Reason] = &[
+        Reason::Binary,
+        Reason::Submodule,
+        Reason::Symlink,
+        Reason::TooLarge,
+        Reason::LfsPointer,
+        Reason::NonUtf8,
+        Reason::RenameLimitExceeded,
+        Reason::HunkCapExceeded,
+        Reason::DiffBudgetExceeded,
+        Reason::BadObject,
+        Reason::DiffWorkExceeded,
+        Reason::UnsupportedLanguage,
+        Reason::ParseError,
+        Reason::ParseBudgetExceeded,
+    ];
 }
 
 /// One file that is not fully analyzed, and why. The fields serialize in the

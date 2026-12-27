@@ -35,6 +35,13 @@ pub enum Tier {
     T3,
 }
 
+#[cfg(test)]
+impl Tier {
+    /// Every variant, for the schema tests (Task 46). `schema::tests` checks
+    /// the list against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[Tier] = &[Tier::T0, Tier::T1, Tier::T2, Tier::T3];
+}
+
 /// Why a config at a rules commit is not applied (R42).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigError {

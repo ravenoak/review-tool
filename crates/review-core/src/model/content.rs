@@ -26,6 +26,21 @@ pub enum ContentKind {
     Code,
 }
 
+#[cfg(test)]
+impl ContentKind {
+    /// Every variant, for the schema tests (Task 46). `schema::tests` checks
+    /// the list against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[ContentKind] = &[
+        ContentKind::Governance,
+        ContentKind::Test,
+        ContentKind::Config,
+        ContentKind::Generated,
+        ContentKind::Lockfile,
+        ContentKind::Prose,
+        ContentKind::Code,
+    ];
+}
+
 /// The built-in lockfile names: the `t3` list of `builtin.toml`. A test keeps
 /// the two lists the same. They are matched as exact names, like their tier
 /// (R40), so `cargo.lock` is not a lockfile.

@@ -65,6 +65,25 @@ pub enum SymKind {
     Class,
 }
 
+#[cfg(test)]
+impl SymKind {
+    /// Every variant, for the schema tests (Task 46). `schema::tests` checks
+    /// the list against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[SymKind] = &[
+        SymKind::Function,
+        SymKind::Struct,
+        SymKind::Enum,
+        SymKind::Union,
+        SymKind::Trait,
+        SymKind::Type,
+        SymKind::Const,
+        SymKind::Static,
+        SymKind::Macro,
+        SymKind::Module,
+        SymKind::Class,
+    ];
+}
+
 impl SymKind {
     /// The text that serializes and enters a symbol id (R77).
     pub(crate) fn as_str(self) -> &'static str {

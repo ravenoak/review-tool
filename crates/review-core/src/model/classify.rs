@@ -36,6 +36,21 @@ pub enum Flag {
     ZeroWidth,
 }
 
+#[cfg(test)]
+impl Flag {
+    /// Every variant, for the schema tests (Task 46). `schema::tests` checks
+    /// the list against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[Flag] = &[
+        Flag::Bidi,
+        Flag::ClaimsGenerated,
+        Flag::ConfigError,
+        Flag::Control,
+        Flag::LockfileNewSource,
+        Flag::RulesChanged,
+        Flag::ZeroWidth,
+    ];
+}
+
 /// What classification says about one file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FileClass {

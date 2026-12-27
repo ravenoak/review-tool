@@ -83,6 +83,18 @@ pub enum NodeKind {
     Test,
 }
 
+#[cfg(test)]
+impl NodeKind {
+    /// Every variant, for the schema tests (Task 46). `schema::tests` checks
+    /// the list against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[NodeKind] = &[
+        NodeKind::Doc,
+        NodeKind::ChangedSymbol,
+        NodeKind::AffectedSymbol,
+        NodeKind::Test,
+    ];
+}
+
 /// The state of a node. A `doc` node is `unchanged`, `modified` or `deleted`
 /// (R72): whether its file changed in the diff. A symbol node is `added`,
 /// `modified` or `removed` when it is a changed symbol and `unchanged` when it
@@ -98,6 +110,19 @@ pub enum DocState {
     Added,
     /// A changed symbol that is gone (R76). Symbol nodes only.
     Removed,
+}
+
+#[cfg(test)]
+impl DocState {
+    /// Every variant, for the schema tests (Task 46). `schema::tests` checks
+    /// the list against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[DocState] = &[
+        DocState::Unchanged,
+        DocState::Modified,
+        DocState::Deleted,
+        DocState::Added,
+        DocState::Removed,
+    ];
 }
 
 /// The fields a symbol node adds to a doc node's (R77). They serialize after
@@ -151,6 +176,21 @@ pub enum EdgeKind {
     LikelyCovers,
 }
 
+#[cfg(test)]
+impl EdgeKind {
+    /// Every variant, for the schema tests (Task 46). `schema::tests` checks
+    /// the list against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[EdgeKind] = &[
+        EdgeKind::MovedFrom,
+        EdgeKind::SameEditAs,
+        EdgeKind::DeviatesFrom,
+        EdgeKind::Governs,
+        EdgeKind::Defines,
+        EdgeKind::Uses,
+        EdgeKind::LikelyCovers,
+    ];
+}
+
 impl EdgeKind {
     /// The rank that orders edges (R68, R77, R82): `moved_from` 0,
     /// `same_edit_as` 1, `deviates_from` 2, `governs` 3, `defines` 4, `uses` 5,
@@ -177,6 +217,17 @@ pub enum Provenance {
     Inferred,
 }
 
+#[cfg(test)]
+impl Provenance {
+    /// Every variant, for the schema tests (Task 46). `schema::tests` checks
+    /// the list against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[Provenance] = &[
+        Provenance::Deterministic,
+        Provenance::Approximate,
+        Provenance::Inferred,
+    ];
+}
+
 /// Why a doc governs a hunk (R72). Present on `governs` edges only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -185,12 +236,26 @@ pub enum Scope {
     Glob,
 }
 
+#[cfg(test)]
+impl Scope {
+    /// Every variant, for the schema tests (Task 46). `schema::tests` checks
+    /// the list against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[Scope] = &[Scope::Directory, Scope::Glob];
+}
+
 /// Which side of a file a span is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SpanSide {
     Old,
     New,
+}
+
+#[cfg(test)]
+impl SpanSide {
+    /// Every variant, for the schema tests (Task 46). `schema::tests` checks
+    /// the list against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[SpanSide] = &[SpanSide::Old, SpanSide::New];
 }
 
 impl SpanSide {

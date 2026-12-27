@@ -1,11 +1,18 @@
 //! The JSON Schema of the model (ADR 0028, R93): the contract that
 //! `review-tool schema` prints. These tests read the schema as JSON and check
-//! the settings and the six attributes that shape it. That every fixture model
-//! validates against it is Task 46.
+//! the settings and the six attributes that shape it. The conformance tests at
+//! the end (Task 46) run the test-only validator, `review_testkit::schema_check`,
+//! over the model of every fixture. They live here, and not in `review-cli`,
+//! because `build_model` and `Model::to_json` are reachable in process: no
+//! `rvt` run, no process per fixture. The variant tests (every enum value and the
+//! structs no fixture emits) are unit tests in `src/schema.rs`, because
+//! `SymKind` and `Language` cannot be named from outside the crate.
 
 use review_core::model::SCHEMA_VERSION;
-use review_core::model_schema;
-use serde_json::Value;
+use review_core::{Options, build_model, model_schema};
+use review_testkit::schema_check::{close, validate};
+use review_testkit::{Scenario, openable_scenarios, uses};
+use serde_json::{Value, json};
 
 fn schema() -> Value {
     serde_json::from_str(&model_schema()).expect("the schema is valid JSON")
@@ -170,4 +177,165 @@ fn a_field_that_is_written_as_null_allows_null() {
     let schema = schema();
     let old_path = &schema["$defs"]["ModelFile"]["properties"]["old_path"];
     assert!(old_path.to_string().contains("null"), "{old_path}");
+}
+
+// ---- conformance (Task 46) ----
+
+/// The printed schema with every object closed (`additionalProperties: false`).
+fn closed_schema() -> Value {
+    let mut schema = schema();
+    close(&mut schema);
+    schema
+}
+
+fn model_json(s: &Scenario) -> Option<Value> {
+    let model = build_model(s.repo.path(), &s.base, &s.head, None, &Options::default()).ok()?;
+    Some(serde_json::from_str(&model.to_json()).expect("the model JSON parses"))
+}
+
+/// The models of every fixture that has one. `unrelated` has no merge base, so
+/// `rvt model` exits 2 on it and it has no model. The other 68 exit 0.
+#[test]
+fn every_fixture_model_validates_against_the_closed_schema() {
+    let schema = closed_schema();
+    let (mut checked, mut without) = (0_usize, Vec::new());
+    for (name, scenario) in openable_scenarios() {
+        match model_json(&scenario) {
+            Some(model) => {
+                validate(&schema, &model).unwrap_or_else(|e| panic!("fixture {name}: {e}"));
+                checked += 1;
+            }
+            None => without.push(name),
+        }
+    }
+    assert_eq!(without, ["unrelated"], "only `unrelated` has no model");
+    // A registry change must not shrink the check unseen: 68 today.
+    assert!(checked >= 60, "only {checked} fixture models were checked");
+}
+
+fn uses_model() -> Value {
+    let model = model_json(&uses()).expect("the `uses` fixture has a model");
+    assert!(!model["edges"].as_array().expect("edges").is_empty());
+    assert!(!model["nodes"].as_array().expect("nodes").is_empty());
+    assert!(!model["hunks"].as_array().expect("hunks").is_empty());
+    model
+}
+
+#[test]
+fn the_printed_schema_validates_a_model_with_an_extra_field_but_the_closed_copy_does_not() {
+    let mut model = uses_model();
+    validate(&closed_schema(), &model).expect("the unchanged model is valid");
+    model["extra_field"] = json!(1);
+    validate(&schema(), &model).expect("the open schema allows an extra field");
+    let err = validate(&closed_schema(), &model).expect_err("the closed copy rejects it");
+    assert!(err.contains("$.extra_field"), "{err}");
+}
+
+enum Edit {
+    Set(&'static str, Value),
+    Remove(&'static str),
+}
+
+fn apply(model: &mut Value, edit: &Edit) {
+    match edit {
+        Edit::Set(pointer, value) => match model.pointer_mut(pointer) {
+            Some(slot) => *slot = value.clone(),
+            None => {
+                // A key the engine leaves out: add it.
+                let (parent, key) = pointer.rsplit_once('/').expect("a pointer");
+                model.pointer_mut(parent).expect("a parent")[key] = value.clone();
+            }
+        },
+        Edit::Remove(pointer) => {
+            let (parent, key) = pointer.rsplit_once('/').expect("a pointer");
+            let parent = model.pointer_mut(parent).expect("a parent");
+            let removed = match parent {
+                Value::Object(map) => map.remove(key).is_some(),
+                _ => false,
+            };
+            assert!(removed, "{pointer} is not in the model");
+        }
+    }
+}
+
+/// The 13 corruptions of the M1.7 spike, each on a real model, and the path the
+/// message must name.
+#[test]
+fn every_corruption_of_a_real_model_is_rejected_and_named() {
+    let corruptions: [(&str, Edit, &str); 13] = [
+        ("missing revisions", Edit::Remove("/revisions"), "revisions"),
+        (
+            "missing edge provenance",
+            Edit::Remove("/edges/0/provenance"),
+            "$.edges[0]",
+        ),
+        (
+            "old_start is a string",
+            Edit::Set("/hunks/0/old_start", json!("3")),
+            "$.hunks[0].old_start",
+        ),
+        (
+            "new_len is negative",
+            Edit::Set("/hunks/0/new_len", json!(-1)),
+            "$.hunks[0].new_len",
+        ),
+        (
+            "unknown tier",
+            Edit::Set("/hunks/0/tier", json!("t9")),
+            "$.hunks[0].tier",
+        ),
+        (
+            "unknown edge kind",
+            Edit::Set("/edges/0/kind", json!("calls")),
+            "$.edges[0].kind",
+        ),
+        (
+            "unknown flag",
+            Edit::Set("/hunks/0/flags", json!(["shiny"])),
+            "$.hunks[0].flags[0]",
+        ),
+        (
+            "revisions.base is null",
+            Edit::Set("/revisions/base", Value::Null),
+            "$.revisions.base",
+        ),
+        (
+            "config.error is null",
+            Edit::Set("/config/error", Value::Null),
+            "$.config.error",
+        ),
+        (
+            "schema_version is 0",
+            Edit::Set("/schema_version", json!(0)),
+            "$.schema_version",
+        ),
+        (
+            "extra field on a hunk",
+            Edit::Set("/hunks/0/surprise", json!(true)),
+            "$.hunks[0].surprise",
+        ),
+        (
+            "extra field on the root",
+            Edit::Set("/surprise", json!(true)),
+            "$.surprise",
+        ),
+        (
+            "extra field on a node",
+            Edit::Set("/nodes/0/surprise", json!(true)),
+            "$.nodes[0].surprise",
+        ),
+    ];
+    let schema = closed_schema();
+    let model = uses_model();
+    validate(&schema, &model).expect("the model is valid before any corruption");
+    for (name, edit, path) in &corruptions {
+        let mut bad = model.clone();
+        apply(&mut bad, edit);
+        let err = validate(&schema, &bad)
+            .expect_err(&format!("{name}: a corrupted model must be rejected"));
+        assert!(
+            err.contains(path),
+            "{name}: the message lacks {path}: {err}"
+        );
+    }
 }

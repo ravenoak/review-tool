@@ -12,6 +12,13 @@ pub enum Language {
     Rust,
 }
 
+#[cfg(test)]
+impl Language {
+    /// Every variant, for the schema tests (Task 46). `schema::tests` checks
+    /// the list against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[Language] = &[Language::Python, Language::Rust];
+}
+
 impl Language {
     /// The text that serializes and enters a symbol id (R77).
     pub(crate) fn as_str(self) -> &'static str {

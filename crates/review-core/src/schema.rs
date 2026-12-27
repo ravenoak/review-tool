@@ -30,3 +30,229 @@ pub fn model_schema() -> String {
     json.push('\n');
     json
 }
+
+/// Each enum of the model: every variant, serialized by itself, is allowed by
+/// the schema of its type, and the list of variants is the schema's list. Values
+/// that the fixtures never emit are checked here (Task 46).
+#[cfg(test)]
+mod tests {
+    use serde::Serialize;
+    use serde_json::{Value, json};
+
+    use review_testkit::schema_check::{close, validate};
+
+    use super::model_schema;
+    use crate::Tier;
+    use crate::model::classify::Flag;
+    use crate::model::graph::{
+        DocState, Edge, EdgeKind, Node, NodeKind, Provenance, Scope, Span, SpanSide, SymKind,
+        SymbolFields,
+    };
+    use crate::model::language::Language;
+    use crate::model::{ChangeKind, Config, ContentKind, Reason};
+
+    /// The printed schema with every object closed, as the conformance tests use it.
+    fn closed() -> Value {
+        let mut schema: Value = serde_json::from_str(&model_schema()).expect("valid JSON");
+        close(&mut schema);
+        schema
+    }
+
+    /// A schema for one type: a `$ref` to its `$defs` entry, with all the entries.
+    fn of(root: &Value, name: &str) -> Value {
+        json!({"$ref": format!("#/$defs/{name}"), "$defs": root["$defs"]})
+    }
+
+    /// The names an enum's schema lists. A plain enum has an `enum`. The five whose
+    /// variants have doc comments are a `oneOf` of one `enum` and some `const`s.
+    fn listed(root: &Value, name: &str) -> Vec<String> {
+        let def = &root["$defs"][name];
+        let branches: Vec<&Value> = match def.get("oneOf").and_then(Value::as_array) {
+            Some(alts) => alts.iter().collect(),
+            None => vec![def],
+        };
+        let mut out = Vec::new();
+        for branch in branches {
+            if let Some(names) = branch.get("enum").and_then(Value::as_array) {
+                out.extend(names.iter().map(|n| n.as_str().expect("a name").to_owned()));
+            } else if let Some(name) = branch.get("const").and_then(Value::as_str) {
+                out.push(name.to_owned());
+            } else {
+                panic!("{name}: a branch that is not an enum value: {branch}");
+            }
+        }
+        out
+    }
+
+    fn check_enum<T: Serialize>(name: &str, all: &[T]) {
+        let root = closed();
+        let one = of(&root, name);
+        let mut seen = Vec::new();
+        for variant in all {
+            let value = serde_json::to_value(variant).expect("serializes");
+            validate(&one, &value).unwrap_or_else(|e| panic!("{name}: {e}"));
+            seen.push(
+                value
+                    .as_str()
+                    .expect("a unit variant is a string")
+                    .to_owned(),
+            );
+        }
+        let (mut seen, mut want) = (seen, listed(&root, name));
+        seen.sort();
+        want.sort();
+        assert_eq!(
+            seen, want,
+            "{name}::ALL and the schema list different values: add the new variant to ALL"
+        );
+    }
+
+    macro_rules! enum_test {
+        ($test:ident, $ty:ident) => {
+            #[test]
+            fn $test() {
+                check_enum(stringify!($ty), $ty::ALL);
+            }
+        };
+    }
+
+    enum_test!(every_change_kind_is_allowed, ChangeKind);
+    enum_test!(every_content_kind_is_allowed, ContentKind);
+    enum_test!(every_doc_state_is_allowed, DocState);
+    enum_test!(every_edge_kind_is_allowed, EdgeKind);
+    enum_test!(every_flag_is_allowed, Flag);
+    enum_test!(every_language_is_allowed, Language);
+    enum_test!(every_node_kind_is_allowed, NodeKind);
+    enum_test!(every_provenance_is_allowed, Provenance);
+    enum_test!(every_reason_is_allowed, Reason);
+    enum_test!(every_scope_is_allowed, Scope);
+    enum_test!(every_span_side_is_allowed, SpanSide);
+    enum_test!(every_sym_kind_is_allowed, SymKind);
+    enum_test!(every_tier_is_allowed, Tier);
+
+    /// The guard that no enum of the schema goes untested: a new enum type in the
+    /// model shows up in `$defs` and fails here until a test and an `ALL` list
+    /// exist for it.
+    #[test]
+    fn every_enum_in_the_schema_has_a_variant_test() {
+        let root = closed();
+        let mut enums: Vec<&str> = root["$defs"]
+            .as_object()
+            .expect("$defs")
+            .iter()
+            .filter(|(_, def)| def.get("enum").is_some() || def.get("oneOf").is_some())
+            .map(|(name, _)| name.as_str())
+            .collect();
+        enums.sort_unstable();
+        assert_eq!(
+            enums,
+            [
+                "ChangeKind",
+                "ContentKind",
+                "DocState",
+                "EdgeKind",
+                "Flag",
+                "Language",
+                "NodeKind",
+                "Provenance",
+                "Reason",
+                "Scope",
+                "SpanSide",
+                "SymKind",
+                "Tier",
+            ],
+            "an enum was added to or removed from the model: give it an ALL list and a test above"
+        );
+    }
+
+    fn valid_for<T: Serialize>(name: &str, value: &T) {
+        let root = closed();
+        let json = serde_json::to_value(value).expect("serializes");
+        validate(&of(&root, name), &json).unwrap_or_else(|e| panic!("{name}: {e}: {json}"));
+    }
+
+    fn config(reason: Option<Reason>, error: Option<&str>) -> Config {
+        Config {
+            source: "builtin".to_owned(),
+            path: ".review-tool/config.toml".to_owned(),
+            oid: Some("0".repeat(40)),
+            reason,
+            error: error.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_config_with_a_reason_is_allowed() {
+        valid_for("Config", &config(Some(Reason::TooLarge), None));
+    }
+
+    #[test]
+    fn a_config_with_an_error_is_allowed() {
+        valid_for("Config", &config(None, Some("unknown_key")));
+    }
+
+    #[test]
+    fn a_config_with_neither_is_allowed_and_writes_neither_key() {
+        let plain = config(None, None);
+        valid_for("Config", &plain);
+        let json = serde_json::to_value(&plain).expect("serializes");
+        assert!(json.get("reason").is_none() && json.get("error").is_none());
+    }
+
+    fn governs_edge(scope: Scope) -> Edge {
+        let span = Span {
+            file: 0,
+            side: SpanSide::New,
+            start: 0,
+            len: 1,
+        };
+        Edge::new(
+            EdgeKind::Governs,
+            "a".repeat(64),
+            "b".repeat(64),
+            Provenance::Deterministic,
+            vec![span],
+            1,
+            Some(scope),
+        )
+        .expect("a governs edge with a scope")
+    }
+
+    #[test]
+    fn a_governs_edge_with_each_scope_is_allowed() {
+        valid_for("Edge", &governs_edge(Scope::Directory));
+        valid_for("Edge", &governs_edge(Scope::Glob));
+    }
+
+    fn doc_node(state: DocState) -> Node {
+        Node {
+            kind: NodeKind::Doc,
+            id: "c".repeat(64),
+            path: "docs/guide.md".to_owned(),
+            path_bytes_hex: "646f63732f67756964652e6d64".to_owned(),
+            state,
+            symbol: None,
+        }
+    }
+
+    #[test]
+    fn a_deleted_doc_node_is_allowed() {
+        valid_for("Node", &doc_node(DocState::Deleted));
+    }
+
+    #[test]
+    fn a_removed_symbol_node_is_allowed() {
+        let mut node = doc_node(DocState::Removed);
+        node.kind = NodeKind::ChangedSymbol;
+        node.symbol = Some(SymbolFields {
+            name: "convert".to_owned(),
+            name_bytes_hex: "636f6e76657274".to_owned(),
+            symbol_kind: SymKind::Function,
+            lang: Language::Python,
+            side: SpanSide::Old,
+            start: 0,
+            len: 3,
+        });
+        valid_for("Node", &node);
+    }
+}
