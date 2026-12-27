@@ -2570,3 +2570,22 @@ fn find_end_is_linear_on_the_input_that_makes_a_naive_search_quadratic() {
         t.elapsed()
     );
 }
+
+#[test]
+fn a_list_of_nodes_longer_than_any_model_can_hold_is_refused_by_its_length_alone() {
+    // No model has more nodes than twice the cap of a kind and the 8 docs of each
+    // hunk. The refusal reads the length: no node is counted or decoded first. The
+    // model has no JSON reader, so 100,000 nodes are built, not 10 million.
+    let f = symbols();
+    let most = 2 * MAX_SYMBOL_NODES + f.m.hunks.len() * 8;
+    let mut m = f.m.clone();
+    m.nodes = (0..100_000)
+        .map(|i| forged_symbol(i, NodeKind::ChangedSymbol, DocState::Modified))
+        .collect();
+    let got = f.fails(&m, "graph_doc");
+    assert_eq!(got, format!("graph_doc (100000 nodes, at most {most})"));
+    // At the bound the nodes are counted, and a kind has too many.
+    m.nodes.truncate(most);
+    let got = f.fails(&m, "graph_symbol");
+    assert!(got.contains("changed_symbol nodes, at most"), "{got}");
+}
