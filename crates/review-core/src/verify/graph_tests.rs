@@ -1003,7 +1003,7 @@ fn a_part_before_the_graph_keeps_its_name_in_the_recompute_message() {
 
 // ---- symbol nodes and `defines` edges (M1.5b Task 31, R77) ----
 //
-// Task 34 adds the symbol-specific checks (`graph_symbol`). These tests pin what
+// Task 34 added the symbol-specific checks (`graph_symbol`, below). These tests pin what
 // Task 31 extended: a well-formed symbol node and `defines` edge pass, and the
 // checks that already exist refuse the malformed ones.
 
@@ -1153,6 +1153,20 @@ fn uses_between(from: &str, to: &str, p: Provenance, file: usize) -> Edge {
     .expect("a uses edge builds")
 }
 
+/// A `uses` edge to `beta`, with the span the check of the text accepts: line 0 of
+/// `b.rs`, which is `fn beta() {` (Task 34: the line of a use holds the name of the
+/// target, so a forged edge to `beta` cannot point at a line of `a.rs`).
+fn use_of_beta(m: &Model, from: &str, to: &str, p: Provenance) -> Edge {
+    let file = m
+        .files
+        .iter()
+        .position(|f| f.new_path.as_deref() == Some("b.rs"))
+        .expect("b.rs");
+    let mut e = uses_between(from, to, p, file);
+    e.evidence[0].start = 0;
+    e
+}
+
 #[test]
 fn an_honest_uses_model_passes_and_has_the_expected_shape() {
     let f = uses_fx();
@@ -1187,14 +1201,13 @@ fn a_uses_edge_runs_from_a_symbol_node_to_a_changed_symbol() {
         id_of(&f.m, "caller"),
     );
     let hunk = f.m.hunks[0].id.clone();
-    let file = f.m.hunks[0].file;
     let own = kind_at(&f.m, EdgeKind::Uses);
     // Changed to changed, and affected to changed, are shaped right: only the
     // recompute knows whether the edge should exist.
     for from in [&alpha, &caller] {
         let mut m = f.m.clone();
         m.edges
-            .push(uses_between(from, &beta, Provenance::Inferred, file));
+            .push(use_of_beta(&m, from, &beta, Provenance::Inferred));
         f.independent(&sorted(m), &Options::default())
             .unwrap_or_else(|e| panic!("{from}: {e}"));
     }
@@ -1395,10 +1408,9 @@ fn a_removed_uses_edge_with_its_node_fails_the_recompute() {
 fn an_added_uses_edge_or_a_changed_provenance_fails_the_recompute() {
     let f = uses_fx();
     let (alpha, beta) = (id_of(&f.m, "alpha"), id_of(&f.m, "beta"));
-    let file = f.m.hunks[0].file;
     let mut m = f.m.clone();
     m.edges
-        .push(uses_between(&alpha, &beta, Provenance::Inferred, file));
+        .push(use_of_beta(&m, &alpha, &beta, Provenance::Inferred));
     f.recompute_fails(&sorted(m), "edges");
     let at = kind_at(&f.m, EdgeKind::Uses);
     let mut m = f.m.clone();
@@ -2303,12 +2315,28 @@ fn a_changed_symbol_must_lie_in_a_changed_file_on_its_side() {
 #[test]
 fn an_affected_symbol_node_needs_an_edge_and_a_forged_one_fails_the_recompute() {
     let f = uses_fx();
-    // Without the `uses` edge the affected node is used by nothing.
+    // Without an edge of its own the affected node is used by nothing: the `uses`
+    // edge is replaced by a `defines` edge to `alpha`, so the nodes are not more
+    // than the edges.
     let mut m = f.m.clone();
     let at = kind_at(&m, EdgeKind::Uses);
     m.edges.remove(at);
+    let alpha = id_of(&m, "alpha");
+    let mut extra = m
+        .edges
+        .iter()
+        .find(|e| e.kind == EdgeKind::Defines && e.to != alpha)
+        .expect("the defines edge of beta")
+        .clone();
+    extra.to = alpha;
+    m.edges.push(extra);
+    let m = sorted(m);
     let got = f.fails(&m, "graph_doc");
     assert!(got.ends_with("no edge)"), "{got}");
+    assert!(
+        got.contains(&format!("node {}", symbol_node(&m, "caller"))),
+        "{got}"
+    );
     // A forged affected node in an unchanged file, with a `uses` edge to `alpha`:
     // shaped right, so the checks that read the model alone pass; the recompute
     // knows that the engine made no such node.

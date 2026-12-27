@@ -101,8 +101,13 @@ pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
 ///    `scope` fit the edge kind; each endpoint exists), `graph_span` (at most
 ///    nine edges for each hunk of the model plus the `moved_from` edges the old
 ///    lines allow, 50,000 at most; 64 spans an edge; the side is the one
-///    `span_side` gives; each span inside its hunk) and `graph_doc` (a node is used, its id and path are its
-///    bytes', its state follows the files).
+///    `span_side` gives; each span inside its hunk), `graph_edge_count` (at most
+///    64 `uses` edges out of a node and into a node), `graph_doc` (a node is used,
+///    its path and id are its bytes', its state follows the files; the hex of a
+///    path is bounded before it is decoded) and `graph_symbol` (a symbol node: at
+///    most 20,000 of a kind, the name at most 256 bytes and the escape of its
+///    hex, the language of its path, a kind of that language, `removed` on the old
+///    side only, one line or more, a changed symbol in a changed file).
 /// 4. Per file, from the blobs named by the model. A file with one zero-line
 ///    hunk must have no line changes (`zero_line_changed`): equal bytes, or a
 ///    symlink, submodule, bad-object, over-cap, binary or LFS-pointer file, or a claimed
@@ -125,9 +130,16 @@ pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
 ///    `hunk_overlap`, `hunk_shift`, `hunk_tail`), and `reconstruct` (applying
 ///    the hunks to the old text does not give the new text, or the swapped
 ///    hunks do not give the old text back). `apply_hunks` runs only on hunks
-///    that passed `validate_hunks`. Then `graph_move_bytes`: the old and new
-///    span of each `moved_from` item pair hold equal bytes once trimmed, read
-///    from the blobs; a side whose blob is not reachable is skipped.
+///    that passed `validate_hunks`. Then, from the same blobs, each side of a
+///    file read once: `graph_move_bytes` (the old and new span of each
+///    `moved_from` item pair hold equal bytes once trimmed), `graph_symbol` (the
+///    range of a symbol inside the lines of its side, and its id the hash of its
+///    own fields for some ordinal the text allows, within a budget of hashes;
+///    what the budget leaves is the recompute's) and `graph_uses_text` (the line
+///    of each evidence span of a `uses` edge holds the bytes of the target's
+///    name, within a budget of bytes read). That is proof that the bytes occur
+///    on the line, not that the line is a use: a comment, a definition or a
+///    longer name passes. A side whose blob is not reachable is skipped.
 /// 5. The rule sources, `config.error`, and the tier and flags of each hunk,
 ///    recomputed from the model's own paths with the function the engine uses
 ///    (R40 to R46): `rules_oids`, `config_error_mismatch`, `tier_mismatch`,

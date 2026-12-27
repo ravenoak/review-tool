@@ -22,6 +22,7 @@ use super::{ModelFile, ModelHunk};
 use crate::escape_text;
 
 pub use super::language::Language;
+pub(crate) use super::symbols::MAX_NAME_BYTES;
 pub use super::symbols::SymKind;
 
 /// The domain tag of a `doc` node id.
