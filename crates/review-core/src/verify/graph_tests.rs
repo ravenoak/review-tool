@@ -2617,3 +2617,32 @@ fn a_list_of_nodes_longer_than_any_model_can_hold_is_refused_by_its_length_alone
     let got = f.fails(&m, "graph_symbol");
     assert!(got.contains("changed_symbol nodes, at most"), "{got}");
 }
+
+#[test]
+fn the_id_of_a_symbol_in_an_unchanged_file_is_shaped_as_a_sha256_by_the_model_alone() {
+    // No blob is read for it, so the shape is all that the checks of step 4 have:
+    // 64 lowercase hex digits. The id of a symbol in a changed file is searched
+    // for in the text, and fails there with the same code.
+    let f = uses_fx();
+    let honest = retouch(&f.m, "caller", |n| set_path(n, b"other.rs"));
+    graph_only(&honest).expect("the id of the engine has the shape");
+    for bad in [
+        "",
+        "zz",
+        "ab",
+        &"A".repeat(64),
+        &"a".repeat(65),
+        &"g".repeat(64),
+    ] {
+        let m = retouch(&f.m, "caller", |n| {
+            set_path(n, b"other.rs");
+            n.id = bad.to_owned();
+        });
+        let got = message(graph_only(&m));
+        assert_eq!(
+            got,
+            format!("graph_symbol (node {}: id)", symbol_node(&m, "caller")),
+            "{bad:?}"
+        );
+    }
+}
