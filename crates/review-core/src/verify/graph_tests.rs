@@ -3644,3 +3644,467 @@ fn a_changed_coverage_fails_the_recompute() {
     let m = recoverage(&f.m, "pkg/m.py", |c| c.incomplete = strs(&["read_files"]));
     f.recompute_fails(&m, "files");
 }
+
+// ---- graph_cohort (M1.6 Task 43, R92) ----
+//
+// The model is the one of the `cohorts` scenario (eight cohorts): `src/ledger.rs`
+// has two hunks of one changed symbol, `src/sites/s0.rs` to `s3.rs` are one edit
+// group, `src/ping.rs` and `src/pong.rs` are one cohort by a cycle of `uses`
+// (no edge joins them), and `money`, `stamp`, `probe`, `unit` and `notes/plan.txt`
+// are alone. Each forged model keeps every other rule true, so the check named
+// is the only one that can refuse it, and each message is compared whole.
+
+use crate::model::{Cohort, cohort_id};
+
+fn cohort_fx() -> Fx {
+    fx(review_testkit::cohorts())
+}
+
+fn made(members: &[&str]) -> Cohort {
+    Cohort {
+        id: cohort_id(members),
+        hunks: members.iter().map(|s| (*s).to_owned()).collect(),
+    }
+}
+
+fn recohort(m: &Model, change: impl FnOnce(&mut Vec<Cohort>)) -> Model {
+    let mut m = m.clone();
+    change(&mut m.cohorts);
+    m
+}
+
+/// The position of the cohort that holds `hunk`.
+fn cohort_with(m: &Model, hunk: &str) -> usize {
+    m.cohorts
+        .iter()
+        .position(|c| c.hunks.iter().any(|h| h == hunk))
+        .unwrap_or_else(|| panic!("no cohort holds {hunk}"))
+}
+
+fn hunk_id(m: &Model, path: &str) -> String {
+    hunk_of(m, path).id.clone()
+}
+
+/// The model with the cohort at `at` replaced by one cohort for each list.
+fn split(m: &Model, at: usize, parts: &[&[&str]]) -> Model {
+    recohort(m, |c| {
+        c.splice(at..=at, parts.iter().map(|p| made(p)));
+    })
+}
+
+fn cohort_says(f: &Fx, m: &Model, what: &str) {
+    assert_eq!(f.fails(m, "graph_cohort"), format!("graph_cohort ({what})"));
+}
+
+#[test]
+fn the_cohorts_fixture_has_the_shapes_the_cohort_tests_rely_on() {
+    let f = cohort_fx();
+    f.passes(&f.m);
+    assert_eq!(f.m.cohorts.len(), 8);
+    let ledger = hunks_of(&f.m, "src/ledger.rs");
+    assert_eq!(ledger.len(), 2);
+    assert_eq!(
+        cohort_with(&f.m, &ledger[0].id),
+        cohort_with(&f.m, &ledger[1].id)
+    );
+    let ping = cohort_with(&f.m, &hunk_id(&f.m, "src/ping.rs"));
+    assert_eq!(f.m.cohorts[ping].hunks.len(), 2);
+    assert!(
+        !f.m.edges.iter().any(|e| matches!(
+            e.kind,
+            EdgeKind::MovedFrom | EdgeKind::SameEditAs | EdgeKind::DeviatesFrom
+        ) && f.m.cohorts[ping].hunks.contains(&e.from)),
+        "nothing joins ping and pong"
+    );
+    for path in [
+        "src/money.rs",
+        "src/stamp.rs",
+        "src/probe.rs",
+        "src/unit.rs",
+        "notes/plan.txt",
+    ] {
+        let at = cohort_with(&f.m, &hunk_id(&f.m, path));
+        assert_eq!(f.m.cohorts[at].hunks.len(), 1, "{path}");
+    }
+}
+
+// ---- the count of cohorts and the sum of the lists, read first ----
+
+#[test]
+fn ten_million_cohorts_are_refused_by_count_before_any_list_is_read() {
+    // The model has no JSON reader, so the vector is built. An entry with no
+    // text and no hunks allocates nothing, so 10 million of them are 480 MB of
+    // plain memory. A check that read the first entry would name it (no hunks,
+    // an id that is not 64 digits): the count is read first.
+    let f = cohort_fx();
+    let mut m = f.m.clone();
+    let empty = Cohort {
+        id: String::new(),
+        hunks: Vec::new(),
+    };
+    m.cohorts = vec![empty; 10_000_000];
+    cohort_says(
+        &f,
+        &m,
+        &format!("10000000 cohorts, at most {} hunks", m.hunks.len()),
+    );
+}
+
+#[test]
+fn one_cohort_more_than_the_hunks_is_refused_by_count_and_as_many_is_not() {
+    let f = cohort_fx();
+    let n = f.m.hunks.len();
+    let empty = Cohort {
+        id: String::new(),
+        hunks: Vec::new(),
+    };
+    let mut m = f.m.clone();
+    m.cohorts = vec![empty.clone(); n + 1];
+    cohort_says(&f, &m, &format!("{} cohorts, at most {n} hunks", n + 1));
+    // At the bound the count is not what refuses it: the sum is.
+    m.cohorts = vec![empty; n];
+    cohort_says(&f, &m, &format!("0 listed hunks, {n} hunks"));
+}
+
+#[test]
+fn the_lists_must_hold_as_many_hunks_as_the_model_has_counted_before_any_entry() {
+    let f = cohort_fx();
+    let n = f.m.hunks.len();
+    // A million entries in one list: the sum is read before any entry, so the
+    // message is about the sum and not about the order or the ids.
+    let mut m = f.m.clone();
+    m.cohorts = vec![Cohort {
+        id: "0".repeat(64),
+        hunks: vec!["x".to_owned(); 1_000_000],
+    }];
+    cohort_says(&f, &m, &format!("1000000 listed hunks, {n} hunks"));
+}
+
+#[test]
+fn a_hunk_in_no_cohort_is_refused_by_the_sum() {
+    let f = cohort_fx();
+    let n = f.m.hunks.len();
+    let at = cohort_with(&f.m, &hunk_id(&f.m, "notes/plan.txt"));
+    let m = recohort(&f.m, |c| {
+        c.remove(at);
+    });
+    cohort_says(&f, &m, &format!("{} listed hunks, {n} hunks", n - 1));
+}
+
+#[test]
+fn a_hunk_added_to_a_second_cohort_is_refused_by_the_sum() {
+    let f = cohort_fx();
+    let n = f.m.hunks.len();
+    let plan = hunk_id(&f.m, "notes/plan.txt");
+    let unit = hunk_id(&f.m, "src/unit.rs");
+    let at = cohort_with(&f.m, &unit);
+    let mut both = [plan, unit];
+    both.sort();
+    let m = recohort(&f.m, |c| c[at] = made(&[&both[0], &both[1]]));
+    cohort_says(&f, &m, &format!("{} listed hunks, {n} hunks", n + 1));
+}
+
+#[test]
+fn a_cohort_with_no_hunks_is_refused() {
+    // The hunk of `plan` moves into the cohort of `unit`, and its own cohort is
+    // left empty, with the honest id of an empty list. The sum is right and the
+    // count of cohorts is not above the hunks.
+    let f = cohort_fx();
+    let plan = hunk_id(&f.m, "notes/plan.txt");
+    let unit = hunk_id(&f.m, "src/unit.rs");
+    let (pa, ua) = (cohort_with(&f.m, &plan), cohort_with(&f.m, &unit));
+    let mut both = [plan, unit];
+    both.sort();
+    let m = recohort(&f.m, |c| {
+        c[ua] = made(&[&both[0], &both[1]]);
+        c[pa] = made(&[]);
+    });
+    cohort_says(&f, &m, &format!("cohort {pa}: no hunks"));
+}
+
+// ---- the id ----
+
+#[test]
+fn a_cohort_id_must_be_64_lowercase_hex_digits() {
+    let f = cohort_fx();
+    let at = 0;
+    let honest = f.m.cohorts[at].id.clone();
+    assert!(honest.bytes().any(|b| b.is_ascii_lowercase()));
+    let upper = honest.to_ascii_uppercase();
+    assert_ne!(upper, honest);
+    let bad = [
+        upper,
+        honest[..63].to_owned(),
+        format!("{honest}0"),
+        format!("g{}", &honest[1..]),
+        String::new(),
+        "0".repeat(1_000_000),
+    ];
+    for id in bad {
+        let m = recohort(&f.m, |c| c[at].id = id.clone());
+        cohort_says(
+            &f,
+            &m,
+            &format!("cohort {at}: id is not 64 lowercase hex digits"),
+        );
+    }
+}
+
+#[test]
+fn a_cohort_id_must_be_the_hash_of_its_own_hunks() {
+    let f = cohort_fx();
+    for at in [0, 3, f.m.cohorts.len() - 1] {
+        let other = f.m.cohorts[(at + 1) % f.m.cohorts.len()].id.clone();
+        for id in [other, "0".repeat(64)] {
+            let m = recohort(&f.m, |c| c[at].id = id.clone());
+            cohort_says(
+                &f,
+                &m,
+                &format!("cohort {at}: id is not the hash of its hunks"),
+            );
+        }
+    }
+}
+
+#[test]
+fn an_id_that_hashes_the_members_in_another_order_is_refused() {
+    // The members of a cohort of two, listed descending, with the id of that
+    // list. The order of the list is what is wrong, so the check of the order
+    // refuses it and not the hash.
+    let f = cohort_fx();
+    let at = cohort_with(&f.m, &hunks_of(&f.m, "src/ledger.rs")[0].id);
+    let mut desc = f.m.cohorts[at].hunks.clone();
+    desc.reverse();
+    let m = recohort(&f.m, |c| c[at] = made(&[&desc[0], &desc[1]]));
+    cohort_says(
+        &f,
+        &m,
+        &format!("cohort {at}: hunks are not ascending without repeats"),
+    );
+}
+
+// ---- the lists ----
+
+#[test]
+fn a_hunk_listed_twice_in_one_cohort_is_refused() {
+    // The ledger cohort lists its first hunk twice: the sum is right, the id is
+    // the hash of that list, and the second hunk of the cohort is in none.
+    let f = cohort_fx();
+    let first =
+        f.m.cohorts[cohort_with(&f.m, &hunks_of(&f.m, "src/ledger.rs")[0].id)].hunks[0].clone();
+    let at = cohort_with(&f.m, &first);
+    let m = recohort(&f.m, |c| c[at] = made(&[&first, &first]));
+    cohort_says(
+        &f,
+        &m,
+        &format!("cohort {at}: hunks are not ascending without repeats"),
+    );
+}
+
+#[test]
+fn an_unknown_hunk_id_is_refused() {
+    let f = cohort_fx();
+    // A cohort of one hunk lists an id no hunk has (64 digits, in order), and the
+    // hunk it replaced is in none: the sum is right.
+    let at = cohort_with(&f.m, &hunk_id(&f.m, "notes/plan.txt"));
+    let unknown = format!("{:064x}", 7);
+    assert!(f.m.hunks.iter().all(|h| h.id != unknown));
+    let m = recohort(&f.m, |c| c[at] = made(&[&unknown]));
+    cohort_says(
+        &f,
+        &m,
+        &format!("cohort {at}: entry 0 is not a hunk of the model"),
+    );
+    // A text that is no id at all is refused the same way.
+    let m = recohort(&f.m, |c| c[at] = made(&["not a hunk id"]));
+    cohort_says(
+        &f,
+        &m,
+        &format!("cohort {at}: entry 0 is not a hunk of the model"),
+    );
+}
+
+#[test]
+fn a_hunk_in_two_cohorts_is_refused() {
+    // The cohort of `unit` lists the hunk of `plan` in place of its own. The sum
+    // is right, and `unit` is in none.
+    let f = cohort_fx();
+    let plan = hunk_id(&f.m, "notes/plan.txt");
+    let unit = hunk_id(&f.m, "src/unit.rs");
+    let (pa, ua) = (cohort_with(&f.m, &plan), cohort_with(&f.m, &unit));
+    let m = recohort(&f.m, |c| c[ua] = made(&[&plan]));
+    let (first, second) = (pa.min(ua), pa.max(ua));
+    cohort_says(
+        &f,
+        &m,
+        &format!("cohort {second}: entry 0 is also in cohort {first}"),
+    );
+}
+
+// ---- the joins ----
+
+/// The first edge of the model whose two hunks are in two cohorts.
+fn first_apart(m: &Model, kind: EdgeKind) -> (usize, usize, usize) {
+    let (at, e) = m
+        .edges
+        .iter()
+        .enumerate()
+        .find(|(_, e)| {
+            e.kind == kind
+                && m.hunks.iter().any(|h| h.id == e.from)
+                && cohort_with(m, &e.from) != cohort_with(m, &e.to)
+        })
+        .unwrap_or_else(|| panic!("no {kind:?} edge between two cohorts"));
+    (at, cohort_with(m, &e.from), cohort_with(m, &e.to))
+}
+
+#[test]
+fn two_hunks_of_one_changed_symbol_in_two_cohorts_are_refused() {
+    let f = cohort_fx();
+    let ledger = hunks_of(&f.m, "src/ledger.rs");
+    let (a, b) = (ledger[0].id.clone(), ledger[1].id.clone());
+    let at = cohort_with(&f.m, &a);
+    let m = split(&f.m, at, &[&[&a], &[&b]]);
+    // The two `defines` edges of the symbol: the second one seen is refused.
+    let defines: Vec<usize> = m
+        .edges
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.kind == EdgeKind::Defines && (e.from == a || e.from == b))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(defines.len(), 2);
+    let (c0, c1) = (
+        cohort_with(&m, &m.edges[defines[0]].from),
+        cohort_with(&m, &m.edges[defines[1]].from),
+    );
+    cohort_says(
+        &f,
+        &m,
+        &format!(
+            "edge {}: a changed symbol is defined in cohort {c0} and in cohort {c1}",
+            defines[1]
+        ),
+    );
+}
+
+#[test]
+fn two_hunks_of_a_same_edit_group_in_two_cohorts_are_refused() {
+    let f = cohort_fx();
+    let sites: Vec<String> = (0..4)
+        .map(|n| hunk_id(&f.m, &format!("src/sites/s{n}.rs")))
+        .collect();
+    let at = cohort_with(&f.m, &sites[0]);
+    let mut all: Vec<&str> = f.m.cohorts[at].hunks.iter().map(String::as_str).collect();
+    assert_eq!(all.len(), 4);
+    let last = all.pop().expect("a hunk");
+    let m = split(&f.m, at, &[&all, &[last]]);
+    let (e, a, b) = first_apart(&m, EdgeKind::SameEditAs);
+    cohort_says(
+        &f,
+        &m,
+        &format!("edge {e}: same_edit_as joins hunks of cohorts {a} and {b}"),
+    );
+}
+
+#[test]
+fn a_moved_pair_in_two_cohorts_is_refused() {
+    let f = rich();
+    let e = kind_at(&f.m, EdgeKind::MovedFrom);
+    let (from, to) = (f.m.edges[e].from.clone(), f.m.edges[e].to.clone());
+    let at = cohort_with(&f.m, &from);
+    assert_eq!(at, cohort_with(&f.m, &to));
+    assert_eq!(f.m.cohorts[at].hunks.len(), 2);
+    let m = split(&f.m, at, &[&[&from], &[&to]]);
+    let (e, a, b) = first_apart(&m, EdgeKind::MovedFrom);
+    cohort_says(
+        &f,
+        &m,
+        &format!("edge {e}: moved_from joins hunks of cohorts {a} and {b}"),
+    );
+}
+
+#[test]
+fn a_deviant_in_a_cohort_of_its_own_is_refused() {
+    let f = group();
+    let e = kind_at(&f.m, EdgeKind::DeviatesFrom);
+    let deviant = f.m.edges[e].from.clone();
+    let at = cohort_with(&f.m, &deviant);
+    let rest: Vec<&str> = f.m.cohorts[at]
+        .hunks
+        .iter()
+        .map(String::as_str)
+        .filter(|h| *h != deviant)
+        .collect();
+    assert!(rest.len() > 1);
+    let m = split(&f.m, at, &[&rest, &[&deviant]]);
+    let (e, a, b) = first_apart(&m, EdgeKind::DeviatesFrom);
+    cohort_says(
+        &f,
+        &m,
+        &format!("edge {e}: deviates_from joins hunks of cohorts {a} and {b}"),
+    );
+}
+
+#[test]
+fn the_honest_models_of_the_other_scenarios_pass_the_cohort_check() {
+    for f in [rich(), group(), docs(), symbols(), cover()] {
+        f.passes(&f.m);
+    }
+}
+
+// ---- what the recompute alone catches ----
+
+#[test]
+fn a_cohort_moved_in_the_list_fails_the_recompute() {
+    let f = cohort_fx();
+    let m = recohort(&f.m, |c| {
+        let first = c.remove(0);
+        c.push(first);
+    });
+    f.recompute_fails(&m, "cohorts");
+    let m = recohort(&f.m, |c| c.reverse());
+    f.recompute_fails(&m, "cohorts");
+}
+
+#[test]
+fn two_cohorts_in_the_order_the_uses_edge_forbids_fail_the_recompute() {
+    // `format_cents` (money) is used by `stamp_label` (stamp): money comes first.
+    // The two are swapped, every list and id is still right.
+    let f = cohort_fx();
+    let money = cohort_with(&f.m, &hunk_id(&f.m, "src/money.rs"));
+    let stamp = cohort_with(&f.m, &hunk_id(&f.m, "src/stamp.rs"));
+    assert!(money < stamp);
+    let m = recohort(&f.m, |c| c.swap(money, stamp));
+    f.recompute_fails(&m, "cohorts");
+}
+
+#[test]
+fn two_cohorts_merged_fail_the_recompute() {
+    // `probe` and `unit` are two cohorts, because an `inferred` use neither joins
+    // nor orders. One cohort of both has the right id and breaks no join.
+    let f = cohort_fx();
+    let (p, u) = (hunk_id(&f.m, "src/probe.rs"), hunk_id(&f.m, "src/unit.rs"));
+    let (pa, ua) = (cohort_with(&f.m, &p), cohort_with(&f.m, &u));
+    let mut both = [p, u];
+    both.sort();
+    let m = recohort(&f.m, |c| {
+        c[pa.min(ua)] = made(&[&both[0], &both[1]]);
+        c.remove(pa.max(ua));
+    });
+    f.recompute_fails(&m, "cohorts");
+}
+
+#[test]
+fn a_cycle_cohort_split_in_two_fails_the_recompute() {
+    // `ping` and `pong` are one cohort by a cycle of uses, and no edge joins
+    // them, so the two lists of one are well formed.
+    let f = cohort_fx();
+    let at = cohort_with(&f.m, &hunk_id(&f.m, "src/ping.rs"));
+    let (a, b) = (
+        f.m.cohorts[at].hunks[0].clone(),
+        f.m.cohorts[at].hunks[1].clone(),
+    );
+    let m = split(&f.m, at, &[&[&a], &[&b]]);
+    f.recompute_fails(&m, "cohorts");
+}
