@@ -1,0 +1,114 @@
+---
+source: crates/review-cli/tests/cli.rs
+expression: redact(out.stdout_text())
+---
+{
+  "schema_version": 0,
+  "analyzer_version": "[redacted]",
+  "revisions": {
+    "base": "9452aa8d1773342e9624ced0e588520b9d0428ea",
+    "head": "8795b86dde41366decd4b5cd4343fbe47efe59e5",
+    "merge_base": "9452aa8d1773342e9624ced0e588520b9d0428ea"
+  },
+  "rules": {
+    "explicit": false,
+    "oids": [
+      "9452aa8d1773342e9624ced0e588520b9d0428ea"
+    ]
+  },
+  "config": {
+    "source": "builtin",
+    "path": ".review-tool/config.toml",
+    "oid": null
+  },
+  "files": [
+    {
+      "status": "modified",
+      "old_path": "pantry/rates.py",
+      "new_path": "pantry/rates.py",
+      "old_path_bytes_hex": "70616e7472792f72617465732e7079",
+      "new_path_bytes_hex": "70616e7472792f72617465732e7079",
+      "old_mode": "100644",
+      "new_mode": "100644",
+      "old_oid": "99bf0c0e25ab274aa34b978815a918bd3b42eccd",
+      "new_oid": "884c1f01d38a2dc5f3a4f7f8fadb3b4ec8c0f87a",
+      "similarity_percent": null
+    }
+  ],
+  "hunks": [
+    {
+      "id": "622d5455956e5a82384d08dc310119329e2c51dbbbc329a2679a003f9725a617",
+      "fingerprint": "d17a0208095a3f0706b65dfedd924c55bca4af8befd770181ee6120d9dd516b1",
+      "file": 0,
+      "old_start": 1,
+      "old_len": 1,
+      "new_start": 1,
+      "new_len": 1,
+      "change_kind": "edit",
+      "content_kind": "code",
+      "tier": "t2",
+      "flags": []
+    }
+  ],
+  "nodes": [
+    {
+      "kind": "changed_symbol",
+      "id": "af537590ab9bd8c4f74f4f79a35c26206ead1fb3de94fedc5f78cbc580a3ae20",
+      "path": "pantry/rates.py",
+      "path_bytes_hex": "70616e7472792f72617465732e7079",
+      "state": "modified",
+      "name": "convert",
+      "name_bytes_hex": "636f6e76657274",
+      "symbol_kind": "function",
+      "lang": "python",
+      "side": "new",
+      "start": 0,
+      "len": 2
+    },
+    {
+      "kind": "affected_symbol",
+      "id": "bf34de9afcadd40e3a728928dd785d9f9d4f00e6dd0c3cd481b3db04c316a208",
+      "path": "pantry/report.py",
+      "path_bytes_hex": "70616e7472792f7265706f72742e7079",
+      "state": "unchanged",
+      "name": "summary",
+      "name_bytes_hex": "73756d6d617279",
+      "symbol_kind": "function",
+      "lang": "python",
+      "side": "new",
+      "start": 3,
+      "len": 2
+    }
+  ],
+  "edges": [
+    {
+      "kind": "defines",
+      "from": "622d5455956e5a82384d08dc310119329e2c51dbbbc329a2679a003f9725a617",
+      "to": "af537590ab9bd8c4f74f4f79a35c26206ead1fb3de94fedc5f78cbc580a3ae20",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 0,
+          "side": "new",
+          "start": 1,
+          "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "uses",
+      "from": "bf34de9afcadd40e3a728928dd785d9f9d4f00e6dd0c3cd481b3db04c316a208",
+      "to": "af537590ab9bd8c4f74f4f79a35c26206ead1fb3de94fedc5f78cbc580a3ae20",
+      "provenance": "inferred",
+      "evidence": [],
+      "evidence_total": 1
+    }
+  ],
+  "graph": {
+    "incomplete": [
+      "uses_unparsed"
+    ]
+  },
+  "not_analyzed": []
+}
