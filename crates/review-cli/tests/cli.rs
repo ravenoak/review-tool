@@ -1442,13 +1442,12 @@ fn schema_help_has_the_exit_codes_and_the_top_level_help_lists_it() {
         assert_eq!(out.code, Some(0), "schema {flag}");
         assert!(out.stderr.is_empty());
         let help = out.stdout_text();
-        for line in [
-            "Exit codes:",
-            "0  success",
-            "1  conservation failure",
-            "2  usage or environment error",
-        ] {
+        for line in ["Exit codes:", "0  success", "2  usage or environment error"] {
             assert!(help.contains(line), "schema {flag}: no {line:?} in {help}");
+        }
+        // `schema` checks nothing and resolves no revision: it cannot exit 1.
+        for line in ["1  conservation failure", "merge base", "250,000"] {
+            assert!(!help.contains(line), "schema {flag}: {line:?} in {help}");
         }
         assert!(!help.contains("--base"), "schema {flag}: {help}");
         let top = run(&os(&[flag]));
