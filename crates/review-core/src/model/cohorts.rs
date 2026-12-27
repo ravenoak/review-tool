@@ -537,6 +537,24 @@ mod tests {
         assert_eq!(got, want);
     }
 
+    /// A lean recursive Tarjan survives 5,000 levels on 2 MiB in a debug build
+    /// (a mutation showed it), so these go twenty times deeper.
+    #[test]
+    fn a_path_and_a_cycle_of_100000_run_on_a_2_mib_thread() {
+        let (path, cycle) = on_a_2_mib_thread(|| {
+            let n = 100_000u32;
+            let down: Pairs = (0..n - 1).map(|i| (i + 1, i)).collect();
+            let ring: Pairs = (0..n).map(|i| (i, (i + 1) % n)).collect();
+            (
+                cohort_order(n as usize, &[], &down),
+                cohort_order(n as usize, &[], &ring),
+            )
+        });
+        assert_eq!(path.len(), 100_000);
+        assert_eq!(path.first(), Some(&vec![99_999]));
+        assert_eq!(cycle, vec![(0..100_000).collect::<Vec<u32>>()]);
+    }
+
     #[test]
     fn a_path_of_a_million_pairs_is_linear() {
         let pairs = 1_000_000u32;
