@@ -2125,6 +2125,88 @@ mod tests {
         assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
     }
 
+    // ---- a mode-only change of a file that is not analyzed (review G3) ----
+
+    /// `a.rs` changes `tgt`, and `c.rs` holds `content` in both commits. With
+    /// `chmod` the head gives `c.rs` another mode and nothing else.
+    fn mode_only_caller(content: &[u8], chmod: bool, opts: &Options) -> Model {
+        let mut repo = RepoBuilder::new();
+        repo.write("a.rs", OLD.as_bytes());
+        repo.write("c.rs", content);
+        let base = repo.commit("base");
+        repo.write("a.rs", NEW.as_bytes());
+        if chmod {
+            repo.chmod_x("c.rs");
+        }
+        let head = repo.commit("head");
+        checked(&Scenario { repo, base, head }, opts)
+    }
+
+    /// A file that cannot be analyzed says the same whether or not its mode
+    /// changed: the scan reports the gap with its usual code, and the file stays
+    /// listed in `not_analyzed` for the reason the diff gave.
+    fn same_gap_touched_or_not(content: &[u8], reason: &str, code: &str, opts: &Options) {
+        let (touched, untouched) = (
+            mode_only_caller(content, true, opts),
+            mode_only_caller(content, false, opts),
+        );
+        assert!(
+            incomplete(&untouched, code),
+            "{:?}",
+            untouched.graph.incomplete
+        );
+        assert_eq!(touched.graph.incomplete, untouched.graph.incomplete);
+        let listed = |m: &Model| m.not_analyzed.iter().any(|n| n.path == "c.rs");
+        assert!(listed(&touched), "{reason} is not listed");
+        assert!(!listed(&untouched));
+    }
+
+    #[test]
+    fn a_binary_caller_that_only_changed_its_mode_says_uses_unparsed() {
+        let content = b"pub fn user() {\n    let _ = tgt();\n}\n// \0\n";
+        same_gap_touched_or_not(content, "binary", "uses_unparsed", &Options::default());
+    }
+
+    #[test]
+    fn a_non_utf8_caller_that_only_changed_its_mode_says_uses_unparsed() {
+        let content = b"pub fn user() {\n    let _ = tgt();\n}\n// \xff\n";
+        same_gap_touched_or_not(content, "non_utf8", "uses_unparsed", &Options::default());
+    }
+
+    #[test]
+    fn an_oversize_caller_that_only_changed_its_mode_says_uses_bytes() {
+        let opts = Options {
+            max_blob_bytes: 100,
+            ..Options::default()
+        };
+        let pad = "x".repeat(200);
+        let content = format!("pub fn user() {{\n    let _ = tgt();\n}}\n// {pad}\n");
+        same_gap_touched_or_not(content.as_bytes(), "too_large", "uses_bytes", &opts);
+    }
+
+    /// A symlink that became a regular file with the same blob (a type change)
+    /// is not "the same content": at the base it was a link, not code. It stays a
+    /// changed path, with its reason in `not_analyzed`, and is not scanned.
+    #[test]
+    fn a_symlink_that_became_a_file_with_the_same_blob_is_not_scanned_as_unchanged() {
+        let mut repo = RepoBuilder::new();
+        repo.write("a.rs", OLD.as_bytes());
+        repo.symlink("c.rs", CALLER);
+        let base = repo.commit("base");
+        repo.write("a.rs", NEW.as_bytes());
+        repo.remove("c.rs");
+        repo.write("c.rs", CALLER.as_bytes());
+        let head = repo.commit("head");
+        let m = checked(&Scenario { repo, base, head }, &Options::default());
+        let status = |f: &&crate::model::ModelFile| f.new_path.as_deref() == Some("c.rs");
+        assert_eq!(
+            m.files.iter().find(status).map(|f| f.status.as_str()),
+            Some("type_change")
+        );
+        assert!(m.not_analyzed.iter().any(|n| n.path == "c.rs"));
+        assert!(affected(&m).is_empty(), "{:?}", affected_paths(&m));
+    }
+
     // ---- the budgets, with the scan called directly ----
 
     struct Run {
