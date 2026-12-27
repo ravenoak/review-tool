@@ -77,7 +77,17 @@ struct RawChange {
     base: String,
     head: String,
     shape: String,
-    late_find: bool,
+    late_find: LateFind,
+}
+
+/// `late_find` is a bool. An older manifest keeps a short text there, so a text
+/// is accepted too. The runner never reads the key: a text is checked for size
+/// and control characters and is not kept, and the change reads as not marked.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum LateFind {
+    Flag(bool),
+    Note(String),
 }
 
 /// Why a manifest (or the way it was named) was refused. Nothing in it holds
@@ -206,13 +216,22 @@ pub fn parse_manifest(text: &str) -> Result<Vec<Change>, ManifestError> {
         if c.shape.len() > MAX_SHAPE_BYTES || c.shape.chars().any(char::is_control) {
             return Err(ManifestError::Shape);
         }
+        let late_find = match c.late_find {
+            LateFind::Flag(b) => b,
+            LateFind::Note(t) => {
+                if t.len() > MAX_SHAPE_BYTES || t.chars().any(char::is_control) {
+                    return Err(ManifestError::Shape);
+                }
+                false
+            }
+        };
         changes.push(Change {
             label: c.label,
             repo,
             base: c.base,
             head: c.head,
             shape: c.shape,
-            late_find: c.late_find,
+            late_find,
         });
     }
     Ok(changes)

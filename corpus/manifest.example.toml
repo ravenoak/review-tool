@@ -23,7 +23,7 @@ repo = "/path/to/example-service"   # an absolute path to a local clone, at most
 base = "main"                       # a revision, as `review-tool --base` takes it (1 to 256 bytes)
 head = "feature/add-widget"         # as `review-tool --head` takes it (1 to 256 bytes)
 shape = "single large change"       # free text for you, at most 200 bytes, no control characters; never printed
-late_find = false                   # whether review found something late; never printed
+late_find = false                   # whether review found something late; never printed (a short text is accepted too)
 
 [[change]]
 label = "C2"

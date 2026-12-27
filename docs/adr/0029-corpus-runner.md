@@ -25,7 +25,7 @@ How a manifest is read:
 ## Decision
 - **Where it runs.** On the owner's machine, by `task corpus`. `task corpus` runs `cargo run --release -q -p review-testkit --bin corpus -- {{.CLI_ARGS}}`. It is not part of `task ci`, and no hosted workflow runs it. AGENTS.md says agents and CI never run it and never read the manifest.
 - **The path.** One optional argument, the manifest path. Without it the path is `$HOME/.config/review-tool/corpus.toml`. If `HOME` is unset or empty and there is no argument, the runner refuses (`home_not_set`). More than one argument is a refusal (`usage`). The library takes `HOME` as a parameter and reads no environment, so a test cannot reach the real file.
-- **The layout.** An array of tables, `[[change]]`, with exactly six keys:
+- **The layout.** An array of tables, `[[change]]`, with exactly six keys (the owner's first manifest kept a short text in `late_find`, and the runner accepts it, see the table):
 
   | Key | Type | Rule |
   |---|---|---|
@@ -33,7 +33,7 @@ How a manifest is read:
   | `repo` | string | An absolute path, at most 4,096 bytes, no NUL. A relative path, or one that starts with `~`, is refused and is not expanded |
   | `base`, `head` | string | 1 to 256 bytes each |
   | `shape` | string | At most 200 bytes, no control character (C0, DEL or C1) |
-  | `late_find` | bool | |
+  | `late_find` | bool, or a string | A string is for older manifests: at most 200 bytes, no control character, not kept. The runner does not read this key, so a string reads as not marked. Undo: make it a bool only |
 
   An unknown key (also at the top level), a missing key, a wrong type, a bad or repeated label, a refused `repo`, `base`, `head` or `shape`, a file over 1 MiB, more than 1,000 tables, or no table at all is an error before any repository is opened. `corpus/manifest.example.toml` shows the layout with invented names, and a test parses it.
 - **Reading the file.** `metadata` first (the file must be a regular file, at most 1 MiB), then a read that stops at 1 MiB and one byte. `metadata` comes before `open` because opening a named pipe waits for a writer. The text must be UTF-8. The size is checked before the bytes are read, so a 1 GiB file costs nothing.
