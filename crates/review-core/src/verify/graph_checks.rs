@@ -24,6 +24,7 @@ use super::*;
 use crate::changes::MAX_PATH_BYTES;
 use crate::escape_text;
 use crate::model::ContentKind;
+use crate::model::cohort_id;
 use crate::model::governs::MAX_DOCS_PER_HUNK;
 use crate::model::graph::{
     COVERAGE_CHECKED, COVERAGE_INCOMPLETE, DocState, Edge, EdgeKind, Language, MAX_COVERS_EDGES,
@@ -761,6 +762,109 @@ pub(super) fn check_coverage(model: &Model) -> Result<(), Error> {
                 "links {}, test nodes that link it {linking}",
                 c.links
             )));
+        }
+    }
+    Ok(())
+}
+
+/// `graph_cohort` (R92), from the model alone. It runs last, after
+/// `check_graph` (each edge ends at what its kind allows, and the edges are
+/// counted against a cap) and after the checks of the hunks, so `model.hunks` and
+/// `model.edges` are bounded and well formed here.
+///
+/// Two counts come first, before any list is walked or any id is read: the
+/// number of cohorts is at most the number of hunks, and the lists hold as many
+/// entries as there are hunks. Then each cohort in turn: it holds a hunk, its id
+/// is 64 lowercase hex digits, its list is strictly ascending as bytes, each entry
+/// is a hunk of the model and is in no earlier cohort, and the id is the hash of
+/// the list. With the sum right, no repeat and every entry a hunk, each hunk is in
+/// exactly one cohort. Last, the edges: the two ends of a `moved_from`,
+/// `same_edit_as` or `deviates_from` edge are in one cohort, and so are the hunks
+/// that define one changed symbol.
+///
+/// The order of the cohorts, and whether a cohort should be one at all (a cycle
+/// of `uses` makes one that no edge joins), are the recompute's: it rebuilds the
+/// cohorts from the nodes and the edges and compares them whole.
+pub(super) fn check_cohort(model: &Model) -> Result<(), Error> {
+    let hunks = model.hunks.len();
+    let bad = |what: String| fail("graph_cohort", what);
+    if model.cohorts.len() > hunks {
+        return Err(bad(format!(
+            "{} cohorts, at most {hunks} hunks",
+            model.cohorts.len()
+        )));
+    }
+    // Lengths only: no list is walked. At most `hunks` of them, and each sum is
+    // saturating, so a list that no memory could hold cannot wrap it.
+    let listed = model
+        .cohorts
+        .iter()
+        .fold(0usize, |sum, c| sum.saturating_add(c.hunks.len()));
+    if listed != hunks {
+        return Err(bad(format!("{listed} listed hunks, {hunks} hunks")));
+    }
+    // Each entry is at most `hunks` in all now, so the set and the map are
+    // bounded by the hunks the model holds.
+    let known: HashSet<&str> = model.hunks.iter().map(|h| h.id.as_str()).collect();
+    let mut cohort_of: HashMap<&str, usize> = HashMap::with_capacity(hunks);
+    for (i, c) in model.cohorts.iter().enumerate() {
+        if c.hunks.is_empty() {
+            return Err(bad(format!("cohort {i}: no hunks")));
+        }
+        if c.id.len() != 64 || !c.id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(bad(format!(
+                "cohort {i}: id is not 64 lowercase hex digits"
+            )));
+        }
+        if !c.hunks.windows(2).all(|w| w[0] < w[1]) {
+            return Err(bad(format!(
+                "cohort {i}: hunks are not ascending without repeats"
+            )));
+        }
+        for (j, h) in c.hunks.iter().enumerate() {
+            if !known.contains(h.as_str()) {
+                return Err(bad(format!(
+                    "cohort {i}: entry {j} is not a hunk of the model"
+                )));
+            }
+            if let Some(first) = cohort_of.insert(h.as_str(), i) {
+                return Err(bad(format!(
+                    "cohort {i}: entry {j} is also in cohort {first}"
+                )));
+            }
+        }
+        let members: Vec<&str> = c.hunks.iter().map(String::as_str).collect();
+        if cohort_id(&members) != c.id {
+            return Err(bad(format!("cohort {i}: id is not the hash of its hunks")));
+        }
+    }
+    // The cohort of the first hunk seen to define each changed symbol.
+    let mut definer: HashMap<&str, usize> = HashMap::new();
+    for (at, e) in model.edges.iter().enumerate() {
+        let ends = (cohort_of.get(e.from.as_str()), cohort_of.get(e.to.as_str()));
+        match (e.kind, ends) {
+            (
+                EdgeKind::MovedFrom | EdgeKind::SameEditAs | EdgeKind::DeviatesFrom,
+                (Some(&a), Some(&b)),
+            ) if a != b => {
+                let kind = match e.kind {
+                    EdgeKind::MovedFrom => "moved_from",
+                    EdgeKind::SameEditAs => "same_edit_as",
+                    _ => "deviates_from",
+                };
+                return Err(bad(format!(
+                    "edge {at}: {kind} joins hunks of cohorts {a} and {b}"
+                )));
+            }
+            (EdgeKind::Defines, (Some(&a), _)) => {
+                let first = *definer.entry(e.to.as_str()).or_insert(a);
+                if first != a {
+                    return Err(bad(format!(
+                        "edge {at}: a changed symbol is defined in cohort {first} and in cohort {a}"
+                    )));
+                }
+            }
+            _ => {}
         }
     }
     Ok(())

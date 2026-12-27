@@ -124,6 +124,16 @@ fn tampered(f: impl FnOnce(&mut Model)) -> Model {
     m
 }
 
+/// Gives the model the cohorts that fit its hunks, nodes and edges, as a forger
+/// who changed the hunks would: `graph_cohort` (R92) reads the cohorts from the
+/// model alone and would refuse a model whose lists name hunks that are gone.
+/// The tests that use it show what the recompute refuses once that check has
+/// nothing to say.
+fn refit(m: &mut Model) {
+    let ids: Vec<&str> = m.hunks.iter().map(|h| h.id.as_str()).collect();
+    m.cohorts = review_core::model::cohorts_of(&ids, &m.nodes, &m.edges);
+}
+
 fn assert_caught(m: &Model, expected: &str) {
     assert_eq!(code_of(check(&shared().0, m)), expected, "{m:#?}");
 }
@@ -1028,6 +1038,7 @@ fn a_degrading_reason_that_the_file_does_not_have_does_not_excuse_it() {
             make_zero_line(m, "gone.txt");
             let entry = claim(m, "gone.txt", reason);
             m.not_analyzed.push(entry);
+            refit(m);
         });
         assert_caught(&m, "zero_line_changed");
     }
@@ -1037,6 +1048,7 @@ fn a_degrading_reason_that_the_file_does_not_have_does_not_excuse_it() {
         make_zero_line(m, "gone.txt");
         let entry = claim(m, "gone.txt", Reason::HunkCapExceeded);
         m.not_analyzed.push(entry);
+        refit(m);
     });
     assert_caught(&m, "recompute");
 }
@@ -1104,6 +1116,7 @@ fn a_diff_budget_claim_on_a_file_that_was_analyzed_is_caught() {
             let entry = claim(m, path, Reason::DiffBudgetExceeded);
             m.not_analyzed.push(entry);
             m.not_analyzed.sort_by(|a, b| a.path.cmp(&b.path));
+            refit(m);
         });
         let expected = if path == "gone.txt" {
             "recompute"
@@ -1165,6 +1178,7 @@ fn a_line_bound_claim_on_a_file_that_was_analyzed_is_caught() {
             let entry = claim(m, path, Reason::DiffWorkExceeded);
             m.not_analyzed.push(entry);
             m.not_analyzed.sort_by(|a, b| a.path.cmp(&b.path));
+            refit(m);
         });
         let expected = if path == "gone.txt" {
             "recompute"
@@ -1286,6 +1300,7 @@ fn tampered_fingerprint_is_caught() {
     // And an id that is unique and well formed, but not the computed one.
     let m = tampered(|m| {
         m.hunks[0].id = "1".repeat(64);
+        refit(m);
     });
     assert_caught(&m, "recompute");
 }

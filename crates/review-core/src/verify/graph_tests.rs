@@ -953,6 +953,9 @@ fn an_added_edge_fails_the_recompute() {
     let (nodes, edges) = finish(m.nodes.clone(), [m.edges.clone(), vec![edge]].concat());
     m.nodes = nodes;
     m.edges = edges;
+    // The edge joins two hunks, so a forger who wants the independent checks to
+    // pass joins their cohorts too (R92).
+    let m = with_cohorts(m);
     f.recompute_fails(&m, "edges");
 }
 
@@ -1035,6 +1038,15 @@ fn symbol_node(m: &Model, name: &str) -> usize {
         .iter()
         .position(|n| n.symbol.as_ref().is_some_and(|s| s.name == name))
         .unwrap_or_else(|| panic!("no symbol {name}"))
+}
+
+/// The model with the cohorts the engine would give its nodes and edges: a
+/// forged edge that joins hunks is paired with the join, so `graph_cohort` has
+/// nothing to say and the recompute is the check that speaks.
+fn with_cohorts(mut m: Model) -> Model {
+    let ids: Vec<&str> = m.hunks.iter().map(|h| h.id.as_str()).collect();
+    m.cohorts = crate::model::cohorts_of(&ids, &m.nodes, &m.edges);
+    m
 }
 
 fn sorted(mut m: Model) -> Model {
@@ -1690,7 +1702,9 @@ fn the_new_incomplete_codes_are_known_and_a_removed_edge_or_node_fails_the_recom
     e.from = other.id.clone();
     e.evidence = vec![new_span(&other)];
     m.edges.push(e);
-    f.recompute_fails(&sorted(m), "edges");
+    // Two hunks of one symbol are one cohort (R88): the forger joins them.
+    let m = with_cohorts(sorted(m));
+    f.recompute_fails(&m, "edges");
 }
 
 // ---- the symbol checks and the text of a use (M1.5b Task 34, R80) ----
