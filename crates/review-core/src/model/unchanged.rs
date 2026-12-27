@@ -1586,6 +1586,125 @@ mod tests {
         assert_eq!(affected_paths(&m), ["a/caller.rs", "b/c/caller.rs"]);
     }
 
+    // ---- the directories of paths that left (F1) ----
+
+    /// The model's files with this status.
+    fn status_count(m: &Model, status: &str) -> usize {
+        m.files.iter().filter(|f| f.status == status).count()
+    }
+
+    /// The `uses` edges whose target is a removed symbol of this name.
+    fn uses_of_removed(m: &Model, name: &str) -> usize {
+        uses(m)
+            .iter()
+            .filter(|e| {
+                m.nodes.iter().any(|n| {
+                    n.id == e.to
+                        && n.state == DocState::Removed
+                        && n.symbol.as_ref().is_some_and(|s| s.name == name)
+                })
+            })
+            .count()
+    }
+
+    /// `a.rs` defines `tgt` and `c.rs` calls it. At the head `a.rs` is deleted,
+    /// or with `keep` it stays and no longer defines `tgt`.
+    fn removed_tgt(keep: bool) -> Scenario {
+        let mut repo = RepoBuilder::new();
+        repo.write("a.rs", OLD.as_bytes());
+        repo.write("c.rs", CALLER.as_bytes());
+        let base = repo.commit("base");
+        if keep {
+            repo.write("a.rs", b"pub fn other() -> u8 {\n    1\n}\n");
+        } else {
+            repo.remove("a.rs");
+        }
+        let head = repo.commit("head");
+        Scenario { repo, base, head }
+    }
+
+    /// A caller that the change did not update points at the removed symbol (R78),
+    /// whether the symbol left by an edit or with its file.
+    #[test]
+    fn a_caller_of_a_symbol_removed_with_its_file_is_found() {
+        let kept = checked(&removed_tgt(true), &Options::default());
+        assert_eq!(affected_paths(&kept), ["c.rs"], "the control");
+        assert_eq!(uses_of_removed(&kept, "tgt"), 1, "the control");
+        let s = removed_tgt(false);
+        let m = checked(&s, &Options::default());
+        assert_eq!(status_count(&m, "deleted"), 1);
+        assert_eq!(affected_paths(&m), ["c.rs"]);
+        assert_eq!(uses_of_removed(&m, "tgt"), 1);
+        assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
+        // The two models draw the same edge.
+        let edge = |m: &Model| {
+            let e = uses(m)[0];
+            (e.provenance, e.evidence_total)
+        };
+        assert_eq!(edge(&m), edge(&kept));
+    }
+
+    const WIDE_OLD: &str = "pub fn tgt() -> u8 {\n    1\n}\n\npub fn keep_a() -> u8 {\n    10\n}\n\npub fn keep_b() -> u8 {\n    20\n}\n";
+    const WIDE_NEW: &str = "pub fn tgt() -> u8 {\n    2\n}\n\npub fn keep_a() -> u8 {\n    10\n}\n\npub fn keep_b() -> u8 {\n    20\n}\n";
+
+    /// `old/a.rs` moves to `new/a.rs` with an edit to `tgt`. `old/c.rs` calls it
+    /// and stays. With `same_dir` the file moves to `old/b.rs` instead.
+    fn renamed_tgt(same_dir: bool) -> Scenario {
+        let mut repo = RepoBuilder::new();
+        repo.write("old/a.rs", WIDE_OLD.as_bytes());
+        repo.write("old/c.rs", CALLER.as_bytes());
+        let base = repo.commit("base");
+        repo.remove("old/a.rs");
+        repo.write(
+            if same_dir { "old/b.rs" } else { "new/a.rs" },
+            WIDE_NEW.as_bytes(),
+        );
+        let head = repo.commit("head");
+        Scenario { repo, base, head }
+    }
+
+    #[test]
+    fn a_caller_in_the_old_directory_of_a_renamed_file_is_found() {
+        let s = renamed_tgt(false);
+        let m = checked(&s, &Options::default());
+        assert_eq!(status_count(&m, "renamed"), 1, "{:?}", m.files);
+        assert_eq!(affected_paths(&m), ["old/c.rs"]);
+        assert_eq!(uses(&m).len(), 1);
+        assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
+    }
+
+    /// The old and the new directory are one: it is listed once, and the caller
+    /// is read once.
+    #[test]
+    fn a_rename_inside_one_directory_lists_it_once() {
+        let s = renamed_tgt(true);
+        let (m, (listings, reads, _, _)) = counted(&s, &Options::default());
+        assert_eq!(status_count(&m, "renamed"), 1, "{:?}", m.files);
+        assert_eq!(affected_paths(&m), ["old/c.rs"]);
+        // The root, to find `old`, and `old` itself.
+        assert_eq!((listings, reads), (2, 1));
+    }
+
+    /// A directory that is gone at the head is empty, not an error.
+    #[test]
+    fn a_deleted_file_in_a_deleted_directory_scans_nothing_and_is_no_error() {
+        let mut repo = RepoBuilder::new();
+        repo.write("gone/deep/a.rs", OLD.as_bytes());
+        repo.write("gone/deep/c.rs", CALLER.as_bytes());
+        repo.write("top.rs", CALLER.as_bytes());
+        let base = repo.commit("base");
+        repo.remove("gone/deep/a.rs");
+        repo.remove("gone/deep/c.rs");
+        let head = repo.commit("head");
+        let s = Scenario { repo, base, head };
+        let (m, (listings, reads, _, _)) = counted(&s, &Options::default());
+        assert_eq!(status_count(&m, "deleted"), 2);
+        assert!(uses(&m).is_empty());
+        assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
+        // Only the root is listed: `gone` is not in it. Nothing is read.
+        assert_eq!((listings, reads), (1, 0));
+    }
+
     // ---- the budgets, with the scan called directly ----
 
     struct Run {
