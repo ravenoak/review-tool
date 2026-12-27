@@ -28,14 +28,15 @@ fn blob_of(repo: &mut RepoBuilder, blobs: &mut BTreeMap<Vec<u8>, String>, bytes:
 }
 
 /// Two commits whose root holds only `src/`, made of `entries` (name, mode, id)
-/// in the order given, with `lib.rs` at the id `old` in `base` and `new` in
-/// `head`. `lib.rs` is not among `entries`; it is put at its place by name.
+/// with `lib.rs` at the id `old` in `base` and `new` in `head`. `lib.rs` is not
+/// among `entries`. The tree is in git's order, or with `as_given` the entries
+/// come in the order they are given and `lib.rs` is last.
 fn commit_siblings(
     repo: &mut RepoBuilder,
     entries: &[(String, &str, String)],
     old: &str,
     new: &str,
-    reversed: bool,
+    as_given: bool,
 ) -> (String, String) {
     let mut tree = |lib: &str| {
         let mut all: Vec<(&str, &str, &str)> = entries
@@ -43,9 +44,8 @@ fn commit_siblings(
             .map(|(n, m, i)| (n.as_str(), *m, i.as_str()))
             .collect();
         all.push(("lib.rs", "100644", lib));
-        all.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        if reversed {
-            all.reverse();
+        if !as_given {
+            all.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
         }
         let lines: Vec<(&str, &str, &str)> = all.iter().map(|(n, m, i)| (*m, *n, *i)).collect();
         let dir = literal_tree(repo, &lines);
@@ -80,16 +80,16 @@ pub fn wide_siblings(n: usize, old: &[u8], new: &[u8], sibling: &[u8]) -> Scenar
 }
 
 /// `src/` holds `lib.rs`, which changes from `old` to `new`, and the files of
-/// `unchanged` (name, bytes). With `reversed` the entries of the tree are in
-/// descending order of name, not in git's order: a tree that no git client
-/// writes, whose entries mean the same.
+/// `unchanged` (name, bytes). With `as_given` the entries of the tree are in the
+/// order of `unchanged` (and `lib.rs` last), not in git's order: a tree that no
+/// git client writes, whose entries mean the same.
 ///
 /// Not git-safe (R17b), like `wide_siblings`.
 pub fn siblings_in_order(
     unchanged: &[(&str, &[u8])],
     old: &[u8],
     new: &[u8],
-    reversed: bool,
+    as_given: bool,
 ) -> Scenario {
     let mut repo = RepoBuilder::new();
     let mut blobs = BTreeMap::new();
@@ -107,7 +107,7 @@ pub fn siblings_in_order(
             )
         })
         .collect();
-    let (base, head) = commit_siblings(&mut repo, &entries, &old, &new, reversed);
+    let (base, head) = commit_siblings(&mut repo, &entries, &old, &new, as_given);
     Scenario { repo, base, head }
 }
 

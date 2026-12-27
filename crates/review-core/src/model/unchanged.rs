@@ -1296,8 +1296,8 @@ mod tests {
             ("quiet.rs", b"pub fn quiet() {}\n"),
             ("a_user.rs", b"pub fn a_user() { tgt(); }\n"),
         ];
-        let json = |reversed: bool| {
-            let s = siblings_in_order(&files, OLD.as_bytes(), NEW.as_bytes(), reversed);
+        let json = |as_given: bool| {
+            let s = siblings_in_order(&files, OLD.as_bytes(), NEW.as_bytes(), as_given);
             let m = checked(&s, &Options::default());
             serde_json::to_string(&(&m.nodes, &m.edges, &m.graph)).expect("serializes")
         };
@@ -1355,7 +1355,9 @@ mod tests {
     /// tree must give the same first paths as a sorted one (I5).
     #[test]
     fn an_unsorted_tree_keeps_the_same_first_paths_under_a_low_cap() {
-        let all: Vec<(String, String)> = ['d', 'a', 'e', 'c', 'b']
+        // In this order in the tree: after the kept three, `f` ends the merge of
+        // a directory early, and `a` comes after it.
+        let all: Vec<(String, String)> = ['b', 'c', 'd', 'f', 'a', 'e']
             .iter()
             .map(|&c| (format!("{c}.rs"), caller(c)))
             .collect();
@@ -1367,8 +1369,8 @@ mod tests {
             max_graph_read_files: 2,
             ..Options::default()
         };
-        let run = |reversed: bool| {
-            let s = siblings_in_order(&files, OLD.as_bytes(), NEW.as_bytes(), reversed);
+        let run = |as_given: bool| {
+            let s = siblings_in_order(&files, OLD.as_bytes(), NEW.as_bytes(), as_given);
             let m = checked(&s, &opts);
             let paths: Vec<String> = affected_paths(&m).iter().map(|p| (*p).to_owned()).collect();
             (
