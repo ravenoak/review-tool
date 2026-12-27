@@ -944,14 +944,18 @@ pub(crate) fn build_model_inner(
         let file = model_file(c);
         let zero_line = unit.hunks.is_empty();
         // The content is the same on both sides: both blobs exist and are equal
-        // (a mode change or an exact rename), and nothing kept the file from
-        // being analyzed. A file with no hunks for any other reason (binary, over
-        // a cap, unreadable) did change, and stays a changed path. A rename that
-        // changes the language by path (R54) is not the same content: the text
-        // was not Rust or Python at the base (G2).
+        // (a mode change or an exact rename). A file with no hunks for another
+        // reason (binary, over a cap, unreadable) and different blobs did change,
+        // and stays a changed path. An equal-blob file that is not analyzed
+        // (binary, not UTF-8, over a cap) is a candidate too, so the scan reports
+        // the gap with its usual code, as for the same file untouched (G3). A
+        // symlink that became a file with the same blob is a type change and
+        // stays out: at the base it was not code. A rename that changes the
+        // language by path (R54) is not the same content either: the text was not
+        // Rust or Python at the base (G2).
         same_content.push(
             zero_line
-                && unit.reasons.is_empty()
+                && !unit.reasons.contains(&Reason::Symlink)
                 && parsed.reason.is_none()
                 && c.old_oid.is_some()
                 && c.old_oid == c.new_oid
