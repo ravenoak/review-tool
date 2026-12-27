@@ -52,6 +52,14 @@ expression: redact(out.stdout_text())
       ]
     }
   ],
+  "cohorts": [
+    {
+      "id": "6092ad2c622b4fa0e9fb3d56d8e31ae5e34525b76b649593bfe57781f750aecc",
+      "hunks": [
+        "07873fbca24d23f0e1f2b0f6327e2cb1fda975cba9e6a94639fde02d9f51ccfa"
+      ]
+    }
+  ],
   "nodes": [],
   "edges": [],
   "graph": {

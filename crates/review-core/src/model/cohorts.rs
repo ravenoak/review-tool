@@ -1,6 +1,7 @@
-//! The pure core of cohorts (R88, R89): given items, pairs to join and pairs
-//! that order, list the cohorts. It knows nothing of hunks, symbols or edges.
-//! The stage that builds the pairs from the model comes later (Task 42).
+//! Cohorts (R88 to R90). `cohort_order` is the pure core: given items, pairs to
+//! join and pairs that order, it lists the cohorts, and knows nothing of hunks,
+//! symbols or edges. `cohorts_of` builds the pairs from the hunks, nodes and
+//! edges of a model, and `cohort_id` names a cohort.
 //!
 //! * `joins` union items into components (union-find).
 //! * `order` pairs `(before, after)` become edges between components. A pair
@@ -23,8 +24,9 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
-use super::graph::{Edge, Node};
+use super::graph::{Edge, EdgeKind, Node, NodeKind, Provenance};
 
 #[cfg(test)]
 thread_local! {
@@ -256,14 +258,113 @@ pub struct Cohort {
     pub hunks: Vec<String>,
 }
 
-/// The id of a cohort (R90). RED stub: not written yet.
-pub fn cohort_id(_sorted_ids: &[&str]) -> String {
-    String::new()
+/// The domain tag of a cohort id (R90).
+const COHORT_DOMAIN: &[u8] = b"coh1";
+
+/// The id of a cohort (R90): lowercase hex SHA-256 over the domain `coh1`, then
+/// the member hunk ids in ascending byte order, each part framed by its length as
+/// `u64` little-endian (ADR 0013). The caller passes the ids sorted. The id
+/// holds no position, so it does not change when the cohort moves in the list.
+pub fn cohort_id(sorted_ids: &[&str]) -> String {
+    let mut sha = Sha256::new();
+    let ids = sorted_ids.iter().map(|id| id.as_bytes());
+    for part in std::iter::once(COHORT_DOMAIN).chain(ids) {
+        sha.update((part.len() as u64).to_le_bytes());
+        sha.update(part);
+    }
+    sha.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The cohorts of a model (R88, R89). RED stub: not written yet.
-pub fn cohorts_of(_hunk_ids: &[&str], _nodes: &[Node], _edges: &[Edge]) -> Vec<Cohort> {
-    Vec::new()
+/// "No hunk defines this symbol".
+const NO_HUNK: u32 = u32::MAX;
+
+/// The cohorts of a model (R88, R89), in order. Every hunk id is in exactly one.
+///
+/// * The items are the hunk ids, sorted and without repeats, so an item number
+///   is the rank of its id (what `cohort_order` needs).
+/// * Join: the ends of a `moved_from`, `same_edit_as` or `deviates_from` edge,
+///   and every hunk that has a `defines` edge to one `changed_symbol` node.
+///   Provenance does not matter. `uses`, `governs` and `likely_covers` never join.
+/// * Order: for a `uses` edge that is `deterministic` or `approximate`, from a
+///   `changed_symbol` node to a `changed_symbol` node, a hunk that defines the
+///   used symbol comes before a hunk that defines the user. The hunks that
+///   define one symbol are joined, so any one of them stands for its cohort. An
+///   `inferred` edge, an edge from an `affected_symbol`, and an edge that names a
+///   symbol no hunk defines (a cap cut its `defines` edges) add nothing.
+///
+/// An edge end that names no hunk and no node is ignored. The result does not
+/// depend on the order of `hunk_ids`, `nodes` or `edges`: lookups are binary
+/// searches over sorted vectors, and no hash map is read. The work is linear in
+/// the hunks plus the edges, with a log factor for the sorts and the searches.
+pub fn cohorts_of(hunk_ids: &[&str], nodes: &[Node], edges: &[Edge]) -> Vec<Cohort> {
+    let mut ids: Vec<&str> = hunk_ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut symbols: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::ChangedSymbol)
+        .map(|n| n.id.as_str())
+        .collect();
+    symbols.sort_unstable();
+    symbols.dedup();
+    // The item number of a hunk id. A model with over `u32::MAX` hunks cannot be
+    // built (the cap is 5,000 line hunks), and `cohort_order` clamps likewise.
+    let hunk = |id: &str| {
+        let at = ids.binary_search(&id).ok()?;
+        u32::try_from(at).ok()
+    };
+    let symbol = |id: &str| symbols.binary_search(&id).ok();
+
+    // The first hunk seen that defines each changed symbol.
+    let mut definer = vec![NO_HUNK; symbols.len()];
+    let mut joins: Vec<(u32, u32)> = Vec::new();
+    for e in edges {
+        match e.kind {
+            EdgeKind::MovedFrom | EdgeKind::SameEditAs | EdgeKind::DeviatesFrom => {
+                if let (Some(a), Some(b)) = (hunk(&e.from), hunk(&e.to)) {
+                    joins.push((a, b));
+                }
+            }
+            EdgeKind::Defines => {
+                let (Some(h), Some(s)) = (hunk(&e.from), symbol(&e.to)) else {
+                    continue;
+                };
+                match definer[s] {
+                    NO_HUNK => definer[s] = h,
+                    first => joins.push((first, h)),
+                }
+            }
+            EdgeKind::Uses | EdgeKind::Governs | EdgeKind::LikelyCovers => {}
+        }
+    }
+    let mut order: Vec<(u32, u32)> = Vec::new();
+    for e in edges {
+        if e.kind != EdgeKind::Uses || e.provenance == Provenance::Inferred {
+            continue;
+        }
+        let (Some(user), Some(used)) = (symbol(&e.from), symbol(&e.to)) else {
+            continue;
+        };
+        let (before, after) = (definer[used], definer[user]);
+        if before != NO_HUNK && after != NO_HUNK {
+            order.push((before, after));
+        }
+    }
+
+    cohort_order(ids.len(), &joins, &order)
+        .into_iter()
+        .map(|group| {
+            // Items ascend, so the ids ascend.
+            let members: Vec<&str> = group
+                .iter()
+                .filter_map(|&i| ids.get(i as usize).copied())
+                .collect();
+            Cohort {
+                id: cohort_id(&members),
+                hunks: members.into_iter().map(str::to_owned).collect(),
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

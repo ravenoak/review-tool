@@ -58,6 +58,14 @@ expression: redact(out.stdout_text())
       "flags": []
     }
   ],
+  "cohorts": [
+    {
+      "id": "d654ff8464674260fa6be8ced11dd830becdaf7dc3853a705edb53cc4198dccc",
+      "hunks": [
+        "622d5455956e5a82384d08dc310119329e2c51dbbbc329a2679a003f9725a617"
+      ]
+    }
+  ],
   "nodes": [
     {
       "kind": "changed_symbol",

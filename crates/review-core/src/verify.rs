@@ -1081,6 +1081,8 @@ fn first_difference(a: &Model, b: &Model) -> &'static str {
         "files"
     } else if a.hunks != b.hunks {
         "hunks"
+    } else if a.cohorts != b.cohorts {
+        "cohorts"
     } else if a.nodes != b.nodes {
         "nodes"
     } else if a.edges != b.edges {

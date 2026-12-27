@@ -100,6 +100,26 @@ expression: redact(out.stdout_text())
       "flags": []
     }
   ],
+  "cohorts": [
+    {
+      "id": "9cba7080f612b18f65875f58f5d8cf2e0d31713c9a3dabb308fd7c64802cd83e",
+      "hunks": [
+        "3a1ccf1e0714885854b7f51d09b67d19505cf7551223445696fe0a6884427d88"
+      ]
+    },
+    {
+      "id": "bb5521bc09b7674a3fdc3af07f593d06b7480df3f9105ae1144648645adbdfdb",
+      "hunks": [
+        "8fb46a4c3449143feff5ba5fc0426830d8180c3b8583ee00c7135b691fc573e5"
+      ]
+    },
+    {
+      "id": "ed5b1e4dda1e208ea3bbe35f0f0845a0a5beb3f454ae853e6177588ca2a216af",
+      "hunks": [
+        "961547f95cce420388f3d947f5f8023880e6269da31247d3bdff2f6a0ec3a890"
+      ]
+    }
+  ],
   "nodes": [],
   "edges": [],
   "graph": {

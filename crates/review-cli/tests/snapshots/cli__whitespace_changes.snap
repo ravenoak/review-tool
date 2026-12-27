@@ -213,6 +213,44 @@ expression: redact(out.stdout_text())
       "flags": []
     }
   ],
+  "cohorts": [
+    {
+      "id": "04f588f65e8e00b75af4f9c57fc5068bca97846b2b5d0e412dc52df0a0c0cd24",
+      "hunks": [
+        "03d76d1844c89dca704ba87a770266caf61569fcd1633e3f34496a510d6616aa"
+      ]
+    },
+    {
+      "id": "1bb805b31ada2f6e1e45559fd13b29d8639c649979ceec96437442822d19a8e7",
+      "hunks": [
+        "0ed87af747813b922da492a049004914e200d454915888cdf1350fd3449f736b"
+      ]
+    },
+    {
+      "id": "e98f7c0818d62521ceeca7a82db31cfe5f348cafb60e1439638ecd1761480361",
+      "hunks": [
+        "1d1a1ca4c59b2dc6076f82fa20e91aa922b7e45dc46e978ab8ad57c5a13b7732"
+      ]
+    },
+    {
+      "id": "4ea3ede5902978ce1ec1f4bbc172adae8a2aee644031405a5143d4bdeef45764",
+      "hunks": [
+        "9876c6e3a268c40dd4b1a3a5b25cbb73f18eefaf62b649376c3678cc5df5e4cc"
+      ]
+    },
+    {
+      "id": "ecb115fc9265770ae5bae1d8f3a28347ba9531c585f646211a9257bd5c9fdb97",
+      "hunks": [
+        "bd9e9e2c4d149b6d37164dd996870c2b088b80cdde90aadac4b60fcb11c80cf8"
+      ]
+    },
+    {
+      "id": "e5403df568c1670cb773c845b07673d68242586691747f48eac1508c6b8bec03",
+      "hunks": [
+        "d9fc49e2246fbb251b4a95c7d8c5fb1e8caef84b1883b863975f87a6319b1306"
+      ]
+    }
+  ],
   "nodes": [
     {
       "kind": "changed_symbol",

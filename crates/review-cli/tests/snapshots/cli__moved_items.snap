@@ -492,6 +492,73 @@ expression: redact(out.stdout_text())
       "flags": []
     }
   ],
+  "cohorts": [
+    {
+      "id": "7da7ea4d071f929d207aba4f4127dfe984603ac304efb4575d8bd828f771c129",
+      "hunks": [
+        "3a38762b1d7a967d51adcb9f40573be51c0c1fd6586007f1c74f927ca7e48966",
+        "abb9415277b712baf349676e8b5e4955c9ccc9d3452fb09617c7a1f99243b07d"
+      ]
+    },
+    {
+      "id": "25c13733cb51826cf7e6e049ab5528d5f018ecc560b7f83897259e0b91f47ede",
+      "hunks": [
+        "49f2b5fa04cfb2b86f676db22ca912c2f338f4b71d0860e638e1b9649c2ffc10"
+      ]
+    },
+    {
+      "id": "8ff1d04219b3d239c930570a3ccb54c95757b7fc187f637f16d38054c10f0551",
+      "hunks": [
+        "4d46967224c5a15bcf83371ef73abedf455ebb1f66d1423b54ad35540c4eed97",
+        "9d462ff984ee3daaad15f117825290dee19fafee16c9ceb7656650ebd21ba652"
+      ]
+    },
+    {
+      "id": "7c3317d4f6f2d292d9fe70dfd0726390d79bc2c2545a1cc66cd0cf2b7abd4391",
+      "hunks": [
+        "62ba8dc17af16b7973dd46dca03ba88f82f93f94a856945efb6eb61015b73b0f"
+      ]
+    },
+    {
+      "id": "d4ee711055d7feaddfe46527d516723bd68d1152ba1532f2aa9774b4db002dda",
+      "hunks": [
+        "658eef50161ede59302e1b43cefb96b22d92d8d1af313a42656f4ff18835a200",
+        "ba18d949de89893a8a1dc66b7413382f812c403e6a171149b44d7c7eee208463"
+      ]
+    },
+    {
+      "id": "d05d6adc820a016fc16d9901a750f06a86496fed1d04feb17d00cec842efc4f5",
+      "hunks": [
+        "7bcb0f8b416450d8688e07cc33220899e32ab987bb13797aa16c8a29f37648b4",
+        "a956fb66da005fae77d92210b0699fa6f9694ebdffd93387bd6b4e96b8a33543"
+      ]
+    },
+    {
+      "id": "8b899f12cb4bc90314c29b926337589d083cc787f50e087001822f572f60180a",
+      "hunks": [
+        "acc15e96f9a4f1dca1ee9dc3c351635689ccd889cf432a63b0a7a8e33e1aa38f",
+        "f927232e69e939ac4a0175711741a47b01c592039e776c8942744317d22345b3"
+      ]
+    },
+    {
+      "id": "381fa7497fedc2fb51c4a22766f5995416f9bb8c42cdb7173f277c8cc838ee9d",
+      "hunks": [
+        "ba6fd4dd702c69283f92a6466b87ca2bb81d24742a66a5bb4146fcd57e253ebe"
+      ]
+    },
+    {
+      "id": "e4955a6800533c93f264ea403b8380a95d33b4c79c072b890096a36c3fa6cf5f",
+      "hunks": [
+        "e36a2cc3c3ba685a14820efdb0569afa5ade279af91d0c872939a1ab729f3aaa"
+      ]
+    },
+    {
+      "id": "5f8e67952d5abf2787b2429c0de406a681a2c8942f7ee4b487a4ed5dff434426",
+      "hunks": [
+        "e5cfb741d19f9b0cdf69a922682c909e34745815c5ff1a2ba4f8a1b517bed0de"
+      ]
+    }
+  ],
   "nodes": [
     {
       "kind": "changed_symbol",

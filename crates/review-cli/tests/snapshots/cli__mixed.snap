@@ -135,6 +135,32 @@ expression: redact(out.stdout_text())
       "flags": []
     }
   ],
+  "cohorts": [
+    {
+      "id": "2d4f0712283bb8c07bebf9d221be939a33b7ac68d7fc967fdb88c266edd2e5be",
+      "hunks": [
+        "28e15644d6130bb7d209652db9cf14d2b6afd703463609862e476b4d9367d393"
+      ]
+    },
+    {
+      "id": "498404961064001301b6dc1b30ebd1ddbf2697994a1fa6bd2ab6b8f91ddc15c3",
+      "hunks": [
+        "2bc0ad65b8237b5c2fb47d1edb8165ece3891e19b68ca6d4130f5ac20cd501e7"
+      ]
+    },
+    {
+      "id": "51da0f51ce9d7948d555fb68de2b817779cb31ef20dcf0fcd97a4096087accbe",
+      "hunks": [
+        "33edbca17020da0dad7c87bb23ed742bf3b52ed1cf00435fb84c86b53707a445"
+      ]
+    },
+    {
+      "id": "32c396c2d840aa94e9a88707f499ee8338a335993ef6ac45eb0e2c4cd7b0c322",
+      "hunks": [
+        "f60a6574d48340e7875493b803d276899bd4a8a895e884f725841e5ffbf7d353"
+      ]
+    }
+  ],
   "nodes": [
     {
       "kind": "changed_symbol",

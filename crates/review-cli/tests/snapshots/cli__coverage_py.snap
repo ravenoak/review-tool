@@ -124,6 +124,26 @@ expression: redact(out.stdout_text())
       "flags": []
     }
   ],
+  "cohorts": [
+    {
+      "id": "2d3446750eae1337af9f9888b61d8b0236b88900bcfb95769c7a5255c44a52c4",
+      "hunks": [
+        "62493895dadbd9ea09410af922fb78e6d4a336f78cf6a3af7c8531e8cd8137f9"
+      ]
+    },
+    {
+      "id": "b0f4618204fee9ac623337b034672988830d978c1bbfb95fa41d8890c96d2453",
+      "hunks": [
+        "f69d3293a01f122c8337a2fb2237b7177ecab23afca7c58179a94fccd9e565ec"
+      ]
+    },
+    {
+      "id": "979deb6daf84454abbb7e00bd3c2d7c0db8b9096f9e9af4aa3fa1eb97f46d96a",
+      "hunks": [
+        "f6a702767485c8e6146dee3ff24d6e142baa5d837a04393930381907043de7b8"
+      ]
+    }
+  ],
   "nodes": [
     {
       "kind": "changed_symbol",
