@@ -910,6 +910,10 @@ pub(crate) fn build_model_inner(
     let mut move_items: Vec<Item> = Vec::new();
     // The changed symbols of each file that has any (R76), for the nodes.
     let mut changed_files: Vec<FileChanged> = Vec::new();
+    // Whether each file has no line hunks: a mode change, a pure rename, or a
+    // file that was not analyzed. Its head content is scanned like an unchanged
+    // file (R79).
+    let mut no_lines: Vec<bool> = Vec::with_capacity(changes.len());
     let mut work = Work {
         lock_budget: LockBaselineBudget::new(lock_cap),
         parsers: Parsers::new(),
@@ -940,6 +944,7 @@ pub(crate) fn build_model_inner(
 
         let file = model_file(c);
         let zero_line = unit.hunks.is_empty();
+        no_lines.push(zero_line);
         // A `Cargo.lock` that was not compared is flagged too (R50).
         let lock_flag = unit.lock_new_source
             || (zero_line && lock_not_compared(c.new_path.as_deref(), &c.old_oid, &c.new_oid));
@@ -1123,7 +1128,7 @@ pub(crate) fn build_model_inner(
         repo: &repo,
         head: head_id,
         opts,
-        scope: super::unchanged::ScanScope::of(&changes),
+        scope: super::unchanged::ScanScope::of(&changes, &no_lines),
         meters: super::unchanged::Meters {
             parsers: &mut work.parsers,
             parse_used: &mut work.parse_used,

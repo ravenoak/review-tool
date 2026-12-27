@@ -16,18 +16,21 @@
 //!   deleted or renamed (a caller of a symbol that left with its file sits there;
 //!   a directory that is gone at the head is empty). The pass is the one of
 //!   `governs`: a trie of the directories, one top-down walk, one scan for each
-//!   tree object whatever directories name it, the shallowest first, and a total of entries
-//!   (`MAX_SCAN_ENTRIES_TOTAL`) that the deepest directories go without when it
-//!   runs out. A directory is scanned for at most `MAX_DIR_ENTRIES` entries. A
-//!   tree is never trusted to be sorted, and a lying or corrupt one gives no
-//!   entries and `bad_object`. The model is built either way.
+//!   tree object whatever directories name it, the shallowest first, and a total
+//!   of entries (`MAX_SCAN_ENTRIES_TOTAL`) that the deepest directories go
+//!   without when it runs out. A directory is scanned for at most
+//!   `MAX_DIR_ENTRIES` entries. A tree is never trusted to be sorted, and a lying
+//!   or corrupt one gives no entries and `bad_object`. The model is built either
+//!   way.
 //! * Candidates. A regular blob (never a symlink, a submodule or a tree) whose
-//!   name has the extension of Rust or Python and whose path is not a changed
-//!   path and is at most `MAX_PATH_BYTES` long, as a changed path is (a longer
-//!   one is not scanned and `uses_paths` says so). Only the
-//!   first `max_graph_read_files + 1` in path order are kept while
-//!   the directories are scanned, so the memory is bounded by that and not by
-//!   the directories.
+//!   name has the extension of Rust or Python and whose path is at most
+//!   `MAX_PATH_BYTES` long, as a changed path is (a longer one is not scanned and
+//!   `uses_paths` says so), and which is not the path of a changed file with line
+//!   hunks. A changed path with no line hunks (a mode change, a pure rename) has
+//!   the content it had, and nothing else reads it, so it is a candidate. Only
+//!   the first `max_graph_read_files + 1` in path order are kept while the
+//!   directories are scanned, so the memory is bounded by that and not by the
+//!   directories.
 //! * Reads. For each candidate in path order: count it against
 //!   `max_graph_read_files`, read its header size and skip a blob over
 //!   `max_blob_bytes` without reading it, count the bytes against
@@ -457,11 +460,22 @@ pub(crate) struct ScanScope<'a> {
     /// for a caller of a symbol that left with the file. A copy keeps its source
     /// where it was, so it is not here.
     pub gone: Vec<&'a [u8]>,
+    /// The new path of each changed file with no line hunks (a mode change, a
+    /// pure rename). It holds the content it had, and no other stage reads it,
+    /// so the scan treats it as an unchanged candidate (F2).
+    pub hunkless: BTreeSet<&'a [u8]>,
 }
 
 impl<'a> ScanScope<'a> {
-    pub(crate) fn of(changes: &'a [FileChange]) -> Self {
+    /// `no_lines[i]` says whether `changes[i]` has no line hunks.
+    pub(crate) fn of(changes: &'a [FileChange], no_lines: &[bool]) -> Self {
         ScanScope {
+            hunkless: changes
+                .iter()
+                .zip(no_lines)
+                .filter(|&(_, &none)| none)
+                .filter_map(|(c, _)| c.new_path.as_deref())
+                .collect(),
             gone: changes
                 .iter()
                 .filter(|c| matches!(c.status, Status::Deleted | Status::Renamed))
@@ -496,7 +510,11 @@ pub(crate) fn scan_unchanged(
     let mut changed: BTreeMap<usize, BTreeSet<&[u8]>> = BTreeMap::new();
     for new in paths.iter().filter_map(|(_, new)| *new) {
         let (dir, last) = trie.dir_of(new);
-        changed.entry(dir).or_default().insert(last);
+        let skip = changed.entry(dir).or_default();
+        // A path with no line hunks is read here, like an unchanged one.
+        if !scope.hunkless.contains(new) {
+            skip.insert(last);
+        }
     }
     for old in &scope.gone {
         let (dir, _) = trie.dir_of(old);
