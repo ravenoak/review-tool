@@ -72,7 +72,7 @@ pub(crate) fn symbol_edge_cap() -> usize {
 
 /// The kind of a node other than a hunk, in the order of the rank that sorts
 /// them (R77, R82): `doc` 0, `changed_symbol` 1, `affected_symbol` 2, `test` 3.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeKind {
     Doc,
@@ -83,12 +83,24 @@ pub enum NodeKind {
     Test,
 }
 
+#[cfg(test)]
+impl NodeKind {
+    /// Every variant, for the schema tests (Task 46). `schema::tests` checks
+    /// the list against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[NodeKind] = &[
+        NodeKind::Doc,
+        NodeKind::ChangedSymbol,
+        NodeKind::AffectedSymbol,
+        NodeKind::Test,
+    ];
+}
+
 /// The state of a node. A `doc` node is `unchanged`, `modified` or `deleted`
 /// (R72): whether its file changed in the diff. A symbol node is `added`,
 /// `modified` or `removed` when it is a changed symbol and `unchanged` when it
 /// is an affected one (R77). The name is the M1.5a one, kept so the doc tests
 /// keep reading it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DocState {
     Unchanged,
@@ -100,9 +112,22 @@ pub enum DocState {
     Removed,
 }
 
+#[cfg(test)]
+impl DocState {
+    /// Every variant, for the schema tests (Task 46). `schema::tests` checks
+    /// the list against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[DocState] = &[
+        DocState::Unchanged,
+        DocState::Modified,
+        DocState::Deleted,
+        DocState::Added,
+        DocState::Removed,
+    ];
+}
+
 /// The fields a symbol node adds to a doc node's (R77). They serialize after
 /// `state`, in this order, and are left out of a doc node.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 pub struct SymbolFields {
     /// `escape_text` of the name bytes.
     pub name: String,
@@ -118,7 +143,7 @@ pub struct SymbolFields {
 }
 
 /// A node that is not a hunk. The fields serialize in the order declared here.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 pub struct Node {
     pub kind: NodeKind,
     /// Lowercase hex SHA-256 from `doc_id` or `symbol_id`.
@@ -135,7 +160,7 @@ pub struct Node {
 
 /// The kind of an edge. The variants are declared in rank order (R68), so the
 /// derived order is the sort order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EdgeKind {
     MovedFrom,
@@ -149,6 +174,21 @@ pub enum EdgeKind {
     /// A test node to a hunk of the source file it may cover (R82). Never
     /// called "covers": it says a name or an import points at the file.
     LikelyCovers,
+}
+
+#[cfg(test)]
+impl EdgeKind {
+    /// Every variant, for the schema tests (Task 46). `schema::tests` checks
+    /// the list against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[EdgeKind] = &[
+        EdgeKind::MovedFrom,
+        EdgeKind::SameEditAs,
+        EdgeKind::DeviatesFrom,
+        EdgeKind::Governs,
+        EdgeKind::Defines,
+        EdgeKind::Uses,
+        EdgeKind::LikelyCovers,
+    ];
 }
 
 impl EdgeKind {
@@ -169,7 +209,7 @@ impl EdgeKind {
 }
 
 /// How an edge is known. There is no default (R69).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Provenance {
     Deterministic,
@@ -177,20 +217,45 @@ pub enum Provenance {
     Inferred,
 }
 
+#[cfg(test)]
+impl Provenance {
+    /// Every variant, for the schema tests (Task 46). `schema::tests` checks
+    /// the list against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[Provenance] = &[
+        Provenance::Deterministic,
+        Provenance::Approximate,
+        Provenance::Inferred,
+    ];
+}
+
 /// Why a doc governs a hunk (R72). Present on `governs` edges only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Scope {
     Directory,
     Glob,
 }
 
+#[cfg(test)]
+impl Scope {
+    /// Every variant, for the schema tests (Task 46). `schema::tests` checks
+    /// the list against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[Scope] = &[Scope::Directory, Scope::Glob];
+}
+
 /// Which side of a file a span is on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SpanSide {
     Old,
     New,
+}
+
+#[cfg(test)]
+impl SpanSide {
+    /// Every variant, for the schema tests (Task 46). `schema::tests` checks
+    /// the list against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[SpanSide] = &[SpanSide::Old, SpanSide::New];
 }
 
 impl SpanSide {
@@ -205,7 +270,7 @@ impl SpanSide {
 
 /// A run of lines of one side of one file: 0-based start and a count, like a
 /// hunk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 pub struct Span {
     /// Index into `files`.
     pub file: usize,
@@ -217,7 +282,7 @@ pub struct Span {
 /// A fact that relates two nodes. Build one with `Edge::new`:
 /// `non_exhaustive` stops a struct literal in another crate. The fields
 /// serialize in the order declared here, and `scope` is left out when `None`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 #[non_exhaustive]
 pub struct Edge {
     pub kind: EdgeKind,
@@ -230,25 +295,27 @@ pub struct Edge {
     /// The exact number of evidence items before the cap.
     pub evidence_total: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Scope")]
     pub scope: Option<Scope>,
 }
 
-/// What the coverage stage checked for one source file, and what it could not
-/// (R83). `checked` and `incomplete` are sorted and have no repeats, and each
+/// What the test-links stage checked for one source file, and what it could not
+/// do (R83). It says how far the search for tests went. It is not line
+/// coverage. `checked` and `incomplete` are sorted and have no repeats, and each
 /// entry is in the closed set below. `links` is the number of test nodes linked
 /// to a hunk of the file, at most 16.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Coverage {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct TestLinks {
     pub checked: Vec<String>,
     pub incomplete: Vec<String>,
     pub links: usize,
 }
 
-/// The tiers `Coverage::checked` may name (R83), sorted.
-pub(crate) const COVERAGE_CHECKED: [&str; 3] = ["import", "in_file", "name"];
+/// The tiers `TestLinks::checked` may name (R83), sorted.
+pub(crate) const TEST_LINKS_CHECKED: [&str; 3] = ["import", "in_file", "name"];
 
-/// The reasons `Coverage::incomplete` may name (R83), sorted.
-pub(crate) const COVERAGE_INCOMPLETE: [&str; 8] = [
+/// The reasons `TestLinks::incomplete` may name (R83), sorted.
+pub(crate) const TEST_LINKS_INCOMPLETE: [&str; 8] = [
     "bad_object",
     "dir_entries",
     "import_unsupported",
@@ -267,12 +334,12 @@ pub(crate) const MAX_COVERS_PER_HUNK: usize = 16;
 pub(crate) const MAX_COVERS_EDGES: usize = 100_000;
 
 /// The most `test` nodes in a model (R82). Past it no more are made and
-/// `graph.incomplete` says `coverage_edges`.
+/// `graph.incomplete` says `test_link_edges`.
 pub(crate) const MAX_TEST_NODES: usize = 20_000;
 
 /// The part of the graph the engine did not finish (R73). The codes are sorted
 /// and have no repeats.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Graph {
     pub incomplete: Vec<String>,
 }
@@ -416,7 +483,7 @@ pub(crate) struct SymbolGraph {
     /// `uses` edge can point at (R78).
     pub targets: Vec<Target>,
     /// What the scan of the unchanged files spent of the read counters: files and
-    /// bytes (R79). The coverage stage reads from what is left (R85).
+    /// bytes (R79). The test-links stage reads from what is left (R85).
     pub reads: (usize, u64),
 }
 
@@ -976,7 +1043,7 @@ mod tests {
                 old_oid: None,
                 new_oid: None,
                 similarity_percent: None,
-                coverage: None,
+                test_links: None,
             })
             .collect()
     }
@@ -1384,7 +1451,7 @@ mod symbol_tests {
                     old_oid: None,
                     new_oid: None,
                     similarity_percent: None,
-                    coverage: None,
+                    test_links: None,
                 });
                 for (j, lh) in hunk_list.iter().enumerate() {
                     hunks.push(ModelHunk {

@@ -22,7 +22,9 @@ use crate::{GLOB_WORK_EXCEEDED, RuleSet, Tier, WorkMeter};
 /// `Ord` is the name order and `flags` sorted by `Ord` is sorted by name.
 /// `flag_declaration_order_is_name_order` pins that. M1.1 emits `ConfigError`
 /// and `RulesChanged`; M1.2 adds the other five.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Flag {
     Bidi,
@@ -32,6 +34,21 @@ pub enum Flag {
     LockfileNewSource,
     RulesChanged,
     ZeroWidth,
+}
+
+#[cfg(test)]
+impl Flag {
+    /// Every variant, for the schema tests (Task 46). `schema::tests` checks
+    /// the list against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[Flag] = &[
+        Flag::Bidi,
+        Flag::ClaimsGenerated,
+        Flag::ConfigError,
+        Flag::Control,
+        Flag::LockfileNewSource,
+        Flag::RulesChanged,
+        Flag::ZeroWidth,
+    ];
 }
 
 /// What classification says about one file.

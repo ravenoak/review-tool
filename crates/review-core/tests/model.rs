@@ -177,7 +177,7 @@ fn to_json_parses_and_ends_with_a_newline() {
     let json = m.to_json();
     assert!(json.ends_with("}\n"), "{json:?}");
     let value: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
-    assert_eq!(value["schema_version"], 0);
+    assert_eq!(value["schema_version"], 1);
     assert_eq!(value["analyzer_version"], m.analyzer_version);
     for key in [
         "revisions",
@@ -190,7 +190,7 @@ fn to_json_parses_and_ends_with_a_newline() {
         assert!(value.get(key).is_some(), "missing {key}");
     }
     // A fixed field order: the version first.
-    assert!(json.starts_with("{\n  \"schema_version\": 0,\n"), "{json}");
+    assert!(json.starts_with("{\n  \"schema_version\": 1,\n"), "{json}");
 }
 
 // ---- degradation (I6) ----
@@ -1253,7 +1253,7 @@ fn every_hunk_has_kinds_and_ids() {
                 // `parse_reasons` has one config file (R46).
                 ContentKind::Config
             } else if path.starts_with("tests/") {
-                // The `coverage` fixture changes `tests/b.rs` (M1.5c).
+                // The `test_links` fixture changes `tests/b.rs` (M1.5c).
                 ContentKind::Test
             } else {
                 ContentKind::Code
@@ -1265,7 +1265,7 @@ fn every_hunk_has_kinds_and_ids() {
             }
             assert!(is_hex64(&h.id) && is_hex64(&h.fingerprint), "{name}: {h:?}");
         }
-        assert_eq!(m.schema_version, 0);
+        assert_eq!(m.schema_version, 1);
     }
 }
 

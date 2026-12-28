@@ -3,7 +3,7 @@
 Status: Accepted, 2026-12-26 (M1.5a)
 
 ## Context
-M1.4 left hunk relations inside the engine (`Relations`, not serialized) and said item moves belong to the M1.5 edge (ADR 0023). The spec lists six edge kinds for M1. The M1.5 spike (`docs/superpowers/spikes/2026-12-26-m1-5-graph.md`, macOS arm64, release builds, public data only) found three separate review surfaces, so M1.5 ships in three PRs. M1.5a, this ADR, emits `moved_from`, `same_edit_as`, `deviates_from` and `governs`. M1.5b adds changed symbols with `defines` and `uses` (issue #88). M1.5c adds `likely_covers` and `coverage` (issue #89). The rulings are R68 to R74 in ADR 0018. This ADR holds the detail.
+M1.4 left hunk relations inside the engine (`Relations`, not serialized) and said item moves belong to the M1.5 edge (ADR 0023). The spec lists six edge kinds for M1. The M1.5 spike (`docs/superpowers/spikes/2026-12-26-m1-5-graph.md`, macOS arm64, release builds, public data only) found three separate review surfaces, so M1.5 ships in three PRs. M1.5a, this ADR, emits `moved_from`, `same_edit_as`, `deviates_from` and `governs`. M1.5b adds changed symbols with `defines` and `uses` (issue #88). M1.5c adds `likely_covers` and `test_links` (issue #89, named `coverage` until M1.7). The rulings are R68 to R74 in ADR 0018. This ADR holds the detail.
 
 An edge is a fact about two hunks, or about a doc and a hunk. No edge changes a hunk id, fingerprint, tier, flag or change kind (ADR 0013, P4), and nothing collapses.
 

@@ -1,4 +1,4 @@
-//! Scenarios for the coverage stage (M1.5c Task 38, R84). Builders only: the
+//! Scenarios for the test-links stage (M1.5c Task 38, R84). Builders only: the
 //! tests that use them live in `review-core`. Every name here is invented.
 //!
 //! Each scenario changes `src/a.rs` (or, for the shared-directory builder, the
@@ -27,7 +27,7 @@ fn blob_of(repo: &mut RepoBuilder, blobs: &mut BTreeMap<Vec<u8>, String>, bytes:
 ///
 /// Not git-safe (R17b): exported by name only. It runs no program, and git is
 /// not called after the last write.
-pub fn coverage_tests_dir(
+pub fn test_links_tests_dir(
     tests: &[(&str, &[u8])],
     old: &[u8],
     new: &[u8],
@@ -79,7 +79,7 @@ pub fn coverage_tests_dir(
 ///
 /// Not git-safe (R17b): exported by name only. It runs no program, and git is
 /// not called after the last write.
-pub fn coverage_py_tests_dir(
+pub fn test_links_py_tests_dir(
     tests: &[(&str, &[u8])],
     old: &[u8],
     new: &[u8],
@@ -127,8 +127,8 @@ pub fn coverage_py_tests_dir(
 /// that names an empty tree object, and `test_y.py`, a real test (`test`): a
 /// lying entry next to an honest one.
 ///
-/// Not git-safe (R17b), like `coverage_tests_dir`.
-pub fn coverage_py_lying_test(old: &[u8], new: &[u8], test: &[u8]) -> Scenario {
+/// Not git-safe (R17b), like `test_links_tests_dir`.
+pub fn test_links_py_lying_test(old: &[u8], new: &[u8], test: &[u8]) -> Scenario {
     let mut repo = RepoBuilder::new();
     let mut blobs = BTreeMap::new();
     let (old, new) = (
@@ -161,8 +161,8 @@ pub fn coverage_py_lying_test(old: &[u8], new: &[u8], test: &[u8]) -> Scenario {
 /// and as a tree: a tree that git would refuse as a duplicate entry. The blob
 /// comes first.
 ///
-/// Not git-safe (R17b), like `coverage_tests_dir`.
-pub fn coverage_repeated_name(old: &[u8], new: &[u8], test: &[u8]) -> Scenario {
+/// Not git-safe (R17b), like `test_links_tests_dir`.
+pub fn test_links_repeated_name(old: &[u8], new: &[u8], test: &[u8]) -> Scenario {
     let mut repo = RepoBuilder::new();
     let mut blobs = BTreeMap::new();
     let (old, new) = (
@@ -193,8 +193,8 @@ pub fn coverage_repeated_name(old: &[u8], new: &[u8], test: &[u8]) -> Scenario {
 /// `fNNNNNN.rs` that holds `filler`. The tree is in the order described (not
 /// git's order), so an `at` past a scan's cap is never seen.
 ///
-/// Not git-safe (R17b), like `coverage_tests_dir`.
-pub fn coverage_wide_tests(
+/// Not git-safe (R17b), like `test_links_tests_dir`.
+pub fn test_links_wide_tests(
     total: usize,
     at: usize,
     old: &[u8],
@@ -244,8 +244,8 @@ pub fn coverage_wide_tests(
 /// holds `a.rs` (a test, `test`). A model of it has `dirs` changed files and
 /// three tree objects in the head tree: the root, the directory and `tests`.
 ///
-/// Not git-safe (R17b), like `coverage_tests_dir`.
-pub fn coverage_shared_dirs(dirs: usize, old: &[u8], new: &[u8], test: &[u8]) -> Scenario {
+/// Not git-safe (R17b), like `test_links_tests_dir`.
+pub fn test_links_shared_dirs(dirs: usize, old: &[u8], new: &[u8], test: &[u8]) -> Scenario {
     let mut repo = RepoBuilder::new();
     let mut blobs = BTreeMap::new();
     let (old, new) = (
@@ -272,7 +272,7 @@ pub fn coverage_shared_dirs(dirs: usize, old: &[u8], new: &[u8], test: &[u8]) ->
     Scenario { repo, base, head }
 }
 
-/// `src/a.rs` of the crate of `coverage()`, before the change.
+/// `src/a.rs` of the crate of `test_links()`, before the change.
 const CRATE_A_BASE: &str = "\
 pub fn pack(count: u32) -> u32 {
     count + 1
@@ -312,19 +312,19 @@ mod tests {
 }
 ";
 
-/// A Rust crate for the coverage stage (M1.5c, R82 to R84). Every name is
+/// A Rust crate for the test-links stage (M1.5c, R82 to R84). Every name is
 /// invented. Changed between `base` and `head`:
 /// * `src/a.rs` has a function pair and an in-file test module. Three hunks: one
 ///   in each function and one inside the test module. `tests/a.rs` is a test file
 ///   by name (unchanged), so it links all three hunks; the in-file tests link the
 ///   two outside the module.
 /// * `src/b.rs` and `tests/b.rs` both change: the test file is a modified test
-///   node, and as a file it has no `coverage` (it is a test file).
+///   node, and as a file it has no `test_links` (it is a test file).
 /// * `src/lib.rs` changes. A `lib.rs` has no stem match, so no test is named for
-///   it and its `coverage` has no link.
+///   it and its `test_links` has no link.
 ///
 /// Unchanged in both: `Cargo.toml`, `tests/a.rs`.
-pub fn coverage() -> Scenario {
+pub fn test_links() -> Scenario {
     let mut repo = RepoBuilder::new();
     repo.write(
         "Cargo.toml",
@@ -365,7 +365,7 @@ pub fn coverage() -> Scenario {
     Scenario { repo, base, head }
 }
 
-/// A Python package for the coverage stage (M1.5c, R84 and R85). Every name is
+/// A Python package for the test-links stage (M1.5c, R84 and R85). Every name is
 /// invented. Changed between `base` and `head`: `pantry/rates.py`,
 /// `pantry/items.py` and `pantry/inner/deep.py`. Everything else is the same in
 /// both commits:
@@ -376,7 +376,7 @@ pub fn coverage() -> Scenario {
 ///   directory two levels down.
 /// * `tests/test_items.py` is a symlink to `test_rates.py`. A symlink is never a
 ///   test, so it is not linked by name to `items.py`.
-pub fn coverage_py() -> Scenario {
+pub fn test_links_py() -> Scenario {
     let mut repo = RepoBuilder::new();
     repo.write("pantry/__init__.py", b"\"\"\"Pantry helpers.\"\"\"\n");
     repo.write(

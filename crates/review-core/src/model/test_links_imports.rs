@@ -1,7 +1,7 @@
 //! Tier 2 of `likely_covers` for Python: which test files import a changed
 //! module (R85, ADR 0026).
 //!
-//! The caller (`coverage.rs`) collects the test files, in path order, from the
+//! The caller (`test_links.rs`) collects the test files, in path order, from the
 //! directories that tier 1 read. This stage reads them, one blob at a time, and
 //! matches what they import against the changed Python modules.
 //!
@@ -39,7 +39,7 @@
 //!   extra link under the cap of 16.
 use std::collections::BTreeMap;
 
-use super::coverage_rules::{module_last, path_reach_python, python_imports};
+use super::test_links_rules::{module_last, path_reach_python, python_imports};
 use crate::Repo;
 
 /// The work the matching of imports may do in one model, in units: one for each
@@ -304,12 +304,12 @@ mod tests {
             .unwrap_or_else(|e| panic!("build_model: {e}"))
     }
 
-    fn cov<'a>(m: &'a Model, path: &str) -> &'a crate::model::graph::Coverage {
+    fn cov<'a>(m: &'a Model, path: &str) -> &'a crate::model::graph::TestLinks {
         m.files
             .iter()
             .find(|f| f.new_path.as_deref() == Some(path))
-            .and_then(|f| f.coverage.as_ref())
-            .unwrap_or_else(|| panic!("{path} has no coverage"))
+            .and_then(|f| f.test_links.as_ref())
+            .unwrap_or_else(|| panic!("{path} has no test_links"))
     }
 
     fn incomplete<'a>(m: &'a Model, path: &str) -> Vec<&'a str> {
@@ -512,7 +512,7 @@ mod tests {
     /// R79 runs first and what it spent stays spent: the two unchanged files of
     /// `pkg/` cost it 2 files and their bytes, and the stage gets the rest.
     #[test]
-    fn the_uses_scan_and_coverage_share_the_counters() {
+    fn the_uses_scan_and_test_links_share_the_counters() {
         let (u1, u2) = ("def u1():\n    return 1\n", "def u2():\n    return 2\n");
         let tests = [
             "import pkg.m\n# a\n",
@@ -781,7 +781,7 @@ mod tests {
     /// next to it still links.
     #[test]
     fn a_file_entry_that_names_a_tree_says_bad_object() {
-        let s = review_testkit::coverage_py_lying_test(
+        let s = review_testkit::test_links_py_lying_test(
             PY_OLD.as_bytes(),
             PY_NEW.as_bytes(),
             b"import pkg.m\n",

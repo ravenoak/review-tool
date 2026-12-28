@@ -6,17 +6,24 @@
 # corpus run say only whether every change passed conservation without a crash.
 # They never name a change and never say how many there are (ADR 0003).
 #
-# Nothing reads this file in M0b. The runner that does arrives in M1, and it
-# fixes the table layout and what `shape` and `late_find` may hold. The
-# values below only show the keys.
+# `task corpus` reads the real manifest on the owner's machine, and
+# `task corpus -- PATH` reads another one (ADR 0029). The runner is not part of
+# `task ci`. For each change, in this order, it opens the repository, builds the
+# model with the default options and runs the conservation check, in process. It
+# prints `<label>: ok` or `<label>: FAILED <code>`, then one last line, and
+# nothing else: no path, revision, `shape` or count.
+#
+# The layout is fixed. A table is `[[change]]` with exactly these six keys. An
+# unknown key, a missing key, a wrong type, a bad or repeated label, a file over
+# 1 MiB or more than 1,000 tables is refused before any repository is opened.
 
 [[change]]
-label = "C1"
-repo = "/path/to/example-service"   # a local clone, on the machine that runs the corpus
-base = "main"                       # a revision, as `review-tool --base` takes it
-head = "feature/add-widget"         # as `review-tool --head` takes it
-shape = "single large change"       # a short free-text category
-late_find = false                   # whether review found something late
+label = "C1"                        # `C` and ASCII digits, at most 16 bytes, unique in the file
+repo = "/path/to/example-service"   # an absolute path to a local clone, at most 4,096 bytes; `~` and relative paths are refused
+base = "main"                       # a revision, as `review-tool --base` takes it (1 to 256 bytes)
+head = "feature/add-widget"         # as `review-tool --head` takes it (1 to 256 bytes)
+shape = "single large change"       # free text for you, at most 200 bytes, no control characters; never printed
+late_find = false                   # whether review found something late; never printed (a short text is accepted too)
 
 [[change]]
 label = "C2"

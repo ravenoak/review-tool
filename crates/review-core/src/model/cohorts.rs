@@ -252,7 +252,7 @@ pub(crate) fn cohort_order(n: usize, joins: &[(u32, u32)], order: &[(u32, u32)])
 /// One cohort (R90): hunks that relate by a join edge or one changed symbol.
 /// `hunks` are the member hunk ids, ascending as bytes. The fields serialize in
 /// the order declared here.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Cohort {
     pub id: String,
     pub hunks: Vec<String>,

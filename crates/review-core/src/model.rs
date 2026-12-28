@@ -7,11 +7,13 @@ use crate::Tier;
 pub use cohorts::{Cohort, cohort_id, cohorts_of};
 pub use content::ContentKind;
 
-/// The schema version of the model JSON. 0 means unstable until M2 (ADR 0012).
-pub const SCHEMA_VERSION: u32 = 0;
+/// The schema version of the model JSON. 1 from M1.7: the shape is frozen by
+/// ADR 0012, and a later version only adds fields. The printed JSON Schema pins
+/// this number with a `const`.
+pub const SCHEMA_VERSION: u32 = 1;
 
 /// The revisions the model is a function of, as full lowercase hex ids.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Revisions {
     pub base: String,
     pub head: String,
@@ -20,7 +22,7 @@ pub struct Revisions {
 }
 
 /// Where the rules came from (ADR 0010, R41).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Rules {
     /// True if the caller named the rules commit, false if it defaulted to `base`.
     pub explicit: bool,
@@ -31,7 +33,7 @@ pub struct Rules {
 }
 
 /// The config file in the rules commit (ADR 0020).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Config {
     /// `"rules"` if the rules commit has the file (whether `--rules` was explicit
     /// or defaulted to `base`), else `"builtin"`.
@@ -42,6 +44,7 @@ pub struct Config {
     /// `too_large` today: the config blob is over `max_blob_bytes`, and
     /// `source` is then `"builtin"`. Absent from the JSON otherwise (R26).
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Reason")]
     pub reason: Option<Reason>,
     /// Why the config at the rules commit is not applied although it exists
     /// (R42): one of the codes of `ConfigError` (`parse_error`,
@@ -53,6 +56,7 @@ pub struct Config {
     /// and every later file is `t0`. Absent when there is no error; `too_large`
     /// stays in `reason` (R26).
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
     pub error: Option<String>,
 }
 
@@ -60,7 +64,7 @@ pub struct Config {
 /// valid text whatever the name holds. The `_bytes_hex` fields carry the exact
 /// bytes (lowercase hex), for tools that must open the file or compare raw
 /// names: the escaped form is for people.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct ModelFile {
     /// `added`, `deleted`, `modified`, `renamed`, `copied` or `type_change`.
     pub status: String,
@@ -76,11 +80,13 @@ pub struct ModelFile {
     /// 100 for an exact rename, the whole-number similarity for a fuzzy one,
     /// absent for every other status.
     pub similarity_percent: Option<u32>,
-    /// What the coverage stage checked for this file (R83). Only a Rust or
-    /// Python source file has it. Absent from the JSON otherwise, so every
+    /// Which tiers of the test-links stage ran for this file, and what they
+    /// could not do (R83). It is not line coverage. Only a Rust or Python
+    /// source file has it. Absent from the JSON otherwise, so every
     /// other entry is byte-identical to before.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub coverage: Option<graph::Coverage>,
+    #[schemars(with = "graph::TestLinks")]
+    pub test_links: Option<graph::TestLinks>,
 }
 
 /// What kind of change a hunk is (ADR 0011, ADR 0023). `edit` and `renamed` come
@@ -88,7 +94,9 @@ pub struct ModelFile {
 /// `mechanical` are labels on an eligible hunk with lines (R61 to R65): a
 /// statement about bytes, proved by the engine and checked again by the
 /// recompute. A kind never hides a hunk, and nothing collapses in M1 (P4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ChangeKind {
     Edit,
@@ -99,6 +107,19 @@ pub enum ChangeKind {
     WhitespaceOnly,
     /// One of at least three hunks with the same removed and added text (R65).
     Mechanical,
+}
+
+#[cfg(test)]
+impl ChangeKind {
+    /// Every variant, for the schema tests (Task 46). `schema::tests` checks
+    /// the list against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[ChangeKind] = &[
+        ChangeKind::Edit,
+        ChangeKind::Renamed,
+        ChangeKind::Moved,
+        ChangeKind::WhitespaceOnly,
+        ChangeKind::Mechanical,
+    ];
 }
 
 /// The change kind of a hunk of `file`, from the file's own fields (ADR 0011).
@@ -131,7 +152,7 @@ pub(crate) fn change_kind_of(file: &ModelFile, zero_line: bool) -> ChangeKind {
 
 /// One hunk. Line numbers are 0-based offsets and counts. A hunk with no lines
 /// is all zeros (a pure rename, a mode change, a file that is not analyzed).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct ModelHunk {
     pub id: String,
     pub fingerprint: String,
@@ -153,6 +174,7 @@ pub struct ModelHunk {
     /// 0 to 1000, on `mechanical` hunks only (R65). Absent from the JSON
     /// otherwise, so a model without that kind has the same output as before.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u16")]
     pub confidence_milli: Option<u16>,
 }
 
@@ -168,7 +190,7 @@ pub struct ModelHunk {
 ///
 /// `max_hunks` bounds line hunks only. Zero-line hunks are one per file that
 /// has no line hunks, and are not counted against it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
     Binary,
@@ -209,10 +231,32 @@ pub enum Reason {
     ParseBudgetExceeded,
 }
 
+#[cfg(test)]
+impl Reason {
+    /// Every variant, for the schema tests (Task 46). `schema::tests` checks
+    /// the list against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[Reason] = &[
+        Reason::Binary,
+        Reason::Submodule,
+        Reason::Symlink,
+        Reason::TooLarge,
+        Reason::LfsPointer,
+        Reason::NonUtf8,
+        Reason::RenameLimitExceeded,
+        Reason::HunkCapExceeded,
+        Reason::DiffBudgetExceeded,
+        Reason::BadObject,
+        Reason::DiffWorkExceeded,
+        Reason::UnsupportedLanguage,
+        Reason::ParseError,
+        Reason::ParseBudgetExceeded,
+    ];
+}
+
 /// One file that is not fully analyzed, and why. The fields serialize in the
 /// order they are declared here: `file`, `path`, `path_bytes_hex`, `reason`.
 /// The list is sorted by the raw path bytes, then by reason.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct NotAnalyzed {
     /// Index into `files`: the join key. The escaped `path` is for people.
     pub file: usize,
@@ -227,8 +271,9 @@ pub struct NotAnalyzed {
 
 /// The review model: a pure function of the two commits, the rules commit and
 /// the analyzer version (ADR 0012).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Model {
+    #[schemars(extend("const" = SCHEMA_VERSION))]
     pub schema_version: u32,
     pub analyzer_version: String,
     pub revisions: Revisions,
@@ -269,14 +314,12 @@ mod builder;
 pub(crate) mod changed;
 pub(crate) mod classify;
 pub(crate) mod content;
-pub(crate) mod coverage;
-pub(crate) mod coverage_imports;
+pub(crate) mod test_links;
+pub(crate) mod test_links_imports;
 // `module_components` and `import_reaches` state the rule of tier 2 on lists of
 // components. The stage applies it to paths (`module_last`, `path_reach`),
 // and a test holds the two to the same answer.
 mod cohorts;
-#[allow(dead_code)]
-pub(crate) mod coverage_rules;
 mod facts;
 pub(crate) mod flags;
 pub(crate) mod governs;
@@ -289,6 +332,8 @@ mod moves;
 mod not_analyzed;
 pub(crate) mod rules;
 mod symbols;
+#[allow(dead_code)]
+pub(crate) mod test_links_rules;
 pub(crate) mod unchanged;
 pub(crate) mod uses;
 mod version;
@@ -317,15 +362,15 @@ mod tests {
             old_oid: Some("1".repeat(40)),
             new_oid: Some(if same_oid { "1" } else { "2" }.repeat(40)),
             similarity_percent: None,
-            coverage: None,
+            test_links: None,
         }
     }
 
     #[test]
-    fn a_file_without_coverage_has_unchanged_json() {
-        // The JSON of an entry before M1.5c: ten keys, and no `coverage`.
+    fn a_file_without_test_links_has_unchanged_json() {
+        // The JSON of an entry before M1.5c: ten keys, and no `test_links`.
         let f = file("modified", true, true);
-        assert!(f.coverage.is_none());
+        assert!(f.test_links.is_none());
         assert_eq!(
             serde_json::to_string(&f).expect("json"),
             concat!(
@@ -340,23 +385,25 @@ mod tests {
     }
 
     #[test]
-    fn the_coverage_json_has_the_r83_fields() {
+    fn the_test_links_json_has_the_r83_fields() {
         let mut f = file("modified", true, true);
-        f.coverage = Some(graph::Coverage {
+        f.test_links = Some(graph::TestLinks {
             checked: vec!["in_file".to_owned(), "name".to_owned()],
             incomplete: vec!["import_unsupported".to_owned()],
             links: 2,
         });
         let json = serde_json::to_string(&f).expect("json");
         // After `similarity_percent`, in the order checked, incomplete, links.
+        // The old key name, `coverage`, is gone (R94): it read as line coverage.
+        assert!(!json.contains(r#""coverage""#), "{json}");
         assert!(
             json.ends_with(
-                r#""similarity_percent":null,"coverage":{"checked":["in_file","name"],"incomplete":["import_unsupported"],"links":2}}"#
+                r#""similarity_percent":null,"test_links":{"checked":["in_file","name"],"incomplete":["import_unsupported"],"links":2}}"#
             ),
             "{json}"
         );
         // A tier that ran with nothing to say: empty lists are kept.
-        f.coverage = Some(graph::Coverage {
+        f.test_links = Some(graph::TestLinks {
             checked: vec!["import".to_owned(), "name".to_owned()],
             incomplete: Vec::new(),
             links: 0,
@@ -364,7 +411,7 @@ mod tests {
         let json = serde_json::to_string(&f).expect("json");
         assert!(
             json.ends_with(
-                r#""coverage":{"checked":["import","name"],"incomplete":[],"links":0}}"#
+                r#""test_links":{"checked":["import","name"],"incomplete":[],"links":0}}"#
             ),
             "{json}"
         );
@@ -373,13 +420,13 @@ mod tests {
     /// The closed sets of R83 are sorted and have no repeats, and the stage and
     /// the verifier read the same lists.
     #[test]
-    fn the_coverage_sets_are_closed_and_sorted() {
+    fn the_test_links_sets_are_closed_and_sorted() {
         let sorted = |v: &[&str]| v.windows(2).all(|w| w[0] < w[1]);
-        assert!(sorted(&graph::COVERAGE_CHECKED));
-        assert!(sorted(&graph::COVERAGE_INCOMPLETE));
-        assert_eq!(graph::COVERAGE_CHECKED, ["import", "in_file", "name"]);
+        assert!(sorted(&graph::TEST_LINKS_CHECKED));
+        assert!(sorted(&graph::TEST_LINKS_INCOMPLETE));
+        assert_eq!(graph::TEST_LINKS_CHECKED, ["import", "in_file", "name"]);
         assert_eq!(
-            graph::COVERAGE_INCOMPLETE,
+            graph::TEST_LINKS_INCOMPLETE,
             [
                 "bad_object",
                 "dir_entries",

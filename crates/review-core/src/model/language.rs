@@ -3,11 +3,20 @@ use super::ContentKind;
 use super::content::any_spelling_ext_with;
 
 /// A language the parse step has a grammar for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Language {
     Python,
     Rust,
+}
+
+#[cfg(test)]
+impl Language {
+    /// Every variant, for the schema tests (Task 46). `schema::tests` checks
+    /// the list against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[Language] = &[Language::Python, Language::Rust];
 }
 
 impl Language {

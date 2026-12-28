@@ -3,7 +3,7 @@ source: crates/review-cli/tests/cli.rs
 expression: redact(out.stdout_text())
 ---
 {
-  "schema_version": 0,
+  "schema_version": 1,
   "analyzer_version": "[redacted]",
   "revisions": {
     "base": "0ab94011c58f30bb25f43b97e4c71166a69dbbbf",
@@ -33,7 +33,7 @@ expression: redact(out.stdout_text())
       "old_oid": "ce0462b4b05275160663cc111e54985fc499b188",
       "new_oid": "94f2feb5fd0d290a40f29ee0533a154b889a10e4",
       "similarity_percent": null,
-      "coverage": {
+      "test_links": {
         "checked": [
           "in_file",
           "name"
@@ -55,7 +55,7 @@ expression: redact(out.stdout_text())
       "old_oid": "af4a676f24954e956c749401b8acb8fe4eafa2cb",
       "new_oid": "7760ee3b7e89008ccfb37bb33b0a01b219e2a673",
       "similarity_percent": null,
-      "coverage": {
+      "test_links": {
         "checked": [
           "in_file",
           "name"
@@ -77,7 +77,7 @@ expression: redact(out.stdout_text())
       "old_oid": "710760c2ebf3bdc069c2c129c42ea2d95e6876ae",
       "new_oid": "f525ce782546b4b2ced888c13b49e36ac7160e80",
       "similarity_percent": null,
-      "coverage": {
+      "test_links": {
         "checked": [
           "in_file",
           "name"
@@ -99,7 +99,7 @@ expression: redact(out.stdout_text())
       "old_oid": "03ff5caa08cc6b6f3ad0f949fb8685acc54de739",
       "new_oid": "b6ce7b26908eba915f68cb988bf865cfae9e90d7",
       "similarity_percent": null,
-      "coverage": {
+      "test_links": {
         "checked": [
           "in_file",
           "name"
@@ -121,7 +121,7 @@ expression: redact(out.stdout_text())
       "old_oid": "2850ead4e5dd39801d77d4d9b4d10c37572aafd4",
       "new_oid": "0b15909e2303158aabdfbc9f0dc8371e1f1609c4",
       "similarity_percent": null,
-      "coverage": {
+      "test_links": {
         "checked": [
           "in_file",
           "name"
@@ -143,7 +143,7 @@ expression: redact(out.stdout_text())
       "old_oid": "7348d45806f11cf6d4d34b7018fb9a27f1390023",
       "new_oid": "c41f3d84a74ffb0eb6baf1820cf732f472c933f5",
       "similarity_percent": null,
-      "coverage": {
+      "test_links": {
         "checked": [
           "in_file",
           "name"
@@ -165,7 +165,7 @@ expression: redact(out.stdout_text())
       "old_oid": "b54eb0c194be93287833cd51a7d88969ef4961f3",
       "new_oid": "5ac2f484f460de2e96767c38237fd0f98569b8cb",
       "similarity_percent": null,
-      "coverage": {
+      "test_links": {
         "checked": [
           "in_file",
           "name"
@@ -187,7 +187,7 @@ expression: redact(out.stdout_text())
       "old_oid": "a2787b6eede069fe9c06eca8d6f0454a914d4023",
       "new_oid": "55820ae4b0be9edb6b0ca41320c71acb11dfe41c",
       "similarity_percent": null,
-      "coverage": {
+      "test_links": {
         "checked": [
           "in_file",
           "name"
@@ -209,7 +209,7 @@ expression: redact(out.stdout_text())
       "old_oid": "9ee52926a875db1e727eebd844ccf082c4425704",
       "new_oid": "4c992940da35810f95995d2bc493c5a03cc30c3a",
       "similarity_percent": null,
-      "coverage": {
+      "test_links": {
         "checked": [
           "in_file",
           "name"
@@ -231,7 +231,7 @@ expression: redact(out.stdout_text())
       "old_oid": "789b0e09febe228751ed9ba5089db054047b7958",
       "new_oid": "e59b2ea72811ceca05844d20f3d5228432d6d104",
       "similarity_percent": null,
-      "coverage": {
+      "test_links": {
         "checked": [
           "in_file",
           "name"
@@ -253,7 +253,7 @@ expression: redact(out.stdout_text())
       "old_oid": "5de00845eb2449a45e503e7fbdad30a4a1069775",
       "new_oid": "ed50511f0b4d047916748a504310b24e96645e99",
       "similarity_percent": null,
-      "coverage": {
+      "test_links": {
         "checked": [
           "in_file",
           "name"
@@ -275,7 +275,7 @@ expression: redact(out.stdout_text())
       "old_oid": "1018ef47e638635032a34e0b4daa7012a94133b7",
       "new_oid": "6d8adfe597efcb856fcfe5cb20aa3bde343a8c9b",
       "similarity_percent": null,
-      "coverage": {
+      "test_links": {
         "checked": [
           "in_file",
           "name"
@@ -297,7 +297,7 @@ expression: redact(out.stdout_text())
       "old_oid": "6409a5b314bb4977d626224e6a035c8c0e1c0743",
       "new_oid": "8996908d7090b896bd8f471aa4f8d99cc327f67a",
       "similarity_percent": null,
-      "coverage": {
+      "test_links": {
         "checked": [
           "in_file",
           "name"
@@ -319,7 +319,7 @@ expression: redact(out.stdout_text())
       "old_oid": "6843d862510503645e2213a4a98d283d1591f18f",
       "new_oid": "a0ad6701b43f72c27454cfc6a5ec3ddc14b5d292",
       "similarity_percent": null,
-      "coverage": {
+      "test_links": {
         "checked": [
           "in_file",
           "name"
@@ -341,7 +341,7 @@ expression: redact(out.stdout_text())
       "old_oid": "ce1dc4cb4351c5a30fc74da4fb60d2049291b128",
       "new_oid": "8785df8ae53095bdef67234e8627777cbf83332d",
       "similarity_percent": null,
-      "coverage": {
+      "test_links": {
         "checked": [
           "in_file",
           "name"

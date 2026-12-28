@@ -47,7 +47,9 @@ pub(crate) const NO_ENCLOSING: u32 = u32::MAX;
 
 /// What a definition is (R75, R77). It serializes as the `symbol_kind` of a
 /// symbol node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum SymKind {
     Function,
@@ -61,6 +63,25 @@ pub enum SymKind {
     Macro,
     Module,
     Class,
+}
+
+#[cfg(test)]
+impl SymKind {
+    /// Every variant, for the schema tests (Task 46). `schema::tests` checks
+    /// the list against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[SymKind] = &[
+        SymKind::Function,
+        SymKind::Struct,
+        SymKind::Enum,
+        SymKind::Union,
+        SymKind::Trait,
+        SymKind::Type,
+        SymKind::Const,
+        SymKind::Static,
+        SymKind::Macro,
+        SymKind::Module,
+        SymKind::Class,
+    ];
 }
 
 impl SymKind {

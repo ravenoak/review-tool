@@ -228,8 +228,8 @@ fn model_snapshots() {
         ("moved_items", review_testkit::moved_items()),
         ("symbols", review_testkit::symbols()),
         ("uses", review_testkit::uses()),
-        ("coverage", review_testkit::coverage()),
-        ("coverage_py", review_testkit::coverage_py()),
+        ("test_links", review_testkit::test_links()),
+        ("test_links_py", review_testkit::test_links_py()),
         ("cohorts", review_testkit::cohorts()),
     ] {
         let out = run(&cmd_args("model", &scenario, &[]));
@@ -1321,5 +1321,140 @@ fn an_unknown_or_failed_run_never_exits_0() {
         );
         assert!(out.stdout.is_empty(), "{args:?}: stdout {:?}", out.stdout);
         assert!(!out.stderr.is_empty(), "{args:?}: no message");
+    }
+}
+
+// ---- schema (ADR 0028, R93) ----
+
+/// The directory that the schema tests run in: not a repository.
+const NOT_A_REPOSITORY: &str = "/";
+
+#[test]
+fn schema_prints_a_draft_2020_12_schema_with_one_newline_for_both_names() {
+    let from_tool = run_in(TOOL, Some(Path::new(NOT_A_REPOSITORY)), &os(&["schema"]));
+    let from_rvt = run_in(RVT, Some(Path::new(NOT_A_REPOSITORY)), &os(&["schema"]));
+    for (name, out) in [("review-tool", &from_tool), ("rvt", &from_rvt)] {
+        assert_eq!(out.code, Some(0), "{name}: {}", out.stderr_text());
+        assert!(out.stderr.is_empty(), "{name}: stderr {:?}", out.stderr);
+        assert!(out.stdout.ends_with(b"}\n"), "{name}");
+        assert!(!out.stdout.ends_with(b"\n\n"), "{name}");
+        let schema: serde_json::Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(
+            schema["$schema"], "https://json-schema.org/draft/2020-12/schema",
+            "{name}"
+        );
+        assert_terminal_safe(name, &out.stdout);
+    }
+    assert_eq!(from_tool.stdout, from_rvt.stdout);
+}
+
+/// I5: the same bytes from two processes. Each process seeds its hash maps
+/// differently, so an iteration order that reached the schema would show here.
+#[test]
+fn the_schema_is_identical_across_two_processes() {
+    let first = run_in(TOOL, Some(Path::new(NOT_A_REPOSITORY)), &os(&["schema"]));
+    let second = run_in(TOOL, Some(Path::new(NOT_A_REPOSITORY)), &os(&["schema"]));
+    assert_eq!(first.code, Some(0), "{}", first.stderr_text());
+    assert!(!first.stdout.is_empty());
+    assert_eq!(first.stdout, second.stdout, "two runs differ");
+}
+
+/// The schema names the version the model prints: a bump of `SCHEMA_VERSION`
+/// changes both, and the model snapshots say 1.
+#[test]
+fn the_schema_pins_the_version_that_the_model_prints() {
+    let schema = run(&os(&["schema"]));
+    let schema: serde_json::Value = serde_json::from_slice(&schema.stdout).expect("JSON");
+    let model = run(&cmd_args("model", &rename_edit(), &[]));
+    let model: serde_json::Value = serde_json::from_slice(&model.stdout).expect("JSON");
+    assert_eq!(
+        schema["properties"]["schema_version"]["const"],
+        model["schema_version"]
+    );
+    assert_eq!(model["schema_version"], 1);
+}
+
+/// The printed schema is a reviewed diff: a change to a model type, to a doc
+/// comment (they are the `description`s), or to schemars or its features shows
+/// here. The text has no path and no platform name.
+#[test]
+fn schema_snapshot() {
+    let out = run(&os(&["schema"]));
+    assert_eq!(out.code, Some(0), "{}", out.stderr_text());
+    insta::assert_snapshot!("schema", out.stdout_text());
+}
+
+#[test]
+fn schema_takes_no_arguments() {
+    // The bare command works, so each refusal below is about the argument.
+    assert_eq!(run(&os(&["schema"])).code, Some(0));
+    for args in [
+        os(&["schema", "extra"]),
+        os(&["schema", "--repo", "."]),
+        os(&["schema", "--base", "a", "--head", "b"]),
+        os(&["schema", "--rules", "a"]),
+        os(&["schema", "--unknown"]),
+    ] {
+        assert_usage_error(&format!("{args:?}"), &args);
+    }
+}
+
+/// `schema` reads no stdin: it finishes while a pipe to its stdin stays open
+/// and empty. A run that waited for input would be killed after ten seconds.
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn schema_does_not_read_stdin() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let mut child = Command::new(TOOL)
+        .env_clear()
+        .arg("schema")
+        .current_dir(NOT_A_REPOSITORY)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("cannot run the binary");
+    // `child.stdin` stays open until the end of the test.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("cannot wait") {
+            break status;
+        }
+        if Instant::now() > deadline {
+            child
+                .kill()
+                .expect("cannot stop the child that this test started");
+            child.wait().expect("cannot wait");
+            panic!("schema waited for stdin");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(0));
+    drop(child.stdin.take());
+}
+
+#[test]
+fn schema_help_has_the_exit_codes_and_the_top_level_help_lists_it() {
+    for flag in ["--help", "-h"] {
+        let out = run(&os(&["schema", flag]));
+        assert_eq!(out.code, Some(0), "schema {flag}");
+        assert!(out.stderr.is_empty());
+        let help = out.stdout_text();
+        for line in ["Exit codes:", "0  success", "2  usage or environment error"] {
+            assert!(help.contains(line), "schema {flag}: no {line:?} in {help}");
+        }
+        // `schema` checks nothing and resolves no revision: it cannot exit 1.
+        for line in ["1  conservation failure", "merge base", "250,000"] {
+            assert!(!help.contains(line), "schema {flag}: {line:?} in {help}");
+        }
+        assert!(!help.contains("--base"), "schema {flag}: {help}");
+        let top = run(&os(&[flag]));
+        assert!(
+            top.stdout_text().contains("schema"),
+            "{}",
+            top.stdout_text()
+        );
     }
 }

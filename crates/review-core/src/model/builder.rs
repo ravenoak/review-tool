@@ -6,7 +6,6 @@ use std::rc::Rc;
 
 use super::changed::{Changes, FileChanged, HunkRange, MAX_MODEL_LINKS, changed_symbols};
 use super::classify::{Flag, classify_files, finish_config, hunk_flags, with_content_flags};
-use super::coverage::{CoverIn, TestInfo, cover, hunks_in_tests};
 use super::facts::{self, SideFacts};
 use super::flags::{
     LockBaselineBudget, MAX_LOCK_BASELINE_BYTES, baseline_is_old, empty_baseline_flag,
@@ -22,6 +21,7 @@ use super::language::{Language, language_for_path, unsupported_language};
 use super::moves::{Candidate, Side, candidate};
 use super::rules::read_rule_sources;
 use super::symbols::{self, Symbols};
+use super::test_links::{CoverIn, TestInfo, cover, hunks_in_tests};
 use super::whitespace::{byte_range, line_starts, whitespace_only};
 use super::{
     ContentKind, Model, ModelFile, ModelHunk, NotAnalyzed, Reason, Revisions, Rules,
@@ -121,7 +121,7 @@ fn model_file(c: &FileChange) -> ModelFile {
         old_oid: c.old_oid.map(|o| o.to_string()),
         new_oid: c.new_oid.map(|o| o.to_string()),
         similarity_percent,
-        coverage: None,
+        test_links: None,
     }
 }
 
@@ -913,7 +913,7 @@ pub(crate) fn build_model_inner(
     // The changed symbols of each file that has any (R76), for the nodes.
     let mut changed_files: Vec<FileChanged> = Vec::new();
     // The in-file test facts of each Rust file (R84), by file index, for the
-    // coverage stage.
+    // test-links stage.
     let mut test_infos: Vec<Option<TestInfo>> = Vec::with_capacity(changes.len());
     // Whether each file has the content it had (a mode change or an exact
     // rename). Its head content is scanned like an unchanged file (R79).
@@ -1124,7 +1124,7 @@ pub(crate) fn build_model_inner(
     // file, so the index never changes the order.
     not_analyzed.sort();
     not_analyzed.dedup();
-    // Whether a file has a reason in `not_analyzed`: such a file has no coverage
+    // Whether a file has a reason in `not_analyzed`: such a file has no test_links
     // (R83).
     let mut has_reason = vec![false; files.len()];
     for (_, _, i) in &not_analyzed {
@@ -1202,8 +1202,8 @@ pub(crate) fn build_model_inner(
         reads: symbols.reads,
     });
     edges.extend(covered.edges);
-    for (file, coverage) in files.iter_mut().zip(covered.coverage) {
-        file.coverage = coverage;
+    for (file, test_links) in files.iter_mut().zip(covered.test_links) {
+        file.test_links = test_links;
     }
     let mut nodes = found.nodes;
     nodes.extend(symbols.nodes);

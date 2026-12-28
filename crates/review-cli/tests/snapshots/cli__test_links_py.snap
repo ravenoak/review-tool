@@ -3,7 +3,7 @@ source: crates/review-cli/tests/cli.rs
 expression: redact(out.stdout_text())
 ---
 {
-  "schema_version": 0,
+  "schema_version": 1,
   "analyzer_version": "[redacted]",
   "revisions": {
     "base": "1b21b86b617a634e7fb04cafdfb0676ce5a3be22",
@@ -33,7 +33,7 @@ expression: redact(out.stdout_text())
       "old_oid": "fb81b2b59420f340bf008db99e340ee4af768ce9",
       "new_oid": "74b83cbc9ae559e686e722cea549a2ed1dfa427b",
       "similarity_percent": null,
-      "coverage": {
+      "test_links": {
         "checked": [
           "import",
           "name"
@@ -53,7 +53,7 @@ expression: redact(out.stdout_text())
       "old_oid": "b1bfe7ae1b0b37e2dadc0c0748875d3572537822",
       "new_oid": "688f11e54168c26698c252d01ed10da1de111b29",
       "similarity_percent": null,
-      "coverage": {
+      "test_links": {
         "checked": [
           "import",
           "name"
@@ -73,7 +73,7 @@ expression: redact(out.stdout_text())
       "old_oid": "76c2308ca0b462d35be97237b195bdd6671964ea",
       "new_oid": "5e7e48eefdd30b8568468a0968a293ae9dcc10ad",
       "similarity_percent": null,
-      "coverage": {
+      "test_links": {
         "checked": [
           "import",
           "name"

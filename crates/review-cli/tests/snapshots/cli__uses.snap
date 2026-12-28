@@ -3,7 +3,7 @@ source: crates/review-cli/tests/cli.rs
 expression: redact(out.stdout_text())
 ---
 {
-  "schema_version": 0,
+  "schema_version": 1,
   "analyzer_version": "[redacted]",
   "revisions": {
     "base": "9452aa8d1773342e9624ced0e588520b9d0428ea",
@@ -33,7 +33,7 @@ expression: redact(out.stdout_text())
       "old_oid": "99bf0c0e25ab274aa34b978815a918bd3b42eccd",
       "new_oid": "884c1f01d38a2dc5f3a4f7f8fadb3b4ec8c0f87a",
       "similarity_percent": null,
-      "coverage": {
+      "test_links": {
         "checked": [
           "import",
           "name"

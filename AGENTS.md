@@ -6,6 +6,7 @@ Operational rules for agents and humans working in this repo. The design lives i
 
 - `task ci`: the merge gate. Run it before every PR. Hosted CI runs the same task on Linux and macOS.
 - `task privacy`: local only. Scans tracked files and branch commit messages against a denylist kept outside the repo. Run it before every PR.
+- `task corpus`: local only, on the owner's machine. Runs the real changes listed in `~/.config/review-tool/corpus.toml` (ADR 0029). Agents and CI never run it and never read that file. The output is pass or fail only: a label and `ok` or `FAILED <code>` for each change, then one line. Tests use synthetic manifests in temp dirs.
 - Do not add a hosted-CI step that the local gate lacks, except the Linux `strace` exec check (ADR 0015).
 
 ## Hard rules

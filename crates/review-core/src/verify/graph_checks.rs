@@ -27,9 +27,9 @@ use crate::model::ContentKind;
 use crate::model::cohort_id;
 use crate::model::governs::MAX_DOCS_PER_HUNK;
 use crate::model::graph::{
-    COVERAGE_CHECKED, COVERAGE_INCOMPLETE, DocState, Edge, EdgeKind, Language, MAX_COVERS_EDGES,
-    MAX_COVERS_PER_HUNK, MAX_NAME_BYTES, MAX_SYMBOL_EDGES, MAX_SYMBOL_NODES, MAX_TEST_NODES, Node,
-    NodeKind, Span, SpanSide, SymKind, SymbolFields, TestKind, doc_id, provenance_allowed,
+    DocState, Edge, EdgeKind, Language, MAX_COVERS_EDGES, MAX_COVERS_PER_HUNK, MAX_NAME_BYTES,
+    MAX_SYMBOL_EDGES, MAX_SYMBOL_NODES, MAX_TEST_NODES, Node, NodeKind, Span, SpanSide, SymKind,
+    SymbolFields, TEST_LINKS_CHECKED, TEST_LINKS_INCOMPLETE, TestKind, doc_id, provenance_allowed,
     span_side, symbol_id, test_id,
 };
 use crate::model::items::{MAX_EVIDENCE_ITEMS, MAX_MOVE_ITEMS, trimmed_lines};
@@ -39,7 +39,6 @@ use crate::model::whitespace::line_starts;
 /// The codes `graph.incomplete` may hold (R73, R81, R87), in order.
 const KNOWN_INCOMPLETE: [&str; 18] = [
     "bad_object",
-    "coverage_edges",
     "dir_entries",
     "docs_per_hunk",
     "move_items",
@@ -47,6 +46,7 @@ const KNOWN_INCOMPLETE: [&str; 18] = [
     "symbols_names",
     "symbols_nodes",
     "symbols_walk",
+    "test_link_edges",
     "uses_bytes",
     "uses_candidates",
     "uses_edges",
@@ -149,8 +149,8 @@ fn inside(s: &Span, h: &ModelHunk) -> bool {
 
 /// The checks that read the model alone: `graph_order`, `graph_self_edge`,
 /// `graph_provenance`, `graph_endpoint`, `graph_span`, `graph_edge_count`,
-/// `graph_doc`, `graph_symbol` and `graph_test_node`. `graph_coverage` is
-/// `check_coverage`, which runs after the checks of the files.
+/// `graph_doc`, `graph_symbol` and `graph_test_node`. `graph_test_links` is
+/// `check_test_links`, which runs after the checks of the files.
 ///
 /// Linear in the nodes, the edges and their spans, each of which is bounded
 /// before it is walked. The work holds no allocation sized by a model value but
@@ -485,9 +485,13 @@ impl<'a> Homes<'a> {
 
 /// `graph_doc`: each node is used by an edge, its path text is the escape of its
 /// path bytes, and the fields that fit its kind are present. The hex of the path
-/// is bounded before it is decoded: a path is at most `MAX_PATH_BYTES` for a
-/// changed file and for the unchanged files the engine scans (R38, R79), and a doc
-/// adds its own name, so twice the bound is more than any node holds. A `doc`
+/// is bounded before it is decoded, at `MAX_NODE_PATH_BYTES` of path (twice
+/// `MAX_PATH_BYTES`: 16,384 digits). A path is at most `MAX_PATH_BYTES` for a
+/// changed file and for the unchanged files the engine scans (R38, R79), but not
+/// for a doc: it is named for its directory, which is a parent of a changed path,
+/// so it is at most 8 bytes longer (`/AGENTS.md`). A bound of `MAX_PATH_BYTES`
+/// would refuse an honest model (#123), and the longer one costs no allocation
+/// that matters. A `doc`
 /// node's id is the hash of its path bytes, and its state follows the files
 /// (R72). A symbol node has its R77 fields, and its state is one of the symbol
 /// ones; `check_symbol` takes it from there. A test node has its own code and its
@@ -559,8 +563,8 @@ fn check_docs(model: &Model, used: &[bool]) -> Result<(), Error> {
 /// edge, has no symbol fields, and its state is `unchanged`, `modified` or
 /// `added`: a deleted test file is no test at the head. The hex of its path is
 /// bounded before it is decoded, to `MAX_PATH_BYTES` of path, the same bound that
-/// the stage keeps for a test path in both tiers (a doc may be longer, it adds
-/// its own name), and its text is the escape of the bytes (I3). Its id is the hash of its own fields for one of the two kinds: the
+/// the stage keeps for a test path in both tiers (a doc may be 8 bytes longer, it
+/// is named for its directory: see `check_docs`), and its text is the escape of the bytes (I3). Its id is the hash of its own fields for one of the two kinds: the
 /// kind is not in the node, so the check hashes the path under each and takes the
 /// one that matches. Then the kind says where the path may be: the in-file tests
 /// of a source file are at the path of a changed file, and a test file is at no
@@ -623,11 +627,11 @@ fn check_test_node(
     Ok(())
 }
 
-/// `graph_coverage`, from the model alone (R83, R86). For each file:
+/// `graph_test_links`, from the model alone (R83, R86). For each file:
 ///
-/// - It has `coverage` only if it could have had it: it has a new path, the path
+/// - It has `test_links` only if it could have had it: it has a new path, the path
 ///   is Rust or Python, the content kind of its hunks is `code`, and
-///   `not_analyzed` gives it no reason. A file without `coverage` has no
+///   `not_analyzed` gives it no reason. A file without `test_links` has no
 ///   `likely_covers` edge into its hunks.
 /// - `checked` and `incomplete` are at most as long as their closed sets (read
 ///   before either is walked), in the set, sorted and without repeats. `checked`
@@ -645,7 +649,7 @@ fn check_test_node(
 /// beyond that, and whether a link should exist, is the recompute's. The loops
 /// are over the files, the hunks and the edges of the model, which steps 1 and
 /// `check_graph` have bounded, and over lists whose length is read first.
-pub(super) fn check_coverage(model: &Model) -> Result<(), Error> {
+pub(super) fn check_test_links(model: &Model) -> Result<(), Error> {
     // The test nodes that link each file: one pair for each (file, test node), at
     // most one for each edge.
     let by_id: HashMap<&str, usize> = model
@@ -687,11 +691,11 @@ pub(super) fn check_coverage(model: &Model) -> Result<(), Error> {
         }
     }
     for (i, f) in model.files.iter().enumerate() {
-        let bad = |what: &str| fail("graph_coverage", format!("file {i}: {what}"));
+        let bad = |what: &str| fail("graph_test_links", format!("file {i}: {what}"));
         let linking = links.get(i).copied().unwrap_or(0);
-        let Some(c) = &f.coverage else {
+        let Some(c) = &f.test_links else {
             if linking > 0 {
-                return Err(bad("no coverage, and a test node links it"));
+                return Err(bad("no test_links, and a test node links it"));
             }
             continue;
         };
@@ -710,11 +714,11 @@ pub(super) fn check_coverage(model: &Model) -> Result<(), Error> {
             return Err(bad("content kind is not code"));
         }
         if reason.get(i).copied().unwrap_or(false) {
-            return Err(bad("not analyzed, and it has coverage"));
+            return Err(bad("not analyzed, and it has test_links"));
         }
         for (list, set, what) in [
-            (&c.checked, &COVERAGE_CHECKED[..], "checked"),
-            (&c.incomplete, &COVERAGE_INCOMPLETE[..], "incomplete"),
+            (&c.checked, &TEST_LINKS_CHECKED[..], "checked"),
+            (&c.incomplete, &TEST_LINKS_INCOMPLETE[..], "incomplete"),
         ] {
             if list.len() > set.len() {
                 return Err(bad(&format!(
@@ -963,9 +967,11 @@ const MAX_ID_HASHES: usize = 200_000;
 /// dozen bytes, is a half of this.
 const MAX_TEXT_SCAN: usize = 256 * 1024 * 1024;
 
-/// The longest path hex a node may carry, in bytes of path: twice the longest
-/// path of a changed file (R38), which the unchanged files the engine scans obey
-/// too and to which a doc adds its own name.
+/// The longest path a node may carry, in bytes of path (the hex is twice as many
+/// digits): twice the longest path of a changed file (R38), which the unchanged
+/// files the engine scans obey too. A doc may be 8 bytes longer than that, so the
+/// bound of a doc cannot be `MAX_PATH_BYTES`; it is a round bound, as the cap of
+/// a test node is not (`check_test_node`).
 const MAX_NODE_PATH_BYTES: usize = 2 * MAX_PATH_BYTES;
 
 /// `(id hashes, scan bytes)`, or what a test set.

@@ -185,10 +185,10 @@ fn independent_checks_with_lock_cap(
     // first, with the code it always had.
     check_parse_reasons(model)?;
     check_classification(repo, model, opts, &content)?;
-    // Last of the model-only checks: `coverage` is judged against the files, the
+    // Last of the model-only checks: `test_links` is judged against the files, the
     // hunks and the reasons that the checks above have vouched for, and a model
     // that fails one of them says that code first.
-    graph_checks::check_coverage(model)?;
+    graph_checks::check_test_links(model)?;
     // After the hunks and the edges are vouched for: a cohort is a claim about
     // both.
     graph_checks::check_cohort(model)
@@ -2058,9 +2058,9 @@ mod tests {
         };
         m.not_analyzed.push(entry);
         m.not_analyzed.sort_by(|a, b| a.path.cmp(&b.path));
-        // A file with a reason has no `coverage` (R83, `graph_coverage`): the
+        // A file with a reason has no `test_links` (R83, `graph_test_links`): the
         // engine never gives it one, so a claim that is well formed clears it.
-        m.files[file].coverage = None;
+        m.files[file].test_links = None;
     }
 
     /// The file's line hunks replaced by its one zero-line hunk.

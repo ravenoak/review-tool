@@ -2040,7 +2040,8 @@ fn a_name_over_256_bytes_is_refused_by_its_hex_before_it_is_decoded() {
 fn a_path_hex_over_the_limit_is_refused_before_it_is_decoded() {
     let f = symbols();
     // 100,000,000 digits is 50 MB of bytes. The limit is twice the longest path
-    // a changed file may have, and the engine names no longer one (R38).
+    // a changed file may have (R38). That is looser than any honest node: the
+    // longest is a doc, 8 bytes over `MAX_PATH_BYTES` (#123).
     let at_limit = vec![b'p'; 2 * 4096];
     let m = retouch(&f.m, "alpha", |n| set_path(n, &at_limit));
     // Not a changed file, but the bound is not what refuses it.
@@ -2051,8 +2052,26 @@ fn a_path_hex_over_the_limit_is_refused_before_it_is_decoded() {
         let got = f.fails(&m, "graph_doc");
         assert_eq!(got, format!("graph_doc (node {at}: path_bytes_hex)"));
     }
-    // A doc node is bound the same way.
+    // A doc node is bound the same way, and a doc of `MAX_PATH_BYTES + 8` bytes
+    // (the `AGENTS.md` of the directory of a changed path of `MAX_PATH_BYTES`) is
+    // not refused for its length.
     let d = docs();
+    let mut m = d.m.clone();
+    let doc = node_at(&m, "AGENTS.md");
+    let long = vec![b'd'; 4096 + 8];
+    let old = m.nodes[doc].id.clone();
+    set_path(&mut m.nodes[doc], &long);
+    m.nodes[doc].id = doc_id(&long);
+    for e in m.edges.iter_mut().filter(|e| e.from == old) {
+        e.from = m.nodes[doc].id.clone();
+    }
+    let m = sorted(m);
+    // Whatever else the forged node gets wrong, it is not its length. The engine
+    // test `a_doc_path_can_be_8_bytes_longer_than_the_longest_changed_path` has
+    // the honest model that passes `check`.
+    if let Err(e) = graph_only(&m) {
+        assert!(!e.to_string().contains("path_bytes_hex"), "{e}");
+    }
     let mut m = d.m.clone();
     let doc = node_at(&m, "AGENTS.md");
     m.nodes[doc].path_bytes_hex = "a".repeat(100_000_000);
@@ -2937,25 +2956,27 @@ fn the_edge_cap_adds_16_likely_covers_edges_for_each_hunk_read_before_any_loop()
 }
 
 #[test]
-fn coverage_edges_is_a_known_incomplete_code_and_an_unknown_one_is_still_refused() {
+fn test_link_edges_is_a_known_incomplete_code_and_an_unknown_one_is_still_refused() {
     let f = rich();
     // Shaped right: only the recompute knows it is the wrong word.
     let mut m = f.m.clone();
-    m.graph.incomplete = vec!["coverage_edges".to_owned()];
+    m.graph.incomplete = vec!["test_link_edges".to_owned()];
     f.recompute_fails(&m, "graph");
-    // Sorted among the others: `bad_object` < `coverage_edges` < `dir_entries`.
+    // Sorted among the others: `symbols_walk` < `test_link_edges` < `uses_bytes`.
     let mut m = f.m.clone();
-    m.graph.incomplete = ["bad_object", "coverage_edges", "dir_entries"]
+    m.graph.incomplete = ["symbols_walk", "test_link_edges", "uses_bytes"]
         .map(str::to_owned)
         .to_vec();
     f.recompute_fails(&m, "graph");
-    // Out of order, or a near miss, is still `graph_order`.
+    // Out of order, or a near miss, is still `graph_order`. The old name,
+    // `coverage_edges` (R87, renamed in M1.7, R94), is unknown now.
     for list in [
-        vec!["dir_entries", "coverage_edges"],
-        vec!["coverage_edge"],
-        vec!["coverage_edges", "coverage_edges"],
-        vec!["coverage_tests"],
-        vec!["Coverage_Edges"],
+        vec!["uses_bytes", "test_link_edges"],
+        vec!["test_link_edge"],
+        vec!["test_link_edges", "test_link_edges"],
+        vec!["test_tests"],
+        vec!["Test_Link_Edges"],
+        vec!["coverage_edges"],
     ] {
         let mut m = f.m.clone();
         m.graph.incomplete = list.into_iter().map(str::to_owned).collect();
@@ -2964,10 +2985,10 @@ fn coverage_edges_is_a_known_incomplete_code_and_an_unknown_one_is_still_refused
     }
 }
 
-// ---- test nodes and coverage (M1.5c Task 40, R82, R83, R86) ----
+// ---- test nodes and test_links (M1.5c Task 40, R82, R83, R86) ----
 
 use crate::model::NotAnalyzed;
-use crate::model::graph::Coverage;
+use crate::model::graph::TestLinks;
 
 /// The Rust file of `cover()`: two functions and a test module. The three edits
 /// of `head` are one in each function and one in the test module, so the file
@@ -2978,9 +2999,9 @@ const COV_RS_OLD: &str = "pub fn alpha() -> u32 {\n    one()\n}\n\npub fn beta()
 /// Python module with a name match and an import match, a Go file, a changed test
 /// file and a deleted one.
 ///
-/// Files, in order: `lib/util.go` (no coverage), `pkg/m.py` (links 2),
+/// Files, in order: `lib/util.go` (no test_links), `pkg/m.py` (links 2),
 /// `src/a.rs` (links 2), `tests/b.rs` and `tests/gone.rs` (a test file: no
-/// coverage). Test nodes: the files `tests/a.rs`, `tests/test_m.py` and
+/// test_links). Test nodes: the files `tests/a.rs`, `tests/test_m.py` and
 /// `tests/test_uses.py`, and the in-file tests of `src/a.rs`. `tests/a.rs` links
 /// the three hunks of `src/a.rs` and the in-file node the first two.
 fn cover() -> Fx {
@@ -3054,10 +3075,10 @@ fn retest(m: &Model, path: &str, change: impl FnOnce(&mut Node)) -> Model {
     sorted(m)
 }
 
-fn recoverage(m: &Model, path: &str, change: impl FnOnce(&mut Coverage)) -> Model {
+fn retest_links(m: &Model, path: &str, change: impl FnOnce(&mut TestLinks)) -> Model {
     let mut m = m.clone();
     let at = file_at(&m, path);
-    change(m.files[at].coverage.as_mut().expect("a coverage"));
+    change(m.files[at].test_links.as_mut().expect("a test_links"));
     m
 }
 
@@ -3069,13 +3090,13 @@ fn strs(list: &[&str]) -> Vec<String> {
 fn the_cover_fixture_has_the_shapes_the_tests_below_rely_on() {
     let f = cover();
     let m = &f.m;
-    let cov = |p: &str| m.files[file_at(m, p)].coverage.clone();
+    let cov = |p: &str| m.files[file_at(m, p)].test_links.clone();
     assert_eq!(cov("lib/util.go"), None);
     assert_eq!(cov("tests/b.rs"), None);
     assert_eq!(cov("tests/gone.rs"), None);
     assert_eq!(
         cov("pkg/m.py"),
-        Some(Coverage {
+        Some(TestLinks {
             checked: strs(&["import", "name"]),
             incomplete: vec![],
             links: 2
@@ -3083,7 +3104,7 @@ fn the_cover_fixture_has_the_shapes_the_tests_below_rely_on() {
     );
     assert_eq!(
         cov("src/a.rs"),
-        Some(Coverage {
+        Some(TestLinks {
             checked: strs(&["in_file", "name"]),
             incomplete: strs(&["import_unsupported"]),
             links: 2
@@ -3377,64 +3398,64 @@ fn more_than_20000_test_nodes_are_refused_by_count_before_any_node_is_read() {
     assert!(!got.contains("test nodes, at most"), "{got}");
 }
 
-// ---- graph_coverage ----
+// ---- graph_test_links ----
 
 #[test]
-fn an_honest_coverage_passes_and_so_do_the_sets_of_the_other_tiers() {
+fn an_honest_test_links_passes_and_so_do_the_sets_of_the_other_tiers() {
     let f = cover();
     f.passes(&f.m);
     // Every sorted subset of the closed sets is the right shape for the sets
     // themselves: what a Rust or Python file must hold is the next test.
-    let m = recoverage(&f.m, "src/a.rs", |c| {
+    let m = retest_links(&f.m, "src/a.rs", |c| {
         c.incomplete = strs(&["bad_object", "import_unsupported", "tests_truncated"]);
     });
-    graph_checks::check_coverage(&m).expect("sorted and known");
+    graph_checks::check_test_links(&m).expect("sorted and known");
 }
 
 #[test]
-fn coverage_links_must_be_the_number_of_distinct_test_nodes_that_link_the_file() {
+fn test_links_links_must_be_the_number_of_distinct_test_nodes_that_link_the_file() {
     let f = cover();
     // The honest 2 is two nodes of five edges (3 and 2): a count of edges is 5.
     for bad in [0, 1, 3, 5, 16] {
-        let m = recoverage(&f.m, "src/a.rs", |c| c.links = bad);
+        let m = retest_links(&f.m, "src/a.rs", |c| c.links = bad);
         let at = file_at(&m, "src/a.rs");
-        let got = f.fails(&m, "graph_coverage");
+        let got = f.fails(&m, "graph_test_links");
         assert_eq!(
             got,
-            format!("graph_coverage (file {at}: links {bad}, test nodes that link it 2)"),
+            format!("graph_test_links (file {at}: links {bad}, test nodes that link it 2)"),
             "{bad}"
         );
     }
     // More than 16 is refused by its own bound.
     for bad in [17, usize::MAX] {
-        let m = recoverage(&f.m, "pkg/m.py", |c| c.links = bad);
+        let m = retest_links(&f.m, "pkg/m.py", |c| c.links = bad);
         let at = file_at(&m, "pkg/m.py");
-        let got = f.fails(&m, "graph_coverage");
+        let got = f.fails(&m, "graph_test_links");
         assert_eq!(
             got,
-            format!("graph_coverage (file {at}: links {bad}, at most 16)")
+            format!("graph_test_links (file {at}: links {bad}, at most 16)")
         );
     }
 }
 
 #[test]
-fn a_file_with_no_coverage_has_no_likely_covers_edge_into_its_hunks() {
+fn a_file_with_no_test_links_has_no_likely_covers_edge_into_its_hunks() {
     let f = cover();
     for path in ["src/a.rs", "pkg/m.py"] {
         let mut m = f.m.clone();
         let at = file_at(&m, path);
-        m.files[at].coverage = None;
-        let got = f.fails(&m, "graph_coverage");
+        m.files[at].test_links = None;
+        let got = f.fails(&m, "graph_test_links");
         assert_eq!(
             got,
-            format!("graph_coverage (file {at}: no coverage, and a test node links it)"),
+            format!("graph_test_links (file {at}: no test_links, and a test node links it)"),
             "{path}"
         );
     }
 }
 
 #[test]
-fn coverage_checked_and_incomplete_are_in_their_sets_sorted_without_repeats() {
+fn test_links_checked_and_incomplete_are_in_their_sets_sorted_without_repeats() {
     let f = cover();
     let at = file_at(&f.m, "src/a.rs");
     for list in [
@@ -3446,10 +3467,10 @@ fn coverage_checked_and_incomplete_are_in_their_sets_sorted_without_repeats() {
         vec!["import", "in_file", "name"],
         vec![],
     ] {
-        let m = recoverage(&f.m, "src/a.rs", |c| c.checked = strs(&list));
-        let got = f.fails(&m, "graph_coverage");
+        let m = retest_links(&f.m, "src/a.rs", |c| c.checked = strs(&list));
+        let got = f.fails(&m, "graph_test_links");
         assert!(
-            got.starts_with(&format!("graph_coverage (file {at}: checked")),
+            got.starts_with(&format!("graph_test_links (file {at}: checked")),
             "{list:?}: {got}"
         );
     }
@@ -3460,10 +3481,10 @@ fn coverage_checked_and_incomplete_are_in_their_sets_sorted_without_repeats() {
         vec!["Import_Unsupported"],
         vec!["bad_object", "bad_object", "import_unsupported"],
     ] {
-        let m = recoverage(&f.m, "src/a.rs", |c| c.incomplete = strs(&list));
-        let got = f.fails(&m, "graph_coverage");
+        let m = retest_links(&f.m, "src/a.rs", |c| c.incomplete = strs(&list));
+        let got = f.fails(&m, "graph_test_links");
         assert!(
-            got.starts_with(&format!("graph_coverage (file {at}: incomplete")),
+            got.starts_with(&format!("graph_test_links (file {at}: incomplete")),
             "{list:?}: {got}"
         );
     }
@@ -3476,22 +3497,22 @@ fn a_flood_in_checked_or_incomplete_is_refused_by_its_length() {
     // A million entries, none of them in the set: a check that read the first
     // would name it. The length is read first.
     let flood = vec!["zz".to_owned(); 1_000_000];
-    let m = recoverage(&f.m, "src/a.rs", |c| c.checked.clone_from(&flood));
-    let got = f.fails(&m, "graph_coverage");
+    let m = retest_links(&f.m, "src/a.rs", |c| c.checked.clone_from(&flood));
+    let got = f.fails(&m, "graph_test_links");
     assert_eq!(
         got,
-        format!("graph_coverage (file {at}: checked, 1000000 entries, at most 3)")
+        format!("graph_test_links (file {at}: checked, 1000000 entries, at most 3)")
     );
-    let m = recoverage(&f.m, "src/a.rs", |c| c.incomplete.clone_from(&flood));
-    let got = f.fails(&m, "graph_coverage");
+    let m = retest_links(&f.m, "src/a.rs", |c| c.incomplete.clone_from(&flood));
+    let got = f.fails(&m, "graph_test_links");
     assert_eq!(
         got,
-        format!("graph_coverage (file {at}: incomplete, 1000000 entries, at most 8)")
+        format!("graph_test_links (file {at}: incomplete, 1000000 entries, at most 8)")
     );
 }
 
 #[test]
-fn coverage_on_a_file_that_is_not_rust_or_python_is_graph_coverage() {
+fn test_links_on_a_file_that_is_not_rust_or_python_is_graph_test_links() {
     let f = cover();
     // A Go file, and a file that has no new path.
     for (path, what) in [
@@ -3500,36 +3521,40 @@ fn coverage_on_a_file_that_is_not_rust_or_python_is_graph_coverage() {
     ] {
         let mut m = f.m.clone();
         let at = file_at(&m, path);
-        m.files[at].coverage = Some(Coverage {
+        m.files[at].test_links = Some(TestLinks {
             checked: strs(&["in_file", "name"]),
             incomplete: strs(&["import_unsupported"]),
             links: 0,
         });
-        let got = f.fails(&m, "graph_coverage");
-        assert_eq!(got, format!("graph_coverage (file {at}: {what})"), "{path}");
+        let got = f.fails(&m, "graph_test_links");
+        assert_eq!(
+            got,
+            format!("graph_test_links (file {at}: {what})"),
+            "{path}"
+        );
     }
 }
 
 #[test]
-fn coverage_on_a_file_whose_content_kind_is_not_code_is_graph_coverage() {
+fn test_links_on_a_file_whose_content_kind_is_not_code_is_graph_test_links() {
     let f = cover();
     // `tests/b.rs` is Rust by its path, and a test file by its kind.
     let mut m = f.m.clone();
     let at = file_at(&m, "tests/b.rs");
-    m.files[at].coverage = Some(Coverage {
+    m.files[at].test_links = Some(TestLinks {
         checked: strs(&["in_file", "name"]),
         incomplete: strs(&["import_unsupported"]),
         links: 0,
     });
-    let got = f.fails(&m, "graph_coverage");
+    let got = f.fails(&m, "graph_test_links");
     assert_eq!(
         got,
-        format!("graph_coverage (file {at}: content kind is not code)")
+        format!("graph_test_links (file {at}: content kind is not code)")
     );
 }
 
 #[test]
-fn a_file_with_a_reason_in_not_analyzed_has_no_coverage() {
+fn a_file_with_a_reason_in_not_analyzed_has_no_test_links() {
     let f = cover();
     let mut m = f.m.clone();
     let at = file_at(&m, "pkg/m.py");
@@ -3539,10 +3564,10 @@ fn a_file_with_a_reason_in_not_analyzed_has_no_coverage() {
         path_bytes_hex: hex(b"pkg/m.py"),
         reason: Reason::NonUtf8,
     });
-    let got = f.fails(&m, "graph_coverage");
+    let got = f.fails(&m, "graph_test_links");
     assert_eq!(
         got,
-        format!("graph_coverage (file {at}: not analyzed, and it has coverage)")
+        format!("graph_test_links (file {at}: not analyzed, and it has test_links)")
     );
 }
 
@@ -3551,19 +3576,19 @@ fn a_rust_file_says_import_unsupported_and_a_python_file_does_not() {
     let f = cover();
     let rs = file_at(&f.m, "src/a.rs");
     let py = file_at(&f.m, "pkg/m.py");
-    let m = recoverage(&f.m, "src/a.rs", |c| c.incomplete = vec![]);
-    let got = f.fails(&m, "graph_coverage");
+    let m = retest_links(&f.m, "src/a.rs", |c| c.incomplete = vec![]);
+    let got = f.fails(&m, "graph_test_links");
     assert_eq!(
         got,
-        format!("graph_coverage (file {rs}: a Rust file says import_unsupported)")
+        format!("graph_test_links (file {rs}: a Rust file says import_unsupported)")
     );
-    let m = recoverage(&f.m, "pkg/m.py", |c| {
+    let m = retest_links(&f.m, "pkg/m.py", |c| {
         c.incomplete = strs(&["import_unsupported"]);
     });
-    let got = f.fails(&m, "graph_coverage");
+    let got = f.fails(&m, "graph_test_links");
     assert_eq!(
         got,
-        format!("graph_coverage (file {py}: a Python file does not say import_unsupported)")
+        format!("graph_test_links (file {py}: a Python file does not say import_unsupported)")
     );
 }
 
@@ -3580,11 +3605,11 @@ fn checked_is_the_two_tiers_of_the_language_of_the_file() {
         ("pkg/m.py", py, vec!["in_file", "name"]),
         ("pkg/m.py", py, vec!["name"]),
     ] {
-        let m = recoverage(&f.m, path, |c| c.checked = strs(&list));
-        let got = f.fails(&m, "graph_coverage");
+        let m = retest_links(&f.m, path, |c| c.checked = strs(&list));
+        let got = f.fails(&m, "graph_test_links");
         assert_eq!(
             got,
-            format!("graph_coverage (file {at}: checked is not the tiers of its language)"),
+            format!("graph_test_links (file {at}: checked is not the tiers of its language)"),
             "{path} {list:?}"
         );
     }
@@ -3647,15 +3672,15 @@ fn an_added_link_fails_the_recompute() {
 }
 
 #[test]
-fn a_changed_coverage_fails_the_recompute() {
+fn a_changed_test_links_fails_the_recompute() {
     let f = cover();
     // A reason that fits the set and the order, that the engine did not give.
-    let m = recoverage(&f.m, "src/a.rs", |c| {
+    let m = retest_links(&f.m, "src/a.rs", |c| {
         c.incomplete = strs(&["bad_object", "import_unsupported"]);
     });
     f.recompute_fails(&m, "files");
     // The same for the other language.
-    let m = recoverage(&f.m, "pkg/m.py", |c| c.incomplete = strs(&["read_files"]));
+    let m = retest_links(&f.m, "pkg/m.py", |c| c.incomplete = strs(&["read_files"]));
     f.recompute_fails(&m, "files");
 }
 

@@ -1,4 +1,4 @@
-//! The coverage stage: which test files may cover a changed source file, at the
+//! The test-links stage: which test files may cover a changed source file, at the
 //! head (R82 to R84, ADR 0026).
 //!
 //! A *test node* is a test file, or the in-file tests of a source file. An edge
@@ -7,11 +7,11 @@
 //! file, not that the test runs, passes or covers a line. The stage reads the
 //! head tree through gix as data. Nothing in it is run (I2).
 //!
-//! * Files. A file gets `coverage` when its new path is Rust or Python, its
+//! * Files. A file gets `test_links` when its new path is Rust or Python, its
 //!   content kind is `code`, and it has no reason in `not_analyzed` (R83). A
 //!   deleted file has no new path, and a test file or a file of another
 //!   language is not asked: each of these stays in `files`, and `not_analyzed`
-//!   or its content kind says why it has no `coverage` (I6).
+//!   or its content kind says why it has no `test_links` (I6).
 //! * Directories. The directories are the ancestors of the new path of each
 //!   covered file, and their children `tests`, `test`, `benches` and
 //!   `__tests__`, and for Rust the child named like the file's stem. They are
@@ -27,12 +27,12 @@
 //!   No directory is listed in full.
 //! * What a directory says about a file. A directory that failed, was cut or was
 //!   not read for lack of budget puts `bad_object` or `dir_entries` into
-//!   `coverage.incomplete` of every file whose lookups include it: its ancestors
+//!   `test_links.incomplete` of every file whose lookups include it: its ancestors
 //!   (the way down to a `tests` directory goes through them), their test
 //!   directories and its own stem directory. The flags are summed once for each
 //!   directory, from its parent, so a file costs one read of an array. A cut never
 //!   blocks the model.
-//! * Candidates. The rules (`coverage_rules`) give one candidate for each
+//! * Candidates. The rules (`test_links_rules`) give one candidate for each
 //!   ancestor. The stage asks them for the last two components of the path
 //!   and applies each `Under` candidate to each ancestor that has the test
 //!   directory, which gives the same set (a test pins it) without a list as
@@ -58,7 +58,7 @@
 //!   the Python sources: the test files `test_*.py` and `*_test.py` of the
 //!   directory of each Python source and of the `tests`, `test` and `__tests__`
 //!   of each of its ancestors, in path order (the first `left + 1` of them, `left`
-//!   being what the `uses` scan left of `max_graph_read_files`). `coverage_imports`
+//!   being what the `uses` scan left of `max_graph_read_files`). `test_links_imports`
 //!   reads them against what `uses` left of the two read counters, and finds
 //!   the sources each one imports. A test file is matched against every Python
 //!   source, not only the ones whose directories name it: an import is a sign
@@ -77,7 +77,7 @@
 //!   in-file node; a file that had more says `tests_truncated`. At most
 //!   `MAX_TEST_NODES` nodes and `min(16 * hunks, 100,000)` edges in a model; past
 //!   either nothing more is made, the edges of an unadmitted node are dropped,
-//!   `graph.incomplete` says `coverage_edges`, and a file that lost a test says
+//!   `graph.incomplete` says `test_link_edges`, and a file that lost a test says
 //!   `tests_truncated`, so it never reads "no known test". A test node exists
 //!   only if an edge uses it.
 //! * State of a test node. `added` if a changed file has its path as its new
@@ -89,14 +89,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use super::coverage_imports::{Limits, TestFile, collect_work, read_imports};
-use super::coverage_rules::{Cand, Rel, python_candidates, rust_candidates};
 use super::governs::{FilePaths, MAX_DIR_ENTRIES, NO_PARENT, Row, Trie, one_per_name};
 use super::graph::{
-    Coverage, DocState, Edge, EdgeKind, MAX_COVERS_EDGES, MAX_COVERS_PER_HUNK, MAX_TEST_NODES,
-    Node, NodeKind, Provenance, TestKind, hex, hunk_span, test_id,
+    DocState, Edge, EdgeKind, MAX_COVERS_EDGES, MAX_COVERS_PER_HUNK, MAX_TEST_NODES, Node,
+    NodeKind, Provenance, TestKind, TestLinks, hex, hunk_span, test_id,
 };
 use super::language::{Language, language_for_path};
+use super::test_links_imports::{Limits, TestFile, collect_work, read_imports};
+use super::test_links_rules::{Cand, Rel, python_candidates, rust_candidates};
 use super::unchanged::pass_order;
 use super::whitespace::line_starts;
 use super::{ContentKind, ModelFile, ModelHunk};
@@ -194,8 +194,8 @@ pub(crate) struct CoverOut {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
     /// By file index.
-    pub coverage: Vec<Option<Coverage>>,
-    /// `graph.incomplete` codes: `coverage_edges`.
+    pub test_links: Vec<Option<TestLinks>>,
+    /// `graph.incomplete` codes: `test_link_edges`.
     pub incomplete: Vec<&'static str>,
 }
 
@@ -416,7 +416,7 @@ pub(crate) fn cover(input: &CoverIn<'_>) -> CoverOut {
     let mut out = CoverOut {
         nodes: Vec::new(),
         edges: Vec::new(),
-        coverage: vec![None; n],
+        test_links: vec![None; n],
         incomplete: Vec::new(),
     };
 
@@ -430,7 +430,7 @@ pub(crate) fn cover(input: &CoverIn<'_>) -> CoverOut {
     }
 
     // The files that are asked for tests (R83). Every `continue` here is a file
-    // that has no `coverage` by rule: it is still in `files`, and `not_analyzed`,
+    // that has no `test_links` by rule: it is still in `files`, and `not_analyzed`,
     // its content kind or its language says why.
     let mut trie = Trie::new();
     let mut sources: Vec<Source<'_>> = Vec::new();
@@ -613,7 +613,7 @@ pub(crate) fn cover(input: &CoverIn<'_>) -> CoverOut {
     }
     let mut dirs_read = 0u8;
     let mut collected: Vec<TestFile> = Vec::new();
-    let mut tier2: Option<super::coverage_imports::Tier2> = None;
+    let mut tier2: Option<super::test_links_imports::Tier2> = None;
     if !py.is_empty() {
         let (left_files, left_bytes) = (
             input
@@ -961,14 +961,14 @@ pub(crate) fn cover(input: &CoverIn<'_>) -> CoverOut {
             Language::Rust => &["in_file", "name"],
             Language::Python => &["import", "name"],
         };
-        out.coverage[s.file] = Some(Coverage {
+        out.test_links[s.file] = Some(TestLinks {
             checked: checked.iter().map(|c| (*c).to_owned()).collect(),
             incomplete: incomplete.into_iter().map(str::to_owned).collect(),
             links,
         });
     }
     if capped {
-        out.incomplete.push("coverage_edges");
+        out.incomplete.push("test_link_edges");
     }
     out
 }
@@ -977,10 +977,10 @@ pub(crate) fn cover(input: &CoverIn<'_>) -> CoverOut {
 mod tests {
     use std::time::Duration;
 
-    use review_testkit::{Scenario, TreeEnt, coverage_shared_dirs, tree_scenario, with_timeout};
+    use review_testkit::{Scenario, TreeEnt, test_links_shared_dirs, tree_scenario, with_timeout};
 
-    use super::super::coverage_rules::{Rel, python_candidates, rust_candidates};
     use super::super::graph::{EdgeKind, NodeKind};
+    use super::super::test_links_rules::{Rel, python_candidates, rust_candidates};
     use super::*;
     use crate::{Model, Options, build_model};
 
@@ -1010,9 +1010,9 @@ mod tests {
             .iter()
             .find(|f| f.new_path.as_deref() == Some(path))
             .unwrap_or_else(|| panic!("no file {path}"));
-        f.coverage
+        f.test_links
             .as_ref()
-            .unwrap_or_else(|| panic!("{path} has no coverage"))
+            .unwrap_or_else(|| panic!("{path} has no test_links"))
             .incomplete
             .iter()
             .map(String::as_str)
@@ -1023,7 +1023,7 @@ mod tests {
         m.files
             .iter()
             .find(|f| f.new_path.as_deref() == Some(path))
-            .and_then(|f| f.coverage.as_ref())
+            .and_then(|f| f.test_links.as_ref())
             .map_or(usize::MAX, |c| c.links)
     }
 
@@ -1183,7 +1183,7 @@ mod tests {
     }
 
     #[test]
-    fn the_node_cap_sets_coverage_edges() {
+    fn the_node_cap_sets_test_link_edges() {
         let s = three_tests();
         let free = model_of(&s);
         assert_eq!(
@@ -1205,7 +1205,7 @@ mod tests {
         // The first two in the order of the paths; the third has no node, and so
         // none of its edges.
         assert_eq!(nodes.len(), 2, "{nodes:?}");
-        assert_eq!(m.graph.incomplete, ["coverage_edges"]);
+        assert_eq!(m.graph.incomplete, ["test_link_edges"]);
         let covers: Vec<_> = m
             .edges
             .iter()
@@ -1227,7 +1227,7 @@ mod tests {
     }
 
     #[test]
-    fn the_edge_cap_sets_coverage_edges() {
+    fn the_edge_cap_sets_test_link_edges() {
         let s = three_tests();
         COVER_EDGES.with(|c| c.set(3));
         let m = model_of(&s);
@@ -1243,7 +1243,7 @@ mod tests {
             m.nodes.iter().filter(|n| n.kind == NodeKind::Test).count(),
             2
         );
-        assert_eq!(m.graph.incomplete, ["coverage_edges"]);
+        assert_eq!(m.graph.incomplete, ["test_link_edges"]);
         assert_eq!(links(&m, "src/a.rs"), 2);
         assert_eq!(
             incomplete(&m, "src/a.rs"),
@@ -1256,7 +1256,7 @@ mod tests {
     /// directories name them.
     #[test]
     fn a_1000_directory_tree_shared_is_read_once() {
-        let s = coverage_shared_dirs(1000, OLD.as_bytes(), NEW.as_bytes(), TEST.as_bytes());
+        let s = test_links_shared_dirs(1000, OLD.as_bytes(), NEW.as_bytes(), TEST.as_bytes());
         // Measured: under a minute in a debug build; the limit is far above.
         let (m, listed) = with_timeout(Duration::from_secs(600), "1,000 directories", move || {
             LISTINGS.with(|c| c.set(0));
@@ -1268,7 +1268,7 @@ mod tests {
         assert!(
             m.files
                 .iter()
-                .all(|f| f.coverage.as_ref().is_some_and(|c| c.links == 1))
+                .all(|f| f.test_links.as_ref().is_some_and(|c| c.links == 1))
         );
         assert_eq!(
             m.nodes.iter().filter(|n| n.kind == NodeKind::Test).count(),

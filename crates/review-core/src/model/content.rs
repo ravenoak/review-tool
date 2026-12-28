@@ -12,7 +12,9 @@ use crate::config::{ascii_fold_map, trim_leading_slashes};
 ///
 /// The variants are in the order of R46's precedence, except that `Code` is the
 /// default and comes last.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ContentKind {
     Governance,
@@ -22,6 +24,21 @@ pub enum ContentKind {
     Lockfile,
     Prose,
     Code,
+}
+
+#[cfg(test)]
+impl ContentKind {
+    /// Every variant, for the schema tests (Task 46). `schema::tests` checks
+    /// the list against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[ContentKind] = &[
+        ContentKind::Governance,
+        ContentKind::Test,
+        ContentKind::Config,
+        ContentKind::Generated,
+        ContentKind::Lockfile,
+        ContentKind::Prose,
+        ContentKind::Code,
+    ];
 }
 
 /// The built-in lockfile names: the `t3` list of `builtin.toml`. A test keeps

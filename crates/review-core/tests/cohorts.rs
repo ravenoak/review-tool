@@ -757,7 +757,7 @@ fn a_model_with_cohorts_passes_check() {
         ("moved_items", review_testkit::moved_items()),
         ("symbols", review_testkit::symbols()),
         ("uses", review_testkit::uses()),
-        ("coverage", review_testkit::coverage()),
+        ("test_links", review_testkit::test_links()),
     ] {
         let m = checked(&s);
         assert!(!m.cohorts.is_empty(), "{name}");

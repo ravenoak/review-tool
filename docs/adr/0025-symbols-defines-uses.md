@@ -91,7 +91,7 @@ Three new codes and four widened ones. See ADR 0017, Update of M1.5b, and below.
 | `MAX_DIR_ENTRIES` (reused), `MAX_SCAN_ENTRIES_TOTAL` | 65,536 entries in a directory, 1,048,576 in all (16 directories of the cap) | The shared tree pass of ADR 0024. The total also bounds the retained candidate names (about 70 MB). `dir_entries`. |
 | Verifier: edges | the M1.5a cap, plus `min(symbol nodes * hunks, 100,000)` for `defines` and `min(symbol nodes * 64, 100,000)` for `uses` | Each count is read before the list it measures. |
 | Verifier: symbol nodes | 20,000 of each kind, and `2 * 20,000 + 8 * hunks` nodes before any is counted | `graph_symbol`, `graph_doc`. |
-| Verifier: name and path hex | 512 digits for a name, 8,192 bytes for a path (twice `MAX_PATH_BYTES`), before any decode | A hostile model must not allocate by its own length. |
+| Verifier: name and path hex | 512 digits for a name, 8,192 bytes for a path (16,384 hex digits, twice `MAX_PATH_BYTES`), before any decode | A hostile model must not allocate by its own length. The bound is not `MAX_PATH_BYTES`: a doc node is named for its directory, so it can be 8 bytes longer than the longest changed path (#123, M1.7). A test node is bound tighter, to `MAX_PATH_BYTES` of path (ADR 0026). |
 | Verifier: id search | 200,000 hashes in all | The ordinal is not in the node, so the check searches for it. The ids it did not reach are left to the recompute, and the model is not refused for it. |
 | Verifier: text scan | 256 MiB in all | `graph_uses_text`. Past it the model is refused, because the check cannot say the spans are right. |
 
@@ -140,6 +140,8 @@ Risks:
 - Most edges are `inferred`. A reviewer who reads only `approximate` edges sees few of them.
 - The uncalibrated numbers (16, 64, 2,000,000, 100,000) are bounds and not measured optima. Issue #99 asks for the real counts.
 - The scan reads up to 64 MiB and parses up to the shared 8 MiB for each model, and `check` builds the model twice.
+
+Update (M1.7, #123): the verifier bound on the path of a `doc` or symbol node is 8,192 bytes of path (16,384 hex digits), twice `MAX_PATH_BYTES`. It is not tightened to `MAX_PATH_BYTES`, as the bound of a test node was in M1.5c, because a doc path can be longer than any changed path: it is the path of a directory that is a parent of a changed path, plus `/AGENTS.md` or `/CLAUDE.md`, at most `MAX_PATH_BYTES + 8` bytes. A test in `governs.rs` builds that model and passes `check`. Symbol nodes are at most `MAX_PATH_BYTES` and share the looser bound.
 
 ## Undo
 Stop emitting symbol nodes, `defines` and `uses`, drop the three verifier codes and the 13 incomplete codes, and remove the three `Options` fields. Each decision names its own undo above (mark every `defines` `approximate`, count `defines` in the per-node bound, skip the unchanged scan and say `uses_scope`).

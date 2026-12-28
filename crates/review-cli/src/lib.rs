@@ -1,6 +1,7 @@
-//! The command line of review-tool: `model`, `raw` and `check`.
+//! The command line of review-tool: `model`, `raw`, `check` and `schema`.
 //!
-//! stdout is the data stream: the model JSON, the raw diff or the check line.
+//! stdout is the data stream: the model JSON, the raw diff, the check line or
+//! the schema.
 //! Nothing is printed there until the model is built (and, for `check`,
 //! verified). stderr gets the provenance line (ADR 0010) once the model is
 //! built, then any error. Every line on either stream is escaped once (I3):
@@ -17,7 +18,7 @@ use std::path::Path;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, FromArgMatches};
 use review_core::model::Reason;
-use review_core::{Error, GLOB_WORK_EXCEEDED, Model, Options, build_model};
+use review_core::{Error, GLOB_WORK_EXCEEDED, Model, Options, build_model, model_schema};
 
 mod args;
 mod exit;
@@ -122,6 +123,13 @@ fn execute(
             (revs, rules.rules.as_deref())
         }
         Command::Raw { revs } => (revs, None),
+        // The schema is a function of the types: no repository, no model, no
+        // provenance line, no input.
+        Command::Schema => {
+            out.write_all(model_schema().as_bytes())
+                .map_err(Stop::write)?;
+            return out.flush().map_err(Stop::write);
+        }
     };
     let model = build_model(&revs.repo, &revs.base, &revs.head, rules, opts)?;
     report(err, "", &provenance(&model));
@@ -149,6 +157,8 @@ fn execute(
             out.flush().map_err(Stop::write)?;
             return finish_raw(missing);
         }
+        // Printed above, before any model was built.
+        Command::Schema => return Ok(()),
         Command::Check { .. } => {
             verify(&revs.repo, &model, opts)?;
             format!(
@@ -568,6 +578,34 @@ mod tests {
                     "{cmd} {kind:?}: {err}"
                 );
             }
+        }
+    }
+
+    /// `schema` writes with the same neutral text as the other commands (#24): a
+    /// closed pipe is quiet, with exit 2, and another write error is not blamed
+    /// on git. It builds no model, so nothing else is printed.
+    #[test]
+    fn a_failed_write_of_the_schema_has_neutral_wording() {
+        for (kind, quiet) in [
+            (std::io::ErrorKind::BrokenPipe, true),
+            (std::io::ErrorKind::PermissionDenied, false),
+        ] {
+            let args = vec![OsString::from("review-tool"), OsString::from("schema")];
+            let ok = |_: &Path, _: &Model, _: &Options| -> Result<(), Error> { Ok(()) };
+            let mut err = Vec::new();
+            let code = run_with(args, &mut Broken(kind), &mut err, &ok);
+            let err = String::from_utf8(err).expect("stderr is UTF-8");
+            assert_eq!(code, 2, "{kind:?}: {err}");
+            assert!(!err.contains("git:"), "{kind:?}: {err}");
+            assert_eq!(
+                err,
+                if quiet {
+                    ""
+                } else {
+                    "error: cannot write the output: the reader is gone\n"
+                },
+                "{kind:?}"
+            );
         }
     }
 

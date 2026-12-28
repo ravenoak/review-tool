@@ -1,0 +1,772 @@
+---
+source: crates/review-cli/tests/cli.rs
+expression: out.stdout_text()
+---
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Model",
+  "description": "The review model: a pure function of the two commits, the rules commit and\nthe analyzer version (ADR 0012).",
+  "type": "object",
+  "properties": {
+    "analyzer_version": {
+      "type": "string"
+    },
+    "cohorts": {
+      "description": "The cohorts (R88 to R90): every hunk is in exactly one, and the list is in\nthe order of R89. Always present.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Cohort"
+      }
+    },
+    "config": {
+      "$ref": "#/$defs/Config"
+    },
+    "edges": {
+      "description": "The edges (R68, R69), sorted by (kind rank, from, to).",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Edge"
+      }
+    },
+    "files": {
+      "description": "Sorted by path bytes.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ModelFile"
+      }
+    },
+    "graph": {
+      "description": "What the graph did not finish (R73).",
+      "$ref": "#/$defs/Graph"
+    },
+    "hunks": {
+      "description": "Sorted by (file, old_start). Every file has at least one.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ModelHunk"
+      }
+    },
+    "nodes": {
+      "description": "The nodes that are not hunks (R68), sorted by (kind, id). Empty when\nnothing relates.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Node"
+      }
+    },
+    "not_analyzed": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/NotAnalyzed"
+      }
+    },
+    "revisions": {
+      "$ref": "#/$defs/Revisions"
+    },
+    "rules": {
+      "$ref": "#/$defs/Rules"
+    },
+    "schema_version": {
+      "type": "integer",
+      "const": 1,
+      "minimum": 0
+    }
+  },
+  "required": [
+    "schema_version",
+    "analyzer_version",
+    "revisions",
+    "rules",
+    "config",
+    "files",
+    "hunks",
+    "cohorts",
+    "nodes",
+    "edges",
+    "graph",
+    "not_analyzed"
+  ],
+  "$defs": {
+    "ChangeKind": {
+      "description": "What kind of change a hunk is (ADR 0011, ADR 0023). `edit` and `renamed` come\nfrom the file's own fields (`change_kind_of`). `moved`, `whitespace_only` and\n`mechanical` are labels on an eligible hunk with lines (R61 to R65): a\nstatement about bytes, proved by the engine and checked again by the\nrecompute. A kind never hides a hunk, and nothing collapses in M1 (P4).",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "edit",
+            "renamed"
+          ]
+        },
+        {
+          "description": "A pure removal and a pure insertion of the same whole definitions (R64).",
+          "type": "string",
+          "const": "moved"
+        },
+        {
+          "description": "Rust only: the tokens on both sides are equal (R63).",
+          "type": "string",
+          "const": "whitespace_only"
+        },
+        {
+          "description": "One of at least three hunks with the same removed and added text (R65).",
+          "type": "string",
+          "const": "mechanical"
+        }
+      ]
+    },
+    "Cohort": {
+      "description": "One cohort (R90): hunks that relate by a join edge or one changed symbol.\n`hunks` are the member hunk ids, ascending as bytes. The fields serialize in\nthe order declared here.",
+      "type": "object",
+      "properties": {
+        "hunks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "hunks"
+      ]
+    },
+    "Config": {
+      "description": "The config file in the rules commit (ADR 0020).",
+      "type": "object",
+      "properties": {
+        "error": {
+          "description": "Why the config at the rules commit is not applied although it exists\n(R42): one of the codes of `ConfigError` (`parse_error`,\n`unknown_version`, `unknown_key`, `invalid_glob`, `negated_glob`,\n`too_many_globs`), or `glob_work_exceeded` (R44). For a config code,\n`source` is then `\"builtin\"` and `oid` still names the file. For\n`glob_work_exceeded` the source is unchanged (`\"rules\"` if the config\nwas applied): its globs classified the files before the budget ran out,\nand every later file is `t0`. Absent when there is no error; `too_large`\nstays in `reason` (R26).",
+          "type": "string"
+        },
+        "oid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why the config was not used although the rules commit has one. Only\n`too_large` today: the config blob is over `max_blob_bytes`, and\n`source` is then `\"builtin\"`. Absent from the JSON otherwise (R26).",
+          "$ref": "#/$defs/Reason"
+        },
+        "source": {
+          "description": "`\"rules\"` if the rules commit has the file (whether `--rules` was explicit\nor defaulted to `base`), else `\"builtin\"`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source",
+        "path",
+        "oid"
+      ]
+    },
+    "ContentKind": {
+      "description": "What a file is, one value per hunk (the first axis of ADR 0011 is the change\nkind, this is the second). It is a label and a sort position: it never hides\na hunk and never changes a tier (R47).\n\nThe variants are in the order of R46's precedence, except that `Code` is the\ndefault and comes last.",
+      "type": "string",
+      "enum": [
+        "governance",
+        "test",
+        "config",
+        "generated",
+        "lockfile",
+        "prose",
+        "code"
+      ]
+    },
+    "DocState": {
+      "description": "The state of a node. A `doc` node is `unchanged`, `modified` or `deleted`\n(R72): whether its file changed in the diff. A symbol node is `added`,\n`modified` or `removed` when it is a changed symbol and `unchanged` when it\nis an affected one (R77). The name is the M1.5a one, kept so the doc tests\nkeep reading it.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "unchanged",
+            "modified",
+            "deleted"
+          ]
+        },
+        {
+          "description": "A changed symbol that is new (R76). Symbol nodes only.",
+          "type": "string",
+          "const": "added"
+        },
+        {
+          "description": "A changed symbol that is gone (R76). Symbol nodes only.",
+          "type": "string",
+          "const": "removed"
+        }
+      ]
+    },
+    "Edge": {
+      "description": "A fact that relates two nodes. Build one with `Edge::new`:\n`non_exhaustive` stops a struct literal in another crate. The fields\nserialize in the order declared here, and `scope` is left out when `None`.",
+      "type": "object",
+      "properties": {
+        "evidence": {
+          "description": "At most 64 spans.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Span"
+          }
+        },
+        "evidence_total": {
+          "description": "The exact number of evidence items before the cap.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "from": {
+          "description": "A hunk id, or a node id for the doc of a `governs` edge.",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/EdgeKind"
+        },
+        "provenance": {
+          "$ref": "#/$defs/Provenance"
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "to": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "from",
+        "to",
+        "provenance",
+        "evidence",
+        "evidence_total"
+      ]
+    },
+    "EdgeKind": {
+      "description": "The kind of an edge. The variants are declared in rank order (R68), so the\nderived order is the sort order.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "moved_from",
+            "same_edit_as",
+            "deviates_from",
+            "governs"
+          ]
+        },
+        {
+          "description": "A hunk to a changed symbol it lies on (R77).",
+          "type": "string",
+          "const": "defines"
+        },
+        {
+          "description": "A symbol to a changed symbol it mentions (R78). No stage emits it yet.",
+          "type": "string",
+          "const": "uses"
+        },
+        {
+          "description": "A test node to a hunk of the source file it may cover (R82). Never\ncalled \"covers\": it says a name or an import points at the file.",
+          "type": "string",
+          "const": "likely_covers"
+        }
+      ]
+    },
+    "Flag": {
+      "description": "An attention flag. A flag only adds attention (P4): it changes no tier, no\ncontent kind and no visibility except that it is shown.\n\nThe variants are declared in the order of their JSON names, so the derived\n`Ord` is the name order and `flags` sorted by `Ord` is sorted by name.\n`flag_declaration_order_is_name_order` pins that. M1.1 emits `ConfigError`\nand `RulesChanged`; M1.2 adds the other five.",
+      "type": "string",
+      "enum": [
+        "bidi",
+        "claims_generated",
+        "config_error",
+        "control",
+        "lockfile_new_source",
+        "rules_changed",
+        "zero_width"
+      ]
+    },
+    "Graph": {
+      "description": "The part of the graph the engine did not finish (R73). The codes are sorted\nand have no repeats.",
+      "type": "object",
+      "properties": {
+        "incomplete": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "incomplete"
+      ]
+    },
+    "Language": {
+      "description": "A language the parse step has a grammar for.",
+      "type": "string",
+      "enum": [
+        "python",
+        "rust"
+      ]
+    },
+    "ModelFile": {
+      "description": "One changed file. Paths are `escape_text` of the raw bytes, so the JSON is\nvalid text whatever the name holds. The `_bytes_hex` fields carry the exact\nbytes (lowercase hex), for tools that must open the file or compare raw\nnames: the escaped form is for people.",
+      "type": "object",
+      "properties": {
+        "new_mode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "new_oid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "new_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "new_path_bytes_hex": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "old_mode": {
+          "description": "Git file modes in octal, such as `\"100644\"`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "old_oid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "old_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "old_path_bytes_hex": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "similarity_percent": {
+          "description": "100 for an exact rename, the whole-number similarity for a fuzzy one,\nabsent for every other status.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "status": {
+          "description": "`added`, `deleted`, `modified`, `renamed`, `copied` or `type_change`.",
+          "type": "string"
+        },
+        "test_links": {
+          "description": "Which tiers of the test-links stage ran for this file, and what they\ncould not do (R83). It is not line coverage. Only a Rust or Python\nsource file has it. Absent from the JSON otherwise, so every\nother entry is byte-identical to before.",
+          "$ref": "#/$defs/TestLinks"
+        }
+      },
+      "required": [
+        "status",
+        "old_path",
+        "new_path",
+        "old_path_bytes_hex",
+        "new_path_bytes_hex",
+        "old_mode",
+        "new_mode",
+        "old_oid",
+        "new_oid",
+        "similarity_percent"
+      ]
+    },
+    "ModelHunk": {
+      "description": "One hunk. Line numbers are 0-based offsets and counts. A hunk with no lines\nis all zeros (a pure rename, a mode change, a file that is not analyzed).",
+      "type": "object",
+      "properties": {
+        "change_kind": {
+          "$ref": "#/$defs/ChangeKind"
+        },
+        "confidence_milli": {
+          "description": "0 to 1000, on `mechanical` hunks only (R65). Absent from the JSON\notherwise, so a model without that kind has the same output as before.",
+          "type": "integer",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "content_kind": {
+          "$ref": "#/$defs/ContentKind"
+        },
+        "file": {
+          "description": "Index into `files`.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "flags": {
+          "description": "Attention flags (`bidi`, `claims_generated`, `config_error`, `control`,\n`lockfile_new_source`, `rules_changed`, `zero_width`), sorted by name and\nwithout repeats. They only add attention (P4).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Flag"
+          }
+        },
+        "id": {
+          "type": "string"
+        },
+        "new_len": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "new_start": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "old_len": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "old_start": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tier": {
+          "description": "The tier of the file the hunk belongs to (R40, R43, R44): the higher\ntier of its old and new path, computed once per file.",
+          "$ref": "#/$defs/Tier"
+        }
+      },
+      "required": [
+        "id",
+        "fingerprint",
+        "file",
+        "old_start",
+        "old_len",
+        "new_start",
+        "new_len",
+        "change_kind",
+        "content_kind",
+        "tier",
+        "flags"
+      ]
+    },
+    "Node": {
+      "description": "A node that is not a hunk. The fields serialize in the order declared here.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "Lowercase hex SHA-256 from `doc_id` or `symbol_id`.",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/NodeKind"
+        },
+        "lang": {
+          "$ref": "#/$defs/Language"
+        },
+        "len": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "name": {
+          "description": "`escape_text` of the name bytes.",
+          "type": "string"
+        },
+        "name_bytes_hex": {
+          "description": "The exact name bytes, lowercase hex.",
+          "type": "string"
+        },
+        "path": {
+          "description": "`escape_text` of the path bytes.",
+          "type": "string"
+        },
+        "path_bytes_hex": {
+          "description": "The exact path bytes, lowercase hex.",
+          "type": "string"
+        },
+        "side": {
+          "description": "The side of the file the symbol is on: `new`, or `old` for a removed one.",
+          "$ref": "#/$defs/SpanSide"
+        },
+        "start": {
+          "description": "The 0-based line offset and the line count of the definition on `side`.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "state": {
+          "$ref": "#/$defs/DocState"
+        },
+        "symbol_kind": {
+          "$ref": "#/$defs/SymKind"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "path",
+        "path_bytes_hex",
+        "state"
+      ]
+    },
+    "NodeKind": {
+      "description": "The kind of a node other than a hunk, in the order of the rank that sorts\nthem (R77, R82): `doc` 0, `changed_symbol` 1, `affected_symbol` 2, `test` 3.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "doc",
+            "changed_symbol",
+            "affected_symbol"
+          ]
+        },
+        {
+          "description": "A test file, or the in-file tests of a source file (R82). Its JSON is\nthe one of a `doc` node: `state` is `unchanged`, `modified` or `added`.",
+          "type": "string",
+          "const": "test"
+        }
+      ]
+    },
+    "NotAnalyzed": {
+      "description": "One file that is not fully analyzed, and why. The fields serialize in the\norder they are declared here: `file`, `path`, `path_bytes_hex`, `reason`.\nThe list is sorted by the raw path bytes, then by reason.",
+      "type": "object",
+      "properties": {
+        "file": {
+          "description": "Index into `files`: the join key. The escaped `path` is for people.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "path": {
+          "description": "`escape_text` of the path that names the file: the new path, else the\nold one.",
+          "type": "string"
+        },
+        "path_bytes_hex": {
+          "description": "The exact bytes of that path, lowercase hex. It equals the file's\n`new_path_bytes_hex`, else its `old_path_bytes_hex`.",
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/Reason"
+        }
+      },
+      "required": [
+        "file",
+        "path",
+        "path_bytes_hex",
+        "reason"
+      ]
+    },
+    "Provenance": {
+      "description": "How an edge is known. There is no default (R69).",
+      "type": "string",
+      "enum": [
+        "deterministic",
+        "approximate",
+        "inferred"
+      ]
+    },
+    "Reason": {
+      "description": "Why a file is not fully analyzed.\n\nA file listed in `not_analyzed` has exactly one zero-line hunk, with five\nexceptions (R27, R59): `NonUtf8`, `RenameLimitExceeded`,\n`UnsupportedLanguage`, `ParseError` and `ParseBudgetExceeded` are notes, not\ndegradations. A file with any of them keeps its line hunks (a file that\nchanged has them, and one that did not has the zero-line hunk). So\n\"listed\" does not mean \"one zero-line hunk\". None of the five excuses a file\nthat has no line hunks.\n\n`max_hunks` bounds line hunks only. Zero-line hunks are one per file that\nhas no line hunks, and are not counted against it.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "binary",
+            "submodule",
+            "symlink",
+            "too_large",
+            "lfs_pointer",
+            "hunk_cap_exceeded"
+          ]
+        },
+        {
+          "description": "The text has a byte that is not UTF-8. It still gets its line hunks.",
+          "type": "string",
+          "const": "non_utf8"
+        },
+        {
+          "description": "The rename search was cut short, so this added or deleted file may be\nhalf of a rename that was not found. It keeps its line hunks.",
+          "type": "string",
+          "const": "rename_limit_exceeded"
+        },
+        {
+          "description": "The total bytes the line diff may read in one model were spent\n(`Options::max_total_diff_bytes`). Like `HunkCapExceeded`: the file\ndegrades to one zero-line unit.",
+          "type": "string",
+          "const": "diff_budget_exceeded"
+        },
+        {
+          "description": "A tree entry in the diff lies about its object (R34): a file mode that\nnames a tree (or any object that is not a blob), or a directory mode\nthat names a blob. The object is never read. The file degrades to one\nzero-line unit and the rest of the model is built.",
+          "type": "string",
+          "const": "bad_object"
+        },
+        {
+          "description": "The total lines the line diffs may read in one model were spent\n(`Options::max_total_diff_lines`, R36). Like `DiffBudgetExceeded`: the\nfile degrades to one zero-line unit. The byte budget is checked first.",
+          "type": "string",
+          "const": "diff_work_exceeded"
+        },
+        {
+          "description": "A file of content kind `code` or `test` with line hunks, valid UTF-8 and\nno grammar (R58). A note: the file keeps its line hunks (R59).",
+          "type": "string",
+          "const": "unsupported_language"
+        },
+        {
+          "description": "A Python or Rust file whose old or new side does not parse (R55): the\ngrammar found an error, or its recovery rule stopped the parse. A note:\nthe file keeps its line hunks (R59).",
+          "type": "string",
+          "const": "parse_error"
+        },
+        {
+          "description": "The parse of a Python or Rust file was cut off by a bound (R54, R56): the\nbytes served, the callbacks, a side over the 1 MiB parse cap, or\n`Options::max_total_parse_bytes`. A note:\nthe file keeps its line hunks (R59).",
+          "type": "string",
+          "const": "parse_budget_exceeded"
+        }
+      ]
+    },
+    "Revisions": {
+      "description": "The revisions the model is a function of, as full lowercase hex ids.",
+      "type": "object",
+      "properties": {
+        "base": {
+          "type": "string"
+        },
+        "head": {
+          "type": "string"
+        },
+        "merge_base": {
+          "description": "The left side of the diff: the merge base of `base` and `head`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "base",
+        "head",
+        "merge_base"
+      ]
+    },
+    "Rules": {
+      "description": "Where the rules came from (ADR 0010, R41).",
+      "type": "object",
+      "properties": {
+        "explicit": {
+          "description": "True if the caller named the rules commit, false if it defaulted to `base`.",
+          "type": "boolean"
+        },
+        "oids": {
+          "description": "The rule-source commit ids, without repeats, in this order: the rules\ncommit, the merge base, and the `base` commit when `explicit` is true.\nThe first gives the full rule set and the others add `t0` globs only.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "explicit",
+        "oids"
+      ]
+    },
+    "Scope": {
+      "description": "Why a doc governs a hunk (R72). Present on `governs` edges only.",
+      "type": "string",
+      "enum": [
+        "directory",
+        "glob"
+      ]
+    },
+    "Span": {
+      "description": "A run of lines of one side of one file: 0-based start and a count, like a\nhunk.",
+      "type": "object",
+      "properties": {
+        "file": {
+          "description": "Index into `files`.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "len": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "side": {
+          "$ref": "#/$defs/SpanSide"
+        },
+        "start": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "file",
+        "side",
+        "start",
+        "len"
+      ]
+    },
+    "SpanSide": {
+      "description": "Which side of a file a span is on.",
+      "type": "string",
+      "enum": [
+        "old",
+        "new"
+      ]
+    },
+    "SymKind": {
+      "description": "What a definition is (R75, R77). It serializes as the `symbol_kind` of a\nsymbol node.",
+      "type": "string",
+      "enum": [
+        "function",
+        "struct",
+        "enum",
+        "union",
+        "trait",
+        "type",
+        "const",
+        "static",
+        "macro",
+        "module",
+        "class"
+      ]
+    },
+    "TestLinks": {
+      "description": "What the test-links stage checked for one source file, and what it could not\ndo (R83). It says how far the search for tests went. It is not line\ncoverage. `checked` and `incomplete` are sorted and have no repeats, and each\nentry is in the closed set below. `links` is the number of test nodes linked\nto a hunk of the file, at most 16.",
+      "type": "object",
+      "properties": {
+        "checked": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "incomplete": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "links": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "checked",
+        "incomplete",
+        "links"
+      ]
+    },
+    "Tier": {
+      "description": "How much attention a path needs: `T0` the most, `T3` the least (R40).\n`T0 < T1 < T2 < T3`, so the smaller value is the higher tier.",
+      "type": "string",
+      "enum": [
+        "t0",
+        "t1",
+        "t2",
+        "t3"
+      ]
+    }
+  }
+}

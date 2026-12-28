@@ -64,6 +64,14 @@ tasks:
         diff -u crates/review-core/src/text_tables.rs "$T/text_tables.rs"
         echo "unicode: text_tables.rs matches the pinned Unicode data"
 
+  corpus:
+    desc: Run the local corpus (owner machine only; reads ~/.config/review-tool/corpus.toml)
+    # NOT part of `task ci`, and no hosted workflow runs it. `task corpus -- PATH` reads
+    # another manifest. It prints a label and `ok` or `FAILED <code>` for each change and
+    # nothing else (ADR 0029).
+    cmds:
+      - cargo run --release -q -p review-testkit --bin corpus -- {{.CLI_ARGS}}
+
   privacy:
     desc: Local only. Scan tracked file names and contents and branch commit messages for private names
     cmds:

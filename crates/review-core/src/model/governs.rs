@@ -656,6 +656,34 @@ mod tests {
         )
     }
 
+    /// A doc is named for the directory it sits in, so its path can be longer
+    /// than the longest changed path (#123): the file is `MAX_PATH_BYTES` long
+    /// and the `AGENTS.md` of its directory is 8 bytes longer. The verifier
+    /// bound on a node path is 8,192 bytes (graph_checks `MAX_NODE_PATH_BYTES`),
+    /// not `MAX_PATH_BYTES`, for this reason. A bound of `MAX_PATH_BYTES` would
+    /// refuse this honest model.
+    #[test]
+    fn a_doc_path_can_be_8_bytes_longer_than_the_longest_changed_path() {
+        use crate::changes::MAX_PATH_BYTES;
+        use crate::model::graph::NodeKind;
+        // 1,024 directories (the depth limit): one of two bytes and 1,023 of three,
+        // so the directory is 4,094 bytes and the file under it is 4,096.
+        let dir = format!("dd/{}", ["ddd"; 1023].join("/"));
+        let f = format!("{dir}/f").into_bytes();
+        let doc = format!("{dir}/AGENTS.md").into_bytes();
+        assert_eq!(f.len(), MAX_PATH_BYTES);
+        let s = tree_scenario(
+            &[(&doc, RULES), (&f, TreeEnt::File(b"one\n"))],
+            &[(&f, Some(TreeEnt::File(b"one\ntwo\n")))],
+        );
+        let (_, m) = reads_of(&s);
+        let nodes: Vec<_> = m.nodes.iter().filter(|n| n.kind == NodeKind::Doc).collect();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].path.len(), MAX_PATH_BYTES + 8);
+        check_conservation(s.repo.path(), &m, &Options::default())
+            .unwrap_or_else(|e| panic!("check_conservation: {e}"));
+    }
+
     fn reads_of(s: &Scenario) -> (usize, crate::Model) {
         TREE_READS.with(|c| c.set(0));
         let m = build_model(s.repo.path(), &s.base, &s.head, None, &Options::default())
