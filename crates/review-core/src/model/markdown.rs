@@ -18,7 +18,13 @@
 //!   parsed. The parse is cancelled after `len / 64 + 1024` calls of the cancel
 //!   callback (a real document needs at most 4.1 per KiB, the worst input found
 //!   70). The walk stops after `4 * len + 4096` nodes (2.5 per byte is the most
-//!   found). The cancel bounds time. Only the side cap bounds memory.
+//!   found). The cancel bounds time, and only best-effort: comrak asks it between
+//!   steps (a line, an inline or a node, every 256 of them) and does not enforce
+//!   it inside one step (upstream issue 886), so one step can run past the budget.
+//!   The side cap is the hard bound, on memory (cancelling frees little: most of
+//!   it is allocated before the budget is spent) and on the time of one step.
+//!   The hostile matrix of spike A is pinned in the tests at the side cap, by
+//!   counters only. Rerun it on every comrak bump.
 //! * **No recursion (R60).** A block quote has no depth limit (`>` repeated
 //!   500,000 times is 500,000 deep). The walk is `traverse()` with a heading stack
 //!   and a container stack in `Vec`s, and never recurses over comrak nodes.
@@ -1088,6 +1094,230 @@ mod tests {
             assert!(sum <= text.len(), "{sum} bytes of ranges in {}", text.len());
             let nest: usize = doc.blocks.iter().map(|b| b.containers.len()).sum();
             assert!(nest <= text.len(), "{nest} containers in {}", text.len());
+        }
+    }
+
+    // ---- the hostile matrix of spike A, at the side cap -------------------
+    //
+    // Counters only (I5): the calls of the cancel callback and the nodes of the
+    // walk. The cancel is best-effort inside one comrak step (upstream issue 886),
+    // so these inputs pin what the shipped budget does with each shape that the
+    // spike found expensive: the verdict, the calls and the node count.
+
+    /// `unit` repeated and cut at `len` bytes (the units are ASCII).
+    fn rep(unit: &str, len: usize) -> String {
+        let mut s = unit.repeat(len / unit.len() + 1);
+        s.truncate(len);
+        s
+    }
+
+    /// `head`, then `unit` repeated, cut at `len` bytes.
+    fn head_rep(head: &str, unit: &str, len: usize) -> String {
+        let mut s = head.to_string();
+        s.push_str(&unit.repeat(len / unit.len() + 1));
+        s.truncate(len);
+        s
+    }
+
+    /// Parse `text` of exactly the side cap under the shipped limits and check
+    /// the counters. Returns the calls and, for an `Ok`, the document.
+    fn hostile(name: &str, text: &str, cancelled: bool) -> (u64, Option<MdDoc>) {
+        assert_eq!(
+            text.len(),
+            MAX_MARKDOWN_SIDE_BYTES,
+            "{name}: built at the cap"
+        );
+        let limits = Limits::for_len(text.len());
+        let (calls, r) = run(text, limits);
+        assert!(
+            calls <= text.len() as u64 / 64 + 1025,
+            "{name}: {calls} calls"
+        );
+        match r {
+            Ok(doc) => {
+                assert!(!cancelled, "{name}: expected a cancel, got {} calls", calls);
+                assert_eq!(doc.calls, calls, "{name}");
+                assert!(doc.nodes <= limits.nodes, "{name}: {} nodes", doc.nodes);
+                let sum: usize = doc.blocks.iter().map(|b| b.range.len()).sum();
+                assert!(sum <= text.len(), "{name}: {sum} bytes of ranges");
+                let nest: usize = doc.blocks.iter().map(|b| b.containers.len()).sum();
+                assert!(nest <= text.len(), "{name}: {nest} containers");
+                for b in &doc.blocks {
+                    assert!(text.get(b.range.clone()).is_some(), "{name}");
+                }
+                (calls, Some(doc))
+            }
+            Err(e) => {
+                assert!(cancelled, "{name}: expected a parse, got {e:?}");
+                assert_eq!(e, MdStop::Cancelled, "{name}");
+                assert_eq!(
+                    calls,
+                    limits.calls + 1,
+                    "{name}: stops at the first call over"
+                );
+                (calls, None)
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_tables_at_the_side_cap() {
+        let n = MAX_MARKDOWN_SIDE_BYTES;
+        let wide = |k: usize| format!("{}\n{}\n", "|a".repeat(k), "|-".repeat(k));
+        // `true`: the shipped budget cancels it. Every table above about 17 calls
+        // per KiB does.
+        let cases = [
+            // GHSA-7f8r: escaped pipes in a cell.
+            (
+                "escaped pipes in one cell",
+                head_rep("|a|\n|-|\n|", "\\|", n),
+                false,
+            ),
+            (
+                "escaped pipes in rows",
+                head_rep("|a|b|\n|-|-|\n", "|x\\|y\\|z|w|\n", n),
+                false,
+            ),
+            (
+                "many pipes in one row",
+                head_rep("|a|\n|-|\n", "|", n),
+                false,
+            ),
+            ("one wide row", head_rep("|a|b|\n|-|-|\n", "|x", n), false),
+            ("plain rows", head_rep("|a|b|\n|-|-|\n", "|x|y|\n", n), true),
+            ("3 columns, rows of x", short_row_table(n), true),
+            (
+                "1000 columns, rows of |x",
+                head_rep(&wide(1000), "|x\n", n),
+                true,
+            ),
+            (
+                "10 columns, rows of |x",
+                head_rep(&wide(10), "|x\n", n),
+                true,
+            ),
+            ("many small tables", rep("|a|\n|-|\n|b|\n\n", n), false),
+        ];
+        for (name, text, cancelled) in &cases {
+            hostile(name, text, *cancelled);
+        }
+    }
+
+    #[test]
+    fn hostile_autolink_shapes_at_the_side_cap() {
+        let n = MAX_MARKDOWN_SIDE_BYTES;
+        // Autolink is off (GHSA-xg9p): these are plain text.
+        let cases = [
+            ("angle autolinks", rep("<http://a> ", n), false),
+            (
+                "bare www and http",
+                rep("www.a.b http://c.d x@y.z ", n),
+                false,
+            ),
+            ("angle brackets", rep("<", n), false),
+            ("html tags", rep("<a>", n), false),
+            ("open comments", rep("<!--", n), false),
+        ];
+        for (name, text, cancelled) in &cases {
+            hostile(name, text, *cancelled);
+        }
+    }
+
+    #[test]
+    fn hostile_nested_emphasis_at_the_side_cap() {
+        let n = MAX_MARKDOWN_SIDE_BYTES;
+        let nest = |open: &str, close: &str| {
+            let k = n / (open.len() + close.len());
+            let mut s = open.repeat(k) + &close.repeat(k);
+            s.extend(std::iter::repeat_n(' ', n - s.len()));
+            s
+        };
+        let cases = [
+            ("nested emphasis", nest("*a ", "a* "), false),
+            ("nested strong", nest("**a ", "a** "), false),
+            ("nested images", nest("![a ", "](b) "), false),
+            ("nested brackets", nest("[", "]"), false),
+            ("star underscore", rep("*_", n), true),
+            ("emphasis pairs", rep("*a* ", n), true),
+            ("open links", rep("[a](", n), false),
+        ];
+        for (name, text, cancelled) in &cases {
+            hostile(name, text, *cancelled);
+        }
+    }
+
+    #[test]
+    fn hostile_quotes_and_lists_at_the_side_cap() {
+        let n = MAX_MARKDOWN_SIDE_BYTES;
+        let grow = {
+            let mut s = String::new();
+            let mut i = 0;
+            while s.len() < n {
+                s.push_str(&" ".repeat(i % 4000));
+                s.push_str("- x\n");
+                i += 2;
+            }
+            s.truncate(n);
+            s
+        };
+        let lazy = head_rep(&">".repeat(n / 4), "\na\n", n);
+        let cases = [
+            ("quotes of >", rep(">", n), true),
+            ("quotes of > and a space", rep("> ", n), false),
+            ("quote lines", rep("> a\n", n), false),
+            (
+                "1000 deep quote lines",
+                rep(&format!("{}\n", ">".repeat(1000)), n),
+                false,
+            ),
+            ("lazy continuation", lazy, true),
+            ("quote then list", rep("> - ", n), false),
+            ("list then quote", rep("- > ", n), false),
+            ("lists of -", rep("- ", n), false),
+            ("numbered lists", rep("1. ", n), false),
+            ("indent that grows", grow, false),
+            ("empty items", rep("-\n", n), true),
+            ("footnote bodies", rep("[^a]: ", n), false),
+        ];
+        for (name, text, cancelled) in &cases {
+            hostile(name, text, *cancelled);
+        }
+    }
+
+    #[test]
+    fn hostile_references_and_short_lines_at_the_side_cap() {
+        let n = MAX_MARKDOWN_SIDE_BYTES;
+        let defs = {
+            let mut s = String::new();
+            let mut i = 0;
+            while s.len() < n {
+                s.push_str(&format!("[a{i}]: /u\n"));
+                i += 1;
+            }
+            s.truncate(n);
+            s
+        };
+        let cases = [
+            ("link definitions", defs, false),
+            (
+                "uses of one definition",
+                head_rep("[a]: /u\n\n", "[a] ", n),
+                false,
+            ),
+            (
+                "footnote references",
+                head_rep("[^a]: x\n\n", "[^a]", n),
+                false,
+            ),
+            ("short lines", rep("a\n", n), true),
+            ("CRLF short lines", rep("a\r\n", n), false),
+            ("empty headings", rep("#\n", n), false),
+            ("backticks", rep("`", n), false),
+            ("one long line", rep("a", n), false),
+            ("NUL bytes", "\0".repeat(n), false),
+        ];
+        for (name, text, cancelled) in &cases {
+            hostile(name, text, *cancelled);
         }
     }
 
