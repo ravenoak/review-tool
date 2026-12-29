@@ -328,6 +328,9 @@ mod groups;
 pub(crate) mod items;
 pub(crate) mod kinds;
 pub(crate) mod language;
+// Read by the clause stage (M3.1, Task 50). Until then only the tests call it.
+#[allow(dead_code)]
+pub(crate) mod markdown;
 mod moves;
 mod not_analyzed;
 pub(crate) mod rules;

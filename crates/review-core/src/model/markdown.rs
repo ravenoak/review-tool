@@ -1,0 +1,802 @@
+//! Markdown blocks with byte ranges (M3.1, Task 48).
+//!
+//! RED stub: every function fails closed. The tests below say what the module
+//! must do.
+
+use std::ops::Range;
+
+/// The longest Markdown side that is parsed, in bytes.
+pub(crate) const MAX_MARKDOWN_SIDE_BYTES: usize = 512 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum BlockKind {
+    Heading,
+    Paragraph,
+    TableRow,
+    CodeBlock,
+    HtmlBlock,
+    LinkDefinition,
+    FrontMatter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Container {
+    ListItem,
+    BlockQuote,
+    FootnoteDefinition,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MdBlock {
+    pub kind: BlockKind,
+    pub containers: Vec<Container>,
+    pub heading_path: Vec<Range<usize>>,
+    pub range: Range<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MdDoc {
+    pub blocks: Vec<MdBlock>,
+    pub calls: u64,
+    pub nodes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MdStop {
+    SideTooLarge,
+    Cancelled,
+    NodeBudget,
+}
+
+/// The three bounds of one parse.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    side: usize,
+    calls: u64,
+    nodes: u64,
+}
+
+impl Limits {
+    fn for_len(len: usize) -> Limits {
+        let len = u64::try_from(len).unwrap_or(u64::MAX);
+        Limits {
+            side: MAX_MARKDOWN_SIDE_BYTES,
+            calls: (len / 64).saturating_add(1024),
+            nodes: len.saturating_mul(4).saturating_add(4096),
+        }
+    }
+}
+
+/// Byte offsets where each line starts.
+fn line_starts(_text: &str) -> Vec<usize> {
+    Vec::new()
+}
+
+/// A comrak position (1-based line, 1-based byte column, end inclusive) as a
+/// half-open byte range, or `None` if it is not a range of `text`.
+fn byte_range(
+    _text: &str,
+    _starts: &[usize],
+    _start: (usize, usize),
+    _end: (usize, usize),
+) -> Option<Range<usize>> {
+    None
+}
+
+/// Parse under `limits`. Returns the number of cancel calls with the result.
+fn run(_text: &str, _limits: Limits) -> (u64, Result<MdDoc, MdStop>) {
+    (0, Err(MdStop::Cancelled))
+}
+
+pub(crate) fn parse_markdown(text: &str) -> Result<MdDoc, MdStop> {
+    run(text, Limits::for_len(text.len())).1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    /// What a test reads of one block.
+    #[derive(Debug, PartialEq)]
+    struct Seen<'t> {
+        kind: BlockKind,
+        containers: Vec<Container>,
+        path: Vec<&'t str>,
+        text: &'t str,
+    }
+
+    fn seen(text: &str) -> Vec<Seen<'_>> {
+        let doc = parse_markdown(text).expect("parses");
+        doc.blocks
+            .iter()
+            .map(|b| Seen {
+                kind: b.kind,
+                containers: b.containers.clone(),
+                path: b
+                    .heading_path
+                    .iter()
+                    .map(|r| text.get(r.clone()).expect("heading range slices"))
+                    .collect(),
+                text: text.get(b.range.clone()).expect("block range slices"),
+            })
+            .collect()
+    }
+
+    /// Kind and text of each block.
+    fn kt(text: &str) -> Vec<(BlockKind, &str)> {
+        seen(text).into_iter().map(|s| (s.kind, s.text)).collect()
+    }
+
+    fn on_stack<R: Send + 'static>(
+        name: &str,
+        kib: usize,
+        f: impl FnOnce() -> R + Send + 'static,
+    ) -> R {
+        std::thread::Builder::new()
+            .name(name.into())
+            .stack_size(kib * 1024)
+            .spawn(f)
+            .expect("spawns")
+            .join()
+            .expect("the thread finishes")
+    }
+
+    const SPEC: &str = "docs/superpowers/specs/2026-12-19-review-tool-design.md";
+
+    fn repo_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    // ---- options -----------------------------------------------------------
+
+    #[test]
+    fn front_matter_is_one_block_and_not_a_heading() {
+        let text = "---\ntitle: x\n---\n\n# H\n";
+        assert_eq!(
+            kt(text),
+            [
+                (BlockKind::FrontMatter, "---\ntitle: x\n---"),
+                (BlockKind::Heading, "# H"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_link_definition_is_a_block_in_place() {
+        let text = "# One\n\n[ref]: https://example.com \"t\"\n\nText [ref].\n";
+        assert_eq!(
+            kt(text),
+            [
+                (BlockKind::Heading, "# One"),
+                (
+                    BlockKind::LinkDefinition,
+                    "[ref]: https://example.com \"t\""
+                ),
+                (BlockKind::Paragraph, "Text [ref]."),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_footnote_definition_stays_where_it_is_written() {
+        let text = "# One\n\nText[^1].\n\n[^1]: Body of one.\n\n## Two\n\nMore.\n";
+        let blocks = seen(text);
+        let body = blocks
+            .iter()
+            .find(|b| b.text == "Body of one.")
+            .expect("the footnote body is a block");
+        assert_eq!(body.containers, [Container::FootnoteDefinition]);
+        assert_eq!(body.path, ["One"], "not moved under the last heading");
+        let order: Vec<&str> = blocks.iter().map(|b| b.text).collect();
+        assert_eq!(
+            order,
+            ["# One", "Text[^1].", "Body of one.", "## Two", "More."]
+        );
+    }
+
+    #[test]
+    fn table_rows_are_blocks() {
+        let text = "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n";
+        assert_eq!(
+            kt(text),
+            [
+                (BlockKind::TableRow, "| a | b |"),
+                (BlockKind::TableRow, "|---|---|"),
+                (BlockKind::TableRow, "| 1 | 2 |"),
+                (BlockKind::TableRow, "| 3 | 4 |"),
+            ]
+        );
+    }
+
+    #[test]
+    fn code_and_html_blocks_are_blocks() {
+        let text = "```\n# not a heading\n```\n\n    # nor this\n\n<div>\n# nor this\n</div>\n";
+        assert_eq!(
+            kt(text),
+            [
+                (BlockKind::CodeBlock, "```\n# not a heading\n```"),
+                (BlockKind::CodeBlock, "# nor this"),
+                (BlockKind::HtmlBlock, "<div>\n# nor this\n</div>"),
+            ]
+        );
+    }
+
+    // ---- the eight position quirks of spike A, section 5 -------------------
+
+    #[test]
+    fn quirk_1_trailing_spaces_are_outside_the_range() {
+        let text = "## Closing ##   \n\nPara with spaces   \n\n- item  \n\n[a]: /b  \n";
+        assert_eq!(
+            kt(text),
+            [
+                (BlockKind::Heading, "## Closing ##"),
+                (BlockKind::Paragraph, "Para with spaces"),
+                (BlockKind::Paragraph, "item"),
+                (BlockKind::LinkDefinition, "[a]: /b"),
+            ]
+        );
+    }
+
+    #[test]
+    fn quirk_2_later_lines_of_a_container_keep_their_prefix() {
+        let text = "> quote para\n> more\n\n- item one\n  continued\n";
+        let blocks = seen(text);
+        assert_eq!(blocks[0].text, "quote para\n> more");
+        assert_eq!(blocks[0].containers, [Container::BlockQuote]);
+        assert_eq!(blocks[1].text, "item one\n  continued");
+        assert_eq!(blocks[1].containers, [Container::ListItem]);
+        // A lazy continuation line has no prefix to keep.
+        assert_eq!(kt("> lazy\ncontinued\n")[0].1, "lazy\ncontinued");
+    }
+
+    #[test]
+    fn quirk_3_a_setext_heading_includes_its_underline_and_its_text_does_not() {
+        let text = "Title\n=====\n\nbody\n\nSub\n---\n\ntext";
+        let blocks = seen(text);
+        assert_eq!(blocks[0].kind, BlockKind::Heading);
+        assert_eq!(blocks[0].text, "Title\n=====");
+        assert_eq!(blocks[1].path, ["Title"]);
+        assert_eq!(blocks[2].text, "Sub\n---");
+        assert_eq!(blocks[2].path, ["Title"]);
+        assert_eq!(blocks[3].path, ["Title", "Sub"]);
+    }
+
+    #[test]
+    fn quirk_4_a_missing_table_cell_does_not_disturb_the_row() {
+        let text = "| a | b |\n|---|---|\n| only one |\n| x | y | z |\n";
+        let rows = kt(text);
+        assert_eq!(
+            rows,
+            [
+                (BlockKind::TableRow, "| a | b |"),
+                (BlockKind::TableRow, "|---|---|"),
+                (BlockKind::TableRow, "| only one |"),
+                (BlockKind::TableRow, "| x | y | z |"),
+            ]
+        );
+        let doc = parse_markdown(text).expect("parses");
+        assert!(doc.blocks.iter().all(|b| b.range.start < b.range.end));
+    }
+
+    #[test]
+    fn quirk_5_the_table_delimiter_row_is_a_table_row_block() {
+        // An alignment change is a change of this line only.
+        let text = "| a | b |\n| :-- | --: |\n";
+        assert_eq!(
+            kt(text),
+            [
+                (BlockKind::TableRow, "| a | b |"),
+                (BlockKind::TableRow, "| :-- | --: |"),
+            ]
+        );
+        // Without the prefix of its container, and in the container of its table.
+        let quoted = seen("> | a |\n> |---|\n> | b |\n");
+        let texts: Vec<&str> = quoted.iter().map(|b| b.text).collect();
+        assert_eq!(texts, ["| a |", "|---|", "| b |"]);
+        assert!(
+            quoted
+                .iter()
+                .all(|b| b.containers == [Container::BlockQuote])
+        );
+        // After a paragraph, and with no leading pipe.
+        assert_eq!(
+            kt("para\n a | b\n---|---\n 1 | 2\n"),
+            [
+                (BlockKind::Paragraph, "para"),
+                (BlockKind::TableRow, "a | b"),
+                (BlockKind::TableRow, "---|---"),
+                (BlockKind::TableRow, "1 | 2"),
+            ]
+        );
+    }
+
+    #[test]
+    fn quirk_6_bom_bytes_count_on_line_one() {
+        let text = "\u{feff}# Title\n\ntext\n";
+        let doc = parse_markdown(text).expect("parses");
+        assert_eq!(doc.blocks[0].range, 3..10);
+        assert_eq!(text.get(3..10), Some("# Title"));
+        assert_eq!(kt(text)[1], (BlockKind::Paragraph, "text"));
+        let after = seen("\u{feff}# A\n\ntext\n");
+        assert_eq!(after[1].path, ["A"]);
+    }
+
+    #[test]
+    fn quirk_7_the_end_of_the_document_is_never_a_range() {
+        // comrak ends the Document at `2:0` here. No block takes it.
+        let text = "a\n\n";
+        assert_eq!(kt(text), [(BlockKind::Paragraph, "a")]);
+        let starts = line_starts(text);
+        assert_eq!(byte_range(text, &starts, (1, 1), (2, 0)), Some(0..2));
+        assert_eq!(kt("a\n\n\n\n"), [(BlockKind::Paragraph, "a")]);
+    }
+
+    #[test]
+    fn quirk_8_an_empty_file_has_no_range() {
+        let doc = parse_markdown("").expect("parses");
+        assert!(doc.blocks.is_empty());
+        // comrak ends the Document at `0:0`, before it starts.
+        let starts = line_starts("");
+        assert_eq!(byte_range("", &starts, (1, 1), (0, 0)), None);
+        assert!(parse_markdown("\n").expect("parses").blocks.is_empty());
+        assert!(
+            parse_markdown("  \n\n \t\n")
+                .expect("parses")
+                .blocks
+                .is_empty()
+        );
+    }
+
+    // ---- positions to bytes ------------------------------------------------
+
+    #[test]
+    fn line_starts_follow_comrak_line_ends() {
+        assert_eq!(line_starts(""), [0]);
+        assert_eq!(line_starts("a\nb\n"), [0, 2, 4]);
+        assert_eq!(line_starts("a\r\nb\r\n"), [0, 3, 6]);
+        assert_eq!(line_starts("a\rb\rc"), [0, 2, 4]);
+        assert_eq!(line_starts("a\n\rb"), [0, 2, 3]);
+    }
+
+    #[test]
+    fn byte_range_refuses_what_is_not_a_range_of_the_text() {
+        let text = "ab\ncé\n";
+        let starts = line_starts(text);
+        // Whole lines, ends inclusive.
+        assert_eq!(byte_range(text, &starts, (1, 1), (1, 2)), Some(0..2));
+        assert_eq!(byte_range(text, &starts, (2, 1), (2, 3)), Some(3..6));
+        // Line 0 and column 0 start nothing.
+        assert_eq!(byte_range(text, &starts, (0, 1), (1, 1)), None);
+        assert_eq!(byte_range(text, &starts, (1, 0), (1, 1)), None);
+        // Past the last line, and past the end of the text.
+        assert_eq!(byte_range(text, &starts, (9, 1), (9, 2)), None);
+        assert_eq!(byte_range(text, &starts, (1, 1), (9, 1)), None);
+        assert_eq!(byte_range(text, &starts, (2, 1), (2, 99)), None);
+        // Start after end.
+        assert_eq!(byte_range(text, &starts, (2, 1), (1, 1)), None);
+        assert_eq!(byte_range(text, &starts, (3, 12), (3, 11)), None);
+        // Inside `é` (bytes 4 and 5 of the text).
+        assert_eq!(byte_range(text, &starts, (2, 3), (2, 3)), None);
+        assert_eq!(byte_range(text, &starts, (2, 1), (2, 2)), None);
+        // No overflow on a huge position.
+        assert_eq!(
+            byte_range(text, &starts, (1, usize::MAX), (1, usize::MAX)),
+            None
+        );
+        assert_eq!(byte_range(text, &starts, (1, 1), (usize::MAX, 1)), None);
+    }
+
+    // ---- other documents ---------------------------------------------------
+
+    #[test]
+    fn a_crlf_file_and_a_lone_cr_file_give_the_same_blocks_as_lf() {
+        let lf = "# T\n\nPara one\nline two\n\n- it\n";
+        let crlf = lf.replace('\n', "\r\n");
+        let cr = lf.replace('\n', "\r");
+        let kinds = |t: &str| -> Vec<(BlockKind, String)> {
+            kt(t)
+                .into_iter()
+                .map(|(k, s)| (k, s.replace(['\r', '\n'], " ")))
+                .collect()
+        };
+        assert_eq!(kinds(&crlf), kinds(lf));
+        assert_eq!(kinds(&cr), kinds(lf));
+        assert_eq!(kt(&crlf)[1].1, "Para one\r\nline two");
+        assert_eq!(seen(&crlf)[2].path, ["T"]);
+        assert_eq!(kt(&cr)[1].1, "Para one\rline two");
+    }
+
+    #[test]
+    fn tabs_after_a_marker_do_not_shift_the_range() {
+        let text = "-\titem\n\n>\tquote\n\n1.\tnumbered\n";
+        assert_eq!(
+            kt(text),
+            [
+                (BlockKind::Paragraph, "item"),
+                (BlockKind::Paragraph, "quote"),
+                (BlockKind::Paragraph, "numbered"),
+            ]
+        );
+        assert_eq!(kt("# T\t \n")[0].1, "# T");
+    }
+
+    #[test]
+    fn non_ascii_headings_are_byte_ranges() {
+        let text = "# Titel éè 日本\n\n## Ünïcode ΩΩ\n\nText ω.\n";
+        let blocks = seen(text);
+        assert_eq!(blocks[0].text, "# Titel éè 日本");
+        assert_eq!(blocks[1].path, ["Titel éè 日本"]);
+        assert_eq!(blocks[1].text, "## Ünïcode ΩΩ");
+        assert_eq!(blocks[2].path, ["Titel éè 日本", "Ünïcode ΩΩ"]);
+        assert_eq!(blocks[2].text, "Text ω.");
+    }
+
+    #[test]
+    fn a_list_item_is_a_container_and_its_text_is_its_own_leaf_blocks() {
+        let text = "- item one\n  continued\n  - nested\n\n    para in nested\n- second\n";
+        let want = [
+            ("item one\n  continued", vec![Container::ListItem]),
+            ("nested", vec![Container::ListItem, Container::ListItem]),
+            (
+                "para in nested",
+                vec![Container::ListItem, Container::ListItem],
+            ),
+            ("second", vec![Container::ListItem]),
+        ];
+        let got: Vec<(&str, Vec<Container>)> = seen(text)
+            .into_iter()
+            .map(|b| (b.text, b.containers))
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn quotes_nest_and_a_code_block_in_an_item_keeps_its_container() {
+        let seen_q = seen("> a\n>\n> > b\n");
+        assert_eq!(seen_q[0].containers, [Container::BlockQuote]);
+        assert_eq!(
+            seen_q[1].containers,
+            [Container::BlockQuote, Container::BlockQuote]
+        );
+        let item = seen("- item\n\n  ```\n  code\n  ```\n");
+        assert_eq!(item[1].kind, BlockKind::CodeBlock);
+        assert_eq!(item[1].containers, [Container::ListItem]);
+        assert_eq!(item[1].text, "```\n  code\n  ```");
+    }
+
+    #[test]
+    fn a_heading_in_a_quote_or_an_item_is_a_heading_and_does_not_move_the_path() {
+        let text = "# Top\n\n> ## In quote\n\n- ### In item\n\nafter\n";
+        let blocks = seen(text);
+        assert_eq!(blocks[1].kind, BlockKind::Heading);
+        assert_eq!(blocks[1].containers, [Container::BlockQuote]);
+        assert_eq!(blocks[1].text, "## In quote");
+        assert_eq!(blocks[1].path, ["Top"]);
+        assert_eq!(blocks[2].kind, BlockKind::Heading);
+        assert_eq!(blocks[2].containers, [Container::ListItem]);
+        assert_eq!(blocks[2].path, ["Top"]);
+        assert_eq!(blocks[3].text, "after");
+        assert_eq!(blocks[3].path, ["Top"]);
+    }
+
+    #[test]
+    fn heading_path_follows_levels() {
+        let text = "# A\n\npa\n\n### B\n\npb\n\n## C\n\npc\n\n# D\n\npd\n";
+        let got: Vec<(&str, Vec<&str>)> =
+            seen(text).into_iter().map(|b| (b.text, b.path)).collect();
+        assert_eq!(
+            got,
+            [
+                ("# A", vec![]),
+                ("pa", vec!["A"]),
+                ("### B", vec!["A"]),
+                ("pb", vec!["A", "B"]),
+                ("## C", vec!["A"]),
+                ("pc", vec!["A", "C"]),
+                ("# D", vec![]),
+                ("pd", vec!["D"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn heading_path_holds_at_most_six_entries() {
+        let text = "# 1\n## 2\n### 3\n#### 4\n##### 5\n###### 6\n\nbody\n\n####### 7\n";
+        let blocks = seen(text);
+        let body = blocks.iter().find(|b| b.text == "body").expect("body");
+        assert_eq!(body.path, ["1", "2", "3", "4", "5", "6"]);
+        // Seven `#` is not a heading.
+        assert_eq!(blocks.last().expect("last").kind, BlockKind::Paragraph);
+    }
+
+    #[test]
+    fn heading_text_ranges() {
+        let cases = [
+            ("# Plain", "Plain"),
+            ("## Closing ##   ", "Closing"),
+            ("### a #b ###", "a #b"),
+            ("#\tTabbed", "Tabbed"),
+            ("# foo#", "foo#"),
+            ("# a \\#", "a \\#"),
+            ("## ##", ""),
+            ("#", ""),
+            ("   ## Indented", "Indented"),
+            ("# `code` and *emphasis*", "`code` and *emphasis*"),
+            ("Setext one\n===", "Setext one"),
+            ("Multi\nline\n---", "Multi\nline"),
+            ("Crlf setext\r\n===", "Crlf setext"),
+        ];
+        for (heading, text) in cases {
+            let doc = format!("{heading}\nbody\n");
+            let blocks = seen(&doc);
+            let body = blocks.last().expect("a body");
+            assert_eq!(body.text, "body", "{heading:?}");
+            assert_eq!(body.path, [text], "{heading:?}");
+        }
+    }
+
+    // ---- every range of real documents -------------------------------------
+
+    fn markdown_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .expect("reads a directory")
+            .map(|e| e.expect("entry").path())
+            .collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() {
+                markdown_files(&p, out);
+            } else if p.extension().is_some_and(|e| e == "md") {
+                out.push(p);
+            }
+        }
+    }
+
+    #[test]
+    fn every_range_of_the_repos_own_markdown_slices_on_char_boundaries() {
+        let root = repo_root();
+        let mut files = Vec::new();
+        markdown_files(&root.join("docs"), &mut files);
+        for e in std::fs::read_dir(&root).expect("reads the root") {
+            let p = e.expect("entry").path();
+            if p.is_file() && p.extension().is_some_and(|e| e == "md") {
+                files.push(p);
+            }
+        }
+        assert!(files.len() > 20, "found only {} files", files.len());
+        let mut blocks_seen = 0;
+        for p in &files {
+            let text = std::fs::read_to_string(p).expect("reads UTF-8");
+            let doc = match parse_markdown(&text) {
+                Ok(d) => d,
+                Err(e) => {
+                    assert!(
+                        e == MdStop::SideTooLarge && text.len() > MAX_MARKDOWN_SIDE_BYTES,
+                        "{p:?}: {e:?}"
+                    );
+                    continue;
+                }
+            };
+            let mut prev = 0;
+            for b in &doc.blocks {
+                let s = text.get(b.range.clone());
+                let s = s.unwrap_or_else(|| panic!("{p:?}: {:?} does not slice", b.range));
+                assert!(!s.is_empty(), "{p:?}: empty {:?}", b.kind);
+                assert!(
+                    !s.ends_with([' ', '\t', '\r', '\n']),
+                    "{p:?}: {:?} ends in white space: {s:?}",
+                    b.kind
+                );
+                assert!(
+                    !s.starts_with(['\r', '\n']),
+                    "{p:?}: {:?} starts at a line end: {s:?}",
+                    b.kind
+                );
+                assert!(b.range.start >= prev, "{p:?}: blocks out of order");
+                prev = b.range.start;
+                assert!(b.heading_path.len() <= 6, "{p:?}: path too long");
+                for h in &b.heading_path {
+                    assert!(text.get(h.clone()).is_some(), "{p:?}: heading {h:?}");
+                    assert!(h.end <= b.range.start, "{p:?}: heading after its block");
+                }
+                blocks_seen += 1;
+            }
+        }
+        assert!(blocks_seen > 1000, "only {blocks_seen} blocks");
+    }
+
+    // ---- bounds ------------------------------------------------------------
+
+    /// One header row of 3 columns, then rows of `x`: comrak fills the missing
+    /// cells, so one byte becomes 2.5 nodes and the parse needs 70 calls per KiB.
+    fn short_row_table(len: usize) -> String {
+        let mut s = String::from("|a|a|a\n|-|-|-\n");
+        while s.len() < len {
+            s.push_str("x\n");
+        }
+        s.truncate(len);
+        s
+    }
+
+    #[test]
+    fn limits_are_a_function_of_the_length() {
+        let l = Limits::for_len(1 << 20);
+        assert_eq!(l.side, MAX_MARKDOWN_SIDE_BYTES);
+        assert_eq!(l.calls, (1 << 20) / 64 + 1024);
+        assert_eq!(l.nodes, 4 * (1 << 20) + 4096);
+        let big = Limits::for_len(usize::MAX);
+        assert_eq!(big.nodes, u64::MAX);
+    }
+
+    #[test]
+    fn the_cancel_callback_stops_the_worst_table_within_its_budget() {
+        let len = 1 << 20;
+        let text = short_row_table(len);
+        let limits = Limits {
+            side: len,
+            ..Limits::for_len(len)
+        };
+        let (calls, r) = run(&text, limits);
+        assert_eq!(r, Err(MdStop::Cancelled));
+        assert_eq!(calls, limits.calls + 1);
+        assert!(calls <= (len as u64) / 64 + 1025);
+    }
+
+    #[test]
+    fn the_worst_table_at_the_side_cap_is_cancelled_by_parse_markdown() {
+        let text = short_row_table(MAX_MARKDOWN_SIDE_BYTES);
+        assert_eq!(parse_markdown(&text), Err(MdStop::Cancelled));
+    }
+
+    #[test]
+    fn without_the_cancel_the_worst_table_parses_and_stays_under_the_node_budget() {
+        let len = 64 * 1024;
+        let text = short_row_table(len);
+        let limits = Limits {
+            calls: u64::MAX,
+            ..Limits::for_len(len)
+        };
+        let (calls, r) = run(&text, limits);
+        let doc = r.expect("parses with no call budget");
+        assert_eq!(doc.calls, calls);
+        assert!(doc.calls > limits.calls, "it needs more than the budget");
+        // Spike A: at most 2.5 nodes per byte, against a budget of 4 per byte.
+        assert!(doc.nodes <= limits.nodes);
+        assert!(doc.nodes > 2 * len as u64, "about 2.5 nodes per byte");
+    }
+
+    #[test]
+    fn a_real_document_needs_at_most_ten_calls_per_kib() {
+        let text = std::fs::read_to_string(repo_root().join(SPEC)).expect("reads the spec");
+        let doc = parse_markdown(&text).expect("parses");
+        assert!(text.len() > 4096);
+        assert!(
+            doc.calls * 1024 <= 10 * text.len() as u64,
+            "{} calls for {} bytes",
+            doc.calls,
+            text.len()
+        );
+    }
+
+    #[test]
+    fn a_side_over_the_cap_is_refused_before_any_parse() {
+        let text = ">".repeat(1_048_576);
+        let (calls, r) = run(&text, Limits::for_len(text.len()));
+        assert_eq!(r, Err(MdStop::SideTooLarge));
+        assert_eq!(
+            calls, 0,
+            "the cancel callback never ran: nothing was parsed"
+        );
+        assert_eq!(parse_markdown(&text), Err(MdStop::SideTooLarge));
+        // One byte over the cap, and exactly the cap.
+        let over = "a".repeat(MAX_MARKDOWN_SIDE_BYTES + 1);
+        assert_eq!(parse_markdown(&over), Err(MdStop::SideTooLarge));
+        let at = "a".repeat(MAX_MARKDOWN_SIDE_BYTES);
+        assert_eq!(parse_markdown(&at).expect("parses").blocks.len(), 1);
+    }
+
+    #[test]
+    fn the_node_budget_stops_the_walk() {
+        // Document, Heading, Text, Paragraph, Text.
+        let text = "# a\n\nb\n";
+        let base = Limits::for_len(text.len());
+        let (_, r) = run(text, Limits { nodes: 5, ..base });
+        let doc = r.expect("5 nodes fit a budget of 5");
+        assert_eq!(doc.nodes, 5);
+        let (_, r) = run(text, Limits { nodes: 4, ..base });
+        assert_eq!(r, Err(MdStop::NodeBudget));
+        let (_, r) = run(text, Limits { nodes: 0, ..base });
+        assert_eq!(r, Err(MdStop::NodeBudget));
+    }
+
+    /// `>` repeated: the deepest tree comrak builds. Parse, walk and drop on a
+    /// thread with a small stack in a debug build (R60). The call budget is
+    /// lifted, because `>` costs 32 calls per KiB and the shipped budget stops
+    /// it at 17 (so the walk is reached by `> ` below).
+    fn deep_quote_on(kib: usize) {
+        let n = 500_000;
+        assert!(n < MAX_MARKDOWN_SIDE_BYTES);
+        let (empty, tail) = on_stack(&format!("deep-quote-{kib}"), kib, move || {
+            let limits = Limits {
+                calls: u64::MAX,
+                ..Limits::for_len(n)
+            };
+            let empty = run(&">".repeat(n), limits).1.expect("parses and walks");
+            let tail = run(&format!("{}a", ">".repeat(n - 1)), limits)
+                .1
+                .expect("parses and walks");
+            (empty, tail)
+        });
+        assert!(empty.blocks.is_empty());
+        assert_eq!(empty.nodes, n as u64 + 1);
+        assert_eq!(tail.blocks.len(), 1);
+        assert_eq!(tail.blocks[0].containers.len(), n - 1);
+        assert_eq!(tail.blocks[0].range, n - 1..n);
+    }
+
+    #[test]
+    fn a_500000_deep_quote_walks_on_a_2_mib_stack() {
+        deep_quote_on(2048);
+    }
+
+    #[test]
+    fn a_500000_deep_quote_walks_on_a_256_kib_stack() {
+        deep_quote_on(256);
+    }
+
+    #[test]
+    fn a_262000_deep_quote_under_the_shipped_budget_walks_on_a_256_kib_stack() {
+        let text = format!("{}a", "> ".repeat(262_000));
+        let doc = on_stack("deep-quote-shipped", 256, move || {
+            parse_markdown(&text).expect("parses under the shipped budget")
+        });
+        assert_eq!(doc.blocks.len(), 1);
+        assert_eq!(doc.blocks[0].containers.len(), 262_000);
+    }
+
+    #[test]
+    fn the_deep_quote_at_the_shipped_budget_is_a_verdict() {
+        let text = ">".repeat(500_000);
+        assert_eq!(parse_markdown(&text), Err(MdStop::Cancelled));
+    }
+
+    #[test]
+    fn nesting_never_copies_text() {
+        // Spike A: a first prototype copied 52 MiB out of 1 MiB. Leaf blocks do
+        // not overlap, so their ranges add up to at most the text, and the
+        // containers they list are bounded by the prefixes in the text.
+        let shapes = [
+            "1. ".repeat(100_000),
+            "- > ".repeat(30_000) + "x",
+            "> ".repeat(30_000) + "x\n",
+            format!("{}x\n\n{}y\n", "- ".repeat(5000), " ".repeat(10_000)),
+            "[^a]: ".repeat(50_000),
+            "[a]: b\n".repeat(50_000),
+        ];
+        for text in &shapes {
+            let doc = parse_markdown(text).expect("parses");
+            let sum: usize = doc.blocks.iter().map(|b| b.range.len()).sum();
+            assert!(sum <= text.len(), "{sum} bytes of ranges in {}", text.len());
+            let nest: usize = doc.blocks.iter().map(|b| b.containers.len()).sum();
+            assert!(nest <= text.len(), "{nest} containers in {}", text.len());
+        }
+    }
+
+    #[test]
+    fn two_parses_give_equal_output() {
+        let spec = std::fs::read_to_string(repo_root().join(SPEC)).expect("reads the spec");
+        let texts = [
+            spec,
+            "# A\r\n\r\n> q\r\n> r\r\n\r\n| a |\r\n|---|\r\n| b |\r\n".to_string(),
+            "\u{feff}---\nx: y\n---\n[^1]: n\n\n[r]: /u\n\n```\ncode\n```\n".to_string(),
+            short_row_table(100_000),
+            "> ".repeat(10_000),
+        ];
+        for t in &texts {
+            let first = parse_markdown(t);
+            assert!(first.is_ok(), "parses");
+            assert_eq!(first, parse_markdown(t));
+        }
+    }
+}
