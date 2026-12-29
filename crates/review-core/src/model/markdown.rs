@@ -453,6 +453,16 @@ mod tests {
             .expect("the thread finishes")
     }
 
+    /// The slow tests take this lock, so at most one of them runs at a time.
+    /// `task ci` runs about 750 tests on all cores, and some older tests have a
+    /// 60 second limit that a crowded machine already brushes. These tests
+    /// spend about 40 CPU seconds in a debug build.
+    static HEAVY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn heavy() -> std::sync::MutexGuard<'static, ()> {
+        HEAVY.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     const SPEC: &str = "docs/superpowers/specs/2026-12-19-review-tool-design.md";
 
     fn repo_root() -> PathBuf {
@@ -866,6 +876,7 @@ mod tests {
 
     #[test]
     fn every_range_of_the_repos_own_markdown_slices_on_char_boundaries() {
+        let _heavy = heavy();
         let root = repo_root();
         let mut files = Vec::new();
         markdown_files(&root.join("docs"), &mut files);
@@ -942,6 +953,7 @@ mod tests {
 
     #[test]
     fn the_cancel_callback_stops_the_worst_table_within_its_budget() {
+        let _heavy = heavy();
         let len = 1 << 20;
         let text = short_row_table(len);
         let limits = Limits {
@@ -956,6 +968,7 @@ mod tests {
 
     #[test]
     fn the_worst_table_at_the_side_cap_is_cancelled_by_parse_markdown() {
+        let _heavy = heavy();
         let text = short_row_table(MAX_MARKDOWN_SIDE_BYTES);
         assert_eq!(parse_markdown(&text), Err(MdStop::Cancelled));
     }
@@ -1051,16 +1064,19 @@ mod tests {
 
     #[test]
     fn a_500000_deep_quote_walks_on_a_2_mib_stack() {
+        let _heavy = heavy();
         deep_quote_on(2048);
     }
 
     #[test]
     fn a_500000_deep_quote_walks_on_a_256_kib_stack() {
+        let _heavy = heavy();
         deep_quote_on(256);
     }
 
     #[test]
     fn a_262000_deep_quote_under_the_shipped_budget_walks_on_a_256_kib_stack() {
+        let _heavy = heavy();
         let text = format!("{}a", "> ".repeat(262_000));
         let doc = on_stack("deep-quote-shipped", 256, move || {
             parse_markdown(&text).expect("parses under the shipped budget")
@@ -1071,12 +1087,14 @@ mod tests {
 
     #[test]
     fn the_deep_quote_at_the_shipped_budget_is_a_verdict() {
+        let _heavy = heavy();
         let text = ">".repeat(500_000);
         assert_eq!(parse_markdown(&text), Err(MdStop::Cancelled));
     }
 
     #[test]
     fn nesting_never_copies_text() {
+        let _heavy = heavy();
         // Spike A: a first prototype copied 52 MiB out of 1 MiB. Leaf blocks do
         // not overlap, so their ranges add up to at most the text, and the
         // containers they list are bounded by the prefixes in the text.
@@ -1162,6 +1180,7 @@ mod tests {
 
     #[test]
     fn hostile_tables_at_the_side_cap() {
+        let _heavy = heavy();
         let n = MAX_MARKDOWN_SIDE_BYTES;
         let wide = |k: usize| format!("{}\n{}\n", "|a".repeat(k), "|-".repeat(k));
         // `true`: the shipped budget cancels it. Every table above about 17 calls
@@ -1205,6 +1224,7 @@ mod tests {
 
     #[test]
     fn hostile_autolink_shapes_at_the_side_cap() {
+        let _heavy = heavy();
         let n = MAX_MARKDOWN_SIDE_BYTES;
         // Autolink is off (GHSA-xg9p): these are plain text.
         let cases = [
@@ -1225,6 +1245,7 @@ mod tests {
 
     #[test]
     fn hostile_nested_emphasis_at_the_side_cap() {
+        let _heavy = heavy();
         let n = MAX_MARKDOWN_SIDE_BYTES;
         let nest = |open: &str, close: &str| {
             let k = n / (open.len() + close.len());
@@ -1248,6 +1269,7 @@ mod tests {
 
     #[test]
     fn hostile_quotes_and_lists_at_the_side_cap() {
+        let _heavy = heavy();
         let n = MAX_MARKDOWN_SIDE_BYTES;
         let grow = {
             let mut s = String::new();
@@ -1286,6 +1308,7 @@ mod tests {
 
     #[test]
     fn hostile_references_and_short_lines_at_the_side_cap() {
+        let _heavy = heavy();
         let n = MAX_MARKDOWN_SIDE_BYTES;
         let defs = {
             let mut s = String::new();
