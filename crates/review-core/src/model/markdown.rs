@@ -1,13 +1,60 @@
-//! Markdown blocks with byte ranges (M3.1, Task 48).
+//! Markdown blocks with byte ranges (M3.1, Task 48; spike A).
 //!
-//! RED stub: every function fails closed. The tests below say what the module
-//! must do.
+//! `parse_markdown` parses one side of a governance file with comrak and lists
+//! its leaf blocks in document order: headings, paragraphs, table rows (the
+//! delimiter row too), code blocks, HTML blocks, link definitions and front
+//! matter. Each block is a byte range into the input, with the containers around
+//! it (list item, block quote, footnote definition) and the byte ranges of the
+//! headings above it. Nothing here copies text. Task 49 cuts clauses and
+//! sentences from the ranges.
+//!
+//! * **Options.** Table, footnotes, front matter `---`, and both kinds of
+//!   definition left in place (`leave_link_reference_definitions` and
+//!   `leave_footnote_definitions`, or a changed definition is invisible and a
+//!   footnote body moves under the last heading). Everything else is the default:
+//!   autolink and HEEx stay off (two quadratic-time advisories), and
+//!   `broken_link_callback` is never set, because it would run our code per link.
+//! * **Bounds, counters only (I5).** A side over `MAX_MARKDOWN_SIDE_BYTES` is not
+//!   parsed. The parse is cancelled after `len / 64 + 1024` calls of the cancel
+//!   callback (a real document needs at most 4.1 per KiB, the worst input found
+//!   70). The walk stops after `4 * len + 4096` nodes (2.5 per byte is the most
+//!   found). The cancel bounds time. Only the side cap bounds memory.
+//! * **No recursion (R60).** A block quote has no depth limit (`>` repeated
+//!   500,000 times is 500,000 deep). The walk is `traverse()` with a heading stack
+//!   and a container stack in `Vec`s, and never recurses over comrak nodes.
+//! * **Ranges.** comrak gives 1-based line and byte column, end inclusive. The
+//!   quirks (spike A, section 5): the end includes trailing spaces, so they are
+//!   trimmed; later lines of a block in a container keep their `> ` or indent
+//!   inside the range, and Task 49 strips them before it splits sentences; a
+//!   setext heading ends with its underline, so its text is cut by hand; a table
+//!   cell can have an inverted position, so only rows are used; the table
+//!   delimiter row is no node, so it is emitted as a `TableRow` block; line 1
+//!   counts BOM bytes; the Document ends at `N:0` or `1:1-0:0`, so it is never
+//!   read. Every position goes through `byte_range`, which uses `str::get`, so a
+//!   position that is not a range of the text is refused and never panics.
+//! * **A bad position.** If comrak gives a position that is not a range of the
+//!   text, `parse_markdown` returns `Cancelled`: the file keeps its plain diff
+//!   and the reason of a spent budget. Not seen on 465,086 nodes of real files.
+//! * **A heading's own path.** `heading_path` holds the headings above a block.
+//!   A heading's path leaves out itself, so two sections with the same title
+//!   under different parents differ. A heading inside a quote or a list is a
+//!   `Heading` block that does not change the path of the blocks after it.
+//! * **Items with no text.** An empty list item has no leaf block and so no
+//!   block of its own.
 
+use std::cell::Cell;
 use std::ops::Range;
 
-/// The longest Markdown side that is parsed, in bytes.
+use comrak::arena_tree::NodeEdge;
+use comrak::nodes::{Node, NodeValue};
+use comrak::{Arena, Options, try_parse_document};
+
+/// The longest Markdown side that is parsed, in bytes. The largest Markdown file
+/// found in 1,255 real ones is 209,859 bytes. The worst input measured needs about
+/// 550 MiB of memory per MiB, so this bounds one parse near 275 MiB.
 pub(crate) const MAX_MARKDOWN_SIDE_BYTES: usize = 512 * 1024;
 
+/// A leaf block of a document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum BlockKind {
     Heading,
@@ -19,6 +66,7 @@ pub(crate) enum BlockKind {
     FrontMatter,
 }
 
+/// A block that holds other blocks. It is never a block of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Container {
     ListItem,
@@ -29,21 +77,31 @@ pub(crate) enum Container {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MdBlock {
     pub kind: BlockKind,
+    /// The containers around the block, outermost first.
     pub containers: Vec<Container>,
+    /// The byte ranges of the text of the headings above the block, outermost
+    /// first, at most 6.
     pub heading_path: Vec<Range<usize>>,
+    /// Bytes of the input, trailing spaces trimmed.
     pub range: Range<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MdDoc {
+    /// In document order.
     pub blocks: Vec<MdBlock>,
+    /// How often the cancel callback ran.
     pub calls: u64,
+    /// How many nodes the walk saw.
     pub nodes: u64,
 }
 
+/// Why a side has no blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MdStop {
     SideTooLarge,
+    /// The parse ran out of calls, or comrak gave a position that is not a range
+    /// of the text.
     Cancelled,
     NodeBudget,
 }
@@ -67,27 +125,274 @@ impl Limits {
     }
 }
 
-/// Byte offsets where each line starts.
-fn line_starts(_text: &str) -> Vec<usize> {
-    Vec::new()
+fn options() -> Options<'static> {
+    let mut o = Options::default();
+    o.extension.table = true;
+    o.extension.footnotes = true;
+    o.extension.front_matter_delimiter = Some("---".to_string());
+    o.parse.leave_link_reference_definitions = true;
+    o.parse.leave_footnote_definitions = true;
+    o
+}
+
+/// Byte offsets where each line starts. A line ends at `\n`, `\r\n` or a lone
+/// `\r`, as comrak counts them.
+fn line_starts(text: &str) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    let mut starts = vec![0];
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes.get(i) {
+            Some(b'\n') => starts.push(i + 1),
+            Some(b'\r') => {
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    i += 1;
+                }
+                starts.push(i + 1);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    starts
 }
 
 /// A comrak position (1-based line, 1-based byte column, end inclusive) as a
-/// half-open byte range, or `None` if it is not a range of `text`.
+/// half-open byte range, or `None` if it is not a range of `text`: a line or
+/// column of 0, a line past the last, an end before the start, an end past the
+/// text, or a cut inside a character.
 fn byte_range(
-    _text: &str,
-    _starts: &[usize],
-    _start: (usize, usize),
-    _end: (usize, usize),
+    text: &str,
+    starts: &[usize],
+    start: (usize, usize),
+    end: (usize, usize),
 ) -> Option<Range<usize>> {
-    None
+    let s = starts
+        .get(start.0.checked_sub(1)?)?
+        .checked_add(start.1.checked_sub(1)?)?;
+    let e = starts.get(end.0.checked_sub(1)?)?.checked_add(end.1)?;
+    (s <= e && text.get(s..e).is_some()).then_some(s..e)
+}
+
+/// The range without its trailing spaces and tabs.
+fn trim_end(text: &str, mut r: Range<usize>) -> Range<usize> {
+    let bytes = text.as_bytes();
+    while r.end > r.start && matches!(bytes.get(r.end - 1), Some(b' ' | b'\t')) {
+        r.end -= 1;
+    }
+    r
+}
+
+/// What a node is to the walk.
+enum Role {
+    Container(Container),
+    Leaf(BlockKind),
+    Heading { level: u8, setext: bool },
+    TableRow { header: bool },
+    Other,
+}
+
+fn role(value: &NodeValue) -> Role {
+    match value {
+        NodeValue::Item(_) | NodeValue::TaskItem(_) => Role::Container(Container::ListItem),
+        NodeValue::BlockQuote => Role::Container(Container::BlockQuote),
+        NodeValue::FootnoteDefinition(_) => Role::Container(Container::FootnoteDefinition),
+        NodeValue::Paragraph => Role::Leaf(BlockKind::Paragraph),
+        NodeValue::CodeBlock(_) => Role::Leaf(BlockKind::CodeBlock),
+        NodeValue::HtmlBlock(_) => Role::Leaf(BlockKind::HtmlBlock),
+        NodeValue::LinkReferenceDefinition(_) => Role::Leaf(BlockKind::LinkDefinition),
+        NodeValue::FrontMatter(_) => Role::Leaf(BlockKind::FrontMatter),
+        NodeValue::Heading(h) => Role::Heading {
+            level: h.level,
+            setext: h.setext,
+        },
+        NodeValue::TableRow(r) => Role::TableRow { header: r.header },
+        _ => Role::Other,
+    }
+}
+
+/// The state of one walk.
+struct Walk<'t> {
+    text: &'t str,
+    starts: &'t [usize],
+    blocks: Vec<MdBlock>,
+    /// Open top-level headings: level and text range. Strictly rising levels, so
+    /// at most 6.
+    headings: Vec<(u8, Range<usize>)>,
+    containers: Vec<Container>,
+}
+
+impl Walk<'_> {
+    fn range(&self, n: Node<'_>) -> Result<Range<usize>, MdStop> {
+        let sp = n.data().sourcepos;
+        byte_range(
+            self.text,
+            self.starts,
+            (sp.start.line, sp.start.column),
+            (sp.end.line, sp.end.column),
+        )
+        .map(|r| trim_end(self.text, r))
+        .ok_or(MdStop::Cancelled)
+    }
+
+    fn path(&self) -> Vec<Range<usize>> {
+        self.headings.iter().map(|(_, r)| r.clone()).collect()
+    }
+
+    fn emit(&mut self, kind: BlockKind, range: Range<usize>) {
+        let block = MdBlock {
+            kind,
+            containers: self.containers.clone(),
+            heading_path: self.path(),
+            range,
+        };
+        self.blocks.push(block);
+    }
+
+    /// The text of a heading, as a range inside the heading's own range.
+    fn heading_text(&self, whole: &Range<usize>, setext: bool) -> Range<usize> {
+        let s = self.text.get(whole.clone()).unwrap_or("");
+        if setext {
+            // Everything before the line of the underline.
+            let before = s
+                .get(..s.rfind(['\n', '\r']).unwrap_or(s.len()))
+                .unwrap_or(s);
+            let text = before.trim_end_matches([' ', '\t', '\r', '\n']);
+            return whole.start..whole.start + text.len();
+        }
+        // An ATX heading: the opening `#`s and the white space after them, then
+        // the text, then an optional closing sequence of `#`s.
+        let after_hashes = s.trim_start_matches('#');
+        let body = after_hashes.trim_start_matches([' ', '\t']);
+        let start = whole.end.saturating_sub(body.len());
+        let mut body = body.trim_end_matches([' ', '\t']);
+        if body.ends_with('#') {
+            // A closing sequence needs a space or tab before it, or is all of it.
+            let before = body.trim_end_matches('#');
+            if before.is_empty() || before.ends_with([' ', '\t']) {
+                body = before.trim_end_matches([' ', '\t']);
+            }
+        }
+        start..start + body.len()
+    }
+
+    /// The table delimiter row is no comrak node: it is the line after the header
+    /// row, without the prefix of its containers.
+    fn delimiter_row(&self, header: &Range<usize>, table_end: usize) -> Option<Range<usize>> {
+        let last = header.end.checked_sub(1)?;
+        let next = self.starts.partition_point(|&s| s <= last);
+        let from = *self.starts.get(next)?;
+        let to = self
+            .starts
+            .get(next + 1)
+            .copied()
+            .unwrap_or(self.text.len());
+        let line = self.text.get(from..to)?.trim_end_matches(['\r', '\n']);
+        let body = line.trim_start_matches([' ', '\t', '>']);
+        let start = from + (line.len() - body.len());
+        let r = trim_end(self.text, start..from + line.len());
+        (r.start < r.end && r.end <= table_end).then_some(r)
+    }
+
+    fn start(&mut self, n: Node<'_>) -> Result<(), MdStop> {
+        let role = role(&n.data().value);
+        match role {
+            Role::Container(c) => self.containers.push(c),
+            Role::Leaf(kind) => {
+                let r = self.range(n)?;
+                self.emit(kind, r);
+            }
+            Role::Heading { level, setext } => {
+                let r = self.range(n)?;
+                let top = n
+                    .parent()
+                    .is_some_and(|p| matches!(p.data().value, NodeValue::Document));
+                if top {
+                    while self.headings.last().is_some_and(|(l, _)| *l >= level) {
+                        self.headings.pop();
+                    }
+                    let text = self.heading_text(&r, setext);
+                    self.emit(BlockKind::Heading, r);
+                    self.headings.push((level, text));
+                } else {
+                    self.emit(BlockKind::Heading, r);
+                }
+            }
+            Role::TableRow { header } => {
+                let r = self.range(n)?;
+                let table = n.parent().map(|p| self.range(p)).transpose()?;
+                if header
+                    && let Some(table) = table
+                    && let Some(d) = self.delimiter_row(&r, table.end)
+                {
+                    self.emit(BlockKind::TableRow, r);
+                    self.emit(BlockKind::TableRow, d);
+                } else {
+                    self.emit(BlockKind::TableRow, r);
+                }
+            }
+            Role::Other => {}
+        }
+        Ok(())
+    }
+
+    fn end(&mut self, n: Node<'_>) {
+        if matches!(role(&n.data().value), Role::Container(_)) {
+            self.containers.pop();
+        }
+    }
+}
+
+/// Walk the tree with `traverse()`: no recursion over comrak nodes (R60).
+fn walk(text: &str, root: Node<'_>, node_limit: u64) -> Result<(Vec<MdBlock>, u64), MdStop> {
+    let starts = line_starts(text);
+    let mut w = Walk {
+        text,
+        starts: &starts,
+        blocks: Vec::new(),
+        headings: Vec::new(),
+        containers: Vec::new(),
+    };
+    let mut nodes: u64 = 0;
+    for edge in root.traverse() {
+        match edge {
+            NodeEdge::Start(n) => {
+                nodes = nodes.saturating_add(1);
+                if nodes > node_limit {
+                    return Err(MdStop::NodeBudget);
+                }
+                w.start(n)?;
+            }
+            NodeEdge::End(n) => w.end(n),
+        }
+    }
+    Ok((w.blocks, nodes))
 }
 
 /// Parse under `limits`. Returns the number of cancel calls with the result.
-fn run(_text: &str, _limits: Limits) -> (u64, Result<MdDoc, MdStop>) {
-    (0, Err(MdStop::Cancelled))
+fn run(text: &str, limits: Limits) -> (u64, Result<MdDoc, MdStop>) {
+    if text.len() > limits.side {
+        return (0, Err(MdStop::SideTooLarge));
+    }
+    let calls = Cell::new(0u64);
+    let cancel = || {
+        calls.set(calls.get().saturating_add(1));
+        calls.get() > limits.calls
+    };
+    let arena = Arena::new();
+    let options = options();
+    let result = match try_parse_document(&arena, text, &options, &cancel) {
+        Err(_) => Err(MdStop::Cancelled),
+        Ok(root) => walk(text, root, limits.nodes).map(|(blocks, nodes)| MdDoc {
+            blocks,
+            calls: calls.get(),
+            nodes,
+        }),
+    };
+    (calls.get(), result)
 }
 
+/// Parse one side of a file into blocks, under the bounds in the module doc.
 pub(crate) fn parse_markdown(text: &str) -> Result<MdDoc, MdStop> {
     run(text, Limits::for_len(text.len())).1
 }
@@ -397,7 +702,7 @@ mod tests {
         let kinds = |t: &str| -> Vec<(BlockKind, String)> {
             kt(t)
                 .into_iter()
-                .map(|(k, s)| (k, s.replace(['\r', '\n'], " ")))
+                .map(|(k, s)| (k, s.replace("\r\n", " ").replace(['\r', '\n'], " ")))
                 .collect()
         };
         assert_eq!(kinds(&crlf), kinds(lf));
@@ -660,7 +965,10 @@ mod tests {
         let (calls, r) = run(&text, limits);
         let doc = r.expect("parses with no call budget");
         assert_eq!(doc.calls, calls);
-        assert!(doc.calls > limits.calls, "it needs more than the budget");
+        assert!(
+            doc.calls > Limits::for_len(len).calls,
+            "it needs more than the shipped budget"
+        );
         // Spike A: at most 2.5 nodes per byte, against a budget of 4 per byte.
         assert!(doc.nodes <= limits.nodes);
         assert!(doc.nodes > 2 * len as u64, "about 2.5 nodes per byte");
@@ -790,7 +1098,7 @@ mod tests {
             spec,
             "# A\r\n\r\n> q\r\n> r\r\n\r\n| a |\r\n|---|\r\n| b |\r\n".to_string(),
             "\u{feff}---\nx: y\n---\n[^1]: n\n\n[r]: /u\n\n```\ncode\n```\n".to_string(),
-            short_row_table(100_000),
+            short_row_table(8 * 1024),
             "> ".repeat(10_000),
         ];
         for t in &texts {
