@@ -4460,7 +4460,9 @@ fn the_bytes_of_the_clause_nodes_are_bounded_by_their_length_before_any_hex_is_d
     let f = clauses_fx();
     let at = releases(&f.m);
     let total = clause_bytes(&f.m);
-    let said = |n: usize| format!("{n} bytes of paths and headings, at most {MAX_CLAUSE_BYTES}");
+    let said = |n: usize| {
+        format!("{n} bytes of paths, headings and containers, at most {MAX_CLAUSE_BYTES}")
+    };
     // 10 MiB of digits in one field, in each of the four strings a node repeats.
     // A check that decoded one would say `path_bytes_hex` or `path` instead.
     let huge = "a".repeat(10 << 20);
@@ -4496,7 +4498,9 @@ fn the_bytes_of_the_clause_nodes_are_bounded_by_their_length_before_any_hex_is_d
 fn the_containers_of_the_clause_nodes_count_to_the_byte_bound() {
     let f = clauses_fx();
     let at = releases(&f.m);
-    let said = |n: usize| format!("{n} bytes of paths and headings, at most {MAX_CLAUSE_BYTES}");
+    let said = |n: usize| {
+        format!("{n} bytes of paths, headings and containers, at most {MAX_CLAUSE_BYTES}")
+    };
     let over = MAX_CLAUSE_BYTES / 14 + 1;
     assert!(over * 14 > MAX_CLAUSE_BYTES);
     let mut m = f.m.clone();
@@ -4537,7 +4541,7 @@ fn a_backslash_and_a_quote_count_two_bytes_of_the_budget() {
         got,
         "graph_clause",
         &format!(
-            "{} bytes of paths and headings, at most {MAX_CLAUSE_BYTES}",
+            "{} bytes of paths, headings and containers, at most {MAX_CLAUSE_BYTES}",
             MAX_CLAUSE_BYTES + 1
         ),
     );

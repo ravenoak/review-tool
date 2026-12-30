@@ -55,17 +55,19 @@
 //!   use the whole text. Every node repeats its headings, so the output is
 //!   bounded twice: by the two cuts, and by the byte budget below.
 //! * **Caps.** At most `MAX_CLAUSE_NODES` nodes and `MAX_CLAUSE_EDGES` edges in a
-//!   model, and `MAX_CLAUSE_BYTES` (8 MiB) of JSON for the four strings that a
-//!   node repeats from its file and its headings, summed over all the nodes:
-//!   `path`, `path_bytes_hex`, `heading_path` and `heading_path_hex` (`node_bytes`;
-//!   a backslash and a quote count two). At the first clause that would pass one
+//!   model, and `MAX_CLAUSE_BYTES` (8 MiB) of JSON for the fields of a node that
+//!   grow with its file, its headings and its nesting, summed over all the nodes:
+//!   `path`, `path_bytes_hex`, `heading_path`, `heading_path_hex` and
+//!   `containers` (`node_bytes`; a backslash and a quote count two, and a name
+//!   in `containers` counts its length, its quotes and a comma). At the first clause that would pass one
 //!   the stage stops, reads no more files and says `clause_nodes`, `clause_edges`
 //!   or `clause_bytes` in `graph.incomplete`. A file the stage did not reach has
 //!   no reason of its own. Without the byte budget, 20,000 clauses under six
 //!   full headings (about 10 KiB of JSON each) would write 200 MiB, and 20,000
-//!   clauses of a file with a path of 4,096 bytes (12 KiB each) 240 MiB. The
-//!   other fields of a node are of a fixed size: the model's JSON for the nodes
-//!   is the budget and under 1 KiB for each node.
+//!   clauses of a file with a path of 4,096 bytes (12 KiB each) 240 MiB, and a
+//!   clause 262,000 quotes deep lists 262,000 names (3.6 MB). The other fields
+//!   of a node are of a fixed size: the model's JSON for the nodes is the
+//!   budget and under 1 KiB for each node.
 //! * **Work.** For a side with a lone `\r` the lines of the diff are found from
 //!   the offsets of its newlines, built once for the side, and a clause is placed
 //!   by two binary searches: the work is linear in the text and the number of
@@ -96,7 +98,8 @@ pub(crate) const MAX_CLAUSE_EDGES: usize = 50_000;
 
 /// The most bytes, in JSON, that the repeated strings of all the clause nodes of
 /// a model may hold (8 MiB): `path`, `path_bytes_hex`, `heading_path` and
-/// `heading_path_hex`, which each node copies from its file and its headings.
+/// `heading_path_hex`, which each node copies from its file and its headings,
+/// and `containers`, one name for each level of nesting around the clause.
 /// Without this a 512 KiB file could write hundreds of MiB. Past it no more
 /// nodes are made and `graph.incomplete` says `clause_bytes`. The name keeps
 /// `clause_bytes` for the fields it counts, not only the headings.
@@ -149,26 +152,33 @@ pub(crate) fn heading_bytes(f: &ClauseFields) -> usize {
         .fold(0, |sum, s| sum.saturating_add(json_len(s)))
 }
 
-/// The bytes of the JSON string of one container, with its quotes.
-///
-/// STUB (Task 51 fix): fails closed in the tests until it is written.
-pub(crate) fn container_json_len(_c: Container) -> usize {
-    0
+/// The bytes of the JSON string of one container, with its quotes. The match
+/// has no wildcard, so a new variant does not compile until it is here; a test
+/// compares each variant of `Container::ALL` with serde_json.
+pub(crate) fn container_json_len(c: Container) -> usize {
+    let name = match c {
+        Container::ListItem => "list_item",
+        Container::BlockQuote => "block_quote",
+        Container::FootnoteDefinition => "footnote_definition",
+    };
+    name.len() + 2
 }
 
 /// What `containers` writes in JSON bytes: for each entry the length of its
-/// name as a JSON string, and a comma.
+/// name as a JSON string, and a comma. A clause nested N deep lists N names, so
+/// this is not short: a 512 KiB side can hold about 512K entries in all.
 pub(crate) fn containers_bytes(containers: &[Container]) -> usize {
-    containers
-        .iter()
-        .fold(0usize, |sum, c| sum.saturating_add(container_json_len(*c)))
+    containers.iter().fold(0usize, |sum, c| {
+        sum.saturating_add(container_json_len(*c).saturating_add(1))
+    })
 }
 
-/// What a node writes of the values it repeats from its file and its headings,
-/// in JSON bytes, as the byte budget counts it: `path`, `path_bytes_hex`,
-/// `heading_path` and `heading_path_hex`. The other fields are of a fixed size
-/// (ids and digests are 64 bytes, the span and the offsets are numbers) or are
-/// short lists of names of a closed set (`containers`).
+/// What a node writes of the values that grow with its file, its headings and
+/// its nesting, in JSON bytes, as the byte budget counts it: `path`,
+/// `path_bytes_hex`, `heading_path`, `heading_path_hex` and `containers` (one
+/// name for each quote or item around the clause, so as many as its depth). The
+/// other fields are of a fixed size: ids and digests are 64 bytes, the span and
+/// the offsets are numbers.
 pub(crate) fn node_bytes(n: &Node) -> usize {
     json_len(&n.path)
         .saturating_add(n.path_bytes_hex.len())

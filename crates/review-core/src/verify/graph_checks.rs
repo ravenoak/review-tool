@@ -227,9 +227,10 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
             format!("{tests} test nodes, at most {MAX_TEST_NODES}"),
         ));
     }
-    // The clause nodes, and the bytes of the four strings each repeats from its
-    // file and its headings, counted before any node is decoded (R96). The bytes
-    // are the length of strings that are in memory already: nothing is decoded,
+    // The clause nodes, and the bytes of the values each grows with (its path,
+    // its headings and the names in its `containers`, as `node_bytes` counts
+    // them), counted before any node is decoded (R96). The bytes are the length
+    // of strings and lists that are in memory already: nothing is decoded,
     // hashed or allocated.
     if clauses > MAX_CLAUSE_NODES {
         return Err(fail(
@@ -244,7 +245,7 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
     if bytes > MAX_CLAUSE_BYTES {
         return Err(fail(
             "graph_clause",
-            format!("{bytes} bytes of paths and headings, at most {MAX_CLAUSE_BYTES}"),
+            format!("{bytes} bytes of paths, headings and containers, at most {MAX_CLAUSE_BYTES}"),
         ));
     }
     for (count, what) in [(changed, "changed_symbol"), (affected, "affected_symbol")] {
