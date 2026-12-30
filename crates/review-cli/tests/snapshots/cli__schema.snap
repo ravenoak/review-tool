@@ -67,7 +67,7 @@ expression: out.stdout_text()
     },
     "schema_version": {
       "type": "integer",
-      "const": 1,
+      "const": 2,
       "minimum": 0
     }
   },
@@ -86,6 +86,19 @@ expression: out.stdout_text()
     "not_analyzed"
   ],
   "$defs": {
+    "BlockKind": {
+      "description": "A leaf block of a document. The JSON names are the snake case of the\nvariants (`table_row`).",
+      "type": "string",
+      "enum": [
+        "heading",
+        "paragraph",
+        "table_row",
+        "code_block",
+        "html_block",
+        "link_definition",
+        "front_matter"
+      ]
+    },
     "ChangeKind": {
       "description": "What kind of change a hunk is (ADR 0011, ADR 0023). `edit` and `renamed` come\nfrom the file's own fields (`change_kind_of`). `moved`, `whitespace_only` and\n`mechanical` are labels on an eligible hunk with lines (R61 to R65): a\nstatement about bytes, proved by the engine and checked again by the\nrecompute. A kind never hides a hunk, and nothing collapses in M1 (P4).",
       "oneOf": [
@@ -162,6 +175,15 @@ expression: out.stdout_text()
         "source",
         "path",
         "oid"
+      ]
+    },
+    "Container": {
+      "description": "A block that holds other blocks. It is never a block of its own.",
+      "type": "string",
+      "enum": [
+        "list_item",
+        "block_quote",
+        "footnote_definition"
       ]
     },
     "ContentKind": {
@@ -268,6 +290,11 @@ expression: out.stdout_text()
           "description": "A test node to a hunk of the source file it may cover (R82). Never\ncalled \"covers\": it says a name or an import points at the file.",
           "type": "string",
           "const": "likely_covers"
+        },
+        {
+          "description": "A hunk to a clause of a changed governance Markdown file whose lines meet\nthe hunk's lines on the clause's side (M3.1).",
+          "type": "string",
+          "const": "in_clause"
         }
       ]
     },
@@ -463,8 +490,45 @@ expression: out.stdout_text()
       "description": "A node that is not a hunk. The fields serialize in the order declared here.",
       "type": "object",
       "properties": {
+        "block_kind": {
+          "$ref": "#/$defs/BlockKind"
+        },
+        "byte_len": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "byte_start": {
+          "description": "Where the clause lies in the file's bytes on `side`.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "containers": {
+          "description": "The list items, quotes and footnote definitions around the clause,\noutermost first.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Container"
+          }
+        },
+        "heading_cut": {
+          "description": "`true` when any heading above the clause was cut. Absent otherwise.",
+          "type": "boolean"
+        },
+        "heading_path": {
+          "description": "The text of each heading above the clause, outermost first, at most 6:\n`escape_text` of at most 256 source bytes of each.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "heading_path_hex": {
+          "description": "The source bytes `heading_path` was made from, one lowercase hex string\nfor each entry: the heading text, cut to at most 256 bytes on a\ncharacter boundary.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "id": {
-          "description": "Lowercase hex SHA-256 from `doc_id` or `symbol_id`.",
+          "description": "Lowercase hex SHA-256 from `doc_id`, `symbol_id`, `test_id` or `clause_id`.",
           "type": "string"
         },
         "kind": {
@@ -494,8 +558,12 @@ expression: out.stdout_text()
           "type": "string"
         },
         "side": {
-          "description": "The side of the file the symbol is on: `new`, or `old` for a removed one.",
+          "description": "The side of the file the symbol or clause is on: `new`, or `old` for a\nremoved one.",
           "$ref": "#/$defs/SpanSide"
+        },
+        "span": {
+          "description": "The lines of the clause on `side`.",
+          "$ref": "#/$defs/Span"
         },
         "start": {
           "description": "The 0-based line offset and the line count of the definition on `side`.",
@@ -507,6 +575,10 @@ expression: out.stdout_text()
         },
         "symbol_kind": {
           "$ref": "#/$defs/SymKind"
+        },
+        "text_digest": {
+          "description": "Lowercase hex SHA-256 of the text of the clause with each run of white\nspace made one space.",
+          "type": "string"
         }
       },
       "required": [
@@ -518,7 +590,7 @@ expression: out.stdout_text()
       ]
     },
     "NodeKind": {
-      "description": "The kind of a node other than a hunk, in the order of the rank that sorts\nthem (R77, R82): `doc` 0, `changed_symbol` 1, `affected_symbol` 2, `test` 3.",
+      "description": "The kind of a node other than a hunk, in the order of the rank that sorts\nthem (R77, R82): `doc` 0, `changed_symbol` 1, `affected_symbol` 2, `test` 3,\n`clause` 4 (M3.1).",
       "oneOf": [
         {
           "type": "string",
@@ -532,6 +604,11 @@ expression: out.stdout_text()
           "description": "A test file, or the in-file tests of a source file (R82). Its JSON is\nthe one of a `doc` node: `state` is `unchanged`, `modified` or `added`.",
           "type": "string",
           "const": "test"
+        },
+        {
+          "description": "A clause of a changed governance Markdown file (M3.1): a heading or a\nblock of it that meets a changed line of its side. `state` is `added`\nfor a clause of the head side and `removed` for one of the base side.",
+          "type": "string",
+          "const": "clause"
         }
       ]
     },
@@ -573,7 +650,7 @@ expression: out.stdout_text()
       ]
     },
     "Reason": {
-      "description": "Why a file is not fully analyzed.\n\nA file listed in `not_analyzed` has exactly one zero-line hunk, with five\nexceptions (R27, R59): `NonUtf8`, `RenameLimitExceeded`,\n`UnsupportedLanguage`, `ParseError` and `ParseBudgetExceeded` are notes, not\ndegradations. A file with any of them keeps its line hunks (a file that\nchanged has them, and one that did not has the zero-line hunk). So\n\"listed\" does not mean \"one zero-line hunk\". None of the five excuses a file\nthat has no line hunks.\n\n`max_hunks` bounds line hunks only. Zero-line hunks are one per file that\nhas no line hunks, and are not counted against it.",
+      "description": "Why a file is not fully analyzed.\n\nA file listed in `not_analyzed` has exactly one zero-line hunk, with six\nexceptions (R27, R59): `NonUtf8`, `RenameLimitExceeded`,\n`UnsupportedLanguage`, `ParseError`, `ParseBudgetExceeded` and\n`ClauseBudgetExceeded` are notes, not degradations. A file with any of them\nkeeps its line hunks (a file that changed has them, and one that did not has\nthe zero-line hunk). So \"listed\" does not mean \"one zero-line hunk\". None of\nthe six excuses a file that has no line hunks.\n\n`max_hunks` bounds line hunks only. Zero-line hunks are one per file that\nhas no line hunks, and are not counted against it.",
       "oneOf": [
         {
           "type": "string",
@@ -622,9 +699,14 @@ expression: out.stdout_text()
           "const": "parse_error"
         },
         {
-          "description": "The parse of a Python or Rust file was cut off by a bound (R54, R56): the\nbytes served, the callbacks, a side over the 1 MiB parse cap, or\n`Options::max_total_parse_bytes`. A note:\nthe file keeps its line hunks (R59).",
+          "description": "The parse of a Python or Rust file was cut off by a bound (R54, R56): the\nbytes served, the callbacks, a side over the 1 MiB parse cap, or\n`Options::max_total_parse_bytes`. A changed governance Markdown file gets\nit too (M3.1): a side over 512 KiB, a parse cut by its work bound, or\n`Options::max_total_parse_bytes`. A note: the file keeps its line hunks\n(R59).",
           "type": "string",
           "const": "parse_budget_exceeded"
+        },
+        {
+          "description": "A changed governance Markdown file whose clauses passed a bound (M3.1):\nmore than 20,000 clauses or 50,000 sentences on a side, or a sum of\nclause lengths over four times the text. A note: the file keeps its line\nhunks and has no clause nodes. A side the Markdown parser refuses (over\n512 KiB, or cut by its work bound) is `ParseBudgetExceeded`.",
+          "type": "string",
+          "const": "clause_budget_exceeded"
         }
       ]
     },

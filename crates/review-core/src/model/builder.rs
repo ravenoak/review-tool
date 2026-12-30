@@ -1194,7 +1194,7 @@ pub(crate) fn build_model_inner(
     edges.extend(found.edges);
     // The clauses of the changed governance Markdown files (M3.1), whose sides
     // were charged to the parse budget in the file loop.
-    let clauses = clause_graph(&md_files, &paths, &hunks, &files, opts);
+    let clauses = clause_graph(&md_files, &paths, &hunks);
     for &(file, reason) in &clauses.reasons {
         let path = paths
             .get(file)

@@ -142,7 +142,8 @@ pub struct SymbolFields {
     pub name_bytes_hex: String,
     pub symbol_kind: SymKind,
     pub lang: Language,
-    /// The side of the file the symbol is on: `new`, or `old` for a removed one.
+    /// The side of the file the symbol or clause is on: `new`, or `old` for a
+    /// removed one.
     pub side: SpanSide,
     /// The 0-based line offset and the line count of the definition on `side`.
     pub start: usize,
@@ -153,7 +154,8 @@ pub struct SymbolFields {
 /// `state`, in this order, and are left out of a doc node and a symbol node.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 pub struct ClauseFields {
-    /// The side of the file the clause is on: `new`, or `old` for a removed one.
+    /// The side of the file the symbol or clause is on: `new`, or `old` for a
+    /// removed one.
     pub side: SpanSide,
     pub block_kind: BlockKind,
     /// The list items, quotes and footnote definitions around the clause,
@@ -184,7 +186,7 @@ pub struct ClauseFields {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 pub struct Node {
     pub kind: NodeKind,
-    /// Lowercase hex SHA-256 from `doc_id` or `symbol_id`.
+    /// Lowercase hex SHA-256 from `doc_id`, `symbol_id`, `test_id` or `clause_id`.
     pub id: String,
     /// `escape_text` of the path bytes.
     pub path: String,

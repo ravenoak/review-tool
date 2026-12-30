@@ -64,7 +64,10 @@ impl Rules {
     };
 }
 
-/// The sentences of `text` as byte ranges into it.
+/// The sentences of `text` as byte ranges into it. The clause stage reads the
+/// sentences of a clause through `split_counted`; M3.2 and M3.3 read them for the
+/// spans of a match and of a modal word, and then drop `cfg(test)`.
+#[cfg(test)]
 pub(crate) fn sentences(text: &str) -> Vec<Range<usize>> {
     split_counted(text, Rules::ALL, &mut 0)
 }

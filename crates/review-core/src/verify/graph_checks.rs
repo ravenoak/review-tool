@@ -24,6 +24,7 @@ use super::*;
 use crate::changes::MAX_PATH_BYTES;
 use crate::escape_text;
 use crate::model::ContentKind;
+use crate::model::clause_stage::MAX_CLAUSE_EDGES;
 use crate::model::cohort_id;
 use crate::model::governs::MAX_DOCS_PER_HUNK;
 use crate::model::graph::{
@@ -37,8 +38,11 @@ use crate::model::uses::{MAX_EDGES_PER_NODE_DIR, MAX_EVIDENCE_SITES};
 use crate::model::whitespace::line_starts;
 
 /// The codes `graph.incomplete` may hold (R73, R81, R87), in order.
-const KNOWN_INCOMPLETE: [&str; 18] = [
+// Task 51 replaces the two `clause_*` codes with the checks of `graph_clause`.
+const KNOWN_INCOMPLETE: [&str; 20] = [
     "bad_object",
+    "clause_edges",
+    "clause_nodes",
     "dir_entries",
     "docs_per_hunk",
     "move_items",
@@ -172,7 +176,20 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
         ));
     }
     let cap = edge_cap(model);
-    if edges.len() > cap {
+    // Task 51 replaces this: the `in_clause` edges have their own cap, and the
+    // cap above is for the other kinds. The length alone is refused first, so
+    // no kind is read for a list no model could hold.
+    if edges.len() > cap.saturating_add(MAX_CLAUSE_EDGES) {
+        return Err(fail(
+            "graph_span",
+            format!("{} edges, at most {cap}", edges.len()),
+        ));
+    }
+    let clause_edges = edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::InClause)
+        .count();
+    if clause_edges > MAX_CLAUSE_EDGES || edges.len() - clause_edges > cap {
         return Err(fail(
             "graph_span",
             format!("{} edges, at most {cap}", edges.len()),
@@ -318,6 +335,8 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
         let governs = e.kind == EdgeKind::Governs;
         let defines = e.kind == EdgeKind::Defines;
         let likely = e.kind == EdgeKind::LikelyCovers;
+        // Task 51 replaces this: `in_clause` runs from a hunk to a clause node.
+        let in_clause = e.kind == EdgeKind::InClause;
         if e.scope.is_some() != governs {
             return Err(fail("graph_endpoint", format!("edge {i}: scope")));
         }
@@ -353,6 +372,9 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
         };
         let to_hunk = if defines || uses {
             node_of(&e.to, &[NodeKind::ChangedSymbol], "to")?;
+            None
+        } else if in_clause {
+            node_of(&e.to, &[NodeKind::Clause], "to")?;
             None
         } else {
             let Some(&h) = hunks.get(e.to.as_str()) else {
@@ -396,6 +418,23 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
                     e.evidence_total
                 ),
             ));
+        }
+
+        // Task 51 replaces this: an `in_clause` edge shows the one span of its
+        // clause, which may reach past the hunk, so it is not held inside it
+        // here. The side must exist.
+        if in_clause {
+            let one = e.evidence.len() == 1 && e.evidence_total == 1;
+            let on_side = e.evidence.first().is_some_and(|s| {
+                model.files.get(s.file).is_some_and(|f| match s.side {
+                    SpanSide::Old => f.old_path_bytes_hex.is_some(),
+                    SpanSide::New => f.new_path_bytes_hex.is_some(),
+                })
+            });
+            if !one || !on_side {
+                return Err(fail("graph_span", format!("edge {i}: in_clause span")));
+            }
+            continue;
         }
 
         // Evidence.
@@ -513,6 +552,14 @@ fn check_docs(model: &Model, used: &[bool]) -> Result<(), Error> {
         let bad = |what: &str| fail("graph_doc", format!("node {i}: {what}"));
         if !used.get(i).copied().unwrap_or(false) {
             return Err(bad("no edge"));
+        }
+        // Task 51 replaces this: the fields of a clause node are checked by
+        // `graph_clause`. Here it must have them, and no symbol fields.
+        if n.kind == NodeKind::Clause {
+            if n.clause.is_none() || n.symbol.is_some() {
+                return Err(bad("clause fields"));
+            }
+            continue;
         }
         if n.path_bytes_hex.len() > 2 * MAX_NODE_PATH_BYTES {
             return Err(bad("path_bytes_hex"));

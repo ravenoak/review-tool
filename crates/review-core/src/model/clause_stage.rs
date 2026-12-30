@@ -1,16 +1,75 @@
 //! The clause stage (M3.1, Task 50): `clause` nodes and `in_clause` edges for
 //! the changed governance Markdown files of a model.
 //!
-//! STUB. Every candidate file gets `clause_budget_exceeded` and no node, so the
-//! tests that expect nodes fail closed.
-#![allow(dead_code)]
+//! * **Which files.** A file is read only if its content kind is `governance`
+//!   (ADR 0021: the built-in list and the `[[governs]]` docs of the rules
+//!   commit, never of head, I4) and its path ends in `.md` or `.markdown`, case
+//!   folded (`is_markdown_path`). The builder picks them while it walks the
+//!   files, with line hunks and UTF-8 text. A file with another note, such as
+//!   `non_utf8`, is not read. Each side that exists is read from the bytes the
+//!   line diff already read: the base side for a deleted, modified or renamed
+//!   file, the head side for an added, modified or renamed one. A deleted file
+//!   has one hunk over all its lines, so all its clauses are `removed`. An added
+//!   file's clauses are all `added`.
+//! * **The budget.** `claim_parse_budget` charges the length of each side to
+//!   `max_total_parse_bytes` in file order, in the file loop of the builder,
+//!   before tree-sitter or this stage reads the next file (R56). The counter and
+//!   the spent flag are the ones tree-sitter uses, so a file of either kind that
+//!   comes after a spent budget is `parse_budget_exceeded`. A Markdown side is
+//!   charged its length and nothing more: the parser serves no extra bytes, and
+//!   its own bounds (side cap, cancel, node budget) are counters. Every path is
+//!   charged, even one that holds a pair of blobs seen before: a copy parses
+//!   again, and the budget bounds the copies. That is stricter than the
+//!   once-for-each-pair rule of tree-sitter (R56).
+//! * **Per side.** `parse_markdown`, then `clauses_of`. Both sides are read
+//!   before any node is made, so a file with a side that trips has no node on
+//!   the other side either, only its reason (I6): `parse_budget_exceeded` for a
+//!   Markdown stop (`SideTooLarge`, `Cancelled`, `NodeBudget`),
+//!   `clause_budget_exceeded` for `ClauseStop::Budget`. The file keeps its plain
+//!   hunks.
+//! * **Which clauses are nodes.** A clause is a node only if its lines meet the
+//!   changed lines of its side of some hunk of the file: the old range for the
+//!   base text, the new range for the head text. A range that is empty meets
+//!   nothing (an insertion has no old lines, a deletion no new ones), so a
+//!   clause next to an insertion is not a node. Lines meet when
+//!   `start < other_start + other_len` on both sides. The state is `removed` for
+//!   the base side and `added` for the head side. M3.2 adds the paired states.
+//! * **Lines.** The lines of a clause are those of the line diff: a line ends at
+//!   `\n` only (`linediff::lines`). `clauses_of` counts a lone `\r` as a line end
+//!   too, as comrak does, so for a side that holds a lone `\r` the lines are
+//!   counted again from the byte range of the clause. Otherwise the lines of
+//!   `Clause::lines` are used. A clause on such a side is then placed by what the
+//!   diff calls a line, and meets the hunk the diff made.
+//! * **Edges.** One `in_clause` edge from the id of each hunk the clause meets
+//!   (a clause that spans two hunks has two edges), `deterministic`, with one
+//!   evidence span equal to the span of the node. A node is made with all its
+//!   edges or not at all.
+//! * **Heading text.** `heading_path` is the escaped text of each enclosing
+//!   heading, and `heading_path_hex` is the lowercase hex of the source bytes
+//!   that text was made from: the heading text cut to at most 256 bytes on a
+//!   character boundary, the same cut as `heading_path`. So `heading_path[i]` is
+//!   `escape_text` of the bytes `heading_path_hex[i]` names. `heading_cut` is
+//!   `true` when any entry was cut and is left out otherwise. The id uses the
+//!   whole text.
+//! * **Caps.** At most `MAX_CLAUSE_NODES` nodes and `MAX_CLAUSE_EDGES` edges in a
+//!   model. At the first clause that would pass one the stage stops, reads no
+//!   more files and says `clause_nodes` or `clause_edges` in `graph.incomplete`.
+//!   A file the stage did not reach has no reason of its own.
+//! * **Order.** Files in file order, the base side before the head side, clauses
+//!   in document order. `graph::finish` sorts the nodes by (kind, id) and the
+//!   edges by (kind rank, from, to). Nothing here reads a map in order.
 
+use std::ops::Range;
 use std::rc::Rc;
 
+use super::clauses::{Clause, ClauseStop, Clauses, clause_id, clauses_of};
 use super::governs::FilePaths;
-use super::graph::{Edge, Node};
-use super::{ModelFile, ModelHunk, Reason};
-use crate::Options;
+use super::graph::{
+    ClauseFields, DocState, Edge, EdgeKind, Node, NodeKind, Provenance, Span, SpanSide, hex,
+};
+use super::markdown::{MAX_MARKDOWN_SIDE_BYTES, MdStop, parse_markdown};
+use super::{ModelHunk, Reason};
+use crate::escape_text;
 
 /// The most `clause` nodes in a model. Past it no more are made and
 /// `graph.incomplete` says `clause_nodes`.
@@ -79,16 +138,27 @@ pub(crate) struct MdFile {
 ///
 /// `lens` is the length of the old and of the new side, `None` for a side that
 /// does not exist. The answer is the reason the file gets, if any.
-///
-/// STUB: refuses every file.
 pub(crate) fn claim_parse_budget(
     lens: [Option<usize>; 2],
     budget: u64,
     used: &mut u64,
     spent: &mut bool,
 ) -> Option<Reason> {
-    let _ = (lens, budget, used, spent);
-    Some(Reason::ParseBudgetExceeded)
+    for len in lens.into_iter().flatten() {
+        if len > MAX_MARKDOWN_SIDE_BYTES {
+            return Some(Reason::ParseBudgetExceeded);
+        }
+        let len = u64::try_from(len).unwrap_or(u64::MAX);
+        // A sum that overflows does not fit.
+        match used.checked_add(len) {
+            Some(total) if !*spent && total <= budget => *used = total,
+            _ => {
+                *spent = true;
+                return Some(Reason::ParseBudgetExceeded);
+            }
+        }
+    }
+    None
 }
 
 /// What the stage made.
@@ -102,20 +172,215 @@ pub(crate) struct ClauseGraph {
     pub reasons: Vec<(usize, Reason)>,
 }
 
+/// One side of a file, read: its clauses and where its lines are counted.
+struct SideRead<'a> {
+    side: SpanSide,
+    path: &'a [u8],
+    text: &'a str,
+    clauses: Clauses,
+    /// A lone `\r` is in the text: `Clause::lines` is not the lines of the diff.
+    lone_cr: bool,
+    /// The changed lines of this side: (hunk index in the model, first line,
+    /// line count) for each hunk that has lines on it, in line order.
+    ranges: Vec<(usize, usize, usize)>,
+}
+
+/// The reason a side gives a file, or `None` if its bytes are not UTF-8 (the
+/// builder has noted that already).
+enum Stop {
+    Reason(Reason),
+    NotUtf8,
+}
+
+fn read_side<'a>(
+    side: SpanSide,
+    path: &'a [u8],
+    bytes: &'a [u8],
+    file_hunks: &[ModelHunk],
+    hunk_base: usize,
+) -> Result<SideRead<'a>, Stop> {
+    let text = std::str::from_utf8(bytes).map_err(|_| Stop::NotUtf8)?;
+    let doc = parse_markdown(text).map_err(|stop| match stop {
+        MdStop::SideTooLarge | MdStop::Cancelled | MdStop::NodeBudget => {
+            Stop::Reason(Reason::ParseBudgetExceeded)
+        }
+    })?;
+    let clauses = clauses_of(text, &doc).map_err(|stop| match stop {
+        ClauseStop::Budget => Stop::Reason(Reason::ClauseBudgetExceeded),
+    })?;
+    let ranges = file_hunks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| {
+            let (start, len) = match side {
+                SpanSide::Old => (h.old_start, h.old_len),
+                SpanSide::New => (h.new_start, h.new_len),
+            };
+            (len > 0).then(|| (hunk_base.saturating_add(i), start, len))
+        })
+        .collect();
+    Ok(SideRead {
+        side,
+        path,
+        text,
+        clauses,
+        lone_cr: has_lone_cr(bytes),
+        ranges,
+    })
+}
+
+/// Whether a `\r` is not followed by `\n`.
+fn has_lone_cr(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'\r' && bytes.get(i + 1) != Some(&b'\n'))
+}
+
+/// The first line and the number of lines of a byte range, counting a line as
+/// the line diff does: it ends at `\n` only.
+fn diff_lines_of(text: &str, range: &Range<usize>) -> (usize, usize) {
+    let bytes = text.as_bytes();
+    let line_of = |at: usize| {
+        bytes
+            .get(..at)
+            .map_or(0, |b| b.iter().filter(|&&c| c == b'\n').count())
+    };
+    let first = line_of(range.start);
+    let last = line_of(range.end.saturating_sub(1).max(range.start));
+    (first, last - first + 1)
+}
+
+/// The nodes and `in_clause` edges of the changed governance Markdown files.
 pub(crate) fn clause_graph(
     inputs: &[MdFile],
     paths: &[FilePaths],
     hunks: &[ModelHunk],
-    files: &[ModelFile],
-    opts: &Options,
 ) -> ClauseGraph {
-    let _ = (paths, hunks, files, opts);
-    ClauseGraph {
-        reasons: inputs
-            .iter()
-            .map(|i| (i.file, Reason::ClauseBudgetExceeded))
-            .collect(),
-        ..ClauseGraph::default()
+    let mut out = ClauseGraph::default();
+    let (node_cap, edge_cap) = (clause_node_cap(), clause_edge_cap());
+    'files: for input in inputs {
+        let Some(&(old_path, new_path)) = paths.get(input.file) else {
+            continue;
+        };
+        let Some(file_hunks) =
+            hunks.get(input.hunk_base..input.hunk_base.saturating_add(input.hunk_len))
+        else {
+            continue;
+        };
+        // Both sides are read before a node is made: a side that trips leaves
+        // the file with its reason and no node.
+        let mut sides: Vec<SideRead<'_>> = Vec::with_capacity(2);
+        for (side, path, bytes) in [
+            (SpanSide::Old, old_path, input.old.as_deref()),
+            (SpanSide::New, new_path, input.new.as_deref()),
+        ] {
+            let (Some(path), Some(bytes)) = (path, bytes) else {
+                continue;
+            };
+            match read_side(side, path, bytes, file_hunks, input.hunk_base) {
+                Ok(read) => sides.push(read),
+                Err(Stop::Reason(reason)) => {
+                    out.reasons.push((input.file, reason));
+                    continue 'files;
+                }
+                Err(Stop::NotUtf8) => continue 'files,
+            }
+        }
+        for read in &sides {
+            for clause in &read.clauses.items {
+                let (start, len) = if read.lone_cr {
+                    diff_lines_of(read.text, &clause.range)
+                } else {
+                    (clause.lines.0 as usize, clause.lines.1 as usize)
+                };
+                let meets = meeting(&read.ranges, start, len);
+                if meets.is_empty() {
+                    continue;
+                }
+                if out.nodes.len() >= node_cap {
+                    out.incomplete.push("clause_nodes");
+                    break 'files;
+                }
+                if out.edges.len().saturating_add(meets.len()) > edge_cap {
+                    out.incomplete.push("clause_edges");
+                    break 'files;
+                }
+                let span = Span {
+                    file: input.file,
+                    side: read.side,
+                    start,
+                    len,
+                };
+                let id = clause_id(read.path, read.side, clause);
+                for hunk in meets {
+                    let Some(h) = hunks.get(hunk).filter(|h| h.file == input.file) else {
+                        continue;
+                    };
+                    out.edges.extend(Edge::new(
+                        EdgeKind::InClause,
+                        h.id.clone(),
+                        id.clone(),
+                        Provenance::Deterministic,
+                        vec![span],
+                        1,
+                        None,
+                    ));
+                }
+                out.nodes.push(node(read, clause, id, span));
+            }
+        }
+    }
+    out.incomplete.sort_unstable();
+    out.incomplete.dedup();
+    out
+}
+
+/// The hunks (by model index) whose changed lines meet the lines `start..start+len`.
+/// `ranges` are sorted and do not overlap, so the first that can meet is found
+/// by a search and the walk ends at the first that begins too late.
+fn meeting(ranges: &[(usize, usize, usize)], start: usize, len: usize) -> Vec<usize> {
+    let end = start.saturating_add(len);
+    let first = ranges.partition_point(|&(_, s, l)| s.saturating_add(l) <= start);
+    ranges
+        .iter()
+        .skip(first)
+        .take_while(|&&(_, s, _)| s < end)
+        .map(|&(hunk, _, _)| hunk)
+        .collect()
+}
+
+fn node(read: &SideRead<'_>, clause: &Clause, id: String, span: Span) -> Node {
+    Node {
+        kind: NodeKind::Clause,
+        id,
+        path: escape_text(read.path),
+        path_bytes_hex: hex(read.path),
+        state: match read.side {
+            SpanSide::Old => DocState::Removed,
+            SpanSide::New => DocState::Added,
+        },
+        symbol: None,
+        clause: Some(ClauseFields {
+            side: read.side,
+            block_kind: clause.kind,
+            containers: clause.containers.clone(),
+            heading_path: clause
+                .heading_text
+                .iter()
+                .map(|h| h.text.to_string())
+                .collect(),
+            heading_path_hex: clause
+                .heading_text
+                .iter()
+                .map(|h| hex(h.source.as_bytes()))
+                .collect(),
+            heading_cut: clause.heading_text.iter().any(|h| h.cut).then_some(true),
+            text_digest: hex(&clause.text_digest),
+            span,
+            byte_start: clause.range.start,
+            byte_len: clause.range.len(),
+        }),
     }
 }
 
