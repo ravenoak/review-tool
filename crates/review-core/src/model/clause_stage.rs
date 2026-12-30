@@ -82,7 +82,7 @@ use super::governs::FilePaths;
 use super::graph::{
     ClauseFields, DocState, Edge, EdgeKind, Node, NodeKind, Provenance, Span, SpanSide, hex,
 };
-use super::markdown::{MAX_MARKDOWN_SIDE_BYTES, MdStop, parse_markdown};
+use super::markdown::{Container, MAX_MARKDOWN_SIDE_BYTES, MdStop, parse_markdown};
 use super::{ModelHunk, Reason};
 use crate::escape_text;
 
@@ -149,6 +149,21 @@ pub(crate) fn heading_bytes(f: &ClauseFields) -> usize {
         .fold(0, |sum, s| sum.saturating_add(json_len(s)))
 }
 
+/// The bytes of the JSON string of one container, with its quotes.
+///
+/// STUB (Task 51 fix): fails closed in the tests until it is written.
+pub(crate) fn container_json_len(_c: Container) -> usize {
+    0
+}
+
+/// What `containers` writes in JSON bytes: for each entry the length of its
+/// name as a JSON string, and a comma.
+pub(crate) fn containers_bytes(containers: &[Container]) -> usize {
+    containers
+        .iter()
+        .fold(0usize, |sum, c| sum.saturating_add(container_json_len(*c)))
+}
+
 /// What a node writes of the values it repeats from its file and its headings,
 /// in JSON bytes, as the byte budget counts it: `path`, `path_bytes_hex`,
 /// `heading_path` and `heading_path_hex`. The other fields are of a fixed size
@@ -158,6 +173,11 @@ pub(crate) fn node_bytes(n: &Node) -> usize {
     json_len(&n.path)
         .saturating_add(n.path_bytes_hex.len())
         .saturating_add(n.clause.as_ref().map_or(0, heading_bytes))
+        .saturating_add(
+            n.clause
+                .as_ref()
+                .map_or(0, |f| containers_bytes(&f.containers)),
+        )
 }
 
 /// The most clause nodes, or what a test set.
@@ -745,10 +765,112 @@ mod tests {
             let f = n.clause.as_ref().expect("clause fields");
             let path = json_len(&n.path) + n.path_bytes_hex.len();
             assert!(path > 0);
-            assert_eq!(node_bytes(n), path + heading_bytes(f), "{}", n.path);
+            let containers = containers_bytes(&f.containers);
+            assert_eq!(
+                node_bytes(n),
+                path + heading_bytes(f) + containers,
+                "{}",
+                n.path
+            );
             with_headings += usize::from(heading_bytes(f) > 0);
         }
         assert!(with_headings > 0, "some node has a heading above it");
+    }
+
+    /// The JSON of a container name is its length and two quotes, and a comma
+    /// follows each entry. Compared with serde_json for every variant, so a new
+    /// variant is checked as soon as it is in `Container::ALL` (the schema test
+    /// makes sure it is).
+    #[test]
+    fn a_container_is_charged_the_length_of_its_json_name_and_a_comma() {
+        for &c in Container::ALL {
+            let json = serde_json::to_string(&c).expect("a container is JSON");
+            assert_eq!(container_json_len(c), json.len(), "{json}");
+            assert_eq!(containers_bytes(&[c]), json.len() + 1, "{json}");
+        }
+        assert_eq!(container_json_len(Container::ListItem), 11);
+        assert_eq!(container_json_len(Container::BlockQuote), 13);
+        assert_eq!(container_json_len(Container::FootnoteDefinition), 21);
+        assert_eq!(containers_bytes(&[]), 0);
+        let each: usize = Container::ALL
+            .iter()
+            .map(|c| serde_json::to_string(c).expect("json").len() + 1)
+            .sum();
+        assert_eq!(containers_bytes(Container::ALL), each);
+        let twice = [
+            Container::BlockQuote,
+            Container::ListItem,
+            Container::BlockQuote,
+        ];
+        assert_eq!(containers_bytes(&twice), 14 + 12 + 14);
+    }
+
+    /// A node is charged for the names in its `containers`: the sum of the JSON
+    /// of each entry and a comma, on top of its path and headings.
+    #[test]
+    fn a_node_is_charged_its_containers_by_the_json_of_each_name() {
+        let m = build(&governance_clauses());
+        let mut nested = 0;
+        for n in m.nodes.iter().filter(|n| n.kind == NodeKind::Clause) {
+            let f = n.clause.as_ref().expect("clause fields");
+            let names: usize = f
+                .containers
+                .iter()
+                .map(|c| serde_json::to_string(c).expect("json").len() + 1)
+                .sum();
+            let rest = json_len(&n.path) + n.path_bytes_hex.len() + heading_bytes(f);
+            assert_eq!(node_bytes(n), rest + names, "{}", n.path);
+            nested += usize::from(names > 0);
+        }
+        assert!(nested > 0, "some clause is inside a quote or an item");
+    }
+
+    /// A clause 100,000 quotes deep lists 100,000 names, 14 bytes each in JSON.
+    /// The byte budget charges them: a cap under their total stops the stage,
+    /// and a cap at it does not.
+    #[test]
+    fn a_clause_nested_100000_quotes_deep_is_charged_for_its_containers() {
+        let deep = format!("{}text\n", "> ".repeat(100_000));
+        let mut repo = RepoBuilder::new();
+        repo.write("AGENTS.md", b"# Rules\n");
+        let base = repo.commit("base");
+        repo.write("AGENTS.md", deep.as_bytes());
+        let head = repo.commit("head");
+        let s = Scenario { repo, base, head };
+        let m = build(&s);
+        let at = m
+            .nodes
+            .iter()
+            .find(|n| {
+                n.clause
+                    .as_ref()
+                    .is_some_and(|f| f.containers.len() == 100_000)
+            })
+            .expect("the clause nested 100,000 deep");
+        assert_eq!(
+            node_bytes(at),
+            json_len(&at.path) + at.path_bytes_hex.len() + 100_000 * 14
+        );
+        let total = byte_total(&m);
+        assert!(total >= 1_400_000, "{total}");
+        let nodes = counts(&m).0;
+        assert!(!has(&m, "clause_bytes"));
+        crate::check_conservation(s.repo.path(), &m, &Options::default()).expect("conserved");
+        // At the total there is no excess.
+        let kept = with_byte_cap(total, || build(&s));
+        assert_eq!(kept.to_json(), m.to_json());
+        // One byte under it, the stage stops and the nodes it made fit the cap.
+        let cap = total - 1;
+        let short = with_byte_cap(cap, || {
+            let short = build(&s);
+            crate::check_conservation(s.repo.path(), &short, &Options::default())
+                .expect("conserved");
+            short
+        });
+        assert!(has(&short, "clause_bytes"));
+        assert!(counts(&short).0 < nodes);
+        assert_eq!(counts(&short).0, counts(&short).1);
+        assert!(byte_total(&short) <= cap);
     }
 
     #[test]

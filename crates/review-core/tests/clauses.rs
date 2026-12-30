@@ -927,3 +927,45 @@ fn clauses_in_a_file_with_the_longest_path_hit_the_byte_budget_and_the_model_che
     );
     assert_eq!(in_clause(&m).len(), nodes.len());
 }
+
+/// A clause 100,000 quotes deep writes 100,000 names in its `containers`, 14
+/// bytes each in JSON, about 1.4 MB for one node. The byte budget counts them:
+/// eight such files (one clause each, 200 KB of text) would write 11 MB of
+/// names, and the stage stops with `clause_bytes` before it.
+#[test]
+fn clauses_nested_100000_quotes_deep_hit_the_byte_budget_and_the_model_checks() {
+    let deep = format!("{}text\n", "> ".repeat(100_000));
+    let paths = [
+        "AGENTS.md",
+        "CLAUDE.md",
+        "docs/adr/0501-a.md",
+        "docs/adr/0502-b.md",
+        "docs/adr/0503-c.md",
+        "docs/adr/0504-d.md",
+        "docs/adr/0505-e.md",
+        "docs/adr/0506-f.md",
+    ];
+    let base: Vec<(&str, &[u8])> = paths.iter().map(|p| (*p, &b"# Rules\n"[..])).collect();
+    let head: Vec<(&str, Option<&[u8]>)> =
+        paths.iter().map(|p| (*p, Some(deep.as_bytes()))).collect();
+    let s = scenario(&base, &head);
+    let m = checked(&s, &Options::default());
+    assert!(
+        m.graph.incomplete.iter().any(|c| c == "clause_bytes"),
+        "{:?}",
+        m.graph.incomplete
+    );
+    let names: usize = clauses(&m)
+        .iter()
+        .filter_map(|n| n.clause.as_ref())
+        .map(|f| serde_json::to_string(&f.containers).expect("json").len())
+        .sum();
+    assert!(names <= 8 * 1024 * 1024, "{names} bytes of container names");
+    let deepest = clauses(&m)
+        .iter()
+        .filter_map(|n| n.clause.as_ref())
+        .filter(|f| f.containers.len() == 100_000)
+        .count();
+    assert!((1..8).contains(&deepest), "{deepest} deep clauses");
+    assert_eq!(in_clause(&m).len(), clauses(&m).len());
+}

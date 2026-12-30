@@ -4489,6 +4489,35 @@ fn the_bytes_of_the_clause_nodes_are_bounded_by_their_length_before_any_hex_is_d
     says(got, "graph_clause", &said(MAX_CLAUSE_BYTES + 1));
 }
 
+/// The containers of a node count to the budget: 14 bytes of JSON for each
+/// `block_quote` (13 for the name and its quotes, one for the comma), with a
+/// short path and no heading.
+#[test]
+fn the_containers_of_the_clause_nodes_count_to_the_byte_bound() {
+    let f = clauses_fx();
+    let at = releases(&f.m);
+    let said = |n: usize| format!("{n} bytes of paths and headings, at most {MAX_CLAUSE_BYTES}");
+    let over = MAX_CLAUSE_BYTES / 14 + 1;
+    assert!(over * 14 > MAX_CLAUSE_BYTES);
+    let mut m = f.m.clone();
+    cf(&mut m.nodes[at]).containers = vec![Container::BlockQuote; over];
+    assert!(clause_bytes(&m) >= over * 14);
+    let got = f.fails(&m, "graph_clause");
+    says(got, "graph_clause", &said(clause_bytes(&m)));
+    // Exactly the budget is not too many; one byte of path more is.
+    let mut m = f.m.clone();
+    cf(&mut m.nodes[at]).containers = vec![Container::BlockQuote; 500_000];
+    assert!(clause_bytes(&m) >= 500_000 * 14);
+    let pad = MAX_CLAUSE_BYTES - (clause_bytes(&m) - json_len(&m.nodes[at].path));
+    m.nodes[at].path = "x".repeat(pad);
+    assert_eq!(clause_bytes(&m), MAX_CLAUSE_BYTES);
+    let got = message(f.independent(&m, &Options::default()));
+    assert!(!got.contains("bytes of paths"), "{got}");
+    m.nodes[at].path = "x".repeat(pad + 1);
+    let got = f.fails(&m, "graph_clause");
+    says(got, "graph_clause", &said(MAX_CLAUSE_BYTES + 1));
+}
+
 #[test]
 fn a_backslash_and_a_quote_count_two_bytes_of_the_budget() {
     let f = clauses_fx();
