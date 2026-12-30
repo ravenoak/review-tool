@@ -314,16 +314,11 @@ fn url_end(bytes: &[u8], at: usize, work: &mut u64) -> Option<usize> {
     Some(at + scheme.len() + k)
 }
 
-/// The modal words of a text that `mask` has already blanked (RED stub).
-pub(crate) fn find_modals_in(_masked: &[u8], _work: &mut u64) -> Vec<Found> {
-    Vec::new()
-}
-
 /// The id of the entry that needs the month and `MAY NOT` checks.
 const MAY: &str = "caps.may";
 
 /// A byte that is part of a word: a match must not touch one.
-fn is_word(c: u8) -> bool {
+pub(crate) fn is_word(c: u8) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')
 }
 
@@ -340,7 +335,13 @@ fn is_gap(c: u8) -> bool {
 /// only its own upper-case text and the other tier ignores ASCII case. `MAY` as a
 /// month, `MAY NOT`, and a modal that is the whole quoted token match nothing.
 pub(crate) fn find_modals(text: &str, work: &mut u64) -> Vec<Found> {
-    let b = mask(text, work);
+    find_modals_in(&mask(text, work), work)
+}
+
+/// `find_modals` on a text that `mask` has already blanked, so a caller that
+/// needs the mask too masks once. The result is ranges into the masked text,
+/// which has the length of the original.
+pub(crate) fn find_modals_in(b: &[u8], work: &mut u64) -> Vec<Found> {
     let mut found = Vec::new();
     let mut i = 0;
     while i < b.len() {
@@ -354,7 +355,7 @@ pub(crate) fn find_modals(text: &str, work: &mut u64) -> Vec<Found> {
         *work += ENTRIES.len() as u64;
         let mut best: Option<(usize, usize)> = None;
         for (index, e) in ENTRIES.iter().enumerate() {
-            if let Some(end) = match_entry(&b, i, e)
+            if let Some(end) = match_entry(b, i, e)
                 && best.is_none_or(|(_, longest)| end > longest)
             {
                 best = Some((index, end));
@@ -368,8 +369,8 @@ pub(crate) fn find_modals(text: &str, work: &mut u64) -> Vec<Found> {
             i += 1;
             continue;
         };
-        let skipped = (e.id == MAY && (is_month(&b, end, work) || is_may_not(&b, end)))
-            || is_quoted(&b, i, end);
+        let skipped =
+            (e.id == MAY && (is_month(b, end, work) || is_may_not(b, end))) || is_quoted(b, i, end);
         if !skipped {
             let all_caps = b
                 .get(i..end)
