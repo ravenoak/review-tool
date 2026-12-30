@@ -2711,6 +2711,64 @@ mod tests {
         assert!(w.used <= bound(20_000), "{}", w.used);
     }
 
+    #[test]
+    fn p0_a_larger_section_claims_before_a_smaller_one_that_has_a_clause_in_common() {
+        // The base has two sections on one path: a small one (`T` with `D`) and a
+        // large one (`T` with a body and `D`). The head is the large one. The
+        // large one pairs first and takes its own `D`; the small one is left.
+        let base = "# T\n\n## D\n\nd text\n\n# T\n\nbig body\n\n## D\n\nd text\n";
+        let head = "# T\n\nbig body\n\n## D\n\nd text\n";
+        let (b, h, m) = run(base, head);
+        invariants(&b, &h, &m);
+        assert_eq!(ix(&m), [(3, 0), (4, 1), (5, 2), (6, 3)]);
+        assert!(m.pairs.iter().all(|p| p.via == SectionExact));
+    }
+
+    #[test]
+    fn p2b_the_window_finds_a_clause_whose_words_are_all_over_the_cap() {
+        // Ten words, and 40 base clauses of nine of them (each word is in 36
+        // clauses, over the cap of 32, so none is looked up). The head clause has
+        // the words of the base clause 3: only the window finds it.
+        let pool: Vec<String> = (0..10).map(|i| format!("p{i}")).collect();
+        let clause = |omit: usize, turn: usize| {
+            let mut v: Vec<&str> = pool
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != omit)
+                .map(|(_, w)| w.as_str())
+                .collect();
+            v.rotate_left(turn % 9);
+            v.join(" ")
+        };
+        let base: String = "# U\n\n".to_string()
+            + &(0..40)
+                .map(|k| format!("{}\n\n", clause(k % 10, k)))
+                .collect::<String>();
+        let head = format!("# V\n\n{}\n", clause(3, 7));
+        let (b, h, m) = run(&base, &head);
+        invariants(&b, &h, &m);
+        // Base clause 3 is at index 4, after the heading.
+        assert_eq!(ix(&m), [(4, 1)]);
+        assert_eq!(m.pairs[0].via, BlockSimilar);
+        assert_eq!(m.pairs[0].score_milli, 999);
+    }
+
+    #[test]
+    fn p2b_the_index_scan_is_charged_for_the_list_of_each_word() {
+        // One word in 30 base clauses and in one head clause. The counter after
+        // the match is a fixed number, and the 30 units of the list of `shared` are in it.
+        let base: String = "# U\n\n".to_string()
+            + &(0..30)
+                .map(|k| format!("shared u{k}a u{k}b u{k}c\n\n"))
+                .collect::<String>();
+        let head = "# V\n\nshared v1 v2 v3\n";
+        let (b, h) = (parsed(&base), parsed(head));
+        let mut w = Work::new(MAX_FILE_PAIR_WORK);
+        let m = match_clauses(&b.input(), &h.input(), &mut w).expect("matches");
+        assert!(m.pairs.is_empty());
+        assert_eq!(w.used, 2204);
+    }
+
     // ---- many clauses: the work is linear ----------------------------------
 
     /// The bound on work: `C * n * (log2 n + 1)`, for `n` clauses on the larger
