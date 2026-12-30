@@ -882,7 +882,11 @@ fn pair_across_files(out: &mut ClauseGraph, edge_cap: usize) {
             out.nodes[k].state = DocState::Modified;
             // The nodes were made `removed` and `added`, each with a class. A
             // pair of equal digests has none (M3.3): what is left is the modal
-            // words of each node.
+            // words of each node. The digest is the definition of `text_equal`
+            // and of this pass, so it is kept. It folds Unicode white space that
+            // the lexicon does not read as a gap (`must\u{a0}not`), so a pair of
+            // this pass whose two texts read differently has no class either:
+            // the texts are not at hand here (known gap, reported with M3.3).
             if let Some(fields) = out.nodes[k].clause.as_mut() {
                 clear_classes(fields);
             }
@@ -1012,7 +1016,20 @@ fn unit_wording(ends: &[End<'_, '_>], paired: bool) -> Vec<Option<Wording>> {
     let scans: Vec<Scan> = texts.iter().map(|t| scan(t, &mut steps)).collect();
     let judged: Vec<Judgement> = match (ends, texts.as_slice(), scans.as_slice(), paired) {
         ([b, h], [bt, ht], [bs, hs], true) => {
-            let head = if b.clause.text_digest == h.clause.text_digest {
+            // Equal digests mean equal text up to white space, which the matcher
+            // calls `text_equal`. The lexicon reads fewer white space bytes than
+            // the digest folds (`must\u{a0}not` is a plain `must`), so the
+            // digest alone cannot say that the wording is the same: the pair is
+            // skipped only when its modal words are the same too. A pair of
+            // equal text is skipped by `judge_pair` itself.
+            let same_reading = b.clause.text_digest == h.clause.text_digest
+                && bs.found.len() == hs.found.len()
+                && bs
+                    .found
+                    .iter()
+                    .zip(&hs.found)
+                    .all(|(x, y)| x.entry == y.entry);
+            let head = if same_reading {
                 Judgement::default()
             } else {
                 judge_pair(bt, ht, bs, hs, &mut steps)
