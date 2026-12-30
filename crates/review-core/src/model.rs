@@ -323,6 +323,8 @@ pub const CONFIG_PATH: &str = ".review-tool/config.toml";
 mod builder;
 pub(crate) mod changed;
 pub(crate) mod classify;
+#[allow(dead_code)]
+pub(crate) mod clause_match;
 pub(crate) mod clause_stage;
 pub(crate) mod clauses;
 pub(crate) mod content;
