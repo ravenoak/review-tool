@@ -391,8 +391,9 @@ pub(crate) fn find_modals_in(b: &[u8], work: &mut u64) -> Vec<Found> {
 }
 
 /// The end of `e` at `at`, if the whole entry (one word or two) matches there
-/// and no word byte follows.
-fn match_entry(b: &[u8], at: usize, e: &Entry) -> Option<usize> {
+/// and no word byte follows. The verifier reads a modal word of a model by the
+/// same function (`graph_wording`).
+pub(crate) fn match_entry(b: &[u8], at: usize, e: &Entry) -> Option<usize> {
     let mut words = e.text.split(' ');
     let mut pos = match_word(b, at, words.next()?, e.caps_only)?;
     if let Some(second) = words.next() {

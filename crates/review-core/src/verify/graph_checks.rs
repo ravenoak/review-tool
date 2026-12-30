@@ -26,8 +26,8 @@ use crate::escape_text;
 use crate::model::ContentKind;
 use crate::model::clause_match::kinds_pair;
 use crate::model::clause_stage::{
-    MAX_CLAUSE_BYTES, MAX_CLAUSE_EDGES, MAX_CLAUSE_NODES, is_markdown_path, meeting, node_bytes,
-    side_range,
+    MAX_CLAUSE_BYTES, MAX_CLAUSE_EDGES, MAX_CLAUSE_NODES, MAX_MODALS, is_markdown_path, meeting,
+    node_bytes, side_range,
 };
 use crate::model::clauses::{
     MAX_HEADING_BYTES, MAX_HEADING_DEPTH, MAX_HEADING_ESCAPED_BYTES, shown_heading,
@@ -42,9 +42,11 @@ use crate::model::graph::{
     provenance_allowed, span_side, symbol_id, test_id,
 };
 use crate::model::items::{MAX_EVIDENCE_ITEMS, MAX_MOVE_ITEMS, trimmed_lines};
+use crate::model::lexicon::{ENTRIES, match_entry};
 use crate::model::markdown::{BlockKind, MAX_MARKDOWN_SIDE_BYTES};
 use crate::model::uses::{MAX_EDGES_PER_NODE_DIR, MAX_EVIDENCE_SITES};
 use crate::model::whitespace::line_starts;
+use crate::model::wording::MAX_SIGNALS;
 
 /// The codes `graph.incomplete` may hold (R73, R81, R87, R96), in order. Whether
 /// a code should be there is the recompute's to say.
@@ -933,24 +935,298 @@ pub(super) fn reset_wording_steps() {
     WORDING_STEPS.with(|c| c.set(0));
 }
 
-/// The class a rule gives (RED stub, M3.3 Task 58).
-pub(super) fn class_of(_rule: WordingRule) -> WordingClass {
-    WordingClass::Added
+/// One step of `check_wording`, counted for the tests.
+fn wtick() {
+    #[cfg(test)]
+    WORDING_STEPS.with(|c| c.set(c.get().saturating_add(1)));
 }
 
-/// RED stub (M3.3 Task 58): the counts of a wording are not checked yet.
-fn check_wording_counts(_i: usize, _w: &Wording) -> Result<(), Error> {
+/// Most classes and rules a wording lists: one of each kind of the engine (M3.3).
+const MAX_CLASSES: usize = 6;
+const MAX_RULES: usize = 12;
+
+/// The class a rule gives, as `wording::Rule::class` of the engine (a test says
+/// so for every rule).
+pub(super) fn class_of(rule: WordingRule) -> WordingClass {
+    match rule {
+        WordingRule::Add | WordingRule::AddModal => WordingClass::Added,
+        WordingRule::Remove | WordingRule::RemoveModal => WordingClass::Removed,
+        WordingRule::Up | WordingRule::UpMax => WordingClass::Strengthened,
+        WordingRule::Down | WordingRule::DownMax => WordingClass::Weakened,
+        WordingRule::Flip => WordingClass::Reversed,
+        WordingRule::ScopeCondition
+        | WordingRule::ScopeQuantifier
+        | WordingRule::ScopeReference => WordingClass::Rescoped,
+    }
+}
+
+/// `graph_wording`, the counts (M3.3), read for each clause node by `check_graph`
+/// before the byte budget is summed and before any modal, signal, class or rule is
+/// read: at most 16 modals, 16 signals, 6 classes and 12 rules. No count
+/// allocates or loops.
+fn check_wording_counts(i: usize, w: &Wording) -> Result<(), Error> {
+    for (n, most, what) in [
+        (w.modals.len(), MAX_MODALS, "modals"),
+        (w.signals.len(), MAX_SIGNALS, "signals"),
+        (w.classes.len(), MAX_CLASSES, "classes"),
+        (w.rules.len(), MAX_RULES, "rules"),
+    ] {
+        if n > most {
+            return Err(fail(
+                "graph_wording",
+                format!("node {i}: {n} {what}, at most {most}"),
+            ));
+        }
+    }
     Ok(())
 }
 
-/// RED stub (M3.3 Task 58): the check is not written yet.
-pub(super) fn check_wording(_model: &Model, _node_at: &HashMap<&str, usize>) -> Result<(), Error> {
-    let _ = class_of;
+/// What a clause node is in the match edges of the model.
+#[derive(Clone, Copy)]
+enum Role {
+    /// An end of no match edge.
+    Alone,
+    /// The head end of a match edge, with the index of the base end.
+    Head(usize),
+    /// The base end of a match edge.
+    Base,
+}
+
+/// `graph_wording` (M3.3), from the model alone. `check_graph` has counted the
+/// modals, signals, classes and rules of each node (`check_wording_counts`), put
+/// the match edges between clause nodes of side `new` (from) and `old` (to)
+/// (`graph_match`) and vouched for the byte range of each clause node. Per clause
+/// node that has `wording`, in this order:
+///
+/// - the block kind is a heading, a paragraph or a table row;
+/// - there is a modal or a class;
+/// - each modal: a range of at least one byte inside the clause, after the end of
+///   the one before, an entry that is in the table, and a confidence that the
+///   entry allows (its own value, or the one for capitals);
+/// - `modals_cut` is `true` only with exactly 16 modals;
+/// - the classes are sorted by rank without repeats, so are the rules, and the
+///   classes are the classes of the rules;
+/// - `confidence_milli` is there exactly when a class is, and is at most 1000;
+/// - what the role of the node in the match edges allows: no class on the base end
+///   of a match edge; for a clause with no partner no class, or the class its
+///   state names by the rule `add` or `remove`; the head end of a match edge may
+///   have any class;
+/// - `signals` are there only when the classes are exactly `rescoped`, each of a
+///   scope rule, inside the head clause (side `new`) or the base clause (side
+///   `old`), whose byte range the partner node has.
+///
+/// The bytes of the file are `check_wording_text`'s. What is left is the
+/// recompute's: which words are modal words, which class the rules give, the
+/// confidence of the node and the scope signals.
+///
+/// Linear: a role for each node, one pass over the edges and one over the nodes,
+/// and for each node at most 16 + 16 + 6 + 12 elements. Each step is counted for
+/// the tests.
+pub(super) fn check_wording(model: &Model, node_at: &HashMap<&str, usize>) -> Result<(), Error> {
+    let nodes = &model.nodes;
+    let has = |n: &Node| n.clause.as_ref().is_some_and(|c| c.wording.is_some());
+    if !nodes.iter().any(has) {
+        return Ok(());
+    }
+    let mut role = vec![Role::Alone; nodes.len()];
+    for e in model
+        .edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::ClauseMatches)
+    {
+        wtick();
+        if let (Some(&h), Some(&b)) = (node_at.get(e.from.as_str()), node_at.get(e.to.as_str())) {
+            if let Some(r) = role.get_mut(h) {
+                *r = Role::Head(b);
+            }
+            if let Some(r) = role.get_mut(b) {
+                *r = Role::Base;
+            }
+        }
+    }
+    for (i, n) in nodes.iter().enumerate() {
+        let Some((c, w)) = n
+            .clause
+            .as_ref()
+            .filter(|_| n.kind == NodeKind::Clause)
+            .and_then(|c| Some((c, c.wording.as_ref()?)))
+        else {
+            continue;
+        };
+        wtick();
+        let bad = |what: &str| fail("graph_wording", format!("node {i}: {what}"));
+        let here = role.get(i).copied().unwrap_or(Role::Alone);
+        if !matches!(
+            c.block_kind,
+            BlockKind::Heading | BlockKind::Paragraph | BlockKind::TableRow
+        ) {
+            return Err(bad("block kind"));
+        }
+        if w.modals.is_empty() && w.classes.is_empty() {
+            return Err(bad("no modals and no classes"));
+        }
+        let (lo, hi) = (c.byte_start, c.byte_start.saturating_add(c.byte_len));
+        let mut after = lo;
+        for (j, m) in w.modals.iter().enumerate() {
+            wtick();
+            let Some(end) = m.start.checked_add(m.len) else {
+                return Err(bad(&format!("modal {j}: range")));
+            };
+            if m.len == 0 || m.start < lo || end > hi {
+                return Err(bad(&format!("modal {j}: range")));
+            }
+            if m.start < after {
+                return Err(bad(&format!("modal {j}: not after the one before")));
+            }
+            after = end;
+            let Some(e) = ENTRIES.iter().find(|e| e.id == m.entry) else {
+                return Err(bad(&format!("modal {j}: entry")));
+            };
+            if m.confidence_milli != e.confidence_milli
+                && m.confidence_milli != e.caps_confidence_milli
+            {
+                return Err(bad(&format!("modal {j}: confidence")));
+            }
+        }
+        let cut_fits = match w.modals_cut {
+            None => true,
+            Some(cut) => cut && w.modals.len() == MAX_MODALS,
+        };
+        if !cut_fits {
+            return Err(bad("modals_cut"));
+        }
+        let (mut by_class, mut last) = (0u8, None::<u8>);
+        for class in &w.classes {
+            wtick();
+            if last.is_some_and(|p| p >= class.rank()) {
+                return Err(bad("classes not sorted"));
+            }
+            last = Some(class.rank());
+            by_class |= 1 << class.rank();
+        }
+        let (mut by_rule, mut last) = (0u8, None::<u8>);
+        for rule in &w.rules {
+            wtick();
+            if last.is_some_and(|p| p >= rule.rank()) {
+                return Err(bad("rules not sorted"));
+            }
+            last = Some(rule.rank());
+            by_rule |= 1 << class_of(*rule).rank();
+        }
+        if by_class != by_rule {
+            return Err(bad("classes are not the classes of the rules"));
+        }
+        if w.confidence_milli.is_some() != !w.classes.is_empty()
+            || w.confidence_milli.is_some_and(|v| v > 1000)
+        {
+            return Err(bad("confidence_milli"));
+        }
+        match here {
+            Role::Base if !w.classes.is_empty() => return Err(bad("class on a base clause")),
+            Role::Alone => {
+                let of_state = match n.state {
+                    DocState::Added => Some((WordingClass::Added, WordingRule::Add)),
+                    DocState::Removed => Some((WordingClass::Removed, WordingRule::Remove)),
+                    _ => None,
+                };
+                let fits = w.classes.is_empty()
+                    || of_state
+                        .is_some_and(|(class, rule)| w.classes == [class] && w.rules == [rule]);
+                if !fits {
+                    return Err(bad(
+                        "a class of a clause with no partner is not the one of its state",
+                    ));
+                }
+            }
+            _ => {}
+        }
+        if !w.signals.is_empty() && w.classes != [WordingClass::Rescoped] {
+            return Err(bad("signals, and the classes are not exactly rescoped"));
+        }
+        let partner = match here {
+            Role::Head(b) => nodes
+                .get(b)
+                .and_then(|p| p.clause.as_ref())
+                .map(|p| (p.byte_start, p.byte_start.saturating_add(p.byte_len))),
+            _ => None,
+        };
+        for (j, s) in w.signals.iter().enumerate() {
+            wtick();
+            if !matches!(
+                s.rule,
+                WordingRule::ScopeCondition
+                    | WordingRule::ScopeQuantifier
+                    | WordingRule::ScopeReference
+            ) {
+                return Err(bad(&format!("signal {j}: rule")));
+            }
+            let own = if s.side == c.side {
+                Some((lo, hi))
+            } else {
+                partner
+            };
+            let inside = s.len > 0
+                && own.is_some_and(|(from, to)| {
+                    s.start >= from && s.start.checked_add(s.len).is_some_and(|end| end <= to)
+                });
+            if !inside {
+                return Err(bad(&format!("signal {j}: range")));
+            }
+        }
+    }
     Ok(())
 }
 
-/// RED stub (M3.3 Task 58): the check of the bytes is not written yet.
-fn check_wording_text(_i: usize, _c: &ClauseFields, _blob: &[u8]) -> Result<(), Error> {
+/// `graph_wording`, from the text (M3.3): each modal word of a clause node is
+/// what its entry says. Its range in the file is the clause range, which
+/// `check_clause_text` has put inside the blob, so the text of the clause is read
+/// from the blob and each modal is matched there by the matcher of the lexicon
+/// (`match_entry`): the entry's words in ASCII case (capitals only for an entry of
+/// the upper-case tier), one to three bytes of white space or `*` or `_` between
+/// the two words of a form, an apostrophe of one byte or of three, and no word
+/// byte after it. A range that starts inside a multi-byte character, or that ends
+/// inside one, is not that text, so the range is on character boundaries. The
+/// confidence is the one of the case: the entry's value for capitals when the
+/// bytes hold no lower-case letter, the other value otherwise. Which words are
+/// modal words (not in a code span, a URL or a tag) is the recompute's.
+fn check_wording_text(i: usize, c: &ClauseFields, blob: &[u8]) -> Result<(), Error> {
+    let Some(w) = c.wording.as_ref() else {
+        return Ok(());
+    };
+    let Some(node) = c
+        .byte_start
+        .checked_add(c.byte_len)
+        .and_then(|end| blob.get(c.byte_start..end))
+    else {
+        return Ok(());
+    };
+    for (j, m) in w.modals.iter().enumerate() {
+        let Some(e) = ENTRIES.iter().find(|e| e.id == m.entry) else {
+            continue;
+        };
+        let at = m.start.checked_sub(c.byte_start);
+        let end = at.and_then(|at| at.checked_add(m.len));
+        let (Some(at), Some(end)) = (at, end) else {
+            return Err(fail("graph_wording", format!("node {i}: modal {j}: text")));
+        };
+        if match_entry(node, at, e) != Some(end) {
+            return Err(fail("graph_wording", format!("node {i}: modal {j}: text")));
+        }
+        let capitals = node
+            .get(at..end)
+            .is_some_and(|t| !t.iter().any(u8::is_ascii_lowercase));
+        let want = if capitals {
+            e.caps_confidence_milli
+        } else {
+            e.confidence_milli
+        };
+        if m.confidence_milli != want {
+            return Err(fail(
+                "graph_wording",
+                format!("node {i}: modal {j}: confidence for the case of its text"),
+            ));
+        }
+    }
     Ok(())
 }
 

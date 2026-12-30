@@ -7602,7 +7602,7 @@ fn signals_are_for_the_class_rescoped_alone() {
         n.cond_new,
         |w| {
             w.classes = vec![C::Rescoped, C::Reversed];
-            w.rules = vec![R::ScopeCondition, R::Flip];
+            w.rules = vec![R::Flip, R::ScopeCondition];
             w.signals = vec![a_signal(R::ScopeCondition, NEW_SIDE, inside, 1)];
         },
         what,
@@ -7862,7 +7862,8 @@ fn the_text_at_a_modal_range_is_the_entry_it_names() {
     let what = "modal 0: text";
     // The range moves one byte, in each direction and in its end.
     wording_refused(&f, at, |w| w.modals[0].start += 1, what);
-    wording_refused(&f, at, |w| w.modals[0].start -= 1, what);
+    let caps = head_para(&f, "We NEVER");
+    wording_refused(&f, caps, |w| w.modals[0].start -= 1, what);
     wording_refused(&f, at, |w| w.modals[0].len += 1, what);
     wording_refused(&f, at, |w| w.modals[0].len -= 1, what);
     // Another entry of the table, with a confidence that it allows.
