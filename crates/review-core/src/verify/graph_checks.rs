@@ -210,7 +210,21 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
     // any node is read: there is one pass over the nodes, none of which is
     // decoded.
     let (mut changed, mut affected, mut tests, mut clauses) = (0usize, 0usize, 0usize, 0usize);
-    for n in nodes {
+    for (i, n) in nodes.iter().enumerate() {
+        // Only a clause node has `clause` fields, and it has no `symbol` fields
+        // (R99). Checked here, before any count of the bytes of the clause
+        // fields, so that a node of another kind cannot carry what the byte
+        // budget would have counted.
+        if n.kind == NodeKind::Clause {
+            if n.clause.is_none() || n.symbol.is_some() {
+                return Err(fail("graph_clause", format!("node {i}: clause fields")));
+            }
+        } else if n.clause.is_some() {
+            return Err(fail(
+                "graph_clause",
+                format!("node {i}: clause fields on a node that is not a clause"),
+            ));
+        }
         match n.kind {
             NodeKind::ChangedSymbol => changed += 1,
             NodeKind::AffectedSymbol => affected += 1,
