@@ -916,6 +916,7 @@ pub(crate) fn add_uses(
             start: a.start,
             len: a.len,
         }),
+        clause: None,
     }));
     graph.incomplete.extend(found.incomplete);
     graph.incomplete.extend(scanned.incomplete);

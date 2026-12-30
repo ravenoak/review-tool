@@ -64,6 +64,7 @@ fn reason_name(reason: Reason) -> &'static str {
         Reason::UnsupportedLanguage => "unsupported_language",
         Reason::ParseError => "parse_error",
         Reason::ParseBudgetExceeded => "parse_budget_exceeded",
+        Reason::ClauseBudgetExceeded => "clause_budget_exceeded",
     }
 }
 
@@ -164,6 +165,7 @@ fn is_note(reason: Reason) -> bool {
             | Reason::UnsupportedLanguage
             | Reason::ParseError
             | Reason::ParseBudgetExceeded
+            | Reason::ClauseBudgetExceeded
     )
 }
 
@@ -331,7 +333,8 @@ fn push_degraded(
         | Reason::RenameLimitExceeded
         | Reason::UnsupportedLanguage
         | Reason::ParseError
-        | Reason::ParseBudgetExceeded => return Ok(0),
+        | Reason::ParseBudgetExceeded
+        | Reason::ClauseBudgetExceeded => return Ok(0),
         Reason::BadObject => {
             push(buf, &format!("# not analyzed: {name}"));
             for (side, oid) in [("old", &file.old_oid), ("new", &file.new_oid)] {

@@ -188,6 +188,8 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
             NodeKind::AffectedSymbol => affected += 1,
             NodeKind::Test => tests += 1,
             NodeKind::Doc => {}
+            // Task 51 replaces this: it counts clause nodes against their cap.
+            NodeKind::Clause => {}
         }
     }
     // The test nodes too (R82, R86): at most `MAX_TEST_NODES`, counted before any

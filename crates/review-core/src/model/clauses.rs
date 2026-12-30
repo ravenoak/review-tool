@@ -68,6 +68,9 @@ pub(crate) struct HeadingText {
     /// The heading text through `escape_text`, from at most 256 source bytes.
     /// Shared by every clause under the heading.
     pub text: Arc<str>,
+    /// The source text `text` was made from: at most 256 bytes, cut on a char
+    /// boundary. The JSON writes it as hex (`heading_path_hex`).
+    pub source: Arc<str>,
     /// True when the source text was longer and was cut.
     pub cut: bool,
 }
@@ -161,8 +164,10 @@ impl Run<'_> {
             while !source.is_char_boundary(end) {
                 end -= 1;
             }
+            let kept = source.get(..end).unwrap_or("");
             let shown = HeadingText {
-                text: escape_text(source.get(..end).unwrap_or("").as_bytes()).into(),
+                text: escape_text(kept.as_bytes()).into(),
+                source: kept.into(),
                 cut: end < source.len(),
             };
             self.headings.insert(key, Heading { digest, shown });

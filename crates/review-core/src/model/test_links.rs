@@ -922,6 +922,7 @@ pub(crate) fn cover(input: &CoverIn<'_>) -> CoverOut {
                             .and_then(|f| input.files.get(f))
                             .map_or(DocState::Unchanged, state_of),
                         symbol: None,
+                        clause: None,
                     });
                 }
                 out.edges.extend(Edge::new(

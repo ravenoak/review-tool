@@ -45,8 +45,8 @@ mod tests {
     use crate::Tier;
     use crate::model::classify::Flag;
     use crate::model::graph::{
-        DocState, Edge, EdgeKind, Node, NodeKind, Provenance, Scope, Span, SpanSide, SymKind,
-        SymbolFields,
+        BlockKind, Container, DocState, Edge, EdgeKind, Node, NodeKind, Provenance, Scope, Span,
+        SpanSide, SymKind, SymbolFields,
     };
     use crate::model::language::Language;
     use crate::model::{ChangeKind, Config, ContentKind, Reason};
@@ -116,7 +116,9 @@ mod tests {
         };
     }
 
+    enum_test!(every_block_kind_is_allowed, BlockKind);
     enum_test!(every_change_kind_is_allowed, ChangeKind);
+    enum_test!(every_container_is_allowed, Container);
     enum_test!(every_content_kind_is_allowed, ContentKind);
     enum_test!(every_doc_state_is_allowed, DocState);
     enum_test!(every_edge_kind_is_allowed, EdgeKind);
@@ -147,7 +149,9 @@ mod tests {
         assert_eq!(
             enums,
             [
+                "BlockKind",
                 "ChangeKind",
+                "Container",
                 "ContentKind",
                 "DocState",
                 "EdgeKind",
@@ -232,6 +236,7 @@ mod tests {
             path_bytes_hex: "646f63732f67756964652e6d64".to_owned(),
             state,
             symbol: None,
+            clause: None,
         }
     }
 

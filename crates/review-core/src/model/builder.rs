@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use super::changed::{Changes, FileChanged, HunkRange, MAX_MODEL_LINKS, changed_symbols};
 use super::classify::{Flag, classify_files, finish_config, hunk_flags, with_content_flags};
+use super::clause_stage::{MdFile, Meters as ClauseMeters, clause_graph, is_markdown_path};
 use super::facts::{self, SideFacts};
 use super::flags::{
     LockBaselineBudget, MAX_LOCK_BASELINE_BYTES, baseline_is_old, empty_baseline_flag,
@@ -918,6 +919,8 @@ pub(crate) fn build_model_inner(
     // Whether each file has the content it had (a mode change or an exact
     // rename). Its head content is scanned like an unchanged file (R79).
     let mut same_content: Vec<bool> = Vec::with_capacity(changes.len());
+    // The changed governance Markdown files, for the clause stage (M3.1).
+    let mut md_files: Vec<MdFile> = Vec::new();
     let mut work = Work {
         lock_budget: LockBaselineBudget::new(lock_cap),
         parsers: Parsers::new(),
@@ -928,6 +931,7 @@ pub(crate) fn build_model_inner(
         for reason in &unit.reasons {
             not_analyzed.push((display_path(c).to_vec(), *reason, index));
         }
+        let non_utf8 = unit.reasons.contains(&Reason::NonUtf8);
         // A note: the file keeps its line hunks (R59).
         let parsed = parse_reason(
             c,
@@ -1002,6 +1006,22 @@ pub(crate) fn build_model_inner(
             &identity,
         );
         let ids = assign_ids(&fingerprints);
+        // A governance Markdown file with line hunks and UTF-8 text is read by
+        // the clause stage (M3.1). Both gates read the path the content kind
+        // was decided by.
+        if !zero_line
+            && !non_utf8
+            && classified.files[index].content_kind == ContentKind::Governance
+            && is_markdown_path(display_path(c))
+        {
+            md_files.push(MdFile {
+                file: index,
+                hunk_base: hunks.len(),
+                hunk_len: line_hunks.len(),
+                old: c.old_oid.map(|_| Rc::clone(&old)),
+                new: c.new_oid.map(|_| Rc::clone(&new)),
+            });
+        }
         // The move items of the file (R71), in file order: their hunk numbers
         // become model-wide and their file the index. A file that is not parsed
         // clean has none. Past `MAX_MOVE_ITEMS` the rest are dropped and the
@@ -1120,27 +1140,15 @@ pub(crate) fn build_model_inner(
         files.push(file);
     }
 
-    // By raw path bytes, then reason, without repeats. A path belongs to one
-    // file, so the index never changes the order.
-    not_analyzed.sort();
-    not_analyzed.dedup();
     // Whether a file has a reason in `not_analyzed`: such a file has no test_links
-    // (R83).
+    // (R83). The reasons of the clause stage come later and change no test link:
+    // a Markdown file is never a source file.
     let mut has_reason = vec![false; files.len()];
     for (_, _, i) in &not_analyzed {
         if let Some(flag) = has_reason.get_mut(*i) {
             *flag = true;
         }
     }
-    let not_analyzed = not_analyzed
-        .into_iter()
-        .map(|(path, reason, file)| NotAnalyzed {
-            file,
-            path: escape_text(&path),
-            path_bytes_hex: hex(&path),
-            reason,
-        })
-        .collect();
 
     // The labels come last: a move needs every hunk of the model (R64).
     let mut relations = kinds::label(&mut hunks, &inputs);
@@ -1172,6 +1180,27 @@ pub(crate) fn build_model_inner(
         &globs_ok,
     )?;
     edges.extend(found.edges);
+    // The clauses of the changed governance Markdown files (M3.1). Their bytes
+    // are charged to the parse budget the tree-sitter parses share (R56).
+    let clauses = clause_graph(
+        &md_files,
+        &paths,
+        &hunks,
+        &files,
+        opts,
+        ClauseMeters {
+            parse_used: &mut work.parse_used,
+            parse_spent: &mut work.parse_spent,
+        },
+    );
+    for &(file, reason) in &clauses.reasons {
+        let path = paths
+            .get(file)
+            .and_then(|(old, new)| new.or(*old))
+            .unwrap_or_default();
+        not_analyzed.push((path.to_vec(), reason, file));
+    }
+    edges.extend(clauses.edges);
     // The changed symbols and the hunks that define them (R77).
     let mut symbols = defines_edges(&relations.changed, &hunks, &files, &paths);
     // The uses of those symbols, inside the changed files (R78).
@@ -1208,6 +1237,20 @@ pub(crate) fn build_model_inner(
     let mut nodes = found.nodes;
     nodes.extend(symbols.nodes);
     nodes.extend(covered.nodes);
+    nodes.extend(clauses.nodes);
+    // By raw path bytes, then reason, without repeats. A path belongs to one
+    // file, so the index never changes the order.
+    not_analyzed.sort();
+    not_analyzed.dedup();
+    let not_analyzed = not_analyzed
+        .into_iter()
+        .map(|(path, reason, file)| NotAnalyzed {
+            file,
+            path: escape_text(&path),
+            path_bytes_hex: hex(&path),
+            reason,
+        })
+        .collect();
     let (nodes, edges) = super::graph::finish(nodes, edges);
     let cohorts = {
         let ids: Vec<&str> = hunks.iter().map(|h| h.id.as_str()).collect();
@@ -1217,6 +1260,7 @@ pub(crate) fn build_model_inner(
     let mut incomplete: Vec<String> = found.incomplete.iter().map(|c| (*c).to_owned()).collect();
     incomplete.extend(symbols.incomplete.iter().map(|c| (*c).to_owned()));
     incomplete.extend(covered.incomplete.iter().map(|c| (*c).to_owned()));
+    incomplete.extend(clauses.incomplete.iter().map(|c| (*c).to_owned()));
     if work.symbols_walk {
         incomplete.push("symbols_walk".to_owned());
     }

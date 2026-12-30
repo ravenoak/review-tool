@@ -54,15 +54,18 @@ use std::ops::Range;
 use comrak::arena_tree::NodeEdge;
 use comrak::nodes::{Node, NodeValue};
 use comrak::{Arena, Options, try_parse_document};
+use serde::Serialize;
 
 /// The longest Markdown side that is parsed, in bytes. The largest Markdown file
 /// found in 1,255 real ones is 209,859 bytes. The worst input measured needs about
 /// 550 MiB of memory per MiB, so this bounds one parse near 275 MiB.
 pub(crate) const MAX_MARKDOWN_SIDE_BYTES: usize = 512 * 1024;
 
-/// A leaf block of a document.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum BlockKind {
+/// A leaf block of a document. The JSON names are the snake case of the
+/// variants (`table_row`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockKind {
     Heading,
     Paragraph,
     TableRow,
@@ -72,12 +75,38 @@ pub(crate) enum BlockKind {
     FrontMatter,
 }
 
+#[cfg(test)]
+impl BlockKind {
+    /// Every variant, for the schema tests. `schema::tests` checks the list
+    /// against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[BlockKind] = &[
+        BlockKind::Heading,
+        BlockKind::Paragraph,
+        BlockKind::TableRow,
+        BlockKind::CodeBlock,
+        BlockKind::HtmlBlock,
+        BlockKind::LinkDefinition,
+        BlockKind::FrontMatter,
+    ];
+}
+
 /// A block that holds other blocks. It is never a block of its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Container {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Container {
     ListItem,
     BlockQuote,
     FootnoteDefinition,
+}
+
+#[cfg(test)]
+impl Container {
+    /// Every variant, for the schema tests.
+    pub(crate) const ALL: &[Container] = &[
+        Container::ListItem,
+        Container::BlockQuote,
+        Container::FootnoteDefinition,
+    ];
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

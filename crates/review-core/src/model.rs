@@ -182,8 +182,8 @@ pub struct ModelHunk {
 ///
 /// A file listed in `not_analyzed` has exactly one zero-line hunk, with five
 /// exceptions (R27, R59): `NonUtf8`, `RenameLimitExceeded`,
-/// `UnsupportedLanguage`, `ParseError` and `ParseBudgetExceeded` are notes, not
-/// degradations. A file with any of them keeps its line hunks (a file that
+/// `UnsupportedLanguage`, `ParseError`, `ParseBudgetExceeded` and
+/// `ClauseBudgetExceeded` are notes, not degradations. A file with any of them keeps its line hunks (a file that
 /// changed has them, and one that did not has the zero-line hunk). So
 /// "listed" does not mean "one zero-line hunk". None of the five excuses a file
 /// that has no line hunks.
@@ -229,6 +229,12 @@ pub enum Reason {
     /// `Options::max_total_parse_bytes`. A note:
     /// the file keeps its line hunks (R59).
     ParseBudgetExceeded,
+    /// A changed governance Markdown file whose clauses passed a bound (M3.1):
+    /// more than 20,000 clauses or 50,000 sentences on a side, or a sum of
+    /// clause lengths over four times the text. A note: the file keeps its line
+    /// hunks and has no clause nodes. A side the Markdown parser refuses (over
+    /// 512 KiB, or cut by its work bound) is `ParseBudgetExceeded`.
+    ClauseBudgetExceeded,
 }
 
 #[cfg(test)]
@@ -250,6 +256,7 @@ impl Reason {
         Reason::UnsupportedLanguage,
         Reason::ParseError,
         Reason::ParseBudgetExceeded,
+        Reason::ClauseBudgetExceeded,
     ];
 }
 
@@ -313,6 +320,7 @@ pub const CONFIG_PATH: &str = ".review-tool/config.toml";
 mod builder;
 pub(crate) mod changed;
 pub(crate) mod classify;
+pub(crate) mod clause_stage;
 // Read by the clause stage (M3.1, Task 50). Until then only the tests call it.
 #[allow(dead_code)]
 pub(crate) mod clauses;

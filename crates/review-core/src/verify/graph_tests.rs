@@ -759,6 +759,7 @@ fn forged_node(path: &str) -> Node {
         path_bytes_hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
         state: DocState::Unchanged,
         symbol: None,
+        clause: None,
     }
 }
 
@@ -1806,6 +1807,7 @@ fn forged_symbol(i: usize, kind: NodeKind, state: DocState) -> Node {
             start: 0,
             len: 1,
         }),
+        clause: None,
     }
 }
 
@@ -2735,6 +2737,7 @@ fn forged_test_node(path: &str, kind: TestKind) -> Node {
         path_bytes_hex: bytes.iter().map(|b| format!("{b:02x}")).collect(),
         state: DocState::Modified,
         symbol: None,
+        clause: None,
     }
 }
 
