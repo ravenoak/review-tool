@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use super::changed::{Changes, FileChanged, HunkRange, MAX_MODEL_LINKS, changed_symbols};
 use super::classify::{Flag, classify_files, finish_config, hunk_flags, with_content_flags};
-use super::clause_stage::{MdFile, claim_parse_budget, clause_graph, is_markdown_path};
+use super::clause_stage::{MdFile, claim_parse_budget, clause_graph, is_markdown_path, model_work};
 use super::facts::{self, SideFacts};
 use super::flags::{
     LockBaselineBudget, MAX_LOCK_BASELINE_BYTES, baseline_is_old, empty_baseline_flag,
@@ -1194,7 +1194,7 @@ pub(crate) fn build_model_inner(
     edges.extend(found.edges);
     // The clauses of the changed governance Markdown files (M3.1), whose sides
     // were charged to the parse budget in the file loop.
-    let clauses = clause_graph(&md_files, &paths, &hunks);
+    let clauses = clause_graph(&md_files, &paths, &hunks, &mut model_work());
     for &(file, reason) in &clauses.reasons {
         let path = paths
             .get(file)

@@ -45,8 +45,8 @@ mod tests {
     use crate::Tier;
     use crate::model::classify::Flag;
     use crate::model::graph::{
-        BlockKind, ClauseFields, Container, DocState, Edge, EdgeKind, Node, NodeKind, Provenance,
-        Scope, Span, SpanSide, SymKind, SymbolFields,
+        BlockKind, ClauseFields, ClauseMatch, ClauseRelation, ClauseVia, Container, DocState, Edge,
+        EdgeKind, Node, NodeKind, Provenance, Scope, Span, SpanSide, SymKind, SymbolFields,
     };
     use crate::model::language::Language;
     use crate::model::{ChangeKind, Config, ContentKind, Reason};
@@ -118,6 +118,8 @@ mod tests {
 
     enum_test!(every_block_kind_is_allowed, BlockKind);
     enum_test!(every_change_kind_is_allowed, ChangeKind);
+    enum_test!(every_clause_relation_is_allowed, ClauseRelation);
+    enum_test!(every_clause_via_is_allowed, ClauseVia);
     enum_test!(every_container_is_allowed, Container);
     enum_test!(every_content_kind_is_allowed, ContentKind);
     enum_test!(every_doc_state_is_allowed, DocState);
@@ -151,6 +153,8 @@ mod tests {
             [
                 "BlockKind",
                 "ChangeKind",
+                "ClauseRelation",
+                "ClauseVia",
                 "Container",
                 "ContentKind",
                 "DocState",
@@ -403,6 +407,48 @@ mod tests {
             serde_json::to_value(EdgeKind::InClause).expect("json"),
             json!("in_clause")
         );
+    }
+
+    #[test]
+    fn a_clause_matches_edge_is_allowed_with_its_matched_field() {
+        let spans = vec![
+            Span {
+                file: 0,
+                side: SpanSide::Old,
+                start: 3,
+                len: 2,
+            },
+            Span {
+                file: 0,
+                side: SpanSide::New,
+                start: 4,
+                len: 2,
+            },
+        ];
+        let edge = Edge::new_match(
+            "a".repeat(64),
+            "b".repeat(64),
+            Provenance::Approximate,
+            spans,
+            ClauseMatch {
+                via: ClauseVia::Label,
+                similarity_milli: 420,
+                text_equal: false,
+                relation: ClauseRelation::Reordered,
+                ambiguous: true,
+            },
+        )
+        .expect("an approximate clause_matches edge");
+        valid_for("Edge", &edge);
+        valid_for("ClauseMatch", &edge.matched.expect("matched"));
+        // The closed schema refuses a `matched` key it does not know.
+        let mut json = serde_json::to_value(&edge).expect("json");
+        json["matched"]["verdict"] = json!("same");
+        let root = closed();
+        assert!(validate(&of(&root, "Edge"), &json).is_err());
+        let mut json = serde_json::to_value(&edge).expect("json");
+        json["matched"]["via"] = json!("sentence");
+        assert!(validate(&of(&root, "Edge"), &json).is_err());
     }
 
     #[test]

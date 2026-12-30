@@ -51,7 +51,7 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use super::graph::SpanSide;
-use super::markdown::{BlockKind, Chain, MdDoc, line_starts};
+use super::markdown::{BlockKind, Chain, MdDoc, heading_text_span, line_starts};
 use super::sentences::{Rules, split_counted};
 use crate::escape_text;
 
@@ -369,7 +369,7 @@ fn strip_prefixes(source: &str, depth: usize, quotes: usize) -> Cow<'_, str> {
 }
 
 /// Runs of white space made one space, trimmed. Case is kept.
-fn normalized(s: &str) -> String {
+pub(super) fn normalized(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for word in s.split_whitespace() {
         if !out.is_empty() {
@@ -382,6 +382,26 @@ fn normalized(s: &str) -> String {
 
 fn digest_of(s: &str) -> [u8; 32] {
     Sha256::digest(s.as_bytes()).into()
+}
+
+/// For a heading that opens a section (an ATX or setext heading outside any
+/// container): the SHA-256 of the normalized text of the heading, without its
+/// `#` marks or underline. It equals the last entry of the `heading_chain` of
+/// every clause under it. `Clause::text_digest` of the same clause is over the
+/// whole heading, marks included, so a change of level moves that and not this
+/// key. `None` for every other clause, and for a range that is not in `text`.
+/// It is not part of the id, and a `Clause` does not hold it: the matcher reads
+/// it from the text it already has (M3.2).
+pub(crate) fn heading_key(text: &str, c: &Clause) -> Option<[u8; 32]> {
+    if c.kind != BlockKind::Heading || c.chain != Chain::NONE {
+        return None;
+    }
+    let source = text.get(c.range.clone())?;
+    // An ATX heading is one line. A setext heading has its underline on a line
+    // of its own, so it has at least two.
+    let setext = source.contains(['\n', '\r']);
+    let span = heading_text_span(source, setext);
+    Some(digest_of(&normalized(source.get(span)?)))
 }
 
 /// The id of a clause: lowercase hex SHA-256 over the domain `cla1`, the path
@@ -1339,6 +1359,126 @@ mod tests {
         ] {
             assert!(assert_linear(&text).clauses.is_ok());
         }
+    }
+
+    // ---- the key of a heading ----------------------------------------------
+
+    /// `heading_key` of each clause of `text`.
+    fn keys(text: &str) -> Vec<Option<[u8; 32]>> {
+        cut(text)
+            .items
+            .iter()
+            .map(|c| heading_key(text, c))
+            .collect()
+    }
+
+    #[test]
+    fn a_heading_that_opens_a_section_has_the_digest_of_its_text_without_marks() {
+        let some = |s: &str| Some(sha(s));
+        // ATX with a closing sequence, extra spaces, a level jump.
+        assert_eq!(
+            keys("#  Top   title  ##\n\nbody\n\n### Deep\n"),
+            [some("Top title"), None, some("Deep")]
+        );
+        // Setext with `=` and `-`, and a text that begins with `#`.
+        assert_eq!(
+            keys("Setext   one\n===\n\n#hashtag\n---\n\nx\n"),
+            [some("Setext one"), some("#hashtag"), None]
+        );
+        // A two line setext heading is one text.
+        assert_eq!(keys("two\nlines\n===\n"), [some("two lines")]);
+        // Up to three spaces of indent, before the marks and before the underline.
+        assert_eq!(
+            keys("   # Indented\n\n  Under\n  ---\n"),
+            [some("Indented"), some("Under")]
+        );
+        // An empty heading has the digest of the empty text.
+        assert_eq!(keys("#\n\nx\n"), [some(""), None]);
+    }
+
+    #[test]
+    fn a_heading_in_a_container_has_no_key() {
+        assert_eq!(keys("> # In quote\n"), [None]);
+        assert_eq!(keys("- # In item\n"), [None]);
+        // A heading in a quote does not open a section, and the heading above it
+        // is still the last entry of the chain of what follows.
+        let text = "# A\n\n> ## B\n\ntext\n";
+        let items = cut(text).items;
+        assert_eq!(heading_key(text, &items[0]), Some(sha("A")));
+        assert_eq!(heading_key(text, &items[1]), None);
+        assert_eq!(items[2].heading_chain, [sha("A")]);
+    }
+
+    #[test]
+    fn the_key_of_a_heading_is_the_last_entry_of_the_chain_of_what_is_under_it() {
+        let text = concat!(
+            "# One\n\na\n\n## Two ##\n\nb\n\nThree\n---\n\nc\n\n",
+            "#### Four\n\nd\n\n# One\n\ne\n"
+        );
+        let items = cut(text).items;
+        let mut open: Option<[u8; 32]> = None;
+        let mut headings = 0;
+        for c in &items {
+            if let Some(k) = heading_key(text, c) {
+                open = Some(k);
+                headings += 1;
+                // The chain of a heading holds its ancestors, not itself.
+                assert_ne!(c.heading_chain.last(), Some(&k));
+            } else {
+                assert_eq!(c.heading_chain.last(), open.as_ref());
+            }
+        }
+        assert_eq!(headings, 5);
+        // The key does not depend on the level, and the digest of the clause does.
+        let (a, b) = (one("## Same"), one("### Same"));
+        assert_eq!(heading_key("## Same", &a), heading_key("### Same", &b));
+        assert_ne!(a.text_digest, b.text_digest);
+        assert_eq!(heading_key("## Same", &a), Some(sha("Same")));
+    }
+
+    #[test]
+    fn only_a_heading_that_opens_a_section_has_a_key() {
+        for c in cut(MIXED).items {
+            assert_eq!(
+                heading_key(MIXED, &c).is_some(),
+                c.kind == BlockKind::Heading && c.chain == Chain::NONE,
+                "{c:?}"
+            );
+        }
+    }
+
+    // ---- ids are pinned -----------------------------------------------------
+
+    /// A document with every kind of heading and block. The digest below is the
+    /// SHA-256 of the ids of both sides, recorded before `heading_key` was added
+    /// to `Clause` (M3.2, Task 52): a field that is not in the id must not move
+    /// an id. A change of the id layout changes this value, and needs ADR 0013.
+    const PINNED: &str = concat!(
+        "---\ntitle: x\n---\n\n",
+        "# Top #\n\nIntro   text.\n\n",
+        "Setext heading\n---\n\nBody one.\n\nBody one.\n\n",
+        "#hashtag\n===\n\n",
+        "## Same\n\nA.\n\n## Same\n\nA.\n\n",
+        "### Deep\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n",
+        "- item\n  - nested\n\n> quoted\n> ## In quote\n\n",
+        "```\ncode\n```\n\n<div>html</div>\n\n[ref]: /x\n",
+    );
+
+    #[test]
+    fn the_ids_of_a_fixed_document_are_pinned() {
+        let mut all = Sha256::new();
+        let items = cut(PINNED).items;
+        assert_eq!(items.len(), 21);
+        for c in &items {
+            for side in [SpanSide::Old, SpanSide::New] {
+                all.update(clause_id(b"docs/p.md", side, c).as_bytes());
+            }
+        }
+        let digest: String = all.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            digest,
+            "cc29443202c5b824668875fbb2ea0c730210cb307bd32840955ed5ac523ab343"
+        );
     }
 
     // ---- deterministic, and the repo's own documents -----------------------

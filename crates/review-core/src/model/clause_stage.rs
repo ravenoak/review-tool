@@ -1,5 +1,6 @@
-//! The clause stage (M3.1, Task 50): `clause` nodes and `in_clause` edges for
-//! the changed governance Markdown files of a model.
+//! The clause stage (M3.1, Task 50; M3.2, Task 53): `clause` nodes, `in_clause`
+//! edges and `clause_matches` edges for the changed governance Markdown files of
+//! a model.
 //!
 //! * **Which files.** A file is read only if its content kind is `governance`
 //!   (ADR 0021: the built-in list and the `[[governs]]` docs of the rules
@@ -32,13 +33,35 @@
 //!   Markdown stop (`SideTooLarge`, `Cancelled`, `NodeBudget`),
 //!   `clause_budget_exceeded` for `ClauseStop::Budget`. The file keeps its plain
 //!   hunks.
-//! * **Which clauses are nodes.** A clause is a node only if its lines meet the
-//!   changed lines of its side of some hunk of the file: the old range for the
-//!   base text, the new range for the head text. A range that is empty meets
-//!   nothing (an insertion has no old lines, a deletion no new ones), so a
-//!   clause next to an insertion is not a node. Lines meet when
-//!   `start < other_start + other_len` on both sides. The state is `removed` for
-//!   the base side and `added` for the head side. M3.2 adds the paired states.
+//! * **Which clauses are nodes** (M3.2 amends M3.1). A clause is a node if its
+//!   lines meet the changed lines of its side of some hunk of the file (the old
+//!   range for the base text, the new range for the head text), or if it is an
+//!   end of a `clause_matches` edge. A range that is empty meets nothing (an
+//!   insertion has no old lines, a deletion no new ones), so a clause next to an
+//!   insertion is not a node. Lines meet when `start < other_start + other_len`
+//!   on both sides. A clause that meets no hunk and has no edge has no node, and
+//!   a pair of clauses that no hunk meets has neither node nor edge: an unchanged
+//!   clause never has an edge. A partner that meets no hunk is a node with its
+//!   match edge only.
+//! * **Matches** (M3.2). Both sides of a file are matched by `match_clauses`, under
+//!   a counter for the pair that is charged to the counter of the model
+//!   (`Work`). A pair is a *unit* when a hunk meets one of its clauses at least:
+//!   two nodes, their `in_clause` edges and one `clause_matches` edge from the
+//!   head clause to the base clause, with the base span first. The state of both
+//!   ends is `modified`. An unpaired clause that meets a hunk is `removed` on the
+//!   base side and `added` on the head side. No state says `unchanged` or
+//!   `moved`: `relation` and `text_equal` on the edge say it (P3).
+//! * **Across files** (M3.2). After the files, a clause left `removed` and one
+//!   left `added` with the same kind and text digest, unique on both sides over
+//!   the whole model and in two files, are paired with `block_exact`, `moved` and
+//!   a score of 1000 (`cross_pairs`). Only clauses that have a node take part, so
+//!   a clause that no hunk meets is never paired. A stage that stopped at a cap
+//!   pairs nothing more.
+//! * **Work.** A matcher that passes its limit gives the file
+//!   `clause_budget_exceeded`, no node on either side and its plain hunks (I6),
+//!   as a Markdown stop does. The counter of the model passes its limit once, and
+//!   then every later file (a file with one side too) has the reason: a counter
+//!   that has tripped stays tripped.
 //! * **Lines.** The lines of a clause are those of the line diff: a line ends at
 //!   `\n` only (`linediff::lines`). `clauses_of` counts a lone `\r` as a line end
 //!   too, as comrak does, so for a side that holds a lone `\r` the lines are
@@ -47,8 +70,10 @@
 //!   diff calls a line, and meets the hunk the diff made.
 //! * **Edges.** One `in_clause` edge from the id of each hunk the clause meets
 //!   (a clause that spans two hunks has two edges), `deterministic`, with one
-//!   evidence span equal to the span of the node. A node is made with all its
-//!   edges or not at all.
+//!   evidence span equal to the span of the node. A unit is made with all its
+//!   nodes and edges or not at all. The `clause_matches` edge is `deterministic`
+//!   when the normalized texts are equal (score 1000) and `approximate` when
+//!   they are not (`Edge::new_match`), with one old span and one new span.
 //! * **Heading text.** `heading_path` is the escaped text of each enclosing
 //!   heading, and `heading_path_hex` is the lowercase hex of the source bytes
 //!   that text was made from: the heading text cut to at most 256 bytes and its
@@ -59,13 +84,13 @@
 //!   (P6: the text shown is never passed off as the whole). The id and the digest
 //!   use the whole text. Every node repeats its headings, so the output is
 //!   bounded twice: by the two cuts, and by the byte budget below.
-//! * **Caps.** At most `MAX_CLAUSE_NODES` nodes and `MAX_CLAUSE_EDGES` edges in a
-//!   model, and `MAX_CLAUSE_BYTES` (8 MiB) of JSON for the fields of a node that
+//! * **Caps.** At most `MAX_CLAUSE_NODES` nodes and `MAX_CLAUSE_EDGES` edges
+//!   (`in_clause` and `clause_matches` together) in a model, and `MAX_CLAUSE_BYTES` (8 MiB) of JSON for the fields of a node that
 //!   grow with its file, its headings and its nesting, summed over all the nodes:
 //!   `path`, `path_bytes_hex`, `heading_path`, `heading_path_hex` and
 //!   `containers` (`node_bytes`; a backslash and a quote count two, and a name
 //!   in `containers` counts its length, its quotes and a comma). At the first
-//!   clause that would pass one
+//!   unit that would pass one
 //!   the stage stops, reads no more files and says `clause_nodes`, `clause_edges`
 //!   or `clause_bytes` in `graph.incomplete`. A file the stage did not reach has
 //!   no reason of its own. Without the byte budget, 20,000 clauses under six
@@ -90,17 +115,27 @@
 //!   in document order. `graph::finish` sorts the nodes by (kind, id) and the
 //!   edges by (kind rank, from, to). Nothing here reads a map in order.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::rc::Rc;
 
+use super::clause_match::{
+    MAX_MODEL_WORK, MatchStop, Matching, Relation, SideInput, Via, Work, match_clauses,
+};
 use super::clauses::{Clause, ClauseStop, Clauses, clause_id, clauses_of};
 use super::governs::FilePaths;
 use super::graph::{
-    ClauseFields, DocState, Edge, EdgeKind, Node, NodeKind, Provenance, Span, SpanSide, hex,
+    ClauseFields, ClauseMatch, ClauseRelation, ClauseVia, DocState, Edge, EdgeKind, Node, NodeKind,
+    Provenance, Span, SpanSide, hex,
 };
-use super::markdown::{Container, MAX_MARKDOWN_SIDE_BYTES, MdDoc, MdStop, parse_markdown};
+use super::markdown::{
+    BlockKind, Container, MAX_MARKDOWN_SIDE_BYTES, MdDoc, MdStop, parse_markdown,
+};
 use super::{ModelHunk, Reason};
 use crate::escape_text;
+
+/// "No pair", in the table of pairs of a side.
+const NO_PAIR: usize = usize::MAX;
 
 /// The most `clause` nodes in a model. Past it no more are made and
 /// `graph.incomplete` says `clause_nodes`.
@@ -134,6 +169,26 @@ thread_local! {
     /// this thread: one for each byte it read and each probe of a search. A test
     /// reads it to see that the work is linear in the text.
     pub(crate) static LINE_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The limit of the matching work of a model, on this thread, in place of
+    /// `MAX_MODEL_WORK`: a test cannot afford to spend 256 Mi units.
+    pub(crate) static MODEL_WORK: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(MAX_MODEL_WORK) };
+    /// The units of matching work the last stage of this thread spent.
+    pub(crate) static WORK_USED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// A seam for the tests of the refusal of `Edge::new_match`: when set, the
+    /// stage breaks the agreement between the score and `text_equal` of each pair
+    /// the matcher returns (a matcher that broke its promise), so that no pair
+    /// can make an edge.
+    pub(crate) static BREAK_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The counter of the matching work of one model: `MAX_MODEL_WORK` units, or what
+/// a test set.
+pub(crate) fn model_work() -> Work {
+    #[cfg(test)]
+    return Work::new(MODEL_WORK.with(|c| c.get()));
+    #[cfg(not(test))]
+    Work::new(MAX_MODEL_WORK)
 }
 
 /// Count `n` steps of placing clauses on lines.
@@ -284,6 +339,8 @@ pub(crate) struct ClauseGraph {
 struct SideRead<'a> {
     side: SpanSide,
     path: &'a [u8],
+    /// The text of the side, which the matcher reads.
+    text: &'a str,
     /// The blocks and the arena of containers the clauses point into. A clause
     /// has a handle, and a node copies the names of its containers from here
     /// only when it is made.
@@ -334,6 +391,7 @@ fn read_side<'a>(
     Ok(SideRead {
         side,
         path,
+        text,
         doc,
         path_cost: json_len(&escape_text(path)).saturating_add(path.len().saturating_mul(2)),
         clauses,
@@ -384,11 +442,130 @@ impl DiffLines {
     }
 }
 
-/// The nodes and `in_clause` edges of the changed governance Markdown files.
+/// A clause of a side, placed on the lines of the diff: its first line, its line
+/// count and the hunks (by model index) whose changed lines it meets.
+struct Placed {
+    start: usize,
+    len: usize,
+    meets: Vec<usize>,
+}
+
+/// Places every clause of a side on the lines of the diff.
+fn place(read: &SideRead<'_>) -> Vec<Placed> {
+    read.clauses
+        .items
+        .iter()
+        .map(|clause| {
+            let (start, len) = match &read.diff_lines {
+                Some(lines) => lines.lines_of(&clause.range),
+                None => (clause.lines.0 as usize, clause.lines.1 as usize),
+            };
+            Placed {
+                start,
+                len,
+                meets: meeting(&read.ranges, start, len),
+            }
+        })
+        .collect()
+}
+
+/// One clause of a unit: where it is (the side, 0 for the base and 1 for the head,
+/// and its index), the side it was read from, the clause and its place on the
+/// lines of the diff.
+struct End<'r, 'a> {
+    side: usize,
+    index: usize,
+    read: &'r SideRead<'a>,
+    clause: &'r Clause,
+    placed: &'r Placed,
+}
+
+/// Matches the clauses of the two sides of a file under the work counters: a
+/// counter for this pair, charged to the model's. `Err` when either passes its
+/// limit (`MatchStop::Budget`): the file then has no node.
+fn match_file(
+    old: Option<&SideRead<'_>>,
+    new: Option<&SideRead<'_>>,
+    work: &mut Work,
+) -> Result<Matching, MatchStop> {
+    fn input<'a>(read: Option<&'a SideRead<'_>>) -> (&'a [Clause], &'a str) {
+        match read {
+            Some(r) => (&r.clauses.items, r.text),
+            None => (&[], ""),
+        }
+    }
+    let ((bc, bt), (hc, ht)) = (input(old), input(new));
+    // A file with one side too goes through the matcher, which costs it one
+    // unit: a model whose work is spent gives every later file the reason.
+    let mut pair = work.pair();
+    let found = match_clauses(
+        &SideInput {
+            clauses: bc,
+            text: bt,
+        },
+        &SideInput {
+            clauses: hc,
+            text: ht,
+        },
+        &mut pair,
+    );
+    work.charge(&pair)?;
+    found
+}
+
+impl From<Via> for ClauseVia {
+    fn from(v: Via) -> ClauseVia {
+        match v {
+            Via::SectionExact => ClauseVia::SectionExact,
+            Via::BlockExact => ClauseVia::BlockExact,
+            Via::Label => ClauseVia::Label,
+            Via::BlockSimilar => ClauseVia::BlockSimilar,
+        }
+    }
+}
+
+impl From<Relation> for ClauseRelation {
+    fn from(r: Relation) -> ClauseRelation {
+        match r {
+            Relation::InPlace => ClauseRelation::InPlace,
+            Relation::Moved => ClauseRelation::Moved,
+            Relation::Reordered => ClauseRelation::Reordered,
+        }
+    }
+}
+
+/// The `clause_matches` edge of a pair: from the head clause to the base clause,
+/// with the base span first. Deterministic when the texts are equal, else
+/// approximate (`Edge::new_match` refuses any other choice).
+fn match_edge(head: &str, base: &str, spans: [Span; 2], matched: ClauseMatch) -> Option<Edge> {
+    let provenance = if matched.text_equal {
+        Provenance::Deterministic
+    } else {
+        Provenance::Approximate
+    };
+    Edge::new_match(
+        head.to_owned(),
+        base.to_owned(),
+        provenance,
+        spans.to_vec(),
+        matched,
+    )
+}
+
+/// The nodes, `in_clause` edges and `clause_matches` edges of the changed
+/// governance Markdown files.
+///
+/// For each file the stage reads both sides, matches their clauses and takes the
+/// clauses in *units*: a clause that meets a hunk and has no partner is a unit of
+/// its own, and a pair of which one clause at least meets a hunk is one unit of
+/// two nodes, their `in_clause` edges and the `clause_matches` edge. A unit is
+/// made whole or not at all, and the stage stops at the first that would pass a
+/// cap. A pair of clauses that no hunk meets is no unit: no node, no edge.
 pub(crate) fn clause_graph(
     inputs: &[MdFile],
     paths: &[FilePaths],
     hunks: &[ModelHunk],
+    work: &mut Work,
 ) -> ClauseGraph {
     let mut out = ClauseGraph::default();
     let (node_cap, edge_cap, byte_cap) = (clause_node_cap(), clause_edge_cap(), clause_byte_cap());
@@ -421,62 +598,275 @@ pub(crate) fn clause_graph(
                 Err(Stop::NotUtf8) => continue 'files,
             }
         }
-        for read in &sides {
-            for clause in &read.clauses.items {
-                let (start, len) = match &read.diff_lines {
-                    Some(lines) => lines.lines_of(&clause.range),
-                    None => (clause.lines.0 as usize, clause.lines.1 as usize),
-                };
-                let meets = meeting(&read.ranges, start, len);
-                if meets.is_empty() {
+        let side_of = |side: SpanSide| sides.iter().find(|r| r.side == side);
+        let (old, new) = (side_of(SpanSide::Old), side_of(SpanSide::New));
+        // The matcher ran out of work: the file keeps its plain hunks and has
+        // no node on either side (I6), like a file that tripped a bound above.
+        let Ok(mut matching) = match_file(old, new, work) else {
+            out.reasons.push((input.file, Reason::ClauseBudgetExceeded));
+            continue 'files;
+        };
+        #[cfg(test)]
+        if BREAK_PAIRS.with(|c| c.get()) {
+            for p in &mut matching.pairs {
+                p.score_milli = if p.text_equal { 999 } else { 1000 };
+            }
+        }
+        #[cfg(not(test))]
+        let _ = &mut matching;
+        let placed: [Vec<Placed>; 2] = [
+            old.map(place).unwrap_or_default(),
+            new.map(place).unwrap_or_default(),
+        ];
+        // The pair of each clause, as an index into `matching.pairs`.
+        let mut pair_of: [Vec<usize>; 2] = [
+            vec![NO_PAIR; placed[0].len()],
+            vec![NO_PAIR; placed[1].len()],
+        ];
+        let [by_base, by_head] = &mut pair_of;
+        for (k, p) in matching.pairs.iter().enumerate() {
+            if let (Some(b), Some(h)) = (by_base.get_mut(p.base), by_head.get_mut(p.head)) {
+                *b = k;
+                *h = k;
+            }
+        }
+        let mut done: [Vec<bool>; 2] = [vec![false; placed[0].len()], vec![false; placed[1].len()]];
+        let reads = [old, new];
+        // The clause `index` of side `side` (0 for the base, 1 for the head),
+        // with where it lies, or `None` for an index that is not there.
+        let end = |side: usize, index: usize| -> Option<End<'_, '_>> {
+            let read = (*reads.get(side)?)?;
+            Some(End {
+                side,
+                index,
+                read,
+                clause: read.clauses.items.get(index)?,
+                placed: placed.get(side)?.get(index)?,
+            })
+        };
+        for (side, read) in [(0usize, old), (1usize, new)] {
+            let Some(read) = read else { continue };
+            for i in 0..read.clauses.items.len() {
+                if done[side].get(i).copied().unwrap_or(true) {
                     continue;
                 }
-                if out.nodes.len() >= node_cap {
+                let Some(me) = end(side, i) else { continue };
+                // A pair is a unit when a hunk meets one clause of it at least.
+                let pair = pair_of[side]
+                    .get(i)
+                    .and_then(|&k| matching.pairs.get(k))
+                    .filter(|p| {
+                        let meets = |side: usize, i: usize| {
+                            end(side, i).is_some_and(|e| !e.placed.meets.is_empty())
+                        };
+                        meets(0, p.base) || meets(1, p.head)
+                    });
+                if me.placed.meets.is_empty() && pair.is_none() {
+                    continue;
+                }
+                let span_of = |e: &End<'_, '_>| Span {
+                    file: input.file,
+                    side: e.read.side,
+                    start: e.placed.start,
+                    len: e.placed.len,
+                };
+                // The match edge is built before any node is made or any state
+                // is set: a pair is `modified` only with its edge. An edge that
+                // `Edge::new_match` refuses leaves two ordinary units, `removed`
+                // and `added`, and a clause that no hunk meets is then no node.
+                let mut ends: Vec<End<'_, '_>> = vec![me];
+                let mut matched_edge: Option<Edge> = None;
+                if let Some(p) = pair {
+                    let (Some(b), Some(h)) = (end(0, p.base), end(1, p.head)) else {
+                        continue;
+                    };
+                    matched_edge = match_edge(
+                        &clause_id(h.read.path, h.read.side, h.clause),
+                        &clause_id(b.read.path, b.read.side, b.clause),
+                        [span_of(&b), span_of(&h)],
+                        ClauseMatch {
+                            via: p.via.into(),
+                            similarity_milli: p.score_milli,
+                            text_equal: p.text_equal,
+                            relation: p.relation.into(),
+                            ambiguous: p.ambiguous,
+                        },
+                    );
+                    if matched_edge.is_some() {
+                        ends = vec![b, h];
+                    }
+                }
+                if matched_edge.is_none() && ends.first().is_none_or(|e| e.placed.meets.is_empty())
+                {
+                    continue;
+                }
+                let edges_n = ends
+                    .iter()
+                    .fold(usize::from(matched_edge.is_some()), |sum, e| {
+                        sum.saturating_add(e.placed.meets.len())
+                    });
+                // The cost of each node comes from the chain, in O(1), before
+                // anything is copied: a unit that is refused copies nothing,
+                // however deep it is.
+                let cost = ends.iter().fold(0usize, |sum, e| {
+                    sum.saturating_add(stage_cost(e.read, e.clause))
+                });
+                if out.nodes.len().saturating_add(ends.len()) > node_cap {
                     out.incomplete.push("clause_nodes");
                     break 'files;
                 }
-                if out.edges.len().saturating_add(meets.len()) > edge_cap {
+                if out.edges.len().saturating_add(edges_n) > edge_cap {
                     out.incomplete.push("clause_edges");
                     break 'files;
                 }
-                // The cost of the node comes from the chain, in O(1), before
-                // anything is copied: a node that is refused copies nothing,
-                // however deep it is.
-                let cost = stage_cost(read, clause);
                 if byte_total.saturating_add(cost) > byte_cap {
                     out.incomplete.push("clause_bytes");
                     break 'files;
                 }
                 byte_total = byte_total.saturating_add(cost);
-                let span = Span {
-                    file: input.file,
-                    side: read.side,
-                    start,
-                    len,
-                };
-                let id = clause_id(read.path, read.side, clause);
-                let made = node(read, clause, id.clone(), span);
-                for hunk in meets {
-                    let Some(h) = hunks.get(hunk).filter(|h| h.file == input.file) else {
-                        continue;
+                for e in &ends {
+                    if let Some(flag) = done.get_mut(e.side).and_then(|d| d.get_mut(e.index)) {
+                        *flag = true;
+                    }
+                    let span = span_of(e);
+                    let id = clause_id(e.read.path, e.read.side, e.clause);
+                    let state = match (matched_edge.is_some(), e.read.side) {
+                        (true, _) => DocState::Modified,
+                        (false, SpanSide::Old) => DocState::Removed,
+                        (false, SpanSide::New) => DocState::Added,
                     };
-                    out.edges.extend(Edge::new(
-                        EdgeKind::InClause,
-                        h.id.clone(),
-                        id.clone(),
-                        Provenance::Deterministic,
-                        vec![span],
-                        1,
-                        None,
-                    ));
+                    out.nodes
+                        .push(node(e.read, e.clause, id.clone(), span, state));
+                    for &hunk in &e.placed.meets {
+                        let Some(h) = hunks.get(hunk).filter(|h| h.file == input.file) else {
+                            continue;
+                        };
+                        out.edges.extend(Edge::new(
+                            EdgeKind::InClause,
+                            h.id.clone(),
+                            id.clone(),
+                            Provenance::Deterministic,
+                            vec![span],
+                            1,
+                            None,
+                        ));
+                    }
                 }
-                out.nodes.push(made);
+                out.edges.extend(matched_edge);
             }
         }
     }
+    // The exact pass across the files of the model. A stage that has stopped at a
+    // cap has stopped: it pairs nothing more.
+    if out.incomplete.is_empty() {
+        pair_across_files(&mut out, edge_cap);
+    }
     out.incomplete.sort_unstable();
     out.incomplete.dedup();
+    #[cfg(test)]
+    WORK_USED.with(|c| c.set(work.used));
     out
+}
+
+/// The exact pass across files (M3.2): a clause that was left removed and one
+/// that was left added, of the same kind and the same text digest, unique among
+/// the removed and among the added clauses of the whole model, in two files, are
+/// a pair, `block_exact` and `moved`. Only clauses that have a node take part:
+/// they meet a hunk, so the pair has a hunk at both ends.
+fn pair_across_files(out: &mut ClauseGraph, edge_cap: usize) {
+    let mut at: Vec<usize> = Vec::new();
+    let mut loose: Vec<Loose<'_>> = Vec::new();
+    for (k, n) in out.nodes.iter().enumerate() {
+        let (Some(c), true) = (
+            n.clause.as_ref(),
+            matches!(n.state, DocState::Added | DocState::Removed),
+        ) else {
+            continue;
+        };
+        at.push(k);
+        loose.push(Loose {
+            kind: c.block_kind,
+            digest: &c.text_digest,
+            file: c.span.file,
+            side: c.side,
+        });
+    }
+    let found: Vec<(usize, usize)> = cross_pairs(&loose)
+        .into_iter()
+        .filter_map(|(b, h)| Some((*at.get(b)?, *at.get(h)?)))
+        .collect();
+    drop(loose);
+    for (b, h) in found {
+        let (Some(base), Some(head)) = (out.nodes.get(b), out.nodes.get(h)) else {
+            continue;
+        };
+        let (Some(bc), Some(hc)) = (base.clause.as_ref(), head.clause.as_ref()) else {
+            continue;
+        };
+        // The edge is built first, and counted against the cap when it is made.
+        // A pair is `modified` only with its edge: a refused edge leaves both
+        // clauses as they were.
+        let Some(edge) = match_edge(
+            &head.id,
+            &base.id,
+            [bc.span, hc.span],
+            ClauseMatch {
+                via: ClauseVia::BlockExact,
+                similarity_milli: 1000,
+                text_equal: true,
+                relation: ClauseRelation::Moved,
+                ambiguous: false,
+            },
+        ) else {
+            continue;
+        };
+        if out.edges.len().saturating_add(1) > edge_cap {
+            out.incomplete.push("clause_edges");
+            break;
+        }
+        out.edges.push(edge);
+        for k in [b, h] {
+            out.nodes[k].state = DocState::Modified;
+        }
+    }
+}
+
+/// A clause that has a node, meets a hunk and has no partner: a candidate of the
+/// exact pass across files.
+pub(crate) struct Loose<'a> {
+    pub kind: BlockKind,
+    pub digest: &'a str,
+    pub file: usize,
+    pub side: SpanSide,
+}
+
+/// The removed and the added clauses (by index) of one kind and digest.
+type Removed = (Vec<usize>, Vec<usize>);
+
+/// The exact pass across files (M3.2): the pairs (index of the base clause, index
+/// of the head clause) of the loose clauses of the model whose kind and text
+/// digest are the same, unique among the removed ones and unique among the added
+/// ones, and that are in two files. In the order of (kind, digest).
+pub(crate) fn cross_pairs(loose: &[Loose<'_>]) -> Vec<(usize, usize)> {
+    // The removed and the added clauses of each (kind, digest). A `BTreeMap`: the
+    // order of the keys is the order of the pairs (I5).
+    let mut groups: BTreeMap<(BlockKind, &str), Removed> = BTreeMap::new();
+    for (i, l) in loose.iter().enumerate() {
+        let entry = groups.entry((l.kind, l.digest)).or_default();
+        match l.side {
+            SpanSide::Old => entry.0.push(i),
+            SpanSide::New => entry.1.push(i),
+        }
+    }
+    groups
+        .into_values()
+        .filter_map(
+            |(removed, added)| match (removed.as_slice(), added.as_slice()) {
+                ([b], [h]) if loose[*b].file != loose[*h].file => Some((*b, *h)),
+                _ => None,
+            },
+        )
+        .collect()
 }
 
 /// The changed lines of a hunk on a side, as (first line, line count), or `None`
@@ -523,16 +913,13 @@ fn stage_cost(read: &SideRead<'_>, clause: &Clause) -> usize {
         .saturating_add(read.doc.json_bytes(clause.chain))
 }
 
-fn node(read: &SideRead<'_>, clause: &Clause, id: String, span: Span) -> Node {
+fn node(read: &SideRead<'_>, clause: &Clause, id: String, span: Span, state: DocState) -> Node {
     Node {
         kind: NodeKind::Clause,
         id,
         path: escape_text(read.path),
         path_bytes_hex: hex(read.path),
-        state: match read.side {
-            SpanSide::Old => DocState::Removed,
-            SpanSide::New => DocState::Added,
-        },
+        state,
         symbol: None,
         clause: Some(ClauseFields {
             side: read.side,
@@ -563,7 +950,7 @@ mod tests {
     use crate::model::graph::{EdgeKind, NodeKind};
     use crate::model::markdown::MAX_MARKDOWN_SIDE_BYTES;
     use crate::{Model, Options, build_model};
-    use review_testkit::{RepoBuilder, Scenario, governance_clauses};
+    use review_testkit::{RepoBuilder, Scenario, clause_matches, governance_clauses};
 
     const CAP: usize = MAX_MARKDOWN_SIDE_BYTES;
 
@@ -742,41 +1129,111 @@ mod tests {
         assert!(!has(&m, "clause_nodes") && !has(&m, "clause_edges"));
     }
 
+    /// The units of `governance_clauses`, in the order the stage takes them, as
+    /// (nodes, edges). A pair of reworded paragraphs is two nodes with three
+    /// edges (an `in_clause` edge for each end, and the match); every other clause
+    /// is one node with its one `in_clause` edge. A unit is made whole or not at
+    /// all (M3.2), and the stage stops at the first that does not fit.
+    const UNITS: [(usize, usize); 13] = [
+        (2, 3), // AGENTS.md: the reworded paragraph
+        (1, 1), // the removed row
+        (1, 1), // the added heading
+        (1, 1), // the added paragraph
+        (2, 3), // 0100: the reworded paragraph
+        (1, 1), // 0101, deleted: three clauses
+        (1, 1),
+        (1, 1),
+        (1, 1), // 0102, added: four clauses
+        (1, 1),
+        (1, 1),
+        (1, 1),
+        (2, 3), // 0103, renamed: the reworded paragraph
+    ];
+
+    /// What the stage keeps under a cap: the units that fit in order, stopping at
+    /// the first that does not. `pick` is the part of a unit the cap counts.
+    fn kept(cap: usize, pick: impl Fn((usize, usize)) -> usize) -> (usize, usize) {
+        let (mut nodes, mut edges, mut used) = (0, 0, 0);
+        for unit in UNITS {
+            used += pick(unit);
+            if used > cap {
+                break;
+            }
+            nodes += unit.0;
+            edges += unit.1;
+        }
+        (nodes, edges)
+    }
+
+    /// The `in_clause` and `clause_matches` edges, which the edge cap counts.
+    fn stage_edges(m: &Model) -> usize {
+        m.edges
+            .iter()
+            .filter(|e| matches!(e.kind, EdgeKind::InClause | EdgeKind::ClauseMatches))
+            .count()
+    }
+
+    /// Whether the model has a `clause_matches` edge.
+    fn has_pairs(m: &Model) -> bool {
+        m.edges.iter().any(|e| e.kind == EdgeKind::ClauseMatches)
+    }
+
+    /// The clause nodes of the model.
+    fn clause_nodes_of(m: &Model) -> Vec<&Node> {
+        m.nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::Clause)
+            .collect()
+    }
+
+    #[test]
+    fn the_units_are_the_stage_of_governance_clauses() {
+        let m = build(&governance_clauses());
+        assert_eq!(
+            UNITS.iter().fold((0, 0), |a, u| (a.0 + u.0, a.1 + u.1)),
+            (16, 19)
+        );
+        assert_eq!((counts(&m).0, stage_edges(&m)), (16, 19));
+    }
+
     #[test]
     fn past_the_node_cap_the_stage_stops_and_says_clause_nodes() {
         let s = governance_clauses();
-        for cap in [0, 1, 3, 15] {
-            let m = with_caps(cap, 50_000, || build(&s));
-            let (nodes, edges) = counts(&m);
-            assert_eq!(nodes, cap, "cap {cap}");
-            assert_eq!(edges, cap, "each node keeps its one edge, cap {cap}");
-            assert!(has(&m, "clause_nodes"), "cap {cap}");
+        for cap in 0..=17 {
+            let m = with_caps(cap, 50_000, || {
+                built_and_conserved(&s, &format!("cap {cap}"))
+            });
+            let want = kept(cap, |u| u.0);
+            assert_eq!((counts(&m).0, stage_edges(&m)), want, "cap {cap}");
+            assert!(counts(&m).0 <= cap, "cap {cap}");
+            assert_eq!(has(&m, "clause_nodes"), cap < 16, "cap {cap}");
             assert!(!has(&m, "clause_edges"), "cap {cap}");
         }
-        // Exactly the number of clauses is no excess.
-        let m = with_caps(16, 50_000, || build(&s));
-        assert_eq!(counts(&m), (16, 16));
-        assert!(!has(&m, "clause_nodes"));
+        // A pair is two nodes: a cap of one makes no node.
+        let m = with_caps(1, 50_000, || build(&s));
+        assert_eq!(counts(&m).0, 0);
     }
 
     #[test]
     fn past_the_edge_cap_the_stage_stops_and_says_clause_edges() {
         let s = governance_clauses();
-        for cap in [0, 1, 3, 15] {
-            let m = with_caps(20_000, cap, || build(&s));
-            let (nodes, edges) = counts(&m);
-            assert_eq!((nodes, edges), (cap, cap), "cap {cap}");
-            assert!(has(&m, "clause_edges"), "cap {cap}");
+        for cap in 0..=20 {
+            let m = with_caps(20_000, cap, || {
+                built_and_conserved(&s, &format!("cap {cap}"))
+            });
+            let want = kept(cap, |u| u.1);
+            assert_eq!((counts(&m).0, stage_edges(&m)), want, "cap {cap}");
+            assert!(stage_edges(&m) <= cap, "cap {cap}");
+            assert_eq!(has(&m, "clause_edges"), cap < 19, "cap {cap}");
             assert!(!has(&m, "clause_nodes"), "cap {cap}");
         }
-        let m = with_caps(20_000, 16, || build(&s));
-        assert_eq!(counts(&m), (16, 16));
-        assert!(!has(&m, "clause_edges"));
     }
 
-    /// A node is made with all its edges or not at all.
+    /// A unit is made with all its edges or not at all: a pair is two nodes, two
+    /// `in_clause` edges and the match, and a code block that meets two hunks has
+    /// two edges.
     #[test]
-    fn a_node_that_would_pass_the_edge_cap_with_its_edges_is_not_made() {
+    fn a_pair_that_would_pass_the_edge_cap_with_its_edges_is_not_made() {
         let block = |a: &str, e: &str| {
             format!("# Notes\n\n```\n{a}\nline b\nline c\nline d\n{e}\n```\n").into_bytes()
         };
@@ -786,14 +1243,122 @@ mod tests {
         repo.write("docs/adr/0500-block.md", &block("line A", "line E"));
         let head = repo.commit("head");
         let s = Scenario { repo, base, head };
-        assert_eq!(counts(&build(&s)), (2, 4));
-        let m = with_caps(20_000, 4, || build(&s));
-        assert_eq!(counts(&m), (2, 4));
+        // The code block is a pair: two nodes, two `in_clause` edges each (two
+        // hunks), and the match.
+        let m = build(&s);
+        assert_eq!((counts(&m), stage_edges(&m)), ((2, 4), 5));
         assert!(!has(&m, "clause_edges"));
-        // The first node has two edges and fits; the second needs two and has one left.
-        let m = with_caps(20_000, 3, || build(&s));
-        assert_eq!(counts(&m), (1, 2));
+        let m = with_caps(20_000, 5, || build(&s));
+        assert_eq!((counts(&m), stage_edges(&m)), ((2, 4), 5));
+        assert!(!has(&m, "clause_edges"));
+        // One edge short: neither node is made, and the model says so.
+        let m = with_caps(20_000, 4, || build(&s));
+        assert_eq!((counts(&m), stage_edges(&m)), ((0, 0), 0));
         assert!(has(&m, "clause_edges"));
+    }
+
+    // ---- caps against pairs, swept ---------------------------------------------
+
+    fn conserved(s: &Scenario, m: &Model, what: &str) {
+        crate::check_conservation(s.repo.path(), m, &Options::default())
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+    }
+
+    /// A build that the check accepts. Run it inside the closure of a cap: the
+    /// recompute of the check reads the same caps as the build.
+    fn built_and_conserved(s: &Scenario, what: &str) -> Model {
+        let m = build(s);
+        conserved(s, &m, what);
+        m
+    }
+
+    /// Every clause node of `m` that is `modified` is an end of a match edge,
+    /// every end of a match edge is a node, and no match edge has an end that is
+    /// not `modified`: a cap never leaves half a pair.
+    fn no_half_pairs(m: &Model, what: &str) {
+        let ids: std::collections::BTreeSet<&str> = m
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::ClauseMatches)
+            .flat_map(|e| [e.from.as_str(), e.to.as_str()])
+            .collect();
+        for e in m.edges.iter().filter(|e| e.kind == EdgeKind::ClauseMatches) {
+            for id in [&e.from, &e.to] {
+                assert!(
+                    m.nodes.iter().any(|n| n.id == *id),
+                    "{what}: an end is no node"
+                );
+            }
+        }
+        for n in m.nodes.iter().filter(|n| n.kind == NodeKind::Clause) {
+            assert_eq!(
+                n.state == crate::model::graph::DocState::Modified,
+                ids.contains(n.id.as_str()),
+                "{what}: {}",
+                n.path
+            );
+        }
+    }
+
+    #[test]
+    fn no_cap_leaves_half_a_pair_and_every_capped_model_is_conserved() {
+        let s = clause_matches();
+        let full = build(&s);
+        let (nodes, edges) = (counts(&full).0, stage_edges(&full));
+        assert!(
+            nodes >= 20 && edges >= 30,
+            "a floor: {nodes} nodes, {edges} edges"
+        );
+        assert!(!has(&full, "clause_nodes") && !has(&full, "clause_edges"));
+        for cap in 0..=nodes + 1 {
+            let what = format!("nodes cap {cap}");
+            let m = with_caps(cap, 50_000, || built_and_conserved(&s, &what));
+            assert!(counts(&m).0 <= cap, "{what}");
+            assert_eq!(has(&m, "clause_nodes"), cap < nodes, "{what}");
+            no_half_pairs(&m, &what);
+        }
+        for cap in 0..=edges + 1 {
+            let what = format!("edges cap {cap}");
+            let m = with_caps(20_000, cap, || built_and_conserved(&s, &what));
+            assert!(stage_edges(&m) <= cap, "{what}");
+            assert_eq!(has(&m, "clause_edges"), cap < edges, "{what}");
+            no_half_pairs(&m, &what);
+        }
+        let total = byte_total(&full);
+        for cap in [0, 1, total / 3, total / 2, total - 1] {
+            let what = format!("bytes cap {cap}");
+            let m = with_byte_cap(cap, || built_and_conserved(&s, &what));
+            assert!(byte_total(&m) <= cap, "{what}");
+            assert!(has(&m, "clause_bytes"), "{what}");
+            no_half_pairs(&m, &what);
+        }
+    }
+
+    /// A partner node is charged to the byte budget like any other node.
+    #[test]
+    fn a_partner_node_is_charged_to_the_caps() {
+        let s = clause_matches();
+        let full = build(&s);
+        let partner = full
+            .nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::Clause)
+            .filter(|n| {
+                !full
+                    .edges
+                    .iter()
+                    .any(|e| e.kind == EdgeKind::InClause && e.to == n.id)
+            })
+            .count();
+        assert!(partner >= 1, "the scenario has a partner node");
+        // `byte_total` counts every clause node, partners included, and the cap
+        // holds the total.
+        let total = byte_total(&full);
+        let at = with_byte_cap(total, || build(&s));
+        assert_eq!(at.to_json(), full.to_json());
+        let under = with_byte_cap(total - 1, || build(&s));
+        assert!(has(&under, "clause_bytes"));
+        assert!(byte_total(&under) < total);
     }
 
     /// The bytes of the clause nodes of a model, as the stage counts them.
@@ -1105,7 +1670,7 @@ mod tests {
                     len: 1,
                 };
                 let id = clause_id(path, SpanSide::Old, clause);
-                let made = node(&read, clause, id, span);
+                let made = node(&read, clause, id, span, DocState::Removed);
                 assert_eq!(stage_cost(&read, clause), node_bytes(&made), "{path:?}");
                 let f = made.clause.as_ref().expect("fields");
                 deep = deep.max(f.containers.len());
@@ -1158,6 +1723,370 @@ mod tests {
             "no node was made, so no container was copied"
         );
         crate::check_conservation(s.repo.path(), &m, &Options::default()).expect("conserved");
+    }
+
+    // ---- the work counters of the matcher (M3.2) ----------------------------------
+
+    fn with_work<T>(limit: u64, f: impl FnOnce() -> T) -> T {
+        MODEL_WORK.with(|c| c.set(limit));
+        let out = f();
+        MODEL_WORK.with(|c| c.set(MAX_MODEL_WORK));
+        out
+    }
+
+    /// A model built while the matcher breaks its promise that a score of 1000
+    /// and equal texts go together.
+    fn built_with_broken_pairs(s: &Scenario) -> Model {
+        BREAK_PAIRS.with(|c| c.set(true));
+        let m = built_and_conserved(s, "broken pairs");
+        BREAK_PAIRS.with(|c| c.set(false));
+        m
+    }
+
+    /// An edge that `Edge::new_match` refuses is no half pair: the two clauses
+    /// are an `added` and a `removed` unit, there is no `clause_matches` edge, and
+    /// no clause is `modified`.
+    #[test]
+    fn a_pair_whose_edge_is_refused_makes_two_ordinary_units_and_no_modified_node() {
+        let s = clause_matches();
+        let honest = build(&s);
+        assert!(stage_edges(&honest) > 0 && has_pairs(&honest));
+        let m = built_with_broken_pairs(&s);
+        // The pass across files makes its own edges (its score is 1000 and its
+        // texts are equal, so it is not refused): they are the only ones left.
+        for e in m.edges.iter().filter(|e| e.kind == EdgeKind::ClauseMatches) {
+            let matched = e.matched.expect("a match edge has its fields");
+            assert_eq!(matched.via, ClauseVia::BlockExact);
+            assert_eq!(matched.relation, ClauseRelation::Moved);
+        }
+        no_half_pairs(&m, "broken pairs");
+        let clauses = clause_nodes_of(&m);
+        assert!(!clauses.is_empty());
+        let ends: std::collections::BTreeSet<&str> = m
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::ClauseMatches)
+            .flat_map(|e| [e.from.as_str(), e.to.as_str()])
+            .collect();
+        assert!(
+            clauses.iter().all(|n| match n.state {
+                DocState::Modified => ends.contains(n.id.as_str()),
+                state => matches!(state, DocState::Added | DocState::Removed),
+            }),
+            "a clause is added or removed, or modified with its edge"
+        );
+        assert!(
+            clauses.iter().any(|n| n.state != DocState::Modified),
+            "the refused pairs are units of their own"
+        );
+        // Every clause of a pair that a hunk meets is a unit of its own: no
+        // clause is lost, and a clause that no hunk meets is no node.
+        let honest_clauses = clause_nodes_of(&honest);
+        assert!(clauses.len() <= honest_clauses.len());
+        assert!(clauses.len() >= honest_clauses.len() / 2);
+        for n in &clauses {
+            let c = n.clause.as_ref().expect("a clause");
+            let meets = m
+                .edges
+                .iter()
+                .any(|e| e.kind == EdgeKind::InClause && e.to == n.id);
+            assert!(meets, "{} line {} has no hunk", n.path, c.span.start);
+        }
+    }
+
+    /// The units of matching work the stage spent on `s`.
+    fn work_used(s: &Scenario) -> (Model, u64) {
+        WORK_USED.with(|c| c.set(0));
+        let m = build(s);
+        (m, WORK_USED.with(|c| c.get()))
+    }
+
+    /// The files that have `clause_budget_exceeded`, by index.
+    fn tripped(m: &Model) -> Vec<usize> {
+        let mut v: Vec<usize> = m
+            .not_analyzed
+            .iter()
+            .filter(|n| n.reason == Reason::ClauseBudgetExceeded)
+            .map(|n| n.file)
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    fn clause_ids_of(m: &Model, file: usize) -> Vec<String> {
+        let mut v: Vec<String> = m
+            .nodes
+            .iter()
+            .filter(|n| n.clause.as_ref().is_some_and(|c| c.span.file == file))
+            .map(|n| n.id.clone())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn the_real_work_limits_are_64_mi_for_a_pair_and_256_mi_for_a_model() {
+        use crate::model::clause_match::MAX_FILE_PAIR_WORK;
+        assert_eq!((MAX_FILE_PAIR_WORK, MAX_MODEL_WORK), (64 << 20, 256 << 20));
+        assert_eq!(model_work().limit, MAX_MODEL_WORK);
+        assert_eq!(model_work().used, 0);
+    }
+
+    #[test]
+    fn the_matching_work_of_the_scenarios_is_counted_and_far_under_the_limit() {
+        for (name, s) in [
+            ("governance_clauses", governance_clauses()),
+            ("clause_matches", clause_matches()),
+        ] {
+            let (m, used) = work_used(&s);
+            assert!(counts(&m).0 > 0, "{name}: a floor, there are nodes");
+            // One unit for each file at least, and a small scenario spends little.
+            let files = m.files.len() as u64;
+            assert!(used >= files, "{name}: {used} units for {files} files");
+            assert!(used < 1 << 20, "{name}: {used} units");
+        }
+    }
+
+    #[test]
+    fn a_model_limit_of_zero_gives_every_markdown_file_the_clause_reason_and_no_node() {
+        let s = governance_clauses();
+        let m = with_work(0, || built_and_conserved(&s, "limit 0"));
+        // The five governance Markdown files, the one-sided ones too: a counter
+        // that has no room for one unit refuses any file.
+        let paths: Vec<&str> = tripped(&m)
+            .into_iter()
+            .map(|i| {
+                m.files[i]
+                    .new_path
+                    .as_deref()
+                    .or(m.files[i].old_path.as_deref())
+                    .expect("a path")
+            })
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "AGENTS.md",
+                "docs/adr/0100-example.md",
+                "docs/adr/0101-retired.md",
+                "docs/adr/0102-added.md",
+                "docs/adr/0103-new-name.md",
+            ]
+        );
+        assert_eq!(counts(&m), (0, 0));
+        assert_eq!(stage_edges(&m), 0);
+        // I6: every file stays, with its plain hunks.
+        let base = build(&s);
+        assert_eq!(m.files.len(), base.files.len());
+        assert_eq!(m.hunks, base.hunks);
+        assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
+    }
+
+    /// The files that trip are the files from some file on, in file order: a
+    /// counter that has tripped stays tripped. The files before it are as they
+    /// were, and the files from it on have no node and keep their hunks.
+    #[test]
+    fn a_model_limit_trips_from_one_file_on_and_leaves_the_files_before_it_as_they_were() {
+        let s = clause_matches();
+        let (full, used) = work_used(&s);
+        assert!(tripped(&full).is_empty());
+        let files = full.files.len();
+        let mut last = files + 1;
+        for limit in [0, 1, 20, 100, 400, used / 2, used - 1, used, used + 1] {
+            let m = with_work(limit, || built_and_conserved(&s, &format!("limit {limit}")));
+            let t = tripped(&m);
+            let from = t.first().copied().unwrap_or(files);
+            assert_eq!(
+                t,
+                (from..files).collect::<Vec<_>>(),
+                "limit {limit}: a suffix"
+            );
+            assert!(
+                t.len() <= last,
+                "limit {limit}: more room, no more files tripped"
+            );
+            last = t.len();
+            for file in 0..files {
+                if file < from {
+                    assert_eq!(
+                        clause_ids_of(&m, file),
+                        clause_ids_of(&full, file),
+                        "limit {limit}, file {file}"
+                    );
+                } else {
+                    assert!(
+                        clause_ids_of(&m, file).is_empty(),
+                        "limit {limit}, file {file}"
+                    );
+                }
+            }
+            assert_eq!(
+                m.hunks, full.hunks,
+                "limit {limit}: the hunks are the plain ones"
+            );
+            assert_eq!(m.files.len(), files);
+        }
+        // Under the work the model needs, the last file trips. At it, none does.
+        let m = with_work(used - 1, || build(&s));
+        assert!(!tripped(&m).is_empty());
+        let m = with_work(used, || build(&s));
+        assert!(tripped(&m).is_empty());
+        assert_eq!(m.to_json(), full.to_json());
+    }
+
+    /// The hostile scenario ends with counters, not clocks: the work is a number
+    /// of units, far under the limit of the model, and the same on every run.
+    #[test]
+    fn the_hostile_scenario_spends_a_bounded_and_repeatable_number_of_work_units() {
+        let s = review_testkit::hostile_clause_matching();
+        let (m, used) = work_used(&s);
+        let again = work_used(&s).1;
+        assert_eq!(used, again, "the counter is a function of the input");
+        eprintln!("WORK hostile_clause_matching used={used}");
+        // About 22,000 clauses on a side across the files that are matched: the
+        // spike found 150,000 units as the real maximum, and the limit is 256 Mi.
+        assert!(used > 100_000, "a floor: {used}");
+        assert!(used < MAX_MODEL_WORK / 8, "{used} of {MAX_MODEL_WORK}");
+        let (_, small) = work_used(&clause_matches());
+        eprintln!("WORK clause_matches used={small}");
+        assert!(small < used);
+        // The only file with the clause reason is the one that is over the clause
+        // cap of the Markdown stage: no file trips the work limit.
+        let over = m
+            .files
+            .iter()
+            .position(|f| f.new_path.as_deref() == Some("docs/adr/0405-over-the-cap.md"))
+            .expect("the file is listed");
+        assert_eq!(tripped(&m), [over]);
+        assert!(!has(&m, "clause_nodes") && !has(&m, "clause_edges") && !has(&m, "clause_bytes"));
+    }
+
+    // ---- the exact pass across files ---------------------------------------------
+
+    fn loose(kind: BlockKind, digest: &str, file: usize, side: SpanSide) -> Loose<'_> {
+        Loose {
+            kind,
+            digest,
+            file,
+            side,
+        }
+    }
+
+    #[test]
+    fn a_removed_and_an_added_clause_of_equal_kind_and_digest_in_two_files_are_a_pair() {
+        use SpanSide::{New, Old};
+        let l = [
+            loose(BlockKind::Paragraph, "aa", 0, Old),
+            loose(BlockKind::Paragraph, "aa", 1, New),
+        ];
+        assert_eq!(cross_pairs(&l), [(0, 1)]);
+        // The head clause may come first in the list.
+        let l = [
+            loose(BlockKind::Paragraph, "aa", 1, New),
+            loose(BlockKind::Paragraph, "aa", 0, Old),
+        ];
+        assert_eq!(cross_pairs(&l), [(1, 0)]);
+    }
+
+    #[test]
+    fn the_pass_needs_the_same_kind_the_same_digest_and_two_files() {
+        use SpanSide::{New, Old};
+        for (what, l) in [
+            (
+                "another kind",
+                [
+                    loose(BlockKind::Paragraph, "aa", 0, Old),
+                    loose(BlockKind::Heading, "aa", 1, New),
+                ],
+            ),
+            (
+                "another digest",
+                [
+                    loose(BlockKind::Paragraph, "aa", 0, Old),
+                    loose(BlockKind::Paragraph, "ab", 1, New),
+                ],
+            ),
+            (
+                "one file",
+                [
+                    loose(BlockKind::Paragraph, "aa", 3, Old),
+                    loose(BlockKind::Paragraph, "aa", 3, New),
+                ],
+            ),
+            (
+                "two removed",
+                [
+                    loose(BlockKind::Paragraph, "aa", 0, Old),
+                    loose(BlockKind::Paragraph, "aa", 1, Old),
+                ],
+            ),
+            (
+                "two added",
+                [
+                    loose(BlockKind::Paragraph, "aa", 0, New),
+                    loose(BlockKind::Paragraph, "aa", 1, New),
+                ],
+            ),
+        ] {
+            assert!(cross_pairs(&l).is_empty(), "{what}");
+        }
+        // The control: the same list with the fault mended pairs.
+        let l = [
+            loose(BlockKind::Paragraph, "aa", 0, Old),
+            loose(BlockKind::Paragraph, "aa", 1, New),
+        ];
+        assert_eq!(cross_pairs(&l).len(), 1);
+    }
+
+    #[test]
+    fn a_digest_that_is_not_unique_on_either_side_pairs_nothing_even_with_a_unique_twin() {
+        use SpanSide::{New, Old};
+        // Two removed and one added of one text: no pair. A second text that is
+        // unique on both sides pairs.
+        let l = [
+            loose(BlockKind::Paragraph, "aa", 0, Old),
+            loose(BlockKind::Paragraph, "aa", 1, Old),
+            loose(BlockKind::Paragraph, "aa", 2, New),
+            loose(BlockKind::Paragraph, "bb", 0, Old),
+            loose(BlockKind::Paragraph, "bb", 2, New),
+        ];
+        assert_eq!(cross_pairs(&l), [(3, 4)]);
+    }
+
+    #[test]
+    fn the_pairs_come_in_the_order_of_kind_and_digest_whatever_the_order_of_the_list() {
+        use SpanSide::{New, Old};
+        let texts = ["cc", "aa", "bb"];
+        let list = |order: &[usize]| -> Vec<(BlockKind, &str, usize, SpanSide)> {
+            order
+                .iter()
+                .flat_map(|&i| {
+                    [
+                        (BlockKind::Paragraph, texts[i], i, Old),
+                        (BlockKind::Paragraph, texts[i], i + 10, New),
+                    ]
+                })
+                .collect()
+        };
+        let digests = |order: &[usize]| -> Vec<String> {
+            let l = list(order);
+            let loose: Vec<Loose<'_>> = l
+                .iter()
+                .map(|&(kind, digest, file, side)| Loose {
+                    kind,
+                    digest,
+                    file,
+                    side,
+                })
+                .collect();
+            cross_pairs(&loose)
+                .into_iter()
+                .map(|(b, _)| loose[b].digest.to_owned())
+                .collect()
+        };
+        assert_eq!(digests(&[0, 1, 2]), ["aa", "bb", "cc"]);
+        assert_eq!(digests(&[2, 1, 0]), ["aa", "bb", "cc"]);
+        assert_eq!(digests(&[1, 0, 2]), ["aa", "bb", "cc"]);
     }
 
     #[test]

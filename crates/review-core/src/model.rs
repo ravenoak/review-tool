@@ -9,7 +9,8 @@ pub use content::ContentKind;
 
 /// The schema version of the model JSON. 1 from M1.7, when the shape was frozen
 /// by ADR 0012. 2 from M3.1, which adds the node kind `clause`, the edge kind
-/// `in_clause` and a reason, and stays unstable until the M3.5 freeze. The
+/// `in_clause` and a reason (M3.2 adds the edge kind `clause_matches`), and stays
+/// unstable until the M3.5 freeze. The
 /// printed JSON Schema pins this number with a `const`.
 pub const SCHEMA_VERSION: u32 = 2;
 
@@ -323,6 +324,7 @@ pub const CONFIG_PATH: &str = ".review-tool/config.toml";
 mod builder;
 pub(crate) mod changed;
 pub(crate) mod classify;
+pub(crate) mod clause_match;
 pub(crate) mod clause_stage;
 pub(crate) mod clauses;
 pub(crate) mod content;

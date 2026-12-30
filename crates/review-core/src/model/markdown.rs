@@ -355,6 +355,33 @@ fn trim_end(text: &str, mut r: Range<usize>) -> Range<usize> {
     r
 }
 
+/// The text of a heading inside `s`, the source of the whole heading: a range
+/// of `s`. A setext heading is every line but the underline. An ATX heading is
+/// what follows the opening `#`s and the white space after them, up to an
+/// optional closing sequence of `#`s.
+pub(super) fn heading_text_span(s: &str, setext: bool) -> Range<usize> {
+    if setext {
+        // Everything before the line of the underline.
+        let before = s
+            .get(..s.rfind(['\n', '\r']).unwrap_or(s.len()))
+            .unwrap_or(s);
+        let text = before.trim_end_matches([' ', '\t', '\r', '\n']);
+        return 0..text.len();
+    }
+    let after_hashes = s.trim_start_matches('#');
+    let body = after_hashes.trim_start_matches([' ', '\t']);
+    let start = s.len() - body.len();
+    let mut body = body.trim_end_matches([' ', '\t']);
+    if body.ends_with('#') {
+        // A closing sequence needs a space or tab before it, or is all of it.
+        let before = body.trim_end_matches('#');
+        if before.is_empty() || before.ends_with([' ', '\t']) {
+            body = before.trim_end_matches([' ', '\t']);
+        }
+    }
+    start..start + body.len()
+}
+
 /// What a node is to the walk.
 enum Role {
     Container(Container),
@@ -426,28 +453,8 @@ impl Walk<'_> {
     /// The text of a heading, as a range inside the heading's own range.
     fn heading_text(&self, whole: &Range<usize>, setext: bool) -> Range<usize> {
         let s = self.text.get(whole.clone()).unwrap_or("");
-        if setext {
-            // Everything before the line of the underline.
-            let before = s
-                .get(..s.rfind(['\n', '\r']).unwrap_or(s.len()))
-                .unwrap_or(s);
-            let text = before.trim_end_matches([' ', '\t', '\r', '\n']);
-            return whole.start..whole.start + text.len();
-        }
-        // An ATX heading: the opening `#`s and the white space after them, then
-        // the text, then an optional closing sequence of `#`s.
-        let after_hashes = s.trim_start_matches('#');
-        let body = after_hashes.trim_start_matches([' ', '\t']);
-        let start = whole.end.saturating_sub(body.len());
-        let mut body = body.trim_end_matches([' ', '\t']);
-        if body.ends_with('#') {
-            // A closing sequence needs a space or tab before it, or is all of it.
-            let before = body.trim_end_matches('#');
-            if before.is_empty() || before.ends_with([' ', '\t']) {
-                body = before.trim_end_matches([' ', '\t']);
-            }
-        }
-        start..start + body.len()
+        let r = heading_text_span(s, setext);
+        whole.start + r.start..whole.start + r.end
     }
 
     /// The table delimiter row is no comrak node: it is the line after the header

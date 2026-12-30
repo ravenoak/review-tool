@@ -112,7 +112,14 @@ pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
 ///    edges and 8 MiB of the strings the nodes repeat, each counted before any is
 ///    read; each node's fields, headings and span against its file; each edge
 ///    from a hunk of the file of its clause, whose lines meet the span, with
-///    that one span as its evidence).
+///    that one span as its evidence) and `graph_match` (M3.2: the `clause_matches`
+///    edges, at most half as many as the clause nodes, counted before any is
+///    read; each from a head clause to a base clause of one file, or of two files
+///    only as the exact move; the score, the provenance and `text_equal` agree
+///    with each other and with the two text digests; the kinds pair as the
+///    matcher's gate does; what `via` and `ambiguous` allow; the evidence is the
+///    base span and the head span; a clause is in one match at most; a hunk meets
+///    one end at least. Which clauses pair is the recompute's).
 /// 4. Per file, from the blobs named by the model. A file with one zero-line
 ///    hunk must have no line changes (`zero_line_changed`): equal bytes, or a
 ///    symlink, submodule, bad-object, over-cap, binary or LFS-pointer file, or a claimed

@@ -167,6 +167,8 @@ fn clause_output_is_identical_across_two_processes() {
     let text = first.stdout_text();
     assert_eq!(text.matches("\"kind\": \"clause\"").count(), 16);
     assert_eq!(text.matches("\"kind\": \"in_clause\"").count(), 16);
+    // The three reworded paragraphs are pairs (M3.2).
+    assert_eq!(text.matches("\"kind\": \"clause_matches\"").count(), 3);
     // The same history built again in another directory: the same ids.
     let other = review_testkit::governance_clauses();
     assert_ne!(s.repo.path(), other.repo.path());
@@ -179,6 +181,115 @@ fn clause_output_is_identical_across_two_processes() {
     assert_eq!(one.code, Some(0), "{}", one.stderr_text());
     assert_eq!(one.stdout, two.stdout);
     assert!(!one.stdout_text().contains("\"kind\": \"clause\""));
+}
+
+/// M3.2, I5: the pairs, the states and the edges of `clause_matches` are the
+/// same bytes in two processes and in two builds of the same history, and the
+/// hostile scenario too. Each process seeds its `HashMap`s differently, so an
+/// order that reached the output would show here.
+#[test]
+fn clause_matches_output_is_identical_across_two_processes() {
+    let s = review_testkit::clause_matches();
+    let first = run(&cmd_args("model", &s, &[]));
+    let second = run(&cmd_args("model", &s, &[]));
+    assert_eq!(first.code, Some(0), "{}", first.stderr_text());
+    assert_eq!(first.stdout, second.stdout, "two runs differ");
+    let text = first.stdout_text();
+    assert!(text.matches("\"kind\": \"clause_matches\"").count() >= 8);
+    let other = review_testkit::clause_matches();
+    assert_ne!(s.repo.path(), other.repo.path());
+    let third = run(&cmd_args("model", &other, &[]));
+    assert_eq!(first.stdout, third.stdout, "the model depends on the path");
+
+    let h = review_testkit::hostile_clause_matching();
+    let one = run(&cmd_args("model", &h, &[]));
+    let two = run(&cmd_args("model", &h, &[]));
+    assert_eq!(one.code, Some(0), "{}", one.stderr_text());
+    assert_eq!(one.stdout, two.stdout, "the hostile model differs");
+    assert!(one.stdout_text().contains("\"kind\": \"clause_matches\""));
+}
+
+/// What the hostile scenario's model holds, in a form a snapshot can show: the
+/// counts of its nodes and edges, the states, the files with a reason and what
+/// `graph.incomplete` says. The model itself is megabytes.
+fn hostile_summary(json: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(json).expect("the model is JSON");
+    let list = |key: &str| v[key].as_array().expect("a list").clone();
+    let count = |items: &[serde_json::Value], pick: &dyn Fn(&serde_json::Value) -> String| {
+        let mut seen: std::collections::BTreeMap<String, usize> = Default::default();
+        for i in items {
+            *seen.entry(pick(i)).or_default() += 1;
+        }
+        seen
+    };
+    let (nodes, edges) = (list("nodes"), list("edges"));
+    let mut out = String::new();
+    let mut push = |what: &str, map: std::collections::BTreeMap<String, usize>| {
+        out.push_str(&format!("{what}:\n"));
+        for (k, n) in map {
+            out.push_str(&format!("  {k}: {n}\n"));
+        }
+    };
+    push(
+        "nodes by path and state",
+        count(&nodes, &|n| {
+            format!(
+                "{} {}",
+                n["path"].as_str().unwrap_or(""),
+                n["state"].as_str().unwrap_or("")
+            )
+        }),
+    );
+    push(
+        "edges by kind",
+        count(&edges, &|e| e["kind"].as_str().unwrap_or("").to_owned()),
+    );
+    push(
+        "matches by via and relation",
+        count(
+            &edges
+                .iter()
+                .filter(|e| e["kind"] == "clause_matches")
+                .cloned()
+                .collect::<Vec<_>>(),
+            &|e| {
+                format!(
+                    "{} {} ambiguous={}",
+                    e["matched"]["via"].as_str().unwrap_or(""),
+                    e["matched"]["relation"].as_str().unwrap_or(""),
+                    e["matched"]["ambiguous"]
+                )
+            },
+        ),
+    );
+    push(
+        "not analyzed",
+        count(&list("not_analyzed"), &|n| {
+            format!(
+                "{} {}",
+                n["path"].as_str().unwrap_or(""),
+                n["reason"].as_str().unwrap_or("")
+            )
+        }),
+    );
+    out.push_str(&format!("graph.incomplete: {}\n", v["graph"]["incomplete"]));
+    out.push_str(&format!("hunks: {}\n", list("hunks").len()));
+    out
+}
+
+#[test]
+fn hostile_clause_matching_summary_snapshot() {
+    let out = run(&cmd_args(
+        "model",
+        &review_testkit::hostile_clause_matching(),
+        &[],
+    ));
+    assert_eq!(out.code, Some(0), "{}", out.stderr_text());
+    assert_terminal_safe("hostile_clause_matching", &out.stdout);
+    insta::assert_snapshot!(
+        "hostile_clause_matching",
+        hostile_summary(out.stdout_text())
+    );
 }
 
 #[test]
@@ -260,6 +371,7 @@ fn model_snapshots() {
         ("cohorts", review_testkit::cohorts()),
         ("governance_clauses", review_testkit::governance_clauses()),
         ("hostile_markdown", review_testkit::hostile_markdown()),
+        ("clause_matches", review_testkit::clause_matches()),
     ] {
         let out = run(&cmd_args("model", &scenario, &[]));
         assert_eq!(out.code, Some(0), "{name}: {}", out.stderr_text());
