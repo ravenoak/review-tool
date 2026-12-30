@@ -143,7 +143,7 @@ fn options() -> Options<'static> {
 
 /// Byte offsets where each line starts. A line ends at `\n`, `\r\n` or a lone
 /// `\r`, as comrak counts them.
-fn line_starts(text: &str) -> Vec<usize> {
+pub(super) fn line_starts(text: &str) -> Vec<usize> {
     let bytes = text.as_bytes();
     let mut starts = vec![0];
     let mut i = 0;

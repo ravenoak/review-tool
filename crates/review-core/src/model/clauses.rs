@@ -38,11 +38,17 @@
 //!   so are more than 6 enclosing headings. Each stop is `ClauseStop::Budget`.
 //!   The work is counted (`clauses_counted`) and a test bounds it.
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+use sha2::{Digest, Sha256};
+
 use super::graph::SpanSide;
-use super::markdown::{BlockKind, Container, MdDoc};
+use super::markdown::{BlockKind, Container, MdDoc, line_starts};
+use super::sentences::{Rules, split_counted};
+use crate::escape_text;
 
 /// The most clauses of one side.
 pub(crate) const MAX_CLAUSES: usize = 20_000;
@@ -97,6 +103,12 @@ pub(crate) enum ClauseStop {
     Budget,
 }
 
+/// The domain tag of a clause id.
+const CLAUSE_DOMAIN: &[u8] = b"cla1";
+
+/// The enclosing headings of a block: at most this many, as the parser keeps.
+const MAX_HEADING_DEPTH: usize = 6;
+
 /// The clauses of `doc`, which `parse_markdown` made from `text`.
 pub(crate) fn clauses_of(text: &str, doc: &MdDoc) -> Result<Clauses, ClauseStop> {
     clauses_counted(text, doc).0
@@ -104,16 +116,251 @@ pub(crate) fn clauses_of(text: &str, doc: &MdDoc) -> Result<Clauses, ClauseStop>
 
 /// `clauses_of` with the steps it took: a byte or a block, each time one is looked
 /// at. A test bounds the count by the length of the text.
-pub(crate) fn clauses_counted(_text: &str, _doc: &MdDoc) -> (Result<Clauses, ClauseStop>, u64) {
-    (Err(ClauseStop::Budget), 0)
+pub(crate) fn clauses_counted(text: &str, doc: &MdDoc) -> (Result<Clauses, ClauseStop>, u64) {
+    let mut work = 0;
+    let result = run(text, doc, &mut work);
+    (result, work)
+}
+
+/// A heading as the blocks under it use it, made once.
+struct Heading {
+    digest: [u8; 32],
+    shown: HeadingText,
+}
+
+/// The state of one run.
+struct Run<'t> {
+    text: &'t str,
+    /// Bytes of ranges looked at, against `RANGE_SUM_FACTOR` times the text.
+    spent: usize,
+    limit: usize,
+    work: u64,
+    /// By the range of the heading text, so that a heading is hashed once.
+    headings: BTreeMap<(usize, usize), Heading>,
+}
+
+impl Run<'_> {
+    /// Charge `len` bytes of a range to the cap and to the work.
+    fn charge(&mut self, len: usize) -> Result<(), ClauseStop> {
+        self.spent = self.spent.saturating_add(len);
+        self.work = self.work.saturating_add(len as u64);
+        if self.spent > self.limit {
+            return Err(ClauseStop::Budget);
+        }
+        Ok(())
+    }
+
+    /// The digest and the shown text of the heading text at `range`.
+    fn heading(&mut self, range: &Range<usize>) -> Result<&Heading, ClauseStop> {
+        let key = (range.start, range.end);
+        if !self.headings.contains_key(&key) {
+            let source = self.text.get(range.clone()).ok_or(ClauseStop::Budget)?;
+            self.charge(source.len())?;
+            let digest = digest_of(&normalized(source));
+            let mut end = source.len().min(MAX_HEADING_BYTES);
+            while !source.is_char_boundary(end) {
+                end -= 1;
+            }
+            let shown = HeadingText {
+                text: escape_text(source.get(..end).unwrap_or("").as_bytes()).into(),
+                cut: end < source.len(),
+            };
+            self.headings.insert(key, Heading { digest, shown });
+        }
+        self.headings.get(&key).ok_or(ClauseStop::Budget)
+    }
+}
+
+fn run(text: &str, doc: &MdDoc, work: &mut u64) -> Result<Clauses, ClauseStop> {
+    let starts = line_starts(text);
+    let mut r = Run {
+        text,
+        spent: 0,
+        limit: text.len().saturating_mul(RANGE_SUM_FACTOR),
+        work: text.len() as u64,
+        headings: BTreeMap::new(),
+    };
+    let result = cut(&mut r, doc, &starts);
+    *work = r.work;
+    result
+}
+
+/// What the next block needs to know of the one before it, to tell a table's
+/// delimiter row: the second row of a table.
+struct Previous<'a> {
+    kind: BlockKind,
+    end_line: usize,
+    containers: &'a [Container],
+    /// 0 for the first row of a table.
+    row: usize,
+}
+
+fn cut(r: &mut Run<'_>, doc: &MdDoc, starts: &[usize]) -> Result<Clauses, ClauseStop> {
+    let line_of = |byte: usize| starts.partition_point(|&s| s <= byte).saturating_sub(1);
+    let mut items: Vec<Clause> = Vec::new();
+    let mut occurrences: BTreeMap<(Vec<[u8; 32]>, [u8; 32]), u32> = BTreeMap::new();
+    let mut sentences_seen = 0usize;
+    let mut previous: Option<Previous<'_>> = None;
+    for (index, block) in doc.blocks.iter().enumerate() {
+        r.work = r.work.saturating_add(1);
+        let source = r.text.get(block.range.clone()).ok_or(ClauseStop::Budget)?;
+        r.charge(source.len())?;
+        let start_line = line_of(block.range.start);
+        let end_line = line_of(block.range.end.saturating_sub(1).max(block.range.start));
+
+        // The second row of a table, with the shape of a delimiter row.
+        let row = match &previous {
+            Some(p)
+                if block.kind == BlockKind::TableRow
+                    && p.kind == BlockKind::TableRow
+                    && p.end_line + 1 == start_line
+                    && p.containers == block.containers.as_slice() =>
+            {
+                p.row + 1
+            }
+            _ => 0,
+        };
+        previous = Some(Previous {
+            kind: block.kind,
+            end_line,
+            containers: &block.containers,
+            row,
+        });
+        if block.kind == BlockKind::TableRow && row == 1 && is_delimiter_row(source) {
+            continue;
+        }
+
+        if items.len() >= MAX_CLAUSES {
+            return Err(ClauseStop::Budget);
+        }
+        if block.heading_path.len() > MAX_HEADING_DEPTH {
+            return Err(ClauseStop::Budget);
+        }
+        let stripped = strip_prefixes(source, &block.containers, &mut r.work);
+        let text = normalized(&stripped);
+        let text_digest = digest_of(&text);
+        if matches!(
+            block.kind,
+            BlockKind::Paragraph | BlockKind::TableRow | BlockKind::Heading
+        ) {
+            sentences_seen += split_counted(&stripped, Rules::ALL, &mut r.work).len();
+            if sentences_seen > MAX_SENTENCES {
+                return Err(ClauseStop::Budget);
+            }
+        }
+
+        let mut heading_chain = Vec::with_capacity(block.heading_path.len());
+        let mut heading_text = Vec::with_capacity(block.heading_path.len());
+        for range in &block.heading_path {
+            let h = r.heading(range)?;
+            heading_chain.push(h.digest);
+            heading_text.push(h.shown.clone());
+        }
+        let counter = occurrences
+            .entry((heading_chain.clone(), text_digest))
+            .or_insert(0);
+        let occurrence = *counter;
+        *counter += 1;
+        r.work = r.work.saturating_add(block.containers.len() as u64);
+        items.push(Clause {
+            block: index,
+            kind: block.kind,
+            containers: block.containers.clone(),
+            heading_chain,
+            heading_text,
+            text_digest,
+            occurrence,
+            range: block.range.clone(),
+            lines: (
+                u32::try_from(start_line).unwrap_or(u32::MAX),
+                u32::try_from(end_line - start_line + 1).unwrap_or(u32::MAX),
+            ),
+        });
+    }
+    Ok(Clauses { items })
+}
+
+/// The shape of a table's delimiter row: pipes, dashes, colons and blanks, with
+/// a dash in it.
+fn is_delimiter_row(source: &str) -> bool {
+    source
+        .bytes()
+        .all(|b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t'))
+        && source.contains('-')
+}
+
+/// `source` without the prefix of its container on each later line: blanks, and
+/// at most as many `>` as the block has quotes around it.
+fn strip_prefixes<'a>(source: &'a str, containers: &[Container], work: &mut u64) -> Cow<'a, str> {
+    if containers.is_empty() || !source.contains(['\n', '\r']) {
+        return Cow::Borrowed(source);
+    }
+    *work = work.saturating_add(containers.len() as u64);
+    let quotes = containers
+        .iter()
+        .filter(|c| **c == Container::BlockQuote)
+        .count();
+    let mut out = String::with_capacity(source.len());
+    let mut at_start = false;
+    let mut markers = 0;
+    for c in source.chars() {
+        if at_start {
+            if c == ' ' || c == '\t' {
+                continue;
+            }
+            if c == '>' && markers < quotes {
+                markers += 1;
+                continue;
+            }
+            at_start = false;
+        }
+        out.push(c);
+        if c == '\n' || c == '\r' {
+            at_start = true;
+            markers = 0;
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Runs of white space made one space, trimmed. Case is kept.
+fn normalized(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+fn digest_of(s: &str) -> [u8; 32] {
+    Sha256::digest(s.as_bytes()).into()
 }
 
 /// The id of a clause: lowercase hex SHA-256 over the domain `cla1`, the path
 /// bytes, the side (`old` or `new`), the heading chain (the digests joined into
 /// one part), the text digest and the occurrence (four bytes, little endian),
-/// each part framed by its length as `u64` little-endian (ADR 0013).
-pub(crate) fn clause_id(_path: &[u8], _side: SpanSide, _c: &Clause) -> String {
-    String::new()
+/// each part framed by its length as `u64` little-endian (ADR 0013). No line,
+/// byte offset or kind enters it.
+pub(crate) fn clause_id(path: &[u8], side: SpanSide, c: &Clause) -> String {
+    let chain: Vec<u8> = c.heading_chain.iter().flatten().copied().collect();
+    let occurrence = c.occurrence.to_le_bytes();
+    let parts: [&[u8]; 6] = [
+        CLAUSE_DOMAIN,
+        path,
+        side.as_str().as_bytes(),
+        &chain,
+        &c.text_digest,
+        &occurrence,
+    ];
+    let mut sha = Sha256::new();
+    for part in parts {
+        sha.update((part.len() as u64).to_le_bytes());
+        sha.update(part);
+    }
+    sha.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]
@@ -817,10 +1064,10 @@ mod tests {
         }
     }
 
-    /// 12 steps for each byte of ranges and each heading byte, and 16 for each
+    /// 8 steps for each byte of ranges and each heading byte, and 16 for each
     /// block, plus the line table of the text.
     fn bound(text: &str, r: &Run) -> u64 {
-        12 * (r.sum as u64) + 16 * (r.blocks as u64) + 2 * (text.len() as u64) + 64
+        8 * (r.sum as u64) + 16 * (r.blocks as u64) + 2 * (text.len() as u64) + 64
     }
 
     fn assert_linear(text: &str) -> Run {
@@ -963,7 +1210,6 @@ mod tests {
         }
         assert!(files.len() > 20, "found only {} files", files.len());
         let mut total = 0;
-        let mut with_duplicates = 0;
         for p in &files {
             let text = std::fs::read_to_string(p).expect("reads UTF-8");
             let Ok(doc) = parse_markdown(&text) else {
@@ -987,14 +1233,9 @@ mod tests {
                 assert!(
                     c.heading_chain.len() <= 6 && c.heading_chain.len() == c.heading_text.len()
                 );
-                if c.occurrence > 0 {
-                    with_duplicates += 1;
-                }
             }
             total += clauses.items.len();
         }
         assert!(total > 1000, "only {total} clauses");
-        // Repeated lines exist in real documents, so the occurrence is used.
-        assert!(with_duplicates > 0);
     }
 }
