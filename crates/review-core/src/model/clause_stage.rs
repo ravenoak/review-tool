@@ -175,6 +175,11 @@ thread_local! {
         const { std::cell::Cell::new(MAX_MODEL_WORK) };
     /// The units of matching work the last stage of this thread spent.
     pub(crate) static WORK_USED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// A seam for the tests of the refusal of `Edge::new_match`: when set, the
+    /// stage breaks the agreement between the score and `text_equal` of each pair
+    /// the matcher returns (a matcher that broke its promise), so that no pair
+    /// can make an edge.
+    pub(crate) static BREAK_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The counter of the matching work of one model: `MAX_MODEL_WORK` units, or what
@@ -597,10 +602,18 @@ pub(crate) fn clause_graph(
         let (old, new) = (side_of(SpanSide::Old), side_of(SpanSide::New));
         // The matcher ran out of work: the file keeps its plain hunks and has
         // no node on either side (I6), like a file that tripped a bound above.
-        let Ok(matching) = match_file(old, new, work) else {
+        let Ok(mut matching) = match_file(old, new, work) else {
             out.reasons.push((input.file, Reason::ClauseBudgetExceeded));
             continue 'files;
         };
+        #[cfg(test)]
+        if BREAK_PAIRS.with(|c| c.get()) {
+            for p in &mut matching.pairs {
+                p.score_milli = if p.text_equal { 999 } else { 1000 };
+            }
+        }
+        #[cfg(not(test))]
+        let _ = &mut matching;
         let placed: [Vec<Placed>; 2] = [
             old.map(place).unwrap_or_default(),
             new.map(place).unwrap_or_default(),
@@ -1152,6 +1165,19 @@ mod tests {
             .count()
     }
 
+    /// Whether the model has a `clause_matches` edge.
+    fn has_pairs(m: &Model) -> bool {
+        m.edges.iter().any(|e| e.kind == EdgeKind::ClauseMatches)
+    }
+
+    /// The clause nodes of the model.
+    fn clause_nodes_of(m: &Model) -> Vec<&Node> {
+        m.nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::Clause)
+            .collect()
+    }
+
     #[test]
     fn the_units_are_the_stage_of_governance_clauses() {
         let m = build(&governance_clauses());
@@ -1698,6 +1724,49 @@ mod tests {
         let out = f();
         MODEL_WORK.with(|c| c.set(MAX_MODEL_WORK));
         out
+    }
+
+    /// A model built while the matcher breaks its promise that a score of 1000
+    /// and equal texts go together.
+    fn built_with_broken_pairs(s: &Scenario) -> Model {
+        BREAK_PAIRS.with(|c| c.set(true));
+        let m = built_and_conserved(s, "broken pairs");
+        BREAK_PAIRS.with(|c| c.set(false));
+        m
+    }
+
+    /// An edge that `Edge::new_match` refuses is no half pair: the two clauses
+    /// are an `added` and a `removed` unit, there is no `clause_matches` edge, and
+    /// no clause is `modified`.
+    #[test]
+    fn a_pair_whose_edge_is_refused_makes_two_ordinary_units_and_no_modified_node() {
+        let s = clause_matches();
+        let honest = build(&s);
+        assert!(stage_edges(&honest) > 0 && has_pairs(&honest));
+        let m = built_with_broken_pairs(&s);
+        assert!(!has_pairs(&m), "no match edge");
+        no_half_pairs(&m, "broken pairs");
+        let clauses = clause_nodes_of(&m);
+        assert!(!clauses.is_empty());
+        assert!(
+            clauses
+                .iter()
+                .all(|n| matches!(n.state, DocState::Added | DocState::Removed)),
+            "every clause is added or removed"
+        );
+        // Every clause of a pair that a hunk meets is a unit of its own: no
+        // clause is lost, and a clause that no hunk meets is no node.
+        let honest_clauses = clause_nodes_of(&honest);
+        assert!(clauses.len() <= honest_clauses.len());
+        assert!(clauses.len() >= honest_clauses.len() / 2);
+        for n in &clauses {
+            let c = n.clause.as_ref().expect("a clause");
+            let meets = m
+                .edges
+                .iter()
+                .any(|e| e.kind == EdgeKind::InClause && e.to == n.id);
+            assert!(meets, "{} line {} has no hunk", n.path, c.span.start);
+        }
     }
 
     /// The units of matching work the stage spent on `s`.
