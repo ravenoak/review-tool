@@ -54,7 +54,7 @@ The model is a pure function of (base, head, merge-base, rule sources, analyzer 
 
 **Units and hunks.** See ADR 0009. Hunk ID and fingerprint: ADR 0013. Hunks carry zero context lines.
 
-**The JSON as M0b emits it.** `review-tool model` prints the model with `schema_version` 1 from M1.7, frozen by ADR 0012 (M0b to M1.6 printed 0, unstable): after 1 the schema only grows by adding optional fields (ADR 0028, R93). `review-tool schema` prints its JSON Schema. Fields appear in this order, with no map, so the text is deterministic.
+**The JSON as M0b emits it.** `review-tool model` prints the model with `schema_version` 1 from M1.7, frozen by ADR 0012 (M0b to M1.6 printed 0, unstable): after 1 the schema only grows by adding optional fields (ADR 0028, R93). M3.1 sets it to 2 (clause nodes, `in_clause` edges, a reason: ADR 0030, R98), unstable until the M3.5 freeze; M3 bumps it once. `review-tool schema` prints its JSON Schema. Fields appear in this order, with no map, so the text is deterministic.
 - `schema_version`, `analyzer_version` (ADR 0012).
 - `revisions`: `base`, `head`, `merge_base`, as full lowercase oids. The diff is `merge_base..head`.
 - `rules`: `explicit` (true if `--rules` was given) and `oids` (the rules commit, exactly one in M0b).

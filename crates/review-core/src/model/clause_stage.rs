@@ -59,15 +59,16 @@
 //!   grow with its file, its headings and its nesting, summed over all the nodes:
 //!   `path`, `path_bytes_hex`, `heading_path`, `heading_path_hex` and
 //!   `containers` (`node_bytes`; a backslash and a quote count two, and a name
-//!   in `containers` counts its length, its quotes and a comma). At the first clause that would pass one
+//!   in `containers` counts its length, its quotes and a comma). At the first
+//!   clause that would pass one
 //!   the stage stops, reads no more files and says `clause_nodes`, `clause_edges`
 //!   or `clause_bytes` in `graph.incomplete`. A file the stage did not reach has
 //!   no reason of its own. Without the byte budget, 20,000 clauses under six
 //!   full headings (about 10 KiB of JSON each) would write 200 MiB, and 20,000
 //!   clauses of a file with a path of 4,096 bytes (12 KiB each) 240 MiB, and a
 //!   clause 262,000 quotes deep lists 262,000 names (3.6 MB). The other fields
-//!   of a node are of a fixed size: the model's JSON for the nodes is the
-//!   budget and under 1 KiB for each node.
+//!   of a node are of a fixed size, under 1 KiB for each node, so the JSON of
+//!   all the nodes is at most the budget plus 1 KiB for each node.
 //! * **Work.** For a side with a lone `\r` the lines of the diff are found from
 //!   the offsets of its newlines, built once for the side, and a clause is placed
 //!   by two binary searches: the work is linear in the text and the number of
