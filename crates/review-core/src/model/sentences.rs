@@ -152,6 +152,16 @@ fn mask(text: &str, rules: Rules, work: &mut u64) -> String {
     String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
 }
 
+/// The code spans of `bytes` as byte ranges: each range covers the opening run of
+/// backticks, the bytes between and the closing run. A run with no partner is no
+/// span. The ranges are in order and do not overlap.
+///
+/// RED stub (Task 55): returns nothing until the code is moved out of `mask_code`.
+#[allow(dead_code)]
+pub(crate) fn code_span_ranges(_bytes: &[u8], _work: &mut u64) -> Vec<Range<usize>> {
+    Vec::new()
+}
+
 /// A code span is a run of backticks and the next run of the same length: the
 /// bytes between them and the two runs are masked. A run that has no partner is
 /// text. Each run looks up its partner in a table made in one pass from the end,
@@ -280,6 +290,46 @@ mod tests {
             .into_iter()
             .map(|r| text.get(r).expect("a range of the text"))
             .collect()
+    }
+
+    fn spans(text: &str) -> (Vec<Range<usize>>, u64) {
+        let mut work = 0;
+        let r = code_span_ranges(text.as_bytes(), &mut work);
+        (r, work)
+    }
+
+    #[test]
+    fn code_span_ranges_pairs_runs_of_equal_length() {
+        assert_eq!(spans("a `b` c").0, vec![2..5]);
+        assert_eq!(spans("`a` `b`").0, vec![0..3, 4..7]);
+        assert_eq!(spans("x ``a`b`` y").0, vec![2..9]);
+        assert_eq!(spans("`a``b`").0, vec![0..3]);
+    }
+
+    #[test]
+    fn code_span_ranges_skips_a_run_with_no_partner() {
+        assert!(spans("no code").0.is_empty());
+        assert!(spans("one ` only").0.is_empty());
+        assert!(spans("`a`` b").0.is_empty());
+        assert!(spans("").0.is_empty());
+        // The unpaired run does not hide the pair after it.
+        assert_eq!(spans("`` x `a` y").0, vec![6..9]);
+    }
+
+    #[test]
+    fn code_span_ranges_counts_its_steps() {
+        // Two runs: one step each for the first table, the partner table, and
+        // one for the single pair visited.
+        assert_eq!(spans("`a`").1, 5);
+        assert_eq!(spans("plain").1, 0);
+    }
+
+    #[test]
+    fn code_span_ranges_is_linear_on_hostile_input() {
+        for text in ["`".repeat(1 << 20), "`a".repeat(1 << 19)] {
+            let (_, work) = spans(&text);
+            assert!(work <= 4 * text.len() as u64, "work {work}");
+        }
     }
 
     /// What the plain UAX #29 split gives, trimmed.
