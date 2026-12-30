@@ -940,6 +940,7 @@ fn node(read: &SideRead<'_>, clause: &Clause, id: String, span: Span, state: Doc
             span,
             byte_start: clause.range.start,
             byte_len: clause.range.len(),
+            wording: None,
         }),
     }
 }

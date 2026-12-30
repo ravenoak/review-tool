@@ -180,6 +180,177 @@ pub struct ClauseFields {
     /// Where the clause lies in the file's bytes on `side`.
     pub byte_start: usize,
     pub byte_len: usize,
+    /// The modal words of the clause and, for a clause that changed, how its
+    /// wording changed (M3.3). Present on a heading, paragraph or table-row
+    /// clause that has a modal word or a class, and absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Wording")]
+    pub wording: Option<Wording>,
+}
+
+/// A class of change in the wording of a clause (M3.3). A class says where a
+/// modal word moved on the lexicon scale (`docs/lexicon.md`), that one appeared
+/// or went, or that the scope words changed. It is a statement about the words
+/// (P3), not about their effect. The variants are declared in rank order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WordingClass {
+    /// The head clause has a modal word that the base does not: the clause has
+    /// no partner, or its partner has none, or the head has more of them.
+    Added,
+    /// The base clause has a modal word that the head does not: the clause has
+    /// no partner, or its partner has none, or the head has fewer of them.
+    Removed,
+    /// A modal word moved up the lexicon scale.
+    Strengthened,
+    /// A modal word moved down the lexicon scale.
+    Weakened,
+    /// Both clauses have a modal word and the condition words, the quantifier
+    /// words or the code spans differ.
+    Rescoped,
+    /// A modal word changed polarity at equal force (`MUST` to `MUST NOT`).
+    Reversed,
+}
+
+impl WordingClass {
+    /// The place of the class in a sorted list: `added` 0, `removed` 1,
+    /// `strengthened` 2, `weakened` 3, `rescoped` 4, `reversed` 5.
+    pub fn rank(self) -> u8 {
+        self as u8
+    }
+}
+
+#[cfg(test)]
+impl WordingClass {
+    /// Every variant, for the schema tests. `schema::tests` checks the list
+    /// against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[WordingClass] = &[
+        WordingClass::Added,
+        WordingClass::Removed,
+        WordingClass::Strengthened,
+        WordingClass::Weakened,
+        WordingClass::Rescoped,
+        WordingClass::Reversed,
+    ];
+}
+
+/// A rule of the lexicon doc that fired for a clause (M3.3), by its id in
+/// `docs/lexicon.md`. The variants are declared in rank order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WordingRule {
+    /// The head clause has modal words and the base side has none.
+    Add,
+    /// The base clause has modal words and the head side has none.
+    Remove,
+    /// The two clauses have as many modal words, paired by byte order, and a
+    /// word of the head is higher on the scale than its pair.
+    Up,
+    /// As `up`, with a word of the head lower on the scale than its pair.
+    Down,
+    /// The counts differ and the highest force of the head is higher.
+    UpMax,
+    /// The counts differ and the highest force of the head is lower.
+    DownMax,
+    /// The head has more modal words and the highest force is equal.
+    AddModal,
+    /// The head has fewer modal words and the highest force is equal.
+    RemoveModal,
+    /// The modal words are paired by order, and one changed polarity at equal
+    /// force.
+    Flip,
+    /// The condition words of the two clauses differ.
+    ScopeCondition,
+    /// The quantifier words of the two clauses differ.
+    ScopeQuantifier,
+    /// A code span of one clause is in no code span of the other.
+    ScopeReference,
+}
+
+impl WordingRule {
+    /// The place of the rule in a sorted list, in declaration order.
+    pub fn rank(self) -> u8 {
+        self as u8
+    }
+}
+
+#[cfg(test)]
+impl WordingRule {
+    /// Every variant, for the schema tests. `schema::tests` checks the list
+    /// against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[WordingRule] = &[
+        WordingRule::Add,
+        WordingRule::Remove,
+        WordingRule::Up,
+        WordingRule::Down,
+        WordingRule::UpMax,
+        WordingRule::DownMax,
+        WordingRule::AddModal,
+        WordingRule::RemoveModal,
+        WordingRule::Flip,
+        WordingRule::ScopeCondition,
+        WordingRule::ScopeQuantifier,
+        WordingRule::ScopeReference,
+    ];
+}
+
+/// A modal word of a clause (M3.3): where it is and which entry of the lexicon
+/// it is. It holds no text of the file.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+pub struct Modal {
+    /// The byte offset of the word in the file on the side of the node.
+    pub start: usize,
+    /// The length of the word in bytes.
+    pub len: usize,
+    /// The id of the lexicon entry, such as `caps.must` or `lc.never`. The
+    /// verifier checks it against the table of the lexicon.
+    pub entry: String,
+    /// How sure the lexicon is that the word is a modal word, in thousandths.
+    pub confidence_milli: u16,
+}
+
+/// The bytes that are evidence for a scope rule (M3.3): a scope word or a code
+/// span of one clause that the other clause lacks. It holds no text of the file.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+pub struct WordingSignal {
+    /// The scope rule the bytes are evidence for.
+    pub rule: WordingRule,
+    /// The side of the file the bytes are on: `old` for the base clause, `new`
+    /// for the head clause.
+    pub side: SpanSide,
+    /// The byte offset in the file on `side`.
+    pub start: usize,
+    /// The length in bytes.
+    pub len: usize,
+}
+
+/// The wording of a clause (M3.3). A matched pair holds the classes on its head
+/// node; the base node of the pair holds its modal words only. A clause that has
+/// no partner holds `added` (head side) or `removed` (base side) when it has a
+/// modal word. A class says where a word moved on the lexicon scale and is no
+/// verdict (P3).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+pub struct Wording {
+    /// The classes, sorted, without repeats. Empty on a node that has modal
+    /// words and no class.
+    pub classes: Vec<WordingClass>,
+    /// Every rule that fired, sorted, without repeats.
+    pub rules: Vec<WordingRule>,
+    /// The lowest confidence among the modal words of the node and, for a pair,
+    /// of its partner, in thousandths. Present exactly when `classes` is not
+    /// empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u16")]
+    pub confidence_milli: Option<u16>,
+    /// The modal words of this node's own text, in byte order, at most 16.
+    pub modals: Vec<Modal>,
+    /// `true` when the clause has more than 16 modal words. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub modals_cut: Option<bool>,
+    /// The evidence of a `rescoped` class, at most 16. Empty for every other
+    /// class.
+    pub signals: Vec<WordingSignal>,
 }
 
 /// A node that is not a hunk. The fields serialize in the order declared here.
@@ -1308,6 +1479,87 @@ mod tests {
             .collect();
         assert!(at.windows(2).all(|w| w[0] < w[1]), "{json}");
         assert!(!json.contains("scope"), "{json}");
+    }
+
+    #[test]
+    fn the_wording_enums_have_their_json_names_and_ranks_in_declaration_order() {
+        let classes = [
+            "added",
+            "removed",
+            "strengthened",
+            "weakened",
+            "rescoped",
+            "reversed",
+        ];
+        assert_eq!(WordingClass::ALL.len(), classes.len());
+        for (i, (class, name)) in WordingClass::ALL.iter().zip(classes).enumerate() {
+            assert_eq!(
+                serde_json::to_value(class).expect("json"),
+                serde_json::json!(name)
+            );
+            assert_eq!(usize::from(class.rank()), i, "{name}");
+        }
+        let rules = [
+            "add",
+            "remove",
+            "up",
+            "down",
+            "up_max",
+            "down_max",
+            "add_modal",
+            "remove_modal",
+            "flip",
+            "scope_condition",
+            "scope_quantifier",
+            "scope_reference",
+        ];
+        assert_eq!(WordingRule::ALL.len(), rules.len());
+        for (i, (rule, name)) in WordingRule::ALL.iter().zip(rules).enumerate() {
+            assert_eq!(
+                serde_json::to_value(rule).expect("json"),
+                serde_json::json!(name)
+            );
+            assert_eq!(usize::from(rule.rank()), i, "{name}");
+        }
+        // The derived order is the rank, so a sorted list is in rank order.
+        assert!(WordingClass::ALL.windows(2).all(|w| w[0] < w[1]));
+        assert!(WordingRule::ALL.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn a_wording_writes_its_fields_in_order_and_leaves_out_the_two_optional_ones() {
+        let mut w = Wording {
+            classes: vec![WordingClass::Weakened],
+            rules: vec![WordingRule::Down],
+            confidence_milli: Some(600),
+            modals: vec![Modal {
+                start: 4,
+                len: 4,
+                entry: "caps.must".to_owned(),
+                confidence_milli: 1000,
+            }],
+            modals_cut: Some(true),
+            signals: vec![WordingSignal {
+                rule: WordingRule::ScopeCondition,
+                side: SpanSide::Old,
+                start: 9,
+                len: 2,
+            }],
+        };
+        assert_eq!(
+            serde_json::to_string(&w).expect("json"),
+            concat!(
+                "{\"classes\":[\"weakened\"],\"rules\":[\"down\"],\"confidence_milli\":600,",
+                "\"modals\":[{\"start\":4,\"len\":4,\"entry\":\"caps.must\",\"confidence_milli\":1000}],",
+                "\"modals_cut\":true,",
+                "\"signals\":[{\"rule\":\"scope_condition\",\"side\":\"old\",\"start\":9,\"len\":2}]}"
+            )
+        );
+        w.confidence_milli = None;
+        w.modals_cut = None;
+        let json = serde_json::to_string(&w).expect("json");
+        assert!(!json.contains("confidence_milli\":6") && !json.contains("modals_cut"));
+        assert!(json.starts_with("{\"classes\":[\"weakened\"],\"rules\":[\"down\"],\"modals\":["));
     }
 
     #[test]

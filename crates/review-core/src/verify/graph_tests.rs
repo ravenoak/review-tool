@@ -4635,6 +4635,7 @@ fn heavy_clause_fields() -> ClauseFields {
         },
         byte_start: 0,
         byte_len: 1,
+        wording: None,
     }
 }
 

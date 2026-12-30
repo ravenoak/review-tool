@@ -46,7 +46,8 @@ mod tests {
     use crate::model::classify::Flag;
     use crate::model::graph::{
         BlockKind, ClauseFields, ClauseMatch, ClauseRelation, ClauseVia, Container, DocState, Edge,
-        EdgeKind, Node, NodeKind, Provenance, Scope, Span, SpanSide, SymKind, SymbolFields,
+        EdgeKind, Modal, Node, NodeKind, Provenance, Scope, Span, SpanSide, SymKind, SymbolFields,
+        Wording, WordingClass, WordingRule, WordingSignal,
     };
     use crate::model::language::Language;
     use crate::model::{ChangeKind, Config, ContentKind, Reason};
@@ -133,6 +134,8 @@ mod tests {
     enum_test!(every_span_side_is_allowed, SpanSide);
     enum_test!(every_sym_kind_is_allowed, SymKind);
     enum_test!(every_tier_is_allowed, Tier);
+    enum_test!(every_wording_class_is_allowed, WordingClass);
+    enum_test!(every_wording_rule_is_allowed, WordingRule);
 
     /// The guard that no enum of the schema goes untested: a new enum type in the
     /// model shows up in `$defs` and fails here until a test and an `ALL` list
@@ -168,6 +171,8 @@ mod tests {
                 "SpanSide",
                 "SymKind",
                 "Tier",
+                "WordingClass",
+                "WordingRule",
             ],
             "an enum was added to or removed from the model: give it an ALL list and a test above"
         );
@@ -294,6 +299,7 @@ mod tests {
                 },
                 byte_start: 12,
                 byte_len: 30,
+                wording: None,
             }),
         }
     }
@@ -365,6 +371,81 @@ mod tests {
             .map(|k| text.find(k).unwrap_or_else(|| panic!("no {k} in {text}")))
             .collect();
         assert!(at.windows(2).all(|w| w[0] < w[1]), "{text}");
+    }
+
+    /// A wording that uses every field.
+    fn full_wording() -> Wording {
+        Wording {
+            classes: vec![WordingClass::Rescoped],
+            rules: vec![WordingRule::ScopeCondition, WordingRule::ScopeReference],
+            confidence_milli: Some(600),
+            modals: vec![Modal {
+                start: 14,
+                len: 4,
+                entry: "caps.must".to_owned(),
+                confidence_milli: 1000,
+            }],
+            modals_cut: Some(true),
+            signals: vec![WordingSignal {
+                rule: WordingRule::ScopeCondition,
+                side: SpanSide::Old,
+                start: 20,
+                len: 2,
+            }],
+        }
+    }
+
+    #[test]
+    fn a_clause_node_with_wording_is_allowed_and_writes_wording_last() {
+        let mut node = clause_node(DocState::Modified, None);
+        node.clause.as_mut().expect("fields").wording = Some(full_wording());
+        valid_for("Node", &node);
+        valid_for("Wording", &full_wording());
+        let text = serde_json::to_string(&node).expect("json");
+        let at = |k: &str| text.find(k).unwrap_or_else(|| panic!("no {k} in {text}"));
+        assert!(at("\"byte_len\"") < at("\"wording\""), "{text}");
+        // A node with no wording writes no `wording` key.
+        let plain = serde_json::to_string(&clause_node(DocState::Added, None)).expect("json");
+        assert!(!plain.contains("wording"), "{plain}");
+        // Modals and signals are present even when empty.
+        let mut empty = full_wording();
+        empty.classes.clear();
+        empty.rules.clear();
+        empty.confidence_milli = None;
+        empty.modals.clear();
+        empty.modals_cut = None;
+        empty.signals.clear();
+        valid_for("Wording", &empty);
+        let json = serde_json::to_value(&empty).expect("json");
+        assert_eq!(
+            json,
+            json!({"classes": [], "rules": [], "modals": [], "signals": []})
+        );
+    }
+
+    #[test]
+    fn the_closed_schema_refuses_an_unknown_key_in_a_wording_and_a_null_for_an_optional_one() {
+        let root = closed();
+        let good = serde_json::to_value(full_wording()).expect("json");
+        validate(&of(&root, "Wording"), &good).expect("the full wording is valid");
+        let mut with_extra = good.clone();
+        with_extra["verdict"] = json!("same");
+        assert!(validate(&of(&root, "Wording"), &with_extra).is_err());
+        let mut modal = good.clone();
+        modal["modals"][0]["text"] = json!("must");
+        assert!(validate(&of(&root, "Wording"), &modal).is_err());
+        let mut signal = good.clone();
+        signal["signals"][0]["text"] = json!("if");
+        assert!(validate(&of(&root, "Wording"), &signal).is_err());
+        let mut null = good.clone();
+        null["confidence_milli"] = Value::Null;
+        assert!(validate(&of(&root, "Wording"), &null).is_err());
+        let mut null = good.clone();
+        null["modals_cut"] = Value::Null;
+        assert!(validate(&of(&root, "Wording"), &null).is_err());
+        let mut class = good;
+        class["classes"] = json!(["better"]);
+        assert!(validate(&of(&root, "Wording"), &class).is_err());
     }
 
     #[test]
