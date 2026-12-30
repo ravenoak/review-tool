@@ -37,7 +37,7 @@
 //! * **Lines.** The lines of a clause are those of the line diff: a line ends at
 //!   `\n` only (`linediff::lines`). `clauses_of` counts a lone `\r` as a line end
 //!   too, as comrak does, so for a side that holds a lone `\r` the lines are
-//!   counted again from the byte range of the clause. Otherwise the lines of
+//!   placed again from the byte range of the clause. Otherwise the lines of
 //!   `Clause::lines` are used. A clause on such a side is then placed by what the
 //!   diff calls a line, and meets the hunk the diff made.
 //! * **Edges.** One `in_clause` edge from the id of each hunk the clause meets
@@ -46,15 +46,26 @@
 //!   edges or not at all.
 //! * **Heading text.** `heading_path` is the escaped text of each enclosing
 //!   heading, and `heading_path_hex` is the lowercase hex of the source bytes
-//!   that text was made from: the heading text cut to at most 256 bytes on a
-//!   character boundary, the same cut as `heading_path`. So `heading_path[i]` is
-//!   `escape_text` of the bytes `heading_path_hex[i]` names. `heading_cut` is
-//!   `true` when any entry was cut and is left out otherwise. The id uses the
-//!   whole text.
+//!   that text was made from: the heading text cut to at most 256 bytes and its
+//!   escaped text to at most 1 KiB, each on a character boundary (the escape of
+//!   a character is never split). So `heading_path[i]` is `escape_text` of the
+//!   bytes `heading_path_hex[i]` names. A heading that was cut says so:
+//!   `heading_cut` is `true` when any entry was cut and is left out otherwise
+//!   (P6: the text shown is never passed off as the whole). The id and the digest
+//!   use the whole text. Every node repeats its headings, so the output is
+//!   bounded twice: by the two cuts, and by the byte budget below.
 //! * **Caps.** At most `MAX_CLAUSE_NODES` nodes and `MAX_CLAUSE_EDGES` edges in a
-//!   model. At the first clause that would pass one the stage stops, reads no
-//!   more files and says `clause_nodes` or `clause_edges` in `graph.incomplete`.
-//!   A file the stage did not reach has no reason of its own.
+//!   model, and `MAX_CLAUSE_BYTES` (8 MiB) of JSON for the `heading_path` and
+//!   `heading_path_hex` of all the nodes together. At the first clause that would
+//!   pass one the stage stops, reads no more files and says `clause_nodes`,
+//!   `clause_edges` or `clause_bytes` in `graph.incomplete`. A file the stage did
+//!   not reach has no reason of its own. With no cut of the model, a 512 KiB
+//!   file of 20,000 clauses under six full headings (about 9 KiB each) would
+//!   write 180 MiB.
+//! * **Work.** For a side with a lone `\r` the lines of the diff are found from
+//!   the offsets of its newlines, built once for the side, and a clause is placed
+//!   by two binary searches: the work is linear in the text and the number of
+//!   clauses. A scan from the file start for each clause was quadratic.
 //! * **Order.** Files in file order, the base side before the head side, clauses
 //!   in document order. `graph::finish` sorts the nodes by (kind, id) and the
 //!   edges by (kind rank, from, to). Nothing here reads a map in order.
@@ -84,8 +95,6 @@ pub(crate) const MAX_CLAUSE_EDGES: usize = 50_000;
 /// headings above it, so without this a 512 KiB file could write hundreds of
 /// MiB. Past it no more nodes are made and `graph.incomplete` says
 /// `clause_bytes`.
-// RED stub: the stage reads this in the next commit.
-#[allow(dead_code)]
 pub(crate) const MAX_CLAUSE_BYTES: usize = 8 * 1024 * 1024;
 
 #[cfg(test)]
@@ -114,8 +123,6 @@ fn line_steps(n: usize) {
 }
 
 /// The most bytes of headings in a model, or what a test set.
-// RED stub: the stage reads this in the next commit.
-#[allow(dead_code)]
 pub(crate) fn clause_byte_cap() -> usize {
     #[cfg(test)]
     return CLAUSE_BYTES.with(|c| c.get());
@@ -124,16 +131,12 @@ pub(crate) fn clause_byte_cap() -> usize {
 }
 
 /// The bytes of `s` in a JSON string: a backslash and a quote take two.
-// RED stub: the stage reads this in the next commit.
-#[allow(dead_code)]
 pub(crate) fn json_len(s: &str) -> usize {
     s.len()
         .saturating_add(s.bytes().filter(|&b| b == b'\\' || b == b'"').count())
 }
 
 /// What the headings of a node write: `heading_path` and `heading_path_hex`.
-// RED stub: the stage reads this in the next commit.
-#[allow(dead_code)]
 pub(crate) fn heading_bytes(f: &ClauseFields) -> usize {
     f.heading_path
         .iter()
@@ -217,7 +220,7 @@ pub(crate) fn claim_parse_budget(
 pub(crate) struct ClauseGraph {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
-    /// `graph.incomplete` codes: `clause_nodes`, `clause_edges`.
+    /// `graph.incomplete` codes: `clause_nodes`, `clause_edges`, `clause_bytes`.
     pub incomplete: Vec<&'static str>,
     /// The files that have no clause nodes and why, as (file index, reason).
     pub reasons: Vec<(usize, Reason)>,
@@ -227,10 +230,10 @@ pub(crate) struct ClauseGraph {
 struct SideRead<'a> {
     side: SpanSide,
     path: &'a [u8],
-    text: &'a str,
     clauses: Clauses,
-    /// A lone `\r` is in the text: `Clause::lines` is not the lines of the diff.
-    lone_cr: bool,
+    /// Set when a lone `\r` is in the text, so that `Clause::lines` is not the
+    /// lines of the diff: the newlines of the text, to place a clause by them.
+    diff_lines: Option<DiffLines>,
     /// The changed lines of this side: (hunk index in the model, first line,
     /// line count) for each hunk that has lines on it, in line order.
     ranges: Vec<(usize, usize, usize)>,
@@ -273,9 +276,8 @@ fn read_side<'a>(
     Ok(SideRead {
         side,
         path,
-        text,
         clauses,
-        lone_cr: has_lone_cr(bytes),
+        diff_lines: has_lone_cr(bytes).then(|| DiffLines::of(bytes)),
         ranges,
     })
 }
@@ -288,19 +290,38 @@ fn has_lone_cr(bytes: &[u8]) -> bool {
         .any(|(i, &b)| b == b'\r' && bytes.get(i + 1) != Some(&b'\n'))
 }
 
-/// The first line and the number of lines of a byte range, counting a line as
-/// the line diff does: it ends at `\n` only.
-fn diff_lines_of(text: &str, range: &Range<usize>) -> (usize, usize) {
-    let bytes = text.as_bytes();
-    let line_of = |at: usize| {
-        line_steps(at);
-        bytes
-            .get(..at)
-            .map_or(0, |b| b.iter().filter(|&&c| c == b'\n').count())
-    };
-    let first = line_of(range.start);
-    let last = line_of(range.end.saturating_sub(1).max(range.start));
-    (first, last - first + 1)
+/// Where the lines of the diff end in a side: the byte offset of each `\n`, in
+/// order. Built in one pass for a side with a lone `\r`, so a clause is placed
+/// by two searches and not by a scan from the file start.
+struct DiffLines {
+    newlines: Vec<usize>,
+}
+
+impl DiffLines {
+    fn of(bytes: &[u8]) -> Self {
+        line_steps(bytes.len());
+        let newlines = bytes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &b)| (b == b'\n').then_some(i))
+            .collect();
+        DiffLines { newlines }
+    }
+
+    /// The number of `\n` before byte `at`: the line a byte is on.
+    fn line_of(&self, at: usize) -> usize {
+        // The probes of a binary search: the bits of the length, and one more.
+        line_steps(1 + (usize::BITS - self.newlines.len().leading_zeros()) as usize);
+        self.newlines.partition_point(|&n| n < at)
+    }
+
+    /// The first line and the number of lines of a byte range, counting a line
+    /// as the line diff does: it ends at `\n` only.
+    fn lines_of(&self, range: &Range<usize>) -> (usize, usize) {
+        let first = self.line_of(range.start);
+        let last = self.line_of(range.end.saturating_sub(1).max(range.start));
+        (first, last - first + 1)
+    }
 }
 
 /// The nodes and `in_clause` edges of the changed governance Markdown files.
@@ -310,7 +331,8 @@ pub(crate) fn clause_graph(
     hunks: &[ModelHunk],
 ) -> ClauseGraph {
     let mut out = ClauseGraph::default();
-    let (node_cap, edge_cap) = (clause_node_cap(), clause_edge_cap());
+    let (node_cap, edge_cap, byte_cap) = (clause_node_cap(), clause_edge_cap(), clause_byte_cap());
+    let mut heading_total = 0usize;
     'files: for input in inputs {
         let Some(&(old_path, new_path)) = paths.get(input.file) else {
             continue;
@@ -341,10 +363,9 @@ pub(crate) fn clause_graph(
         }
         for read in &sides {
             for clause in &read.clauses.items {
-                let (start, len) = if read.lone_cr {
-                    diff_lines_of(read.text, &clause.range)
-                } else {
-                    (clause.lines.0 as usize, clause.lines.1 as usize)
+                let (start, len) = match &read.diff_lines {
+                    Some(lines) => lines.lines_of(&clause.range),
+                    None => (clause.lines.0 as usize, clause.lines.1 as usize),
                 };
                 let meets = meeting(&read.ranges, start, len);
                 if meets.is_empty() {
@@ -365,6 +386,13 @@ pub(crate) fn clause_graph(
                     len,
                 };
                 let id = clause_id(read.path, read.side, clause);
+                let made = node(read, clause, id.clone(), span);
+                let cost = made.clause.as_ref().map_or(0, heading_bytes);
+                if heading_total.saturating_add(cost) > byte_cap {
+                    out.incomplete.push("clause_bytes");
+                    break 'files;
+                }
+                heading_total += cost;
                 for hunk in meets {
                     let Some(h) = hunks.get(hunk).filter(|h| h.file == input.file) else {
                         continue;
@@ -379,7 +407,7 @@ pub(crate) fn clause_graph(
                         None,
                     ));
                 }
-                out.nodes.push(node(read, clause, id, span));
+                out.nodes.push(made);
             }
         }
     }
@@ -763,6 +791,46 @@ mod tests {
             large <= small * 2 + 1_000,
             "{small} steps for 5,000 clauses and {large} for 10,000"
         );
+    }
+
+    /// The lines of the first scan, which the index replaces: the number of
+    /// `\n` before the start and before the last byte.
+    fn scanned(text: &str, range: &Range<usize>) -> (usize, usize) {
+        let before = |at: usize| {
+            text.as_bytes()[..at]
+                .iter()
+                .filter(|&&c| c == b'\n')
+                .count()
+        };
+        let first = before(range.start);
+        let last = before(range.end.saturating_sub(1).max(range.start));
+        (first, last - first + 1)
+    }
+
+    #[test]
+    fn the_newline_index_places_every_range_as_the_scan_did() {
+        for text in [
+            "",
+            "\n",
+            "a",
+            "a\r\rb\n\nc\r",
+            "\n\n\na\n",
+            "ab\r\ncd\re\n",
+            "x\ny",
+        ] {
+            let index = DiffLines::of(text.as_bytes());
+            for start in 0..=text.len() {
+                for end in start..=text.len() {
+                    // `0..0` is no clause; the scan and the index agree on it anyway.
+                    let range = start..end;
+                    assert_eq!(
+                        index.lines_of(&range),
+                        scanned(text, &range),
+                        "{text:?} {range:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

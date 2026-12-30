@@ -38,9 +38,10 @@ use crate::model::uses::{MAX_EDGES_PER_NODE_DIR, MAX_EVIDENCE_SITES};
 use crate::model::whitespace::line_starts;
 
 /// The codes `graph.incomplete` may hold (R73, R81, R87), in order.
-// Task 51 replaces the two `clause_*` codes with the checks of `graph_clause`.
-const KNOWN_INCOMPLETE: [&str; 20] = [
+// Task 51 replaces the three `clause_*` codes with the checks of `graph_clause`.
+const KNOWN_INCOMPLETE: [&str; 21] = [
     "bad_object",
+    "clause_bytes",
     "clause_edges",
     "clause_nodes",
     "dir_entries",

@@ -175,18 +175,38 @@ pub(crate) const MAX_HEADING_ESCAPED_BYTES: usize = 1024;
 /// boundary, with `cut` set when either cut took something. `text` is always
 /// `escape_text` of `source`.
 ///
-/// STUB: the escaped length is not cut.
+/// Escaping makes text longer, up to four times for a control byte, so the cut
+/// by source bytes alone does not bound what a heading writes. The cut by
+/// escaped bytes keeps whole characters: the escape of a character is never
+/// split. With the real caps (256 and 1,024) it is a guard: no character
+/// escapes to more than four bytes for each byte it has.
 pub(crate) fn shown_heading(source: &str, max_source: usize, max_escaped: usize) -> HeadingText {
-    let _ = max_escaped;
     let mut end = source.len().min(max_source);
     while !source.is_char_boundary(end) {
         end -= 1;
     }
-    let kept = source.get(..end).unwrap_or("");
+    let mut kept = source.get(..end).unwrap_or("");
+    let mut text = escape_text(kept.as_bytes());
+    if text.len() > max_escaped {
+        // Walk the characters, adding what each escapes to, and stop before the
+        // one that passes the cap.
+        let mut used = 0usize;
+        let mut at = 0usize;
+        let mut buf = [0u8; 4];
+        for c in kept.chars() {
+            used = used.saturating_add(escape_text(c.encode_utf8(&mut buf).as_bytes()).len());
+            if used > max_escaped {
+                break;
+            }
+            at += c.len_utf8();
+        }
+        kept = kept.get(..at).unwrap_or("");
+        text = escape_text(kept.as_bytes());
+    }
     HeadingText {
-        text: escape_text(kept.as_bytes()).into(),
+        text: text.into(),
         source: kept.into(),
-        cut: end < source.len(),
+        cut: kept.len() < source.len(),
     }
 }
 
