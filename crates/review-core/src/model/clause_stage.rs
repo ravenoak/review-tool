@@ -55,13 +55,17 @@
 //!   use the whole text. Every node repeats its headings, so the output is
 //!   bounded twice: by the two cuts, and by the byte budget below.
 //! * **Caps.** At most `MAX_CLAUSE_NODES` nodes and `MAX_CLAUSE_EDGES` edges in a
-//!   model, and `MAX_CLAUSE_BYTES` (8 MiB) of JSON for the `heading_path` and
-//!   `heading_path_hex` of all the nodes together. At the first clause that would
-//!   pass one the stage stops, reads no more files and says `clause_nodes`,
-//!   `clause_edges` or `clause_bytes` in `graph.incomplete`. A file the stage did
-//!   not reach has no reason of its own. With no cut of the model, a 512 KiB
-//!   file of 20,000 clauses under six full headings (about 9 KiB each) would
-//!   write 180 MiB.
+//!   model, and `MAX_CLAUSE_BYTES` (8 MiB) of JSON for the four strings that a
+//!   node repeats from its file and its headings, summed over all the nodes:
+//!   `path`, `path_bytes_hex`, `heading_path` and `heading_path_hex` (`node_bytes`;
+//!   a backslash and a quote count two). At the first clause that would pass one
+//!   the stage stops, reads no more files and says `clause_nodes`, `clause_edges`
+//!   or `clause_bytes` in `graph.incomplete`. A file the stage did not reach has
+//!   no reason of its own. Without the byte budget, 20,000 clauses under six
+//!   full headings (about 10 KiB of JSON each) would write 200 MiB, and 20,000
+//!   clauses of a file with a path of 4,096 bytes (12 KiB each) 240 MiB. The
+//!   other fields of a node are of a fixed size: the model's JSON for the nodes
+//!   is the budget and under 1 KiB for each node.
 //! * **Work.** For a side with a lone `\r` the lines of the diff are found from
 //!   the offsets of its newlines, built once for the side, and a clause is placed
 //!   by two binary searches: the work is linear in the text and the number of
@@ -90,11 +94,12 @@ pub(crate) const MAX_CLAUSE_NODES: usize = 20_000;
 /// `graph.incomplete` says `clause_edges`.
 pub(crate) const MAX_CLAUSE_EDGES: usize = 50_000;
 
-/// The most bytes, in JSON, that the `heading_path` and `heading_path_hex` of
-/// all the clause nodes of a model may hold (8 MiB). Each node repeats the
-/// headings above it, so without this a 512 KiB file could write hundreds of
-/// MiB. Past it no more nodes are made and `graph.incomplete` says
-/// `clause_bytes`.
+/// The most bytes, in JSON, that the repeated strings of all the clause nodes of
+/// a model may hold (8 MiB): `path`, `path_bytes_hex`, `heading_path` and
+/// `heading_path_hex`, which each node copies from its file and its headings.
+/// Without this a 512 KiB file could write hundreds of MiB. Past it no more
+/// nodes are made and `graph.incomplete` says `clause_bytes`. The name keeps
+/// `clause_bytes` for the fields it counts, not only the headings.
 pub(crate) const MAX_CLAUSE_BYTES: usize = 8 * 1024 * 1024;
 
 #[cfg(test)]
@@ -145,11 +150,14 @@ pub(crate) fn heading_bytes(f: &ClauseFields) -> usize {
 }
 
 /// What a node writes of the values it repeats from its file and its headings,
-/// in JSON bytes, as the byte budget counts it.
-///
-/// STUB: the headings only, not the path.
+/// in JSON bytes, as the byte budget counts it: `path`, `path_bytes_hex`,
+/// `heading_path` and `heading_path_hex`. The other fields are of a fixed size
+/// (ids and digests are 64 bytes, the span and the offsets are numbers) or are
+/// short lists of names of a closed set (`containers`).
 pub(crate) fn node_bytes(n: &Node) -> usize {
-    n.clause.as_ref().map_or(0, heading_bytes)
+    json_len(&n.path)
+        .saturating_add(n.path_bytes_hex.len())
+        .saturating_add(n.clause.as_ref().map_or(0, heading_bytes))
 }
 
 /// The most clause nodes, or what a test set.
