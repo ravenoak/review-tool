@@ -57,7 +57,7 @@ A `clause_matches` edge says that the engine paired two clauses by the pass name
 ## Consequences
 - The M3.1 rule that every node meets a hunk changes as stated above. Verifier and tests follow it. ADR 0030 carries a note.
 - `modified` now means "an end of a match edge". It is not a verdict.
-- Known limits, each with an issue: no sentence pass (#169); the miss rate (#170); no containment measure (#171); the bound of the index pass under adversarial postings (#172); no unit test of the per-file work trip (#173); two stage mutations not run (#174); the cost of the hostile scenario in debug builds (#175); renamed Markdown files (#91) and re-nesting (#160) are not grouped; an id has no kind or container (#164); duplicates are paired by document order, not by the diff (#177); the section path is a 64-bit value (#178).
+- Known limits, each with an issue: no sentence pass (#169); the miss rate (#170); no containment measure (#171); the bound of the index pass under adversarial postings (#172); no unit test of the per-file work trip (#173); two stage mutations not run (#174); the cost of the hostile scenario in debug builds (#175); renamed Markdown files (#91) and re-nesting (#160) are not grouped; an id has no kind or container (#164); duplicates are paired by document order, not by the diff, and the leftovers that P1b and P1c pair afterwards from such a group are not flagged `ambiguous` (#177); the section path is a 64-bit value (#178).
 - A spent model counter turns every later file into `clause_budget_exceeded`. The reason is on each file.
 
 ## Undo
