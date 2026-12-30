@@ -403,6 +403,18 @@ pub(crate) fn parse_markdown(text: &str) -> Result<MdDoc, MdStop> {
     run(text, Limits::for_len(text.len())).1
 }
 
+/// The slow tests of this module and of `clauses` take this lock, so at most one
+/// of them runs at a time. `task ci` runs about 750 tests on all cores, and some
+/// older tests have a 60 second limit that a crowded machine already brushes.
+/// These tests spend about 40 CPU seconds in a debug build.
+#[cfg(test)]
+static HEAVY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn heavy() -> std::sync::MutexGuard<'static, ()> {
+    HEAVY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,16 +463,6 @@ mod tests {
             .expect("spawns")
             .join()
             .expect("the thread finishes")
-    }
-
-    /// The slow tests take this lock, so at most one of them runs at a time.
-    /// `task ci` runs about 750 tests on all cores, and some older tests have a
-    /// 60 second limit that a crowded machine already brushes. These tests
-    /// spend about 40 CPU seconds in a debug build.
-    static HEAVY: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn heavy() -> std::sync::MutexGuard<'static, ()> {
-        HEAVY.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     const SPEC: &str = "docs/superpowers/specs/2026-12-19-review-tool-design.md";

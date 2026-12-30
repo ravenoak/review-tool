@@ -313,6 +313,9 @@ pub const CONFIG_PATH: &str = ".review-tool/config.toml";
 mod builder;
 pub(crate) mod changed;
 pub(crate) mod classify;
+// Read by the clause stage (M3.1, Task 50). Until then only the tests call it.
+#[allow(dead_code)]
+pub(crate) mod clauses;
 pub(crate) mod content;
 pub(crate) mod test_links;
 pub(crate) mod test_links_imports;
@@ -334,6 +337,9 @@ pub(crate) mod markdown;
 mod moves;
 mod not_analyzed;
 pub(crate) mod rules;
+// Read by `clauses`, which the clause stage reads (M3.1, Task 50).
+#[allow(dead_code)]
+pub(crate) mod sentences;
 mod symbols;
 #[allow(dead_code)]
 pub(crate) mod test_links_rules;
