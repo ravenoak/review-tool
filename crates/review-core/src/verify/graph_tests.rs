@@ -6840,3 +6840,52 @@ fn a_wrong_score_via_relation_or_flag_fails_the_recompute() {
         "edges",
     );
 }
+
+// ---- two survivors of the mutation table ----
+
+#[test]
+fn a_head_clause_that_no_hunk_meets_is_a_partner_too() {
+    let f = pairs_fx();
+    let (head, _) = ends(&f.m, sim_a(&f.m));
+    let h = f.m.nodes[head].id.clone();
+    let mut m = f.m.clone();
+    m.edges
+        .retain(|e| !(e.kind == EdgeKind::InClause && e.to == h));
+    f.independent(&m, &Options::default())
+        .unwrap_or_else(|e| panic!("independent_checks: {e}"));
+}
+
+#[test]
+fn the_check_itself_refuses_an_edge_whose_end_or_field_is_missing() {
+    let f = pairs_fx();
+    let first = |m: &Model| {
+        m.edges
+            .iter()
+            .position(|e| e.kind == EdgeKind::ClauseMatches)
+            .expect("a match edge")
+    };
+    let say = |m: &Model| {
+        let got = message(check_matches(m, &index_of(m)));
+        assert_eq!(got, format!("graph_match (edge {}: ends)", first(m)));
+    };
+    let honest = synthetic_pairs(&f, 2);
+    check_matches(&honest, &index_of(&honest)).expect("honest");
+    let mut m = honest.clone();
+    let at = first(&m);
+    m.edges[at].to = "e".repeat(64);
+    say(&m);
+    let mut m = honest.clone();
+    let at = first(&m);
+    m.edges[at].from = "e".repeat(64);
+    say(&m);
+    let mut m = honest.clone();
+    let at = first(&m);
+    m.edges[at].matched = None;
+    say(&m);
+    // A node that is not a clause (or has no clause fields).
+    let mut m = honest;
+    let at = first(&m);
+    let head = node_by_id(&m, &m.edges[at].from.clone());
+    m.nodes[head].clause = None;
+    say(&m);
+}
