@@ -793,7 +793,7 @@ fn governs_table() {
         let m = model_of(&s);
         assert_eq!(governing(&m, changed), dir(&expected), "{name}");
         // A node exists only if an edge uses it.
-        assert_eq!(m.nodes.len(), expected.len(), "{name}");
+        assert_eq!(doc_nodes(&m).len(), expected.len(), "{name}");
         assert!(
             m.graph.incomplete.is_empty(),
             "{name}: {:?}",
@@ -821,7 +821,7 @@ fn a_directory_that_is_a_file_in_the_rules_tree_governs_nothing() {
     assert_eq!(governing(&m, "a/b/x.txt"), dir(&["AGENTS.md"]));
     assert_eq!(governing(&m, "a/b/AGENTS.md"), dir(&["AGENTS.md"]));
     assert_eq!(governing(&m, "a"), dir(&["AGENTS.md"]));
-    assert_eq!(m.nodes.len(), 1);
+    assert_eq!(doc_nodes(&m).len(), 1);
     check(&s, &m);
 }
 
@@ -1331,8 +1331,8 @@ fn two_entries_for_one_doc_give_one_edge_and_the_doc_is_not_governed_by_itself()
         vec![("docs/STYLE.md".to_owned(), Scope::Glob)]
     );
     assert_eq!(governing(&m, "docs/STYLE.md"), vec![]);
-    assert_eq!(m.nodes.len(), 1);
-    assert_eq!(m.nodes[0].state, DocState::Modified);
+    assert_eq!(doc_nodes(&m).len(), 1);
+    assert_eq!(doc_nodes(&m)[0].state, DocState::Modified);
     check(&s, &m);
 }
 

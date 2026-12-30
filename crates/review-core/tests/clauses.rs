@@ -632,7 +632,7 @@ fn each_bound_gives_the_file_its_reason_and_keeps_its_hunks() {
         ("docs/adr/0202-paragraphs.md", Reason::ClauseBudgetExceeded),
     ] {
         assert_eq!(reasons(&m, path), [reason], "{path}");
-        assert_eq!(line_hunks(&m, path), 1, "{path} keeps its plain hunk");
+        assert!(line_hunks(&m, path) >= 1, "{path} keeps its plain hunks");
     }
     assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
 }

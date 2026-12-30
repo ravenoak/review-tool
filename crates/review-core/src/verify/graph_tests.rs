@@ -195,8 +195,10 @@ fn the_honest_graph_models_pass() {
     // symbol nodes (M1.5b): the counts below are of the M1.5a kinds.
     let of = |m: &Model, k: EdgeKind| m.edges.iter().filter(|e| e.kind == k).count();
     let docs_in = |m: &Model| m.nodes.iter().filter(|n| n.kind == NodeKind::Doc).count();
+    // The `in_clause` edges of M3.1 belong to the clause nodes of a changed
+    // governance Markdown file, and are counted in their own tests.
     assert_eq!(
-        rich.m.edges.len() - of(&rich.m, EdgeKind::Defines),
+        rich.m.edges.len() - of(&rich.m, EdgeKind::Defines) - of(&rich.m, EdgeKind::InClause),
         3,
         "{:?}",
         rich.m.edges
@@ -204,8 +206,11 @@ fn the_honest_graph_models_pass() {
     assert_eq!(rich.m.edges[0].kind, EdgeKind::MovedFrom);
     assert_eq!(rich.m.edges[0].evidence.len(), 6);
     assert_eq!(docs_in(&rich.m), 1);
-    assert_eq!(docs.m.nodes.len(), 3);
-    assert_eq!(group.m.edges.len() - of(&group.m, EdgeKind::Defines), 12);
+    assert_eq!(docs_in(&docs.m), 3);
+    assert_eq!(
+        group.m.edges.len() - of(&group.m, EdgeKind::Defines) - of(&group.m, EdgeKind::InClause),
+        12
+    );
     let state = |m: &Model, p: &str| m.nodes[node_at(m, p)].state;
     assert_eq!(state(&docs.m, "AGENTS.md"), DocState::Modified);
     assert_eq!(state(&docs.m, "CLAUDE.md"), DocState::Deleted);
