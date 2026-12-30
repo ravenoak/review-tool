@@ -259,7 +259,8 @@ pub(crate) fn judge_pair(base: &str, head: &str, b: &Scan, h: &Scan, work: &mut 
     let mut set = RuleSet::default();
     modal_rules(&b.found, &h.found, work, &mut set);
     let mut signals = Vec::new();
-    if set.is_empty() && !b.found.is_empty() && !h.found.is_empty() {
+    // No modal rule fired: both sides have a modal word, or neither does.
+    if set.is_empty() && !b.found.is_empty() {
         signals = scope_rules(base, head, b, h, work, &mut set);
     }
     judgement(&set, lowest(&[&b.found, &h.found]), signals)
@@ -307,18 +308,23 @@ fn scope_words(masked: &[u8], work: &mut u64) -> Words {
     words
 }
 
-/// Keep the `cap` ranges with the smallest start in `kept`, in order.
-fn keep_smallest(kept: &mut Vec<Range<usize>>, range: Range<usize>, cap: usize) {
+/// Keep the `cap` ranges with the smallest start in `kept`, in order. Returns
+/// the number of ranges moved by the insertion, for the step counter.
+fn keep_smallest(kept: &mut Vec<Range<usize>>, range: Range<usize>, cap: usize) -> u64 {
     let at = kept.partition_point(|r| r.start < range.start);
-    if at < cap {
-        kept.insert(at, range);
-        kept.truncate(cap);
+    if at >= cap {
+        return 0;
     }
+    let moved = kept.len() - at;
+    kept.insert(at, range);
+    kept.truncate(cap);
+    moved as u64
 }
 
 /// The code spans of `text` (the first `MAX_EXAMINED_SPANS`) whose inner text,
-/// in ASCII lower case, is not a substring of `other` in lower case. A span with
-/// no inner text is skipped. The ranges include the backticks.
+/// in ASCII lower case, is not a substring of `other` in lower case. The inner
+/// text of a span is never empty, since two runs of backticks are one run when
+/// nothing lies between them. The ranges include the backticks.
 fn missing_spans(text: &str, other: &str, work: &mut u64) -> Vec<Range<usize>> {
     let mut lowered: Option<String> = None;
     let mut missing = Vec::new();
@@ -334,9 +340,6 @@ fn missing_spans(text: &str, other: &str, work: &mut u64) -> Vec<Range<usize>> {
         let inner = slice
             .get(ticks..slice.len().saturating_sub(ticks))
             .unwrap_or_default();
-        if inner.is_empty() {
-            continue;
-        }
         let hay = lowered.get_or_insert_with(|| other.to_ascii_lowercase());
         *work += (hay.len() + inner.len()) as u64;
         if !hay.contains(inner.to_ascii_lowercase().as_str()) {
@@ -379,8 +382,7 @@ fn scope_rules(
             // The last `surplus` occurrences.
             let from = more.len() - surplus;
             for range in more.get(from..).unwrap_or_default() {
-                *work += 8;
-                keep_smallest(kept, range.clone(), MAX_SIGNALS);
+                *work += 8 + keep_smallest(kept, range.clone(), MAX_SIGNALS);
             }
         }
     }
@@ -1340,5 +1342,67 @@ mod tests {
             // Swapping the sides never changes whether anything fired.
             assert_eq!(judge(&head, &base).rules.is_empty(), j.rules.is_empty());
         }
+    }
+
+    #[test]
+    fn the_step_counter_counts_what_the_judgement_reads() {
+        // Words: every byte once, twenty looks at each word and a few steps for
+        // each surplus occurrence.
+        let words = format!("must {}", "if ".repeat(1000));
+        let (_, work, j) = works(&words, "must");
+        assert_eq!(j.rules, [Rule::ScopeCondition]);
+        assert!(work >= 31_000, "work {work}");
+        // 16 spans against a 1000-byte other side are 16 passes over it.
+        let spans: String = (0..16).map(|i| format!("`q{i}` ")).collect();
+        let other = format!("must {}", "z ".repeat(500));
+        let (_, work, _) = works(&format!("must {spans}"), &other);
+        assert!(work >= 16 * other.len() as u64, "work {work}");
+        // Aligned modals cost a step each, and so do unaligned ones.
+        let (_, work, _) = works(&"must ".repeat(1000), &"should ".repeat(1000));
+        assert!(work >= 1000, "work {work}");
+        let (_, work, _) = works(&"must ".repeat(1000), &"should ".repeat(999));
+        assert!(work >= 1999, "work {work}");
+    }
+
+    #[test]
+    fn every_scope_word_is_read() {
+        for w in CONDITION_WORDS {
+            let head = format!("You must go, {w} a.");
+            assert_eq!(rules("You must go.", &head), [Rule::ScopeCondition], "{w}");
+            let head = format!("You must go, {}, a.", w.to_ascii_uppercase());
+            assert_eq!(rules("You must go.", &head), [Rule::ScopeCondition], "{w}");
+        }
+        for w in QUANTIFIER_WORDS {
+            let head = format!("You must go, {w} a.");
+            assert_eq!(rules("You must go.", &head), [Rule::ScopeQuantifier], "{w}");
+        }
+    }
+
+    #[test]
+    fn the_insertion_keeps_the_smallest_starts_up_to_the_cap() {
+        let mut kept = Vec::new();
+        for start in (0..100).rev() {
+            keep_smallest(&mut kept, start..start + 1, 16);
+            assert!(kept.len() <= 16);
+        }
+        let starts: Vec<usize> = kept.iter().map(|r| r.start).collect();
+        assert_eq!(starts, (0..16).collect::<Vec<_>>());
+        // A range past a full list changes nothing.
+        keep_smallest(&mut kept, 500..501, 16);
+        assert_eq!(kept.len(), 16);
+        assert_eq!(kept.last().map(|r| r.start), Some(15));
+    }
+
+    #[test]
+    fn surplus_words_of_two_kinds_in_turn_stay_linear() {
+        // Two words alternate, so the occurrences of the second come between those
+        // of the first. With no cap on the kept list each insertion would move half
+        // of it.
+        let base = format!("must {}", "if when ".repeat(50_000));
+        let j = bounded(&base, "must");
+        assert_eq!(j.signals.len(), 16);
+        let starts: Vec<usize> = j.signals.iter().map(|s| s.range.start).collect();
+        let want: Vec<usize> = vec![5, 8, 13, 16, 21, 24, 29, 32, 37, 40, 45, 48, 53, 56, 61, 64];
+        assert_eq!(starts, want);
     }
 }
