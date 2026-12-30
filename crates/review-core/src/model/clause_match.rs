@@ -71,7 +71,7 @@ use sha2::{Digest, Sha256};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::clauses::{Clause, heading_key, normalized};
-use super::markdown::{BlockKind, MdDoc};
+use super::markdown::BlockKind;
 
 /// The most units of work for the matching of one file pair.
 pub(crate) const MAX_FILE_PAIR_WORK: u64 = 64 << 20;
@@ -155,12 +155,11 @@ impl Work {
     }
 }
 
-/// One side of a file pair, as `clauses_of` made it from `text`. `doc` is the
-/// parse the clauses came from; the matcher reads the text and the clauses only.
+/// One side of a file pair, as `clauses_of` made it from `text`. The matcher
+/// reads the text and the clauses only.
 pub(crate) struct SideInput<'a> {
     pub clauses: &'a [Clause],
     pub text: &'a str,
-    pub doc: &'a MdDoc,
 }
 
 /// Which pass made a pair.
@@ -1312,7 +1311,7 @@ pub(crate) fn match_clauses(
 #[cfg(test)]
 mod tests {
     use super::super::clauses::{Clauses, clauses_of};
-    use super::super::markdown::{MAX_MARKDOWN_SIDE_BYTES, heavy, parse_markdown};
+    use super::super::markdown::{MAX_MARKDOWN_SIDE_BYTES, MdDoc, heavy, parse_markdown};
     use super::*;
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
@@ -1334,7 +1333,6 @@ mod tests {
             SideInput {
                 clauses: &self.clauses.items,
                 text: &self.text,
-                doc: &self.doc,
             }
         }
 
@@ -2264,7 +2262,6 @@ mod tests {
         let side = SideInput {
             clauses: &forged,
             text: &b.text,
-            doc: &b.doc,
         };
         let mut w = Work::new(MAX_FILE_PAIR_WORK);
         let m = match_clauses(&side, &b.input(), &mut w).expect("no panic");
@@ -2798,12 +2795,10 @@ mod tests {
         let bi = SideInput {
             clauses: bc,
             text: &b.text,
-            doc: &b.doc,
         };
         let hi = SideInput {
             clauses: hc,
             text: &h.text,
-            doc: &h.doc,
         };
         let mut w = Work::new(MAX_FILE_PAIR_WORK);
         let m = match_clauses(&bi, &hi, &mut w).expect("matches");
