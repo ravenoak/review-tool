@@ -314,6 +314,11 @@ fn url_end(bytes: &[u8], at: usize, work: &mut u64) -> Option<usize> {
     Some(at + scheme.len() + k)
 }
 
+/// The modal words of a text that `mask` has already blanked (RED stub).
+pub(crate) fn find_modals_in(_masked: &[u8], _work: &mut u64) -> Vec<Found> {
+    Vec::new()
+}
+
 /// The id of the entry that needs the month and `MAY NOT` checks.
 const MAY: &str = "caps.may";
 
@@ -1435,5 +1440,24 @@ mod tests {
         assert!(work <= 4 * text.len() as u64, "work {work}");
         // The mask reads each byte once and so does the scan.
         assert!(work >= 2 * text.len() as u64, "work {work}");
+    }
+
+    #[test]
+    fn find_modals_in_reads_a_text_that_is_already_masked() {
+        for text in [
+            "",
+            "MUST NOT a `must` never http://x/never <b>always</b> [x](y)",
+            "Say \"never\" and never.",
+            "MAY 2026 and MAY run",
+        ] {
+            let masked = mask(text, &mut 0);
+            let (mut a, mut b) = (0, 0);
+            let direct = find_modals(text, &mut a);
+            let mut mask_work = 0;
+            let _ = mask(text, &mut mask_work);
+            let split = find_modals_in(&masked, &mut b);
+            assert_eq!(split, direct, "{text:?}");
+            assert_eq!(b + mask_work, a, "{text:?}");
+        }
     }
 }
