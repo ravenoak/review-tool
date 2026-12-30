@@ -664,17 +664,47 @@ pub(crate) fn clause_graph(
                 if me.placed.meets.is_empty() && pair.is_none() {
                     continue;
                 }
-                // The ends of the unit, base first.
-                let ends: Vec<End<'_, '_>> = match pair {
-                    Some(p) => match (end(0, p.base), end(1, p.head)) {
-                        (Some(b), Some(h)) => vec![b, h],
-                        _ => continue,
-                    },
-                    None => vec![me],
+                let span_of = |e: &End<'_, '_>| Span {
+                    file: input.file,
+                    side: e.read.side,
+                    start: e.placed.start,
+                    len: e.placed.len,
                 };
-                let edges_n = ends.iter().fold(usize::from(pair.is_some()), |sum, e| {
-                    sum.saturating_add(e.placed.meets.len())
-                });
+                // The match edge is built before any node is made or any state
+                // is set: a pair is `modified` only with its edge. An edge that
+                // `Edge::new_match` refuses leaves two ordinary units, `removed`
+                // and `added`, and a clause that no hunk meets is then no node.
+                let mut ends: Vec<End<'_, '_>> = vec![me];
+                let mut matched_edge: Option<Edge> = None;
+                if let Some(p) = pair {
+                    let (Some(b), Some(h)) = (end(0, p.base), end(1, p.head)) else {
+                        continue;
+                    };
+                    matched_edge = match_edge(
+                        &clause_id(h.read.path, h.read.side, h.clause),
+                        &clause_id(b.read.path, b.read.side, b.clause),
+                        [span_of(&b), span_of(&h)],
+                        ClauseMatch {
+                            via: p.via.into(),
+                            similarity_milli: p.score_milli,
+                            text_equal: p.text_equal,
+                            relation: p.relation.into(),
+                            ambiguous: p.ambiguous,
+                        },
+                    );
+                    if matched_edge.is_some() {
+                        ends = vec![b, h];
+                    }
+                }
+                if matched_edge.is_none() && ends.first().is_none_or(|e| e.placed.meets.is_empty())
+                {
+                    continue;
+                }
+                let edges_n = ends
+                    .iter()
+                    .fold(usize::from(matched_edge.is_some()), |sum, e| {
+                        sum.saturating_add(e.placed.meets.len())
+                    });
                 // The cost of each node comes from the chain, in O(1), before
                 // anything is copied: a unit that is refused copies nothing,
                 // however deep it is.
@@ -694,19 +724,13 @@ pub(crate) fn clause_graph(
                     break 'files;
                 }
                 byte_total = byte_total.saturating_add(cost);
-                let mut made: Vec<(String, Span)> = Vec::with_capacity(2);
                 for e in &ends {
                     if let Some(flag) = done.get_mut(e.side).and_then(|d| d.get_mut(e.index)) {
                         *flag = true;
                     }
-                    let span = Span {
-                        file: input.file,
-                        side: e.read.side,
-                        start: e.placed.start,
-                        len: e.placed.len,
-                    };
+                    let span = span_of(e);
                     let id = clause_id(e.read.path, e.read.side, e.clause);
-                    let state = match (pair.is_some(), e.read.side) {
+                    let state = match (matched_edge.is_some(), e.read.side) {
                         (true, _) => DocState::Modified,
                         (false, SpanSide::Old) => DocState::Removed,
                         (false, SpanSide::New) => DocState::Added,
@@ -727,24 +751,8 @@ pub(crate) fn clause_graph(
                             None,
                         ));
                     }
-                    made.push((id, span));
                 }
-                if let (Some(p), [(base_id, base_span), (head_id, head_span)]) =
-                    (pair, made.as_slice())
-                {
-                    out.edges.extend(match_edge(
-                        head_id,
-                        base_id,
-                        [*base_span, *head_span],
-                        ClauseMatch {
-                            via: p.via.into(),
-                            similarity_milli: p.score_milli,
-                            text_equal: p.text_equal,
-                            relation: p.relation.into(),
-                            ambiguous: p.ambiguous,
-                        },
-                    ));
-                }
+                out.edges.extend(matched_edge);
             }
         }
     }
@@ -783,22 +791,10 @@ fn pair_across_files(out: &mut ClauseGraph, edge_cap: usize) {
             side: c.side,
         });
     }
-    let mut found: Vec<(usize, usize)> = Vec::new();
-    for (b, h) in cross_pairs(&loose) {
-        if out
-            .edges
-            .len()
-            .saturating_add(found.len())
-            .saturating_add(1)
-            > edge_cap
-        {
-            out.incomplete.push("clause_edges");
-            break;
-        }
-        if let (Some(&b), Some(&h)) = (at.get(b), at.get(h)) {
-            found.push((b, h));
-        }
-    }
+    let found: Vec<(usize, usize)> = cross_pairs(&loose)
+        .into_iter()
+        .filter_map(|(b, h)| Some((*at.get(b)?, *at.get(h)?)))
+        .collect();
     drop(loose);
     for (b, h) in found {
         let (Some(base), Some(head)) = (out.nodes.get(b), out.nodes.get(h)) else {
@@ -807,7 +803,10 @@ fn pair_across_files(out: &mut ClauseGraph, edge_cap: usize) {
         let (Some(bc), Some(hc)) = (base.clause.as_ref(), head.clause.as_ref()) else {
             continue;
         };
-        let edge = match_edge(
+        // The edge is built first, and counted against the cap when it is made.
+        // A pair is `modified` only with its edge: a refused edge leaves both
+        // clauses as they were.
+        let Some(edge) = match_edge(
             &head.id,
             &base.id,
             [bc.span, hc.span],
@@ -818,8 +817,14 @@ fn pair_across_files(out: &mut ClauseGraph, edge_cap: usize) {
                 relation: ClauseRelation::Moved,
                 ambiguous: false,
             },
-        );
-        out.edges.extend(edge);
+        ) else {
+            continue;
+        };
+        if out.edges.len().saturating_add(1) > edge_cap {
+            out.incomplete.push("clause_edges");
+            break;
+        }
+        out.edges.push(edge);
         for k in [b, h] {
             out.nodes[k].state = DocState::Modified;
         }
@@ -1744,15 +1749,32 @@ mod tests {
         let honest = build(&s);
         assert!(stage_edges(&honest) > 0 && has_pairs(&honest));
         let m = built_with_broken_pairs(&s);
-        assert!(!has_pairs(&m), "no match edge");
+        // The pass across files makes its own edges (its score is 1000 and its
+        // texts are equal, so it is not refused): they are the only ones left.
+        for e in m.edges.iter().filter(|e| e.kind == EdgeKind::ClauseMatches) {
+            let matched = e.matched.expect("a match edge has its fields");
+            assert_eq!(matched.via, ClauseVia::BlockExact);
+            assert_eq!(matched.relation, ClauseRelation::Moved);
+        }
         no_half_pairs(&m, "broken pairs");
         let clauses = clause_nodes_of(&m);
         assert!(!clauses.is_empty());
+        let ends: std::collections::BTreeSet<&str> = m
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::ClauseMatches)
+            .flat_map(|e| [e.from.as_str(), e.to.as_str()])
+            .collect();
         assert!(
-            clauses
-                .iter()
-                .all(|n| matches!(n.state, DocState::Added | DocState::Removed)),
-            "every clause is added or removed"
+            clauses.iter().all(|n| match n.state {
+                DocState::Modified => ends.contains(n.id.as_str()),
+                state => matches!(state, DocState::Added | DocState::Removed),
+            }),
+            "a clause is added or removed, or modified with its edge"
+        );
+        assert!(
+            clauses.iter().any(|n| n.state != DocState::Modified),
+            "the refused pairs are units of their own"
         );
         // Every clause of a pair that a hunk meets is a unit of its own: no
         // clause is lost, and a clause that no hunk meets is no node.
