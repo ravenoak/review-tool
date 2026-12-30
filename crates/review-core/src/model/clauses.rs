@@ -29,6 +29,11 @@
 //!   text digest and the occurrence. No line, byte offset or kind enters it, so
 //!   a clause keeps its id when it moves inside its section or when text above it
 //!   changes. A heading chain that changes gives new ids for the section.
+//! * **Containers.** A clause holds the handle of its block's chain of
+//!   containers, not the names. Its depth, its number of quotes (the `>` marks
+//!   that are stripped) and its JSON bytes are read from the chain in O(1), so no
+//!   work for a clause is proportional to its depth: a lazy line under D quotes
+//!   costs what a line under none costs (F1 of the review of M3.1).
 //! * **Bounds (I5), counters only.** At most `MAX_CLAUSES` clauses and
 //!   `MAX_SENTENCES` sentences (counted over paragraphs, table rows and headings,
 //!   which are the clauses of prose), and a sum of range lengths of at most 4
@@ -46,7 +51,7 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use super::graph::SpanSide;
-use super::markdown::{BlockKind, Chain, Container, MdDoc, line_starts};
+use super::markdown::{BlockKind, Chain, MdDoc, line_starts};
 use super::sentences::{Rules, split_counted};
 use crate::escape_text;
 
@@ -80,8 +85,9 @@ pub(crate) struct Clause {
     /// The index of the block in `MdDoc::blocks`.
     pub block: usize,
     pub kind: BlockKind,
-    pub containers: Vec<Container>,
-    /// The containers as a handle into `MdDoc::chains`.
+    /// The containers around the clause, as a handle into `MdDoc::chains`: the
+    /// names are read with `MdDoc::containers` where a node is made, and the
+    /// depth and the bytes of them with `depth` and `json_bytes`, in O(1).
     pub chain: Chain,
     /// SHA-256 of the normalized text of each enclosing heading, outermost first.
     pub heading_chain: Vec<[u8; 32]>,
@@ -228,10 +234,12 @@ fn run(text: &str, doc: &MdDoc, work: &mut u64) -> Result<Clauses, ClauseStop> {
 
 /// What the next block needs to know of the one before it, to tell a table's
 /// delimiter row: the second row of a table.
-struct Previous<'a> {
+struct Previous {
     kind: BlockKind,
     end_line: usize,
-    containers: &'a [Container],
+    /// The containers around it. The rows of one table are in one container, so
+    /// the handle is the same: it is compared, and no list of names is.
+    chain: Chain,
     /// 0 for the first row of a table.
     row: usize,
 }
@@ -241,7 +249,7 @@ fn cut(r: &mut Run<'_>, doc: &MdDoc, starts: &[usize]) -> Result<Clauses, Clause
     let mut items: Vec<Clause> = Vec::new();
     let mut occurrences: BTreeMap<(Vec<[u8; 32]>, [u8; 32]), u32> = BTreeMap::new();
     let mut sentences_seen = 0usize;
-    let mut previous: Option<Previous<'_>> = None;
+    let mut previous: Option<Previous> = None;
     for (index, block) in doc.blocks.iter().enumerate() {
         r.work = r.work.saturating_add(1);
         let source = r.text.get(block.range.clone()).ok_or(ClauseStop::Budget)?;
@@ -255,7 +263,7 @@ fn cut(r: &mut Run<'_>, doc: &MdDoc, starts: &[usize]) -> Result<Clauses, Clause
                 if block.kind == BlockKind::TableRow
                     && p.kind == BlockKind::TableRow
                     && p.end_line + 1 == start_line
-                    && p.containers == block.containers.as_slice() =>
+                    && p.chain == block.chain =>
             {
                 p.row + 1
             }
@@ -264,7 +272,7 @@ fn cut(r: &mut Run<'_>, doc: &MdDoc, starts: &[usize]) -> Result<Clauses, Clause
         previous = Some(Previous {
             kind: block.kind,
             end_line,
-            containers: &block.containers,
+            chain: block.chain,
             row,
         });
         if block.kind == BlockKind::TableRow && row == 1 && is_delimiter_row(source) {
@@ -277,7 +285,7 @@ fn cut(r: &mut Run<'_>, doc: &MdDoc, starts: &[usize]) -> Result<Clauses, Clause
         if block.heading_path.len() > MAX_HEADING_DEPTH {
             return Err(ClauseStop::Budget);
         }
-        let stripped = strip_prefixes(source, &block.containers, &mut r.work);
+        let stripped = strip_prefixes(source, doc.depth(block.chain), doc.quotes(block.chain));
         let text = normalized(&stripped);
         let text_digest = digest_of(&text);
         if matches!(
@@ -302,11 +310,9 @@ fn cut(r: &mut Run<'_>, doc: &MdDoc, starts: &[usize]) -> Result<Clauses, Clause
             .or_insert(0);
         let occurrence = *counter;
         *counter += 1;
-        r.work = r.work.saturating_add(block.containers.len() as u64);
         items.push(Clause {
             block: index,
             kind: block.kind,
-            containers: block.containers.clone(),
             chain: block.chain,
             heading_chain,
             heading_text,
@@ -332,16 +338,13 @@ fn is_delimiter_row(source: &str) -> bool {
 }
 
 /// `source` without the prefix of its container on each later line: blanks, and
-/// at most as many `>` as the block has quotes around it.
-fn strip_prefixes<'a>(source: &'a str, containers: &[Container], work: &mut u64) -> Cow<'a, str> {
-    if containers.is_empty() || !source.contains(['\n', '\r']) {
+/// at most as many `>` as the block has quotes around it. `depth` and `quotes`
+/// are the numbers of the chain of the block, read in O(1): the work here is the
+/// length of `source` and not the depth.
+fn strip_prefixes(source: &str, depth: usize, quotes: usize) -> Cow<'_, str> {
+    if depth == 0 || !source.contains(['\n', '\r']) {
         return Cow::Borrowed(source);
     }
-    *work = work.saturating_add(containers.len() as u64);
-    let quotes = containers
-        .iter()
-        .filter(|c| **c == Container::BlockQuote)
-        .count();
     let mut out = String::with_capacity(source.len());
     let mut at_start = false;
     let mut markers = 0;
@@ -407,7 +410,9 @@ pub(crate) fn clause_id(path: &[u8], side: SpanSide, c: &Clause) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::markdown::{MAX_MARKDOWN_SIDE_BYTES, MdBlock, parse_markdown};
+    use super::super::markdown::{
+        Chain, Container, MAX_MARKDOWN_SIDE_BYTES, MdBlock, parse_markdown, push_chain,
+    };
     use super::*;
     use crate::escape_text;
     use sha2::{Digest, Sha256};
@@ -415,8 +420,15 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     fn cut(text: &str) -> Clauses {
+        cut_doc(text).1
+    }
+
+    /// The blocks and the clauses of `text`: the containers of a clause are read
+    /// from the document, by its handle.
+    fn cut_doc(text: &str) -> (MdDoc, Clauses) {
         let doc = parse_markdown(text).expect("parses");
-        clauses_of(text, &doc).expect("clauses")
+        let clauses = clauses_of(text, &doc).expect("clauses");
+        (doc, clauses)
     }
 
     fn id(c: &Clause) -> String {
@@ -433,13 +445,14 @@ mod tests {
 
     /// Kind, containers and text of each clause.
     fn seen(text: &str) -> Vec<(BlockKind, Vec<Container>, &str)> {
-        cut(text)
+        let (doc, clauses) = cut_doc(text);
+        clauses
             .items
             .into_iter()
             .map(|c| {
                 (
                     c.kind,
-                    c.containers,
+                    doc.containers(c.chain),
                     text.get(c.range).expect("the range slices"),
                 )
             })
@@ -505,8 +518,8 @@ mod tests {
         for c in &clauses.items {
             let b: &MdBlock = &doc.blocks[c.block];
             assert_eq!(
-                (c.kind, &c.containers, &c.range),
-                (b.kind, &b.containers, &b.range)
+                (c.kind, doc.containers(c.chain), &c.range),
+                (b.kind, doc.containers(b.chain), &b.range)
             );
         }
         let blocks: Vec<usize> = clauses.items.iter().map(|c| c.block).collect();
@@ -558,7 +571,7 @@ mod tests {
         let mut doc = forged([0..5, 6..11]);
         for b in &mut doc.blocks {
             b.kind = BlockKind::TableRow;
-            b.containers.clear();
+            b.chain = Chain::NONE;
         }
         let clauses = clauses_of(text, &doc).expect("clauses");
         assert_eq!(clauses.items.len(), 2);
@@ -1078,18 +1091,20 @@ mod tests {
 
     /// A doc built by hand: the parser never gives overlapping blocks.
     fn forged(ranges: impl IntoIterator<Item = Range<usize>>) -> MdDoc {
+        // One quote around every block.
+        let mut chains = Vec::new();
+        let quote = push_chain(&mut chains, Chain::NONE, Container::BlockQuote).expect("room");
         MdDoc {
             blocks: ranges
                 .into_iter()
                 .map(|r| MdBlock {
                     kind: BlockKind::Paragraph,
-                    containers: vec![Container::BlockQuote],
-                    chain: Chain::NONE,
+                    chain: quote,
                     heading_path: Vec::new(),
                     range: r,
                 })
                 .collect(),
-            chains: Vec::new(),
+            chains,
             calls: 0,
             nodes: 0,
         }

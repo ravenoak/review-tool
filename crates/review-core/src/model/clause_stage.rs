@@ -73,7 +73,15 @@
 //!   clauses of a file with a path of 4,096 bytes (12 KiB each) 240 MiB, and a
 //!   clause 262,000 quotes deep lists 262,000 names (3.6 MB). The other fields
 //!   of a node are of a fixed size, under 1 KiB for each node, so the JSON of
-//!   all the nodes is at most the budget plus 1 KiB for each node.
+//!   all the nodes is at most the budget plus 1 KiB for each node. The cost of a
+//!   node is read before the node is made (`stage_cost`): the path and the
+//!   headings of the side and the clause, and the names of the containers from the
+//!   JSON bytes kept on the chain of the clause, in O(1). The names are copied
+//!   (`MdDoc::containers`) only for a node that is made, so a clause that the
+//!   budget refuses copies nothing, and no clause costs work in its depth until it
+//!   is a node. The arena of containers is kept with the side (`SideRead::doc`).
+//!   `node_bytes` of the node made, which the verifier counts, is the cost the
+//!   stage charged, and a test says so.
 //! * **Work.** For a side with a lone `\r` the lines of the diff are found from
 //!   the offsets of its newlines, built once for the side, and a clause is placed
 //!   by two binary searches: the work is linear in the text and the number of
@@ -90,7 +98,7 @@ use super::governs::FilePaths;
 use super::graph::{
     ClauseFields, DocState, Edge, EdgeKind, Node, NodeKind, Provenance, Span, SpanSide, hex,
 };
-use super::markdown::{Container, MAX_MARKDOWN_SIDE_BYTES, MdStop, parse_markdown};
+use super::markdown::{Container, MAX_MARKDOWN_SIDE_BYTES, MdDoc, MdStop, parse_markdown};
 use super::{ModelHunk, Reason};
 use crate::escape_text;
 
@@ -276,6 +284,13 @@ pub(crate) struct ClauseGraph {
 struct SideRead<'a> {
     side: SpanSide,
     path: &'a [u8],
+    /// The blocks and the arena of containers the clauses point into. A clause
+    /// has a handle, and a node copies the names of its containers from here
+    /// only when it is made.
+    doc: MdDoc,
+    /// The JSON bytes a node at `path` writes of the path: `path` and
+    /// `path_bytes_hex`. The same for every node of the side.
+    path_cost: usize,
     clauses: Clauses,
     /// Set when a lone `\r` is in the text, so that `Clause::lines` is not the
     /// lines of the diff: the newlines of the text, to place a clause by them.
@@ -319,6 +334,8 @@ fn read_side<'a>(
     Ok(SideRead {
         side,
         path,
+        doc,
+        path_cost: json_len(&escape_text(path)).saturating_add(path.len().saturating_mul(2)),
         clauses,
         diff_lines: has_lone_cr(bytes).then(|| DiffLines::of(bytes)),
         ranges,
@@ -422,6 +439,15 @@ pub(crate) fn clause_graph(
                     out.incomplete.push("clause_edges");
                     break 'files;
                 }
+                // The cost of the node comes from the chain, in O(1), before
+                // anything is copied: a node that is refused copies nothing,
+                // however deep it is.
+                let cost = stage_cost(read, clause);
+                if byte_total.saturating_add(cost) > byte_cap {
+                    out.incomplete.push("clause_bytes");
+                    break 'files;
+                }
+                byte_total = byte_total.saturating_add(cost);
                 let span = Span {
                     file: input.file,
                     side: read.side,
@@ -430,12 +456,6 @@ pub(crate) fn clause_graph(
                 };
                 let id = clause_id(read.path, read.side, clause);
                 let made = node(read, clause, id.clone(), span);
-                let cost = node_bytes(&made);
-                if byte_total.saturating_add(cost) > byte_cap {
-                    out.incomplete.push("clause_bytes");
-                    break 'files;
-                }
-                byte_total += cost;
                 for hunk in meets {
                     let Some(h) = hunks.get(hunk).filter(|h| h.file == input.file) else {
                         continue;
@@ -487,8 +507,20 @@ pub(crate) fn meeting(ranges: &[(usize, usize, usize)], start: usize, len: usize
 
 /// What the stage charges for a clause to the byte budget, before it makes the
 /// node: the bytes `node_bytes` counts of the node it would make.
-fn stage_cost(_read: &SideRead<'_>, _clause: &Clause) -> usize {
-    0
+///
+/// It is read from the side and the clause without making the node: the path
+/// (`path_cost`), the headings of the clause (the JSON length of each escaped
+/// text, and its source as hex, which has nothing to escape) and the names of the
+/// containers from the chain (`MdDoc::json_bytes`, O(1)). A test compares it with
+/// `node_bytes` of the node that is made, which is what the verifier counts.
+fn stage_cost(read: &SideRead<'_>, clause: &Clause) -> usize {
+    let headings = clause.heading_text.iter().fold(0usize, |sum, h| {
+        sum.saturating_add(json_len(&h.text))
+            .saturating_add(h.source.len().saturating_mul(2))
+    });
+    read.path_cost
+        .saturating_add(headings)
+        .saturating_add(read.doc.json_bytes(clause.chain))
 }
 
 fn node(read: &SideRead<'_>, clause: &Clause, id: String, span: Span) -> Node {
@@ -505,7 +537,7 @@ fn node(read: &SideRead<'_>, clause: &Clause, id: String, span: Span) -> Node {
         clause: Some(ClauseFields {
             side: read.side,
             block_kind: clause.kind,
-            containers: clause.containers.clone(),
+            containers: read.doc.containers(clause.chain),
             heading_path: clause
                 .heading_text
                 .iter()

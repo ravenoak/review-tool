@@ -8,6 +8,18 @@
 //! headings above it. Nothing here copies text. Task 49 cuts clauses and
 //! sentences from the ranges.
 //!
+//! * **Containers are stored once.** A block holds a `Chain`, four bytes that
+//!   name a node of the arena `MdDoc::chains`. The walk makes one node for each
+//!   container it sees open, which points to the container around it and keeps
+//!   its depth, its number of block quotes and the JSON bytes of the names of the
+//!   whole chain. The numbers are read in O(1) (`depth`, `quotes`, `json_bytes`),
+//!   and `containers` writes the names out, outermost first, for the one place
+//!   that makes a node. So a lazy continuation line under D quotes costs one
+//!   handle, and not D names: N such lines were N * D names when each block held
+//!   a copy (F1 of the review of M3.1: 5.6 billion names at the side cap). The
+//!   arena has at most one node for each container start, so at most one for each
+//!   marker byte of the text, and it is bounded by the node budget of the walk.
+//!
 //! * **Options.** Table, footnotes, front matter `---`, and both kinds of
 //!   definition left in place (`leave_link_reference_definitions` and
 //!   `leave_footnote_definitions`, or a changed definition is invisible and a
@@ -27,7 +39,7 @@
 //!   counters only. Rerun it on every comrak bump.
 //! * **No recursion (R60).** A block quote has no depth limit (`>` repeated
 //!   500,000 times is 500,000 deep). The walk is `traverse()` with a heading stack
-//!   and a container stack in `Vec`s, and never recurses over comrak nodes.
+//!   and the arena of containers in `Vec`s, and never recurses over comrak nodes.
 //! * **Ranges.** comrak gives 1-based line and byte column, end inclusive. The
 //!   quirks (spike A, section 5): the end includes trailing spaces, so they are
 //!   trimmed; later lines of a block in a container keep their `> ` or indent
@@ -155,9 +167,9 @@ pub(crate) struct ChainNode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MdBlock {
     pub kind: BlockKind,
-    /// The containers around the block, outermost first.
-    pub containers: Vec<Container>,
-    /// The same containers as a handle into `MdDoc::chains`.
+    /// The containers around the block, outermost first, as a handle into
+    /// `MdDoc::chains`. Read it with `MdDoc::depth`, `quotes`, `json_bytes` and
+    /// `containers`.
     pub chain: Chain,
     /// The byte ranges of the text of the headings above the block, outermost
     /// first, at most 6.
@@ -187,26 +199,72 @@ thread_local! {
     pub(crate) static CONTAINER_ENTRIES: Cell<u64> = const { Cell::new(0) };
 }
 
+/// Add a container to the arena, under `parent`, and give its handle. `None` if
+/// the arena has no room for another handle (more than `u32::MAX - 1` nodes,
+/// which the node budget of the walk is far under).
+pub(crate) fn push_chain(
+    chains: &mut Vec<ChainNode>,
+    parent: Chain,
+    kind: Container,
+) -> Option<Chain> {
+    let id = u32::try_from(chains.len())
+        .ok()
+        .filter(|&i| i != u32::MAX)?;
+    let (depth, quotes, json_bytes) = usize::try_from(parent.0)
+        .ok()
+        .and_then(|i| chains.get(i))
+        .map_or((0, 0, 0), |p| (p.depth, p.quotes, p.json_bytes));
+    chains.push(ChainNode {
+        parent,
+        kind,
+        depth: depth.saturating_add(1),
+        quotes: quotes.saturating_add(u32::from(kind == Container::BlockQuote)),
+        json_bytes: json_bytes.saturating_add(kind.json_len().saturating_add(1)),
+    });
+    Some(Chain(id))
+}
+
 impl MdDoc {
-    /// How many containers are around a block.
-    pub(crate) fn depth(&self, _chain: Chain) -> usize {
-        0
+    fn chain_node(&self, chain: Chain) -> Option<&ChainNode> {
+        usize::try_from(chain.0)
+            .ok()
+            .and_then(|i| self.chains.get(i))
     }
 
-    /// How many of them are block quotes.
-    pub(crate) fn quotes(&self, _chain: Chain) -> usize {
-        0
+    /// How many containers are around a block. O(1).
+    pub(crate) fn depth(&self, chain: Chain) -> usize {
+        self.chain_node(chain)
+            .map_or(0, |n| usize::try_from(n.depth).unwrap_or(usize::MAX))
     }
 
-    /// The JSON bytes of their names, as `containers_bytes` counts a list.
-    pub(crate) fn json_bytes(&self, _chain: Chain) -> usize {
-        0
+    /// How many of them are block quotes. O(1).
+    pub(crate) fn quotes(&self, chain: Chain) -> usize {
+        self.chain_node(chain)
+            .map_or(0, |n| usize::try_from(n.quotes).unwrap_or(usize::MAX))
     }
 
-    /// The containers around a block, outermost first. It allocates: call it
-    /// only where a node is made.
-    pub(crate) fn containers(&self, _chain: Chain) -> Vec<Container> {
-        Vec::new()
+    /// The JSON bytes of their names, as `containers_bytes` counts a list. O(1).
+    pub(crate) fn json_bytes(&self, chain: Chain) -> usize {
+        self.chain_node(chain).map_or(0, |n| n.json_bytes)
+    }
+
+    /// The containers around a block, outermost first. It allocates, a name for
+    /// each level: call it only where a node is made. The walk up the chain takes
+    /// at most `depth` steps and at most one for each node of the arena, so a
+    /// chain that is not one (a forged `MdDoc`) ends.
+    pub(crate) fn containers(&self, chain: Chain) -> Vec<Container> {
+        let steps = self.depth(chain).min(self.chains.len());
+        let mut out = Vec::with_capacity(steps);
+        let mut at = chain;
+        while out.len() < steps {
+            let Some(n) = self.chain_node(at) else { break };
+            out.push(n.kind);
+            at = n.parent;
+        }
+        out.reverse();
+        #[cfg(test)]
+        CONTAINER_ENTRIES.with(|c| c.set(c.get().saturating_add(out.len() as u64)));
+        out
     }
 }
 
@@ -333,7 +391,9 @@ struct Walk<'t> {
     /// Open top-level headings: level and text range. Strictly rising levels, so
     /// at most 6.
     headings: Vec<(u8, Range<usize>)>,
-    containers: Vec<Container>,
+    /// The arena of containers, and the handle of the one that is open now.
+    chains: Vec<ChainNode>,
+    current: Chain,
 }
 
 impl Walk<'_> {
@@ -356,8 +416,7 @@ impl Walk<'_> {
     fn emit(&mut self, kind: BlockKind, range: Range<usize>) {
         let block = MdBlock {
             kind,
-            containers: self.containers.clone(),
-            chain: Chain::NONE,
+            chain: self.current,
             heading_path: self.path(),
             range,
         };
@@ -412,7 +471,13 @@ impl Walk<'_> {
     fn start(&mut self, n: Node<'_>) -> Result<(), MdStop> {
         let role = role(&n.data().value);
         match role {
-            Role::Container(c) => self.containers.push(c),
+            // One node for each container that opens, under the one that is
+            // open: the blocks inside share it. The node budget of the walk has
+            // counted this container already.
+            Role::Container(c) => {
+                self.current =
+                    push_chain(&mut self.chains, self.current, c).ok_or(MdStop::NodeBudget)?;
+            }
             Role::Leaf(kind) => {
                 let r = self.range(n)?;
                 self.emit(kind, r);
@@ -453,20 +518,26 @@ impl Walk<'_> {
 
     fn end(&mut self, n: Node<'_>) {
         if matches!(role(&n.data().value), Role::Container(_)) {
-            self.containers.pop();
+            self.current = usize::try_from(self.current.0)
+                .ok()
+                .and_then(|i| self.chains.get(i))
+                .map_or(Chain::NONE, |n| n.parent);
         }
     }
 }
 
 /// Walk the tree with `traverse()`: no recursion over comrak nodes (R60).
-fn walk(text: &str, root: Node<'_>, node_limit: u64) -> Result<(Vec<MdBlock>, u64), MdStop> {
+type Walked = (Vec<MdBlock>, Vec<ChainNode>, u64);
+
+fn walk(text: &str, root: Node<'_>, node_limit: u64) -> Result<Walked, MdStop> {
     let starts = line_starts(text);
     let mut w = Walk {
         text,
         starts: &starts,
         blocks: Vec::new(),
         headings: Vec::new(),
-        containers: Vec::new(),
+        chains: Vec::new(),
+        current: Chain::NONE,
     };
     let mut nodes: u64 = 0;
     for edge in root.traverse() {
@@ -481,7 +552,7 @@ fn walk(text: &str, root: Node<'_>, node_limit: u64) -> Result<(Vec<MdBlock>, u6
             NodeEdge::End(n) => w.end(n),
         }
     }
-    Ok((w.blocks, nodes))
+    Ok((w.blocks, w.chains, nodes))
 }
 
 /// Parse under `limits`. Returns the number of cancel calls with the result.
@@ -498,9 +569,9 @@ fn run(text: &str, limits: Limits) -> (u64, Result<MdDoc, MdStop>) {
     let options = options();
     let result = match try_parse_document(&arena, text, &options, &cancel) {
         Err(_) => Err(MdStop::Cancelled),
-        Ok(root) => walk(text, root, limits.nodes).map(|(blocks, nodes)| MdDoc {
+        Ok(root) => walk(text, root, limits.nodes).map(|(blocks, chains, nodes)| MdDoc {
             blocks,
-            chains: Vec::new(),
+            chains,
             calls: calls.get(),
             nodes,
         }),
@@ -555,7 +626,7 @@ mod tests {
             .iter()
             .map(|b| Seen {
                 kind: b.kind,
-                containers: b.containers.clone(),
+                containers: doc.containers(b.chain),
                 path: b
                     .heading_path
                     .iter()
@@ -1180,7 +1251,7 @@ mod tests {
         assert!(empty.blocks.is_empty());
         assert_eq!(empty.nodes, n as u64 + 1);
         assert_eq!(tail.blocks.len(), 1);
-        assert_eq!(tail.blocks[0].containers.len(), n - 1);
+        assert_eq!(tail.containers(tail.blocks[0].chain).len(), n - 1);
         assert_eq!(tail.blocks[0].range, n - 1..n);
     }
 
@@ -1204,7 +1275,7 @@ mod tests {
             parse_markdown(&text).expect("parses under the shipped budget")
         });
         assert_eq!(doc.blocks.len(), 1);
-        assert_eq!(doc.blocks[0].containers.len(), 262_000);
+        assert_eq!(doc.containers(doc.blocks[0].chain).len(), 262_000);
     }
 
     #[test]
@@ -1301,8 +1372,13 @@ mod tests {
     fn nesting_never_copies_text() {
         let _heavy = heavy();
         // Spike A: a first prototype copied 52 MiB out of 1 MiB. Leaf blocks do
-        // not overlap, so their ranges add up to at most the text, and the
-        // containers they list are bounded by the prefixes in the text.
+        // not overlap, so their ranges add up to at most the text. The depths
+        // of the blocks do not add up to the text in general: each lazy line
+        // under D quotes is a block D deep (F1 of the review of M3.1, and
+        // `lazy_link_definitions_under_deep_quotes_share_one_chain_of_nodes`),
+        // which is why the containers are stored once, in an arena of at most
+        // one node for each container marker. For these shapes the depths do
+        // add up to at most the text, and the arena holds at most the text.
         let shapes = [
             "1. ".repeat(100_000),
             "- > ".repeat(30_000) + "x",
@@ -1315,8 +1391,9 @@ mod tests {
             let doc = parse_markdown(text).expect("parses");
             let sum: usize = doc.blocks.iter().map(|b| b.range.len()).sum();
             assert!(sum <= text.len(), "{sum} bytes of ranges in {}", text.len());
-            let nest: usize = doc.blocks.iter().map(|b| b.containers.len()).sum();
+            let nest: usize = doc.blocks.iter().map(|b| doc.depth(b.chain)).sum();
             assert!(nest <= text.len(), "{nest} containers in {}", text.len());
+            assert!(doc.chains.len() <= text.len());
         }
     }
 
@@ -1363,8 +1440,15 @@ mod tests {
                 assert!(doc.nodes <= limits.nodes, "{name}: {} nodes", doc.nodes);
                 let sum: usize = doc.blocks.iter().map(|b| b.range.len()).sum();
                 assert!(sum <= text.len(), "{name}: {sum} bytes of ranges");
-                let nest: usize = doc.blocks.iter().map(|b| b.containers.len()).sum();
-                assert!(nest <= text.len(), "{name}: {nest} containers");
+                // A block can be as deep as the text is long, and many blocks
+                // can be that deep (lazy lines), so the depths are not summed:
+                // the arena has a node for each container that opened, at most
+                // one for each byte.
+                assert!(doc.chains.len() <= text.len(), "{name}: the arena");
+                assert!(doc.chains.len() as u64 <= doc.nodes, "{name}: nodes");
+                for b in &doc.blocks {
+                    assert!(doc.depth(b.chain) <= text.len(), "{name}: depth");
+                }
                 for b in &doc.blocks {
                     assert!(text.get(b.range.clone()).is_some(), "{name}");
                 }
