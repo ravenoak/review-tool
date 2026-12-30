@@ -1461,4 +1461,15 @@ mod tests {
             assert_eq!(b + mask_work, a, "{text:?}");
         }
     }
+
+    /// The verifier finds the entry of a modal by its id (`graph_wording`), so an
+    /// id must name one row.
+    #[test]
+    fn the_ids_of_the_table_are_unique() {
+        let mut ids: Vec<&str> = ENTRIES.iter().map(|e| e.id).collect();
+        ids.sort_unstable();
+        let before = ids.len();
+        ids.dedup();
+        assert_eq!(ids.len(), before);
+    }
 }

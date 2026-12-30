@@ -38,7 +38,8 @@ use crate::model::graph::{
     ClauseFields, ClauseRelation, ClauseVia, DocState, Edge, EdgeKind, Language, MAX_COVERS_EDGES,
     MAX_COVERS_PER_HUNK, MAX_NAME_BYTES, MAX_SYMBOL_EDGES, MAX_SYMBOL_NODES, MAX_TEST_NODES, Node,
     NodeKind, Provenance, Span, SpanSide, SymKind, SymbolFields, TEST_LINKS_CHECKED,
-    TEST_LINKS_INCOMPLETE, TestKind, doc_id, provenance_allowed, span_side, symbol_id, test_id,
+    TEST_LINKS_INCOMPLETE, TestKind, Wording, WordingClass, WordingRule, doc_id,
+    provenance_allowed, span_side, symbol_id, test_id,
 };
 use crate::model::items::{MAX_EVIDENCE_ITEMS, MAX_MOVE_ITEMS, trimmed_lines};
 use crate::model::markdown::{BlockKind, MAX_MARKDOWN_SIDE_BYTES};
@@ -232,6 +233,9 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
         if n.kind == NodeKind::Clause {
             if n.clause.is_none() || n.symbol.is_some() {
                 return Err(fail("graph_clause", format!("node {i}: clause fields")));
+            }
+            if let Some(w) = n.clause.as_ref().and_then(|c| c.wording.as_ref()) {
+                check_wording_counts(i, w)?;
             }
         } else if n.clause.is_some() {
             return Err(fail(
@@ -559,7 +563,8 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
 
     check_docs(model, &used)?;
     check_clauses(model, &used)?;
-    check_matches(model, &node_at)
+    check_matches(model, &node_at)?;
+    check_wording(model, &node_at)
 }
 
 /// Whether `s` is `len` lowercase hex digits.
@@ -908,6 +913,44 @@ pub(super) fn check_matches(model: &Model, node_at: &HashMap<&str, usize>) -> Re
             return Err(bad("no hunk at either end"));
         }
     }
+    Ok(())
+}
+
+// The steps of `check_wording`, for the tests that count them.
+#[cfg(test)]
+thread_local! {
+    static WORDING_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The steps `check_wording` has taken on this thread since the last reset.
+#[cfg(test)]
+pub(super) fn wording_steps() -> usize {
+    WORDING_STEPS.with(|c| c.get())
+}
+
+#[cfg(test)]
+pub(super) fn reset_wording_steps() {
+    WORDING_STEPS.with(|c| c.set(0));
+}
+
+/// The class a rule gives (RED stub, M3.3 Task 58).
+pub(super) fn class_of(_rule: WordingRule) -> WordingClass {
+    WordingClass::Added
+}
+
+/// RED stub (M3.3 Task 58): the counts of a wording are not checked yet.
+fn check_wording_counts(_i: usize, _w: &Wording) -> Result<(), Error> {
+    Ok(())
+}
+
+/// RED stub (M3.3 Task 58): the check is not written yet.
+pub(super) fn check_wording(_model: &Model, _node_at: &HashMap<&str, usize>) -> Result<(), Error> {
+    let _ = class_of;
+    Ok(())
+}
+
+/// RED stub (M3.3 Task 58): the check of the bytes is not written yet.
+fn check_wording_text(_i: usize, _c: &ClauseFields, _blob: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
@@ -1817,6 +1860,7 @@ pub(super) fn check_graph_bytes(repo: &Repo, model: &Model, opts: &Options) -> R
         for &i in &w.clauses {
             if let Some(c) = model.nodes.get(i).and_then(|n| n.clause.as_ref()) {
                 check_clause_text(i, c, &blob, &starts)?;
+                check_wording_text(i, c, &blob)?;
             }
         }
 
