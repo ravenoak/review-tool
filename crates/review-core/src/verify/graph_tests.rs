@@ -4774,7 +4774,7 @@ fn a_clause_has_at_most_six_headings_counted_before_any_is_read() {
 }
 
 #[test]
-fn a_heading_entry_is_lowercase_hex_of_at_most_256_bytes_and_bounded_before_it_is_decoded() {
+fn a_heading_entry_is_lowercase_hex_of_valid_utf8_and_at_most_256_bytes() {
     let f = clauses_fx();
     let at = releases(&f.m);
     let cases = [
@@ -4783,9 +4783,6 @@ fn a_heading_entry_is_lowercase_hex_of_at_most_256_bytes_and_bounded_before_it_i
         "zz".to_owned(),
         // Not UTF-8: the text of a heading is a `str`.
         "ff".to_owned(),
-        // 257 bytes.
-        "61".repeat(257),
-        "a".repeat(1 << 20),
     ];
     for bad in cases {
         node_refused(
@@ -4801,6 +4798,30 @@ fn a_heading_entry_is_lowercase_hex_of_at_most_256_bytes_and_bounded_before_it_i
         cf(n).heading_path_hex[1] = "61".repeat(256);
     });
     only_the_recompute_knows(&f, &m, "nodes");
+}
+
+#[test]
+fn a_heading_entry_over_256_bytes_is_refused_by_its_length_before_it_is_decoded() {
+    // A decoded entry of 257 bytes or a megabyte is not text the stage could have
+    // kept, and it would say the same of it: the refusal has a message of its own,
+    // so that a check that decoded the hex first is seen.
+    let f = clauses_fx();
+    let at = releases(&f.m);
+    for digits in [514usize, 4_000, 1 << 20, 4 << 20] {
+        node_refused(
+            &f,
+            at,
+            |n| cf(n).heading_path_hex[1] = "61".repeat(digits / 2),
+            "heading_path_hex 1: over 256 bytes",
+        );
+    }
+    // Not hex at all and just as long: the length comes first.
+    node_refused(
+        &f,
+        at,
+        |n| cf(n).heading_path_hex[1] = "zz".repeat(1 << 19),
+        "heading_path_hex 1: over 256 bytes",
+    );
 }
 
 #[test]
