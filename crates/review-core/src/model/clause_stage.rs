@@ -2649,6 +2649,8 @@ Teams must plan.
 | --- | --- |
 | Owner | must plan |
 
+    teams must plan
+
 ```text
 teams must plan
 ```
@@ -2768,6 +2770,49 @@ teams must plan
                 assert_eq!(hw.rules, [rule], "{what}");
                 assert!(bw.classes.is_empty() && bw.rules.is_empty(), "{what}");
             }
+        }
+    }
+
+    /// A pair of equal digests whose count of modals differs: `do\u{a0}not` is not
+    /// a modal word, so the head has lost its one.
+    #[test]
+    fn a_pair_of_equal_digests_that_loses_a_modal_to_a_gap_is_removed() {
+        let m = build(&agents_changes(
+            "# Rules\n\nTeams do not tag the release.\n",
+            "# Rules\n\nTeams do\u{a0}not tag the release.\n",
+        ));
+        let hw = wording_on(&m, SpanSide::New)[0].1.expect("head wording");
+        assert!(hw.modals.is_empty());
+        assert_eq!(hw.classes, [WordingClass::Removed]);
+        assert_eq!(hw.rules, [WordingRule::Remove]);
+        assert_eq!(hw.confidence_milli, Some(800));
+    }
+
+    /// The pass across files clears the signals too, and a cut that was set stays.
+    #[test]
+    fn the_exact_pass_across_files_clears_the_signals_of_both_nodes() {
+        let mut out = ClauseGraph::default();
+        for (file, side, state) in [
+            (0, SpanSide::Old, DocState::Removed),
+            (1, SpanSide::New, DocState::Added),
+        ] {
+            let mut w = alone(
+                WordingClass::Rescoped,
+                WordingRule::ScopeCondition,
+                Some(true),
+            );
+            w.signals = vec![signal(5)];
+            out.nodes.push(loose_node(file, side, state, Some(w)));
+        }
+        pair_across_files(&mut out, 10);
+        for n in &out.nodes {
+            let w = n
+                .clause
+                .as_ref()
+                .and_then(|f| f.wording.as_ref())
+                .expect("wording");
+            assert!(w.signals.is_empty() && w.classes.is_empty() && w.rules.is_empty());
+            assert_eq!((w.modals.len(), w.modals_cut), (1, Some(true)));
         }
     }
 
