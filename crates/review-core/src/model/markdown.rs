@@ -99,6 +99,20 @@ pub enum Container {
     FootnoteDefinition,
 }
 
+impl Container {
+    /// The bytes of the JSON string of the name, with its quotes. The match has
+    /// no wildcard, so a new variant does not compile until it is here; a test
+    /// compares each variant of `Container::ALL` with serde_json.
+    pub(crate) fn json_len(self) -> usize {
+        let name = match self {
+            Container::ListItem => "list_item",
+            Container::BlockQuote => "block_quote",
+            Container::FootnoteDefinition => "footnote_definition",
+        };
+        name.len() + 2
+    }
+}
+
 #[cfg(test)]
 impl Container {
     /// Every variant, for the schema tests.
@@ -109,11 +123,42 @@ impl Container {
     ];
 }
 
+/// A handle to the chain of containers around a block, an index into
+/// `MdDoc::chains`. `Chain::NONE` is no container. A chain is stored once, as a
+/// node that points to its parent, so a block holds four bytes and not a copy of
+/// its nesting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Chain(pub u32);
+
+impl Chain {
+    /// The chain of a block with no container around it.
+    pub(crate) const NONE: Chain = Chain(u32::MAX);
+}
+
+/// One container, in the arena of `MdDoc::chains`: made once when the walk sees
+/// the container open, and shared by every block inside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChainNode {
+    /// The container around this one, or `Chain::NONE` for an outermost one.
+    pub parent: Chain,
+    pub kind: Container,
+    /// The number of containers in the chain, this one included.
+    pub depth: u32,
+    /// How many of them are block quotes.
+    pub quotes: u32,
+    /// The JSON bytes of the names of the whole chain, as `containers` writes
+    /// them: for each entry the length of its name with quotes, and a comma.
+    /// Saturating.
+    pub json_bytes: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MdBlock {
     pub kind: BlockKind,
     /// The containers around the block, outermost first.
     pub containers: Vec<Container>,
+    /// The same containers as a handle into `MdDoc::chains`.
+    pub chain: Chain,
     /// The byte ranges of the text of the headings above the block, outermost
     /// first, at most 6.
     pub heading_path: Vec<Range<usize>>,
@@ -125,10 +170,44 @@ pub(crate) struct MdBlock {
 pub(crate) struct MdDoc {
     /// In document order.
     pub blocks: Vec<MdBlock>,
+    /// The containers of the blocks, one node for each container the walk saw
+    /// open, parents before children.
+    pub chains: Vec<ChainNode>,
     /// How often the cancel callback ran.
     pub calls: u64,
     /// How many nodes the walk saw.
     pub nodes: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many container names `MdDoc::containers` has written to a `Vec` on
+    /// this thread. A test reads it to see that nothing copies a chain that it
+    /// does not need to.
+    pub(crate) static CONTAINER_ENTRIES: Cell<u64> = const { Cell::new(0) };
+}
+
+impl MdDoc {
+    /// How many containers are around a block.
+    pub(crate) fn depth(&self, _chain: Chain) -> usize {
+        0
+    }
+
+    /// How many of them are block quotes.
+    pub(crate) fn quotes(&self, _chain: Chain) -> usize {
+        0
+    }
+
+    /// The JSON bytes of their names, as `containers_bytes` counts a list.
+    pub(crate) fn json_bytes(&self, _chain: Chain) -> usize {
+        0
+    }
+
+    /// The containers around a block, outermost first. It allocates: call it
+    /// only where a node is made.
+    pub(crate) fn containers(&self, _chain: Chain) -> Vec<Container> {
+        Vec::new()
+    }
 }
 
 /// Why a side has no blocks.
@@ -278,6 +357,7 @@ impl Walk<'_> {
         let block = MdBlock {
             kind,
             containers: self.containers.clone(),
+            chain: Chain::NONE,
             heading_path: self.path(),
             range,
         };
@@ -420,6 +500,7 @@ fn run(text: &str, limits: Limits) -> (u64, Result<MdDoc, MdStop>) {
         Err(_) => Err(MdStop::Cancelled),
         Ok(root) => walk(text, root, limits.nodes).map(|(blocks, nodes)| MdDoc {
             blocks,
+            chains: Vec::new(),
             calls: calls.get(),
             nodes,
         }),
@@ -442,6 +523,16 @@ static HEAVY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 pub(crate) fn heavy() -> std::sync::MutexGuard<'static, ()> {
     HEAVY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `d` quotes, then `n` link definitions, one on each line: the first on the
+/// line of the quotes, the others lazy continuation lines with no marker. Each
+/// definition is a block, and each is `d` containers deep. The shape of F1 of
+/// the review of M3.1: `n` blocks with `d` containers each is `d * n` entries if
+/// each block holds its own copy of them.
+#[cfg(test)]
+pub(crate) fn lazy_definitions(d: usize, n: usize) -> String {
+    "> ".repeat(d) + "[a]:b\n" + &"[a]:b\n".repeat(n.saturating_sub(1))
 }
 
 #[cfg(test)]
@@ -1123,6 +1214,89 @@ mod tests {
         assert_eq!(parse_markdown(&text), Err(MdStop::Cancelled));
     }
 
+    /// F1 of the review of M3.1: a lazy continuation line under `d` quotes is a
+    /// block `d` containers deep. The chain of containers is stored once, as one
+    /// node for each container the walk saw open, and each block holds a handle.
+    #[test]
+    fn lazy_link_definitions_under_deep_quotes_share_one_chain_of_nodes() {
+        let _heavy = heavy();
+        let (d, n) = (60_000, 20_000);
+        let text = lazy_definitions(d, n);
+        assert_eq!(text.len(), 2 * d + 6 * n);
+        let doc = parse_markdown(&text).expect("parses");
+        assert_eq!(doc.blocks.len(), n, "each lazy line is a link definition");
+        // One node for each container that opened: `d` quotes. Each container
+        // starts at a marker, so there are at most as many as bytes of text, and
+        // they were seen by the walk, which counts them in `nodes`.
+        assert_eq!(doc.chains.len(), d);
+        assert!(doc.chains.len() <= text.len());
+        assert!(doc.chains.len() as u64 <= doc.nodes);
+        let first = doc.blocks[0].chain;
+        for b in &doc.blocks {
+            assert_eq!(b.kind, BlockKind::LinkDefinition);
+            assert_eq!(b.chain, first, "every block is inside the same containers");
+        }
+        // The numbers come from the node, without a walk up the chain.
+        assert_eq!(doc.depth(first), d);
+        assert_eq!(doc.quotes(first), d);
+        assert_eq!(
+            doc.json_bytes(first),
+            14 * d,
+            "13 bytes of name and a comma"
+        );
+        let all = doc.containers(first);
+        assert_eq!(all.len(), d);
+        assert!(all.iter().all(|c| *c == Container::BlockQuote));
+        // No container: the handle of nothing, and zeros.
+        assert_eq!(doc.depth(Chain::NONE), 0);
+        assert_eq!(doc.quotes(Chain::NONE), 0);
+        assert_eq!(doc.json_bytes(Chain::NONE), 0);
+        assert!(doc.containers(Chain::NONE).is_empty());
+    }
+
+    /// The chain keeps the order and the counts of a mixed nesting.
+    #[test]
+    fn a_chain_has_its_depth_its_quotes_and_its_json_bytes() {
+        let doc = parse_markdown("> - > x\n\n- y\n\n[^1]: z\n").expect("parses");
+        let want: [(&[Container], usize); 3] = [
+            (
+                &[
+                    Container::BlockQuote,
+                    Container::ListItem,
+                    Container::BlockQuote,
+                ],
+                2,
+            ),
+            (&[Container::ListItem], 0),
+            (&[Container::FootnoteDefinition], 0),
+        ];
+        assert_eq!(doc.blocks.len(), 3);
+        for (b, (containers, quotes)) in doc.blocks.iter().zip(want) {
+            assert_eq!(doc.containers(b.chain), containers);
+            assert_eq!(doc.depth(b.chain), containers.len());
+            assert_eq!(doc.quotes(b.chain), quotes);
+            let json: usize = containers.iter().map(|c| c.json_len() + 1).sum();
+            assert_eq!(doc.json_bytes(b.chain), json);
+        }
+        // Three containers opened for the first block, one each for the others.
+        assert_eq!(doc.chains.len(), 5);
+    }
+
+    /// A block and a chain handle are of a size that does not depend on the depth:
+    /// the handle is four bytes, and a block is 48 (a kind and a handle, the
+    /// range, and the vector of heading ranges).
+    #[test]
+    fn a_block_and_a_chain_handle_are_of_a_size_that_does_not_depend_on_the_depth() {
+        const fn copy<T: Copy>() {}
+        const _: () = copy::<Chain>();
+        assert_eq!(std::mem::size_of::<Chain>(), 4);
+        assert!(
+            std::mem::size_of::<MdBlock>() <= 48,
+            "{} bytes",
+            std::mem::size_of::<MdBlock>()
+        );
+    }
+
     #[test]
     fn nesting_never_copies_text() {
         let _heavy = heavy();
@@ -1335,6 +1509,22 @@ mod tests {
         for (name, text, cancelled) in &cases {
             hostile(name, text, *cancelled);
         }
+    }
+
+    /// F1 of the review of M3.1: a lazy continuation line is a block with all
+    /// the containers of the first line. At the side cap that is 60,000 quotes
+    /// and about 66,000 blocks, which is 4 billion names if each block copies
+    /// them. The walk makes one node for each quote.
+    #[test]
+    fn hostile_lazy_link_definitions_at_the_side_cap() {
+        let _heavy = heavy();
+        let n = MAX_MARKDOWN_SIDE_BYTES;
+        let text = head_rep(&("> ".repeat(60_000) + "[a]:b\n"), "[a]:b\n", n);
+        let (_, doc) = hostile("lazy link definitions", &text, false);
+        let doc = doc.expect("parses under the shipped budget");
+        assert!(doc.blocks.len() > 60_000, "{} blocks", doc.blocks.len());
+        assert_eq!(doc.chains.len(), 60_000);
+        assert!(doc.chains.len() <= text.len());
     }
 
     #[test]

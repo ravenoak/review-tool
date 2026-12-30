@@ -158,16 +158,10 @@ pub(crate) fn heading_bytes(f: &ClauseFields) -> usize {
         .fold(0, |sum, s| sum.saturating_add(json_len(s)))
 }
 
-/// The bytes of the JSON string of one container, with its quotes. The match
-/// has no wildcard, so a new variant does not compile until it is here; a test
-/// compares each variant of `Container::ALL` with serde_json.
+/// The bytes of the JSON string of one container, with its quotes (`Container::
+/// json_len`, which a test compares with serde_json for each variant).
 pub(crate) fn container_json_len(c: Container) -> usize {
-    let name = match c {
-        Container::ListItem => "list_item",
-        Container::BlockQuote => "block_quote",
-        Container::FootnoteDefinition => "footnote_definition",
-    };
-    name.len() + 2
+    c.json_len()
 }
 
 /// What `containers` writes in JSON bytes: for each entry the length of its
@@ -489,6 +483,12 @@ pub(crate) fn meeting(ranges: &[(usize, usize, usize)], start: usize, len: usize
         .take_while(|&&(_, s, _)| s < end)
         .map(|&(hunk, _, _)| hunk)
         .collect()
+}
+
+/// What the stage charges for a clause to the byte budget, before it makes the
+/// node: the bytes `node_bytes` counts of the node it would make.
+fn stage_cost(_read: &SideRead<'_>, _clause: &Clause) -> usize {
+    0
 }
 
 fn node(read: &SideRead<'_>, clause: &Clause, id: String, span: Span) -> Node {
@@ -1002,6 +1002,130 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ---- F1 of the review of M3.1: deep nesting and the byte budget -------------
+
+    /// A repository with `AGENTS.md` that becomes `head`.
+    fn agents_becomes(head: &str) -> Scenario {
+        let mut repo = RepoBuilder::new();
+        repo.write("AGENTS.md", b"# Rules\n");
+        let base = repo.commit("base");
+        repo.write("AGENTS.md", head.as_bytes());
+        let head = repo.commit("head");
+        Scenario { repo, base, head }
+    }
+
+    /// Only the nodes that the stage makes copy their containers. With the byte
+    /// cap at the heading and three lazy lines and a half, the next line is
+    /// refused by its cost, which comes from the chain without a copy: the stage
+    /// has copied the containers of three nodes and no more.
+    #[test]
+    fn a_node_is_costed_before_its_containers_are_copied() {
+        use crate::model::markdown::{CONTAINER_ENTRIES, heavy, lazy_definitions};
+        let _heavy = heavy();
+        let (d, n) = (60_000, 20_000);
+        let s = agents_becomes(&lazy_definitions(d, n));
+        // The removed heading `# Rules` of the base side is the first node: it
+        // costs the path and its hex, 27 bytes. Each lazy line costs that and 14
+        // bytes for each quote (13 for the name and one for the comma).
+        let (heading, each) = (27, 14 * d + 27);
+        let cap = heading + 3 * each + each / 2;
+        let (m, copied) = with_byte_cap(cap, || {
+            CONTAINER_ENTRIES.with(|c| c.set(0));
+            let m = build(&s);
+            let copied = CONTAINER_ENTRIES.with(|c| c.get());
+            crate::check_conservation(s.repo.path(), &m, &Options::default()).expect("conserved");
+            (m, copied)
+        });
+        assert!(has(&m, "clause_bytes"), "{:?}", m.graph.incomplete);
+        assert_eq!(counts(&m), (4, 4), "the heading and three lazy lines");
+        assert_eq!(byte_total(&m), heading + 3 * each);
+        assert_eq!(
+            copied,
+            3 * d as u64,
+            "the three nodes copied their containers, the fourth did not"
+        );
+    }
+
+    /// The cost the stage charges is `node_bytes` of the node it then makes, for a
+    /// deep clause, a clause under headings and a path that escapes.
+    #[test]
+    fn the_cost_the_stage_charges_is_the_node_bytes_of_the_node_it_makes() {
+        let text = format!(
+            "# Title with \"quotes\" and a \\ back\u{1}slash\n\n## Sub\n\n{}deep clause\n\n- item\n\n> quote\n",
+            "> ".repeat(5_000)
+        );
+        let mut deep = 0;
+        for path in [
+            &b"docs/adr/0001-a.md"[..],
+            b"docs/a\\b\"c.md",
+            b"\xff/\x01.md",
+        ] {
+            let read = read_side(SpanSide::Old, path, text.as_bytes(), &[], 0)
+                .unwrap_or_else(|_| panic!("reads"));
+            assert!(read.clauses.items.len() > 4);
+            for clause in &read.clauses.items {
+                let span = Span {
+                    file: 0,
+                    side: SpanSide::Old,
+                    start: 0,
+                    len: 1,
+                };
+                let id = clause_id(path, SpanSide::Old, clause);
+                let made = node(&read, clause, id, span);
+                assert_eq!(stage_cost(&read, clause), node_bytes(&made), "{path:?}");
+                let f = made.clause.as_ref().expect("fields");
+                deep = deep.max(f.containers.len());
+                assert!(heading_bytes(f) > 0 || f.heading_path.is_empty());
+            }
+        }
+        assert_eq!(deep, 5_000);
+    }
+
+    /// The largest file of this shape that the side cap lets in: 131,000 quotes
+    /// and 43,000 lines, 520,000 bytes. It passes the shipped parse bounds and
+    /// has 43,000 blocks, which is over the 20,000 clauses of a side, so the
+    /// stage ends with `clause_budget_exceeded` and no node, and the work is
+    /// still linear.
+    #[test]
+    fn the_largest_deep_lazy_file_of_the_side_cap_ends_in_the_clause_budget() {
+        use crate::model::clauses::{ClauseStop, clauses_counted};
+        use crate::model::markdown::{CONTAINER_ENTRIES, heavy, lazy_definitions, parse_markdown};
+        let _heavy = heavy();
+        let (d, n) = (131_000, 43_000);
+        let text = lazy_definitions(d, n);
+        assert_eq!(text.len(), 2 * d + 6 * n);
+        assert!(text.len() <= CAP, "{} bytes", text.len());
+        {
+            let doc = parse_markdown(&text).expect("passes the shipped parse bounds");
+            assert_eq!(doc.blocks.len(), n);
+            assert_eq!(doc.chains.len(), d);
+            let (r, steps) = clauses_counted(&text, &doc);
+            assert_eq!(r, Err(ClauseStop::Budget));
+            assert!(
+                steps <= 8 * text.len() as u64 + 4096,
+                "{steps} steps for {} bytes",
+                text.len()
+            );
+        }
+        let s = agents_becomes(&text);
+        CONTAINER_ENTRIES.with(|c| c.set(0));
+        let m = build(&s);
+        assert_eq!(counts(&m), (0, 0));
+        assert!(
+            m.not_analyzed
+                .iter()
+                .any(|a| a.reason == Reason::ClauseBudgetExceeded),
+            "{:?}",
+            m.not_analyzed
+        );
+        assert_eq!(
+            CONTAINER_ENTRIES.with(|c| c.get()),
+            0,
+            "no node was made, so no container was copied"
+        );
+        crate::check_conservation(s.repo.path(), &m, &Options::default()).expect("conserved");
     }
 
     #[test]

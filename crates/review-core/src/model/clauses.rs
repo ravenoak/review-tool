@@ -46,7 +46,7 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use super::graph::SpanSide;
-use super::markdown::{BlockKind, Container, MdDoc, line_starts};
+use super::markdown::{BlockKind, Chain, Container, MdDoc, line_starts};
 use super::sentences::{Rules, split_counted};
 use crate::escape_text;
 
@@ -81,6 +81,8 @@ pub(crate) struct Clause {
     pub block: usize,
     pub kind: BlockKind,
     pub containers: Vec<Container>,
+    /// The containers as a handle into `MdDoc::chains`.
+    pub chain: Chain,
     /// SHA-256 of the normalized text of each enclosing heading, outermost first.
     pub heading_chain: Vec<[u8; 32]>,
     pub heading_text: Vec<HeadingText>,
@@ -305,6 +307,7 @@ fn cut(r: &mut Run<'_>, doc: &MdDoc, starts: &[usize]) -> Result<Clauses, Clause
             block: index,
             kind: block.kind,
             containers: block.containers.clone(),
+            chain: block.chain,
             heading_chain,
             heading_text,
             text_digest,
@@ -1081,10 +1084,12 @@ mod tests {
                 .map(|r| MdBlock {
                     kind: BlockKind::Paragraph,
                     containers: vec![Container::BlockQuote],
+                    chain: Chain::NONE,
                     heading_path: Vec::new(),
                     range: r,
                 })
                 .collect(),
+            chains: Vec::new(),
             calls: 0,
             nodes: 0,
         }
@@ -1236,6 +1241,48 @@ mod tests {
         text.push_str(&"p\n\n".repeat(15_000));
         assert!(text.len() <= MAX_MARKDOWN_SIDE_BYTES);
         assert_eq!(assert_linear(&text).clauses, Ok(6 + 15_000));
+    }
+
+    /// F1 of the review of M3.1: a lazy continuation line under `d` quotes is a
+    /// clause `d` containers deep. The steps of the cut do not depend on the
+    /// depth (twice the depth at the same number of lines is at most twice the
+    /// steps), no clause copies its containers, and a clause and its handle are
+    /// of a size that does not depend on the depth.
+    #[test]
+    fn the_work_is_linear_on_lazy_link_definitions_under_deep_quotes() {
+        use super::super::markdown::{CONTAINER_ENTRIES, lazy_definitions};
+        let _heavy = heavy();
+        CONTAINER_ENTRIES.with(|c| c.set(0));
+        let (d, n) = (60_000, 20_000);
+        let text = lazy_definitions(d, n);
+        let a = assert_linear(&text);
+        assert_eq!(a.clauses, Ok(n));
+        assert!(
+            a.steps <= 8 * text.len() as u64 + 4096,
+            "{} steps for {} bytes",
+            a.steps,
+            text.len()
+        );
+        let twice = lazy_definitions(2 * d, n);
+        let b = assert_linear(&twice);
+        assert_eq!(b.clauses, Ok(n));
+        assert!(
+            b.steps <= 2 * a.steps + 64,
+            "{} steps at depth {d} and {} at {}",
+            a.steps,
+            b.steps,
+            2 * d
+        );
+        assert_eq!(
+            CONTAINER_ENTRIES.with(|c| c.get()),
+            0,
+            "the cut copies no container"
+        );
+        assert!(
+            std::mem::size_of::<Clause>() <= 128,
+            "{} bytes",
+            std::mem::size_of::<Clause>()
+        );
     }
 
     #[test]
