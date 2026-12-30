@@ -5607,3 +5607,264 @@ fn an_in_clause_edge_left_out_of_a_two_hunk_clause_fails_the_recompute() {
     m.edges.remove(k);
     only_the_recompute_knows(&f, &m, "edges");
 }
+
+// ---- `clause_matches` edges, as far as the M3.2 stage needs (Task 53) ----
+//
+// The stopgap: the checks that exist for `in_clause` accept a clause node that
+// is the end of a `clause_matches` edge, a `modified` state, and the new edge
+// kind between two clause nodes. `graph_match` (Task 54) checks the rest of the
+// edge. Each model here is `governance_clauses` with one pair forged in, so the
+// tests do not depend on what the matcher finds: the model is made the same way
+// whether or not the stage has paired the two paragraphs already.
+
+use crate::model::graph::{ClauseMatch, ClauseRelation, ClauseVia};
+
+/// The reworded paragraph of `AGENTS.md`: (old side, new side).
+fn reworded(m: &Model) -> (usize, usize) {
+    let side = |side: SpanSide| {
+        clause_where(m, "reworded paragraph", |n, c| {
+            n.path == "AGENTS.md"
+                && c.block_kind == BlockKind::Paragraph
+                && c.span.side == side
+                && c.span.start == 2
+        })
+    };
+    (side(SpanSide::Old), side(SpanSide::New))
+}
+
+fn a_match() -> ClauseMatch {
+    ClauseMatch {
+        via: ClauseVia::BlockSimilar,
+        similarity_milli: 700,
+        text_equal: false,
+        relation: ClauseRelation::InPlace,
+        ambiguous: false,
+    }
+}
+
+/// The edge of the forged pair: from the head clause to the base clause.
+fn pair_edge(m: &Model) -> Edge {
+    let (old, new) = reworded(m);
+    let span = |at: usize| m.nodes[at].clause.as_ref().expect("fields").span;
+    Edge::new_match(
+        m.nodes[new].id.clone(),
+        m.nodes[old].id.clone(),
+        Provenance::Approximate,
+        vec![span(old), span(new)],
+        a_match(),
+    )
+    .expect("a match edge")
+}
+
+/// The model with the two paragraphs `modified` and one `clause_matches` edge
+/// between them (any edge of the kind between the two is replaced).
+fn paired(m: &Model) -> Model {
+    let (old, new) = reworded(m);
+    let edge = pair_edge(m);
+    let mut m = m.clone();
+    m.nodes[old].state = DocState::Modified;
+    m.nodes[new].state = DocState::Modified;
+    m.edges.retain(|e| e.kind != EdgeKind::ClauseMatches);
+    m.edges.push(edge);
+    sorted(m)
+}
+
+#[test]
+fn a_clause_node_that_is_an_end_of_a_match_edge_and_is_modified_passes_the_model_checks() {
+    let f = clauses_fx();
+    let m = paired(&f.m);
+    assert_eq!(
+        m.edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::ClauseMatches)
+            .count(),
+        1
+    );
+    f.independent(&m, &Options::default())
+        .unwrap_or_else(|e| panic!("independent_checks: {e}"));
+}
+
+#[test]
+fn a_partner_node_has_only_its_match_edge_and_passes() {
+    let f = clauses_fx();
+    let mut m = paired(&f.m);
+    let (old, _) = reworded(&m);
+    let id = m.nodes[old].id.clone();
+    m.edges
+        .retain(|e| !(e.kind == EdgeKind::InClause && e.to == id));
+    f.independent(&m, &Options::default())
+        .unwrap_or_else(|e| panic!("independent_checks: {e}"));
+}
+
+#[test]
+fn a_clause_node_with_no_edge_of_either_kind_is_still_refused() {
+    let f = clauses_fx();
+    let mut m = paired(&f.m);
+    let (old, _) = reworded(&m);
+    let id = m.nodes[old].id.clone();
+    // Both edges of the old paragraph go, and a spare keeps the counts level.
+    m.edges.retain(|e| e.to != id);
+    let other = releases(&m);
+    let spare = Edge::new(
+        EdgeKind::InClause,
+        hunk_at(&m, 0),
+        m.nodes[other].id.clone(),
+        Provenance::Deterministic,
+        vec![m.nodes[other].clause.as_ref().expect("fields").span],
+        1,
+        None,
+    )
+    .expect("an edge");
+    m.edges.push(spare);
+    let m = sorted(m);
+    let got = f.fails(&m, "graph_clause");
+    says(
+        got,
+        "graph_clause",
+        &format!("node {}: no edge", node_by_id(&m, &id)),
+    );
+}
+
+#[test]
+fn modified_is_the_state_of_an_end_of_a_match_edge_and_of_no_other_clause() {
+    let f = clauses_fx();
+    // `modified` with no match edge.
+    let mut m = paired(&f.m);
+    m.edges.retain(|e| e.kind != EdgeKind::ClauseMatches);
+    let (_, new) = reworded(&m);
+    let id = m.nodes[new].id.clone();
+    let got = f.fails(&m, "graph_clause");
+    says(
+        got,
+        "graph_clause",
+        &format!("node {}: state", node_by_id(&m, &id)),
+    );
+    // An end of a match edge that is not `modified`, on either side.
+    for (pick, state) in [
+        (0, DocState::Added),
+        (0, DocState::Removed),
+        (1, DocState::Added),
+        (1, DocState::Removed),
+    ] {
+        let mut m = paired(&f.m);
+        let (old, new) = reworded(&m);
+        let at = [old, new][pick];
+        m.nodes[at].state = state;
+        let id = m.nodes[at].id.clone();
+        let m = sorted(m);
+        let got = f.fails(&m, "graph_clause");
+        // The state of the old side is `removed` and of the new side `added`
+        // when no edge pairs it, so only the side's own value is not refused by
+        // the rule of the side: the pair rule refuses it.
+        says(
+            got,
+            "graph_clause",
+            &format!("node {}: state", node_by_id(&m, &id)),
+        );
+    }
+}
+
+#[test]
+fn a_match_edge_runs_between_two_clause_nodes() {
+    let f = clauses_fx();
+    let m = paired(&f.m);
+    let at = kind_at(&m, EdgeKind::ClauseMatches);
+    let hunk = hunk_at(&m, 0);
+    let other_node = m
+        .nodes
+        .iter()
+        .find(|n| n.kind != NodeKind::Clause)
+        .map(|n| n.id.clone());
+    let mut ends: Vec<(&str, Box<dyn Fn(&mut Edge)>)> = vec![
+        ("from", Box::new(|e| e.from = "f".repeat(64))),
+        ("to", Box::new(|e| e.to = "f".repeat(64))),
+        ("from", {
+            let h = hunk.clone();
+            Box::new(move |e| e.from = h.clone())
+        }),
+        ("to", {
+            let h = hunk.clone();
+            Box::new(move |e| e.to = h.clone())
+        }),
+    ];
+    if let Some(id) = other_node {
+        ends.push(("to", {
+            let id = id.clone();
+            Box::new(move |e| e.to = id.clone())
+        }));
+        ends.push(("from", Box::new(move |e| e.from = id.clone())));
+    }
+    for (what, change) in ends {
+        let mut forged = m.clone();
+        change(&mut forged.edges[at]);
+        let forged = sorted(forged);
+        let i = forged
+            .edges
+            .iter()
+            .position(|e| e.kind == EdgeKind::ClauseMatches)
+            .expect("the edge");
+        let got = f.fails(&forged, "graph_endpoint");
+        says(got, "graph_endpoint", &format!("edge {i}: {what}"));
+    }
+}
+
+#[test]
+fn a_matched_field_belongs_to_the_match_edge_alone() {
+    let f = clauses_fx();
+    let m = paired(&f.m);
+    // Missing on a match edge.
+    let mut forged = m.clone();
+    let at = kind_at(&forged, EdgeKind::ClauseMatches);
+    forged.edges[at].matched = None;
+    let got = f.fails(&forged, "graph_endpoint");
+    says(got, "graph_endpoint", &format!("edge {at}: matched"));
+    // Present on an `in_clause` edge.
+    let mut forged = m.clone();
+    let at = kind_at(&forged, EdgeKind::InClause);
+    forged.edges[at].matched = Some(a_match());
+    let got = f.fails(&forged, "graph_endpoint");
+    says(got, "graph_endpoint", &format!("edge {at}: matched"));
+}
+
+#[test]
+fn the_in_clause_and_match_edges_share_one_cap_that_is_counted_before_any_edge_is_read() {
+    let f = clauses_fx();
+    let m = paired(&f.m);
+    let mut forged = m.clone();
+    let others = forged
+        .edges
+        .iter()
+        .filter(|e| !matches!(e.kind, EdgeKind::InClause | EdgeKind::ClauseMatches))
+        .count();
+    let one = forged.edges[kind_at(&forged, EdgeKind::InClause)].clone();
+    let two = forged.edges[kind_at(&forged, EdgeKind::ClauseMatches)].clone();
+    // The same two edges over and over: a check that read an edge would find
+    // the order or a bad end, not the count.
+    forged
+        .edges
+        .retain(|e| !matches!(e.kind, EdgeKind::InClause | EdgeKind::ClauseMatches));
+    forged
+        .edges
+        .extend((0..MAX_CLAUSE_EDGES).map(|_| one.clone()));
+    forged.edges.push(two.clone());
+    forged.edges.sort();
+    assert_eq!(forged.edges.len(), others + MAX_CLAUSE_EDGES + 1);
+    let got = f.fails(&forged, "graph_clause");
+    says(
+        got,
+        "graph_clause",
+        &format!(
+            "{} in_clause and clause_matches edges, at most {MAX_CLAUSE_EDGES}",
+            MAX_CLAUSE_EDGES + 1
+        ),
+    );
+    // One fewer: the sum is no longer what refuses the model.
+    let at = forged
+        .edges
+        .iter()
+        .position(|e| e.kind == EdgeKind::InClause)
+        .expect("an in_clause edge");
+    forged.edges.remove(at);
+    let got = message(f.independent(&forged, &Options::default()));
+    assert!(!got.contains("in_clause and clause_matches"), "{got}");
+}
