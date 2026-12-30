@@ -487,7 +487,20 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
         }
     }
 
-    check_docs(model, &used)
+    check_docs(model, &used)?;
+    check_clauses(model, &used)
+}
+
+/// `graph_clause` (R99), from the model alone. RED stub: it fails closed, so a
+/// model with a clause node or an `in_clause` edge is refused until the checks
+/// are written.
+fn check_clauses(model: &Model, _used: &[bool]) -> Result<(), Error> {
+    let any = model.nodes.iter().any(|n| n.kind == NodeKind::Clause)
+        || model.edges.iter().any(|e| e.kind == EdgeKind::InClause);
+    if any {
+        return Err(fail("graph_clause", "not implemented"));
+    }
+    Ok(())
 }
 
 /// The files by the exact bytes of their paths, the old and the new. A path

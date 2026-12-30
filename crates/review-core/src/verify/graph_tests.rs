@@ -8,6 +8,7 @@
 
 use super::*;
 use crate::escape_text;
+use crate::model::clause_stage::{MAX_CLAUSE_BYTES, MAX_CLAUSE_EDGES, MAX_CLAUSE_NODES};
 use crate::model::graph::{
     DocState, Edge, EdgeKind, Node, NodeKind, Provenance, Scope, Span, SpanSide, TestKind, doc_id,
     finish, provenance_allowed, test_id,
@@ -2652,11 +2653,11 @@ fn find_end_is_linear_on_the_input_that_makes_a_naive_search_quadratic() {
 #[test]
 fn a_list_of_nodes_longer_than_any_model_can_hold_is_refused_by_its_length_alone() {
     // No model has more nodes than twice the cap of a symbol kind, the test nodes
-    // (R82) and the 8 docs of each hunk. The refusal reads the length: no node is
+    // (R82), the clause nodes (M3.1) and the 8 docs of each hunk. The refusal reads the length: no node is
     // counted or decoded first. The model has no JSON reader, so 100,000 nodes are
     // built, not 10 million.
     let f = symbols();
-    let most = 2 * MAX_SYMBOL_NODES + MAX_TEST_NODES + f.m.hunks.len() * 8;
+    let most = 2 * MAX_SYMBOL_NODES + MAX_TEST_NODES + MAX_CLAUSE_NODES + f.m.hunks.len() * 8;
     let mut m = f.m.clone();
     m.nodes = (0..100_000)
         .map(|i| forged_symbol(i, NodeKind::ChangedSymbol, DocState::Modified))
@@ -3381,14 +3382,14 @@ fn a_file_test_node_must_not_be_a_deleted_file() {
 
 #[test]
 fn more_than_20000_test_nodes_are_refused_by_count_before_any_node_is_read() {
-    // No model has more nodes than twice the cap of a symbol kind, the test nodes
-    // and the 8 docs of each hunk: the length alone refuses 100,000 (10 million
+    // No model has more nodes than twice the cap of a symbol kind, the test nodes,
+    // the clause nodes and the 8 docs of each hunk: the length alone refuses 100,000 (10 million
     // would be the same read of one number; the model has no JSON reader, so
     // values are built, not text). At that bound the nodes are counted, and the
     // test nodes are too many: a check that went on to read a node would say
     // another code, as every id here is wrong.
     let f = cover();
-    let most = 2 * MAX_SYMBOL_NODES + MAX_TEST_NODES + f.m.hunks.len() * 8;
+    let most = 2 * MAX_SYMBOL_NODES + MAX_TEST_NODES + MAX_CLAUSE_NODES + f.m.hunks.len() * 8;
     let one = forged_test_node("t/x.rs", TestKind::File);
     let mut m = f.m.clone();
     m.nodes = (0..100_000).map(|_| one.clone()).collect();
@@ -4154,4 +4155,1236 @@ fn a_cycle_cohort_split_in_two_fails_the_recompute() {
     );
     let m = split(&f.m, at, &[&[&a], &[&b]]);
     f.recompute_fails(&m, "cohorts");
+}
+
+// ---- clause nodes and `in_clause` edges (M3.1 Task 51, R99) ----
+//
+// The honest model is the `governance_clauses` scenario: 16 clause nodes, each
+// with one `in_clause` edge from its hunk. Each test forges one rule. The model
+// has no JSON reader, so a forged field is a value of the Rust type. A rule that
+// reads the text of a file (the lines of a span) is `check_graph_bytes`'s; every
+// other rule is `check_clauses`'s or the loop over the edges' in `check_graph`.
+
+use crate::model::clause_stage::{json_len, node_bytes};
+use crate::model::graph::ClauseFields;
+use crate::model::markdown::{BlockKind, Container, MAX_MARKDOWN_SIDE_BYTES};
+
+fn clauses_fx() -> Fx {
+    fx(review_testkit::governance_clauses())
+}
+
+fn cf(n: &mut Node) -> &mut ClauseFields {
+    n.clause.as_mut().expect("a clause node")
+}
+
+fn clause_where(m: &Model, what: &str, pick: impl Fn(&Node, &ClauseFields) -> bool) -> usize {
+    m.nodes
+        .iter()
+        .position(|n| {
+            n.kind == NodeKind::Clause && pick(n, n.clause.as_ref().expect("clause fields"))
+        })
+        .unwrap_or_else(|| panic!("no clause node: {what}"))
+}
+
+/// The removed table row of `AGENTS.md`: old side, line 12, under two headings.
+/// Its hunk is hunk 1 (old line 12, no new lines).
+fn row(m: &Model) -> usize {
+    clause_where(m, "row", |n, c| {
+        n.path == "AGENTS.md" && c.block_kind == BlockKind::TableRow
+    })
+}
+
+/// The added paragraph of `AGENTS.md` under `Releases`: new side, line 19, under
+/// two headings. Its hunk is hunk 2 (new lines 16 to 19).
+fn releases(m: &Model) -> usize {
+    clause_where(m, "releases", |n, c| {
+        n.path == "AGENTS.md"
+            && c.block_kind == BlockKind::Paragraph
+            && c.heading_path.len() == 2
+            && n.state == DocState::Added
+    })
+}
+
+/// The last list item of the added note: file 3, new side, line 5 of 6.
+fn last_item(m: &Model) -> usize {
+    clause_where(m, "last item", |n, c| {
+        n.path == "docs/adr/0102-added.md" && c.span.start == 5
+    })
+}
+
+/// A paragraph of the deleted note: file 2, old side only.
+fn retired(m: &Model) -> usize {
+    clause_where(m, "retired", |n, c| {
+        n.path == "docs/adr/0101-retired.md" && c.span.start == 4
+    })
+}
+
+/// The model with clause node `at` changed, its edges following a new id, and
+/// the nodes and edges sorted. The index of the node in the new model comes too.
+fn retouch_clause(m: &Model, at: usize, change: impl FnOnce(&mut Node)) -> (Model, usize) {
+    let mut m = m.clone();
+    let old = m.nodes[at].id.clone();
+    change(&mut m.nodes[at]);
+    let new = m.nodes[at].id.clone();
+    for e in &mut m.edges {
+        if e.to == old {
+            e.to = new.clone();
+        }
+    }
+    let m = sorted(m);
+    let i = node_by_id(&m, &new);
+    (m, i)
+}
+
+/// The model with the span of clause node `at` and the evidence of its edges
+/// set to `span`.
+fn respan(m: &Model, at: usize, span: Span) -> (Model, usize) {
+    let id = m.nodes[at].id.clone();
+    let mut m = m.clone();
+    cf(&mut m.nodes[at]).span = span;
+    for e in m.edges.iter_mut().filter(|e| e.to == id) {
+        e.evidence = vec![span];
+    }
+    let i = node_by_id(&m, &id);
+    (m, i)
+}
+
+/// Asserts that clause node `at`, changed, is refused by `graph_clause` at that
+/// node with `what`.
+fn node_refused(f: &Fx, at: usize, change: impl FnOnce(&mut Node), what: &str) {
+    let (m, i) = retouch_clause(&f.m, at, change);
+    let got = f.fails(&m, "graph_clause");
+    says(got, "graph_clause", &format!("node {i}: {what}"));
+}
+
+/// The model with the `in_clause` edge into `to` changed and sorted, and the
+/// index of that edge in it.
+fn retouch_edge(m: &Model, to: &str, change: impl FnOnce(&mut Edge)) -> (Model, usize) {
+    let mut m = m.clone();
+    let at = m
+        .edges
+        .iter()
+        .position(|e| e.kind == EdgeKind::InClause && e.to == to)
+        .expect("an in_clause edge");
+    change(&mut m.edges[at]);
+    let (from, to) = (m.edges[at].from.clone(), m.edges[at].to.clone());
+    let m = sorted(m);
+    let at = m
+        .edges
+        .iter()
+        .position(|e| e.kind == EdgeKind::InClause && e.from == from && e.to == to)
+        .expect("the edge is still there");
+    (m, at)
+}
+
+/// Asserts that the `in_clause` edge into clause node `at`, changed, is refused
+/// with `code` and `what` (the text after the code, in the parentheses).
+fn edge_refused(f: &Fx, at: usize, change: impl FnOnce(&mut Edge), code: &str, what: &str) {
+    let to = f.m.nodes[at].id.clone();
+    let (m, e) = retouch_edge(&f.m, &to, change);
+    let got = f.fails(&m, code);
+    says(got, code, &what.replace("{e}", &e.to_string()));
+}
+
+fn hunk_at(m: &Model, i: usize) -> String {
+    m.hunks[i].id.clone()
+}
+
+fn clause_counts(m: &Model) -> (usize, usize) {
+    (
+        m.nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::Clause)
+            .count(),
+        m.edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::InClause)
+            .count(),
+    )
+}
+
+fn clause_bytes(m: &Model) -> usize {
+    m.nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Clause)
+        .map(node_bytes)
+        .sum()
+}
+
+/// The model passes the checks that do not rebuild it, and fails the rebuild in
+/// `part`: the check cannot know the forged value is wrong, the recompute does.
+fn only_the_recompute_knows(f: &Fx, m: &Model, part: &str) {
+    f.recompute_fails(m, part);
+}
+
+#[test]
+fn the_clause_fixture_has_the_shapes_the_tests_below_rely_on() {
+    let f = clauses_fx();
+    let m = &f.m;
+    assert_eq!(clause_counts(m), (16, 16));
+    let h = |i: usize| {
+        let h = &m.hunks[i];
+        (h.file, h.old_start, h.old_len, h.new_start, h.new_len)
+    };
+    assert_eq!(h(0), (0, 2, 1, 2, 1));
+    assert_eq!(h(1), (0, 12, 1, 12, 0));
+    assert_eq!(h(2), (0, 17, 0, 16, 4));
+    assert_eq!(h(5), (3, 0, 0, 0, 6));
+    let span = |at: usize| m.nodes[at].clause.as_ref().expect("fields").span;
+    assert_eq!(
+        span(row(m)),
+        Span {
+            file: 0,
+            side: SpanSide::Old,
+            start: 12,
+            len: 1
+        }
+    );
+    assert_eq!(
+        span(releases(m)),
+        Span {
+            file: 0,
+            side: SpanSide::New,
+            start: 19,
+            len: 1
+        }
+    );
+    assert_eq!(span(last_item(m)).file, 3);
+    assert_eq!(span(retired(m)).file, 2);
+    assert_eq!(
+        m.nodes[row(m)].clause.as_ref().unwrap().heading_path.len(),
+        2
+    );
+    assert_eq!(
+        m.nodes[releases(m)].clause.as_ref().unwrap().heading_path,
+        ["Working rules", "Releases"]
+    );
+    assert!(m.files[2].new_path_bytes_hex.is_none(), "a deleted file");
+    assert_eq!(m.files[6].new_path.as_deref(), Some("docs/guide.md"));
+    assert_eq!(
+        m.files[5].new_path.as_deref(),
+        Some("docs/adr/0104-data.txt")
+    );
+}
+
+// ---- the honest models ----
+
+#[test]
+fn the_honest_clause_models_pass_the_whole_check() {
+    let f = clauses_fx();
+    f.passes(&f.m);
+}
+
+#[test]
+fn a_clause_that_spans_two_hunks_has_two_edges_and_passes() {
+    let block = |a: &str, e: &str| {
+        format!("# Notes\n\n```\n{a}\nline b\nline c\nline d\n{e}\n```\n").into_bytes()
+    };
+    let mut repo = RepoBuilder::new();
+    repo.write("docs/adr/0500-block.md", &block("line a", "line e"));
+    let base = repo.commit("base");
+    repo.write("docs/adr/0500-block.md", &block("line A", "line E"));
+    let head = repo.commit("head");
+    let f = fx(Scenario { repo, base, head });
+    assert_eq!(clause_counts(&f.m), (2, 4));
+    f.passes(&f.m);
+}
+
+// ---- counts: before any node or edge is read ----
+
+#[test]
+fn more_clause_nodes_than_the_cap_are_refused_by_count_before_any_node_is_read() {
+    // Every id here is wrong and no edge uses a node: a check that read a node
+    // first, or that compared the nodes with the edges first, would say another
+    // code.
+    let f = clauses_fx();
+    let one = f.m.nodes[releases(&f.m)].clone();
+    let mut m = f.m.clone();
+    m.nodes = (0..=MAX_CLAUSE_NODES)
+        .map(|i| Node {
+            id: format!("{i:064x}"),
+            ..one.clone()
+        })
+        .collect();
+    let got = f.fails(&m, "graph_clause");
+    says(
+        got,
+        "graph_clause",
+        &format!(
+            "{} clause nodes, at most {MAX_CLAUSE_NODES}",
+            MAX_CLAUSE_NODES + 1
+        ),
+    );
+    // At the cap the nodes are not too many: the count is not what refuses them.
+    m.nodes.truncate(MAX_CLAUSE_NODES);
+    let got = message(f.independent(&m, &Options::default()));
+    assert!(!got.contains("clause nodes, at most"), "{got}");
+}
+
+#[test]
+fn more_in_clause_edges_than_the_cap_are_refused_by_count_before_any_edge_is_read() {
+    let f = clauses_fx();
+    let mut m = f.m.clone();
+    let others = m
+        .edges
+        .iter()
+        .filter(|e| e.kind != EdgeKind::InClause)
+        .count();
+    let one = m.edges[kind_at(&m, EdgeKind::InClause)].clone();
+    // The same edge over and over: a check that read an edge would find the
+    // order, not the count.
+    m.edges.retain(|e| e.kind != EdgeKind::InClause);
+    m.edges.extend((0..=MAX_CLAUSE_EDGES).map(|_| one.clone()));
+    m.edges.sort();
+    assert_eq!(m.edges.len(), others + MAX_CLAUSE_EDGES + 1);
+    let got = f.fails(&m, "graph_clause");
+    says(
+        got,
+        "graph_clause",
+        &format!(
+            "{} in_clause edges, at most {MAX_CLAUSE_EDGES}",
+            MAX_CLAUSE_EDGES + 1
+        ),
+    );
+    m.edges.pop();
+    let got = message(f.independent(&m, &Options::default()));
+    assert!(!got.contains("in_clause edges, at most"), "{got}");
+}
+
+#[test]
+fn the_bytes_of_the_clause_nodes_are_bounded_by_their_length_before_any_hex_is_decoded() {
+    let f = clauses_fx();
+    let at = releases(&f.m);
+    let total = clause_bytes(&f.m);
+    let said = |n: usize| format!("{n} bytes of paths and headings, at most {MAX_CLAUSE_BYTES}");
+    // 10 MiB of digits in one field, in each of the four strings a node repeats.
+    // A check that decoded one would say `path_bytes_hex` or `path` instead.
+    let huge = "a".repeat(10 << 20);
+    for which in 0..4 {
+        let mut m = f.m.clone();
+        let n = &mut m.nodes[at];
+        match which {
+            0 => n.path_bytes_hex = huge.clone(),
+            1 => n.path = huge.clone(),
+            2 => cf(n).heading_path = vec![huge.clone()],
+            _ => cf(n).heading_path_hex = vec![huge.clone()],
+        }
+        let got = f.fails(&m, "graph_clause");
+        says(got, "graph_clause", &said(clause_bytes(&m)));
+    }
+    // Exactly the budget is not too many: another check refuses the node, and
+    // one byte more is the budget's.
+    let pad = MAX_CLAUSE_BYTES - (total - json_len(&f.m.nodes[at].path));
+    let mut m = f.m.clone();
+    m.nodes[at].path = "x".repeat(pad);
+    assert_eq!(clause_bytes(&m), MAX_CLAUSE_BYTES);
+    let got = message(f.independent(&m, &Options::default()));
+    assert!(!got.contains("bytes of paths"), "{got}");
+    m.nodes[at].path = "x".repeat(pad + 1);
+    let got = f.fails(&m, "graph_clause");
+    says(got, "graph_clause", &said(MAX_CLAUSE_BYTES + 1));
+}
+
+#[test]
+fn a_backslash_and_a_quote_count_two_bytes_of_the_budget() {
+    let f = clauses_fx();
+    let at = releases(&f.m);
+    let total = clause_bytes(&f.m);
+    let pad = MAX_CLAUSE_BYTES - (total - json_len(&f.m.nodes[at].path));
+    // Half as many characters that take two bytes each: exactly the budget.
+    let mut m = f.m.clone();
+    m.nodes[at].path = "\\".repeat(pad / 2);
+    if pad % 2 == 1 {
+        m.nodes[at].path.push('x');
+    }
+    assert_eq!(clause_bytes(&m), MAX_CLAUSE_BYTES);
+    m.nodes[at].path.push('x');
+    let got = f.fails(&m, "graph_clause");
+    says(
+        got,
+        "graph_clause",
+        &format!(
+            "{} bytes of paths and headings, at most {MAX_CLAUSE_BYTES}",
+            MAX_CLAUSE_BYTES + 1
+        ),
+    );
+}
+
+#[test]
+fn the_node_list_bound_admits_the_most_clause_nodes_the_stage_makes() {
+    // 20,000 clause nodes, each with its edge, are an honest size: the length
+    // bound on the whole list leaves room for them. Every clone has its own id
+    // and the span of the original, so only the recompute could refuse them.
+    let f = clauses_fx();
+    let at = releases(&f.m);
+    let (one, from) = (f.m.nodes[at].clone(), hunk_at(&f.m, 2));
+    let mut m = f.m.clone();
+    for i in 0..MAX_CLAUSE_NODES - 16 {
+        let id = format!("{:064x}", i + 1);
+        m.nodes.push(Node {
+            id: id.clone(),
+            ..one.clone()
+        });
+        m.edges.push(
+            Edge::new(
+                EdgeKind::InClause,
+                from.clone(),
+                id,
+                Provenance::Deterministic,
+                vec![one.clone().clause.expect("fields").span],
+                1,
+                None,
+            )
+            .expect("an edge"),
+        );
+    }
+    let m = sorted(m);
+    assert_eq!(clause_counts(&m).0, MAX_CLAUSE_NODES);
+    f.independent(&m, &Options::default())
+        .unwrap_or_else(|e| panic!("20,000 clause nodes: {e}"));
+}
+
+#[test]
+fn the_clause_codes_of_incomplete_are_known_and_a_forged_one_fails_the_recompute() {
+    let f = clauses_fx();
+    for codes in [
+        &["clause_nodes"][..],
+        &["clause_edges"],
+        &["clause_bytes"],
+        &["clause_bytes", "clause_edges", "clause_nodes"],
+    ] {
+        let mut m = f.m.clone();
+        m.graph.incomplete = codes.iter().map(|c| (*c).to_owned()).collect();
+        only_the_recompute_knows(&f, &m, "graph");
+    }
+}
+
+// ---- graph_clause: the fields of a node ----
+
+#[test]
+fn a_clause_node_needs_its_clause_fields_and_no_symbol_fields() {
+    let f = clauses_fx();
+    node_refused(&f, releases(&f.m), |n| n.clause = None, "clause fields");
+    node_refused(
+        &f,
+        releases(&f.m),
+        |n| n.symbol = forged_symbol(0, NodeKind::ChangedSymbol, DocState::Added).symbol,
+        "clause fields",
+    );
+}
+
+#[test]
+fn a_clause_node_that_no_edge_uses_is_graph_clause() {
+    // The edge of the node is gone and a spare edge keeps the counts level, so
+    // the refusal is the rule of the node and not the count of nodes and edges.
+    let f = clauses_fx();
+    let (at, other) = (row(&f.m), releases(&f.m));
+    let id = f.m.nodes[at].id.clone();
+    let mut m = f.m.clone();
+    m.edges
+        .retain(|e| !(e.kind == EdgeKind::InClause && e.to == id));
+    let spare = Edge::new(
+        EdgeKind::InClause,
+        hunk_at(&m, 0),
+        m.nodes[other].id.clone(),
+        Provenance::Deterministic,
+        vec![m.nodes[other].clause.as_ref().expect("fields").span],
+        1,
+        None,
+    )
+    .expect("an edge");
+    m.edges.push(spare);
+    let m = sorted(m);
+    let got = f.fails(&m, "graph_clause");
+    says(
+        got,
+        "graph_clause",
+        &format!("node {}: no edge", node_by_id(&m, &id)),
+    );
+}
+
+#[test]
+fn a_clause_id_is_64_lowercase_hex_digits() {
+    let f = clauses_fx();
+    let id = f.m.nodes[releases(&f.m)].id.clone();
+    for bad in [
+        id[..63].to_owned(),
+        format!("{id}0"),
+        id.to_uppercase(),
+        format!("g{}", &id[1..]),
+        String::new(),
+    ] {
+        node_refused(&f, releases(&f.m), |n| n.id = bad.clone(), "id");
+    }
+}
+
+#[test]
+fn the_state_of_a_clause_follows_its_side() {
+    let f = clauses_fx();
+    // An added clause is on the new side and a removed one on the old.
+    for state in [
+        DocState::Removed,
+        DocState::Modified,
+        DocState::Deleted,
+        DocState::Unchanged,
+    ] {
+        node_refused(&f, releases(&f.m), |n| n.state = state, "state");
+    }
+    for state in [
+        DocState::Added,
+        DocState::Modified,
+        DocState::Deleted,
+        DocState::Unchanged,
+    ] {
+        node_refused(&f, row(&f.m), |n| n.state = state, "state");
+    }
+}
+
+#[test]
+fn the_side_of_a_clause_is_the_side_of_its_span() {
+    let f = clauses_fx();
+    node_refused(&f, releases(&f.m), |n| cf(n).side = SpanSide::Old, "side");
+    node_refused(&f, row(&f.m), |n| cf(n).side = SpanSide::New, "side");
+    node_refused(
+        &f,
+        releases(&f.m),
+        |n| cf(n).span.side = SpanSide::Old,
+        "side",
+    );
+}
+
+#[test]
+fn the_byte_range_of_a_clause_cannot_overflow() {
+    let f = clauses_fx();
+    node_refused(
+        &f,
+        releases(&f.m),
+        |n| {
+            cf(n).byte_start = usize::MAX;
+            cf(n).byte_len = 1;
+        },
+        "byte range",
+    );
+    node_refused(
+        &f,
+        releases(&f.m),
+        |n| {
+            cf(n).byte_start = 1;
+            cf(n).byte_len = usize::MAX;
+        },
+        "byte range",
+    );
+}
+
+#[test]
+fn the_path_hex_of_a_clause_is_lowercase_hex_and_bounded_before_it_is_decoded() {
+    let f = clauses_fx();
+    let at = releases(&f.m);
+    let good = f.m.nodes[at].path_bytes_hex.clone();
+    let cases = [
+        good.to_uppercase(),
+        format!("{good}0"),
+        "zz".to_owned(),
+        String::new(),
+        // 4,097 bytes of path: one past `MAX_PATH_BYTES`, the bound of the hex.
+        "61".repeat(2 * 4096 / 2 + 1),
+        // A megabyte of digits, under the 8 MiB the byte budget allows: only the
+        // bound on the field refuses it, and a check that decoded first would
+        // say `path`.
+        "a".repeat(1 << 20),
+    ];
+    for bad in cases {
+        node_refused(&f, at, |n| n.path_bytes_hex = bad.clone(), "path_bytes_hex");
+    }
+}
+
+#[test]
+fn the_path_text_of_a_clause_is_the_escape_of_its_bytes() {
+    let f = clauses_fx();
+    let at = releases(&f.m);
+    for bad in ["AGENTS.mdx", "agents.md", "AGENTS.md\n", ""] {
+        node_refused(&f, at, |n| n.path = bad.to_owned(), "path");
+    }
+    // A path that is exactly at the longest the engine keeps (4,096 bytes) passes
+    // the field checks and is refused by the file it names.
+    let long = "a".repeat(4096);
+    node_refused(
+        &f,
+        at,
+        |n| {
+            n.path = long.clone();
+            n.path_bytes_hex = hex(long.as_bytes());
+        },
+        "span path",
+    );
+}
+
+#[test]
+fn a_clause_has_as_many_heading_texts_as_heading_sources() {
+    let f = clauses_fx();
+    node_refused(
+        &f,
+        releases(&f.m),
+        |n| {
+            cf(n).heading_path_hex.pop();
+        },
+        "heading_path and heading_path_hex differ in length",
+    );
+    node_refused(
+        &f,
+        releases(&f.m),
+        |n| {
+            cf(n).heading_path.pop();
+        },
+        "heading_path and heading_path_hex differ in length",
+    );
+}
+
+#[test]
+fn a_clause_has_at_most_six_headings_counted_before_any_is_read() {
+    let f = clauses_fx();
+    let at = releases(&f.m);
+    // Seven entries, and the seventh is not hex at all: the count comes first.
+    node_refused(
+        &f,
+        at,
+        |n| {
+            let c = cf(n);
+            for _ in 0..5 {
+                c.heading_path.push("zz".to_owned());
+                c.heading_path_hex.push("zz".to_owned());
+            }
+        },
+        "7 headings, at most 6",
+    );
+    // Six are the most the parser keeps, and they are well formed: the recompute
+    // is what finds that the clause has no such headings.
+    let (m, _) = retouch_clause(&f.m, at, |n| {
+        let c = cf(n);
+        while c.heading_path.len() < 6 {
+            c.heading_path.push("Deep".to_owned());
+            c.heading_path_hex.push(hex(b"Deep"));
+        }
+    });
+    only_the_recompute_knows(&f, &m, "nodes");
+}
+
+#[test]
+fn a_heading_entry_is_lowercase_hex_of_at_most_256_bytes_and_bounded_before_it_is_decoded() {
+    let f = clauses_fx();
+    let at = releases(&f.m);
+    let cases = [
+        hex(b"Releases").to_uppercase(),
+        format!("{}0", hex(b"Releases")),
+        "zz".to_owned(),
+        // Not UTF-8: the text of a heading is a `str`.
+        "ff".to_owned(),
+        // 257 bytes.
+        "61".repeat(257),
+        "a".repeat(1 << 20),
+    ];
+    for bad in cases {
+        node_refused(
+            &f,
+            at,
+            |n| cf(n).heading_path_hex[1] = bad.clone(),
+            "heading_path_hex 1",
+        );
+    }
+    // 256 bytes is the most the stage keeps: it passes the checks of the node.
+    let (m, _) = retouch_clause(&f.m, at, |n| {
+        cf(n).heading_path[1] = "a".repeat(256);
+        cf(n).heading_path_hex[1] = "61".repeat(256);
+    });
+    only_the_recompute_knows(&f, &m, "nodes");
+}
+
+#[test]
+fn the_text_of_a_heading_is_the_text_the_stage_shows_for_its_bytes() {
+    let f = clauses_fx();
+    let at = releases(&f.m);
+    for bad in ["Releasez", "releases", "Releases ", "", "Re\nleases"] {
+        node_refused(
+            &f,
+            at,
+            |n| cf(n).heading_path[1] = bad.to_owned(),
+            "heading_path 1",
+        );
+    }
+    // The text of bytes with a control character is the escape, never the raw
+    // character: the escape passes and the raw text does not.
+    node_refused(
+        &f,
+        at,
+        |n| {
+            cf(n).heading_path[0] = "Work\ning".to_owned();
+            cf(n).heading_path_hex[0] = hex(b"Work\ning");
+        },
+        "heading_path 0",
+    );
+    let (m, _) = retouch_clause(&f.m, at, |n| {
+        cf(n).heading_path[0] = escape_text(b"Work\ning");
+        cf(n).heading_path_hex[0] = hex(b"Work\ning");
+    });
+    only_the_recompute_knows(&f, &m, "nodes");
+}
+
+#[test]
+fn heading_cut_is_true_only_where_an_entry_could_have_been_cut() {
+    let f = clauses_fx();
+    let at = releases(&f.m);
+    // Never `false`, and never `true` for headings too short to have been cut at
+    // 256 bytes (a cut on a character boundary leaves at least 253).
+    for bad in [Some(false), Some(true)] {
+        node_refused(&f, at, |n| cf(n).heading_cut = bad, "heading_cut");
+    }
+    let long = |len: usize| {
+        retouch_clause(&f.m, at, |n| {
+            cf(n).heading_path[0] = "a".repeat(len);
+            cf(n).heading_path_hex[0] = "61".repeat(len);
+            cf(n).heading_cut = Some(true);
+        })
+    };
+    let (m, i) = long(252);
+    let got = f.fails(&m, "graph_clause");
+    says(got, "graph_clause", &format!("node {i}: heading_cut"));
+    for len in [253, 256] {
+        let (m, _) = long(len);
+        only_the_recompute_knows(&f, &m, "nodes");
+    }
+}
+
+#[test]
+fn a_clause_has_at_most_as_many_containers_as_a_side_has_bytes() {
+    let f = clauses_fx();
+    let at = releases(&f.m);
+    node_refused(
+        &f,
+        at,
+        |n| cf(n).containers = vec![Container::BlockQuote; MAX_MARKDOWN_SIDE_BYTES + 1],
+        "containers",
+    );
+    let (m, _) = retouch_clause(&f.m, at, |n| {
+        cf(n).containers = vec![Container::BlockQuote; MAX_MARKDOWN_SIDE_BYTES];
+    });
+    only_the_recompute_knows(&f, &m, "nodes");
+}
+
+#[test]
+fn a_text_digest_is_64_lowercase_hex_digits() {
+    let f = clauses_fx();
+    let at = releases(&f.m);
+    let digest = f.m.nodes[at]
+        .clause
+        .as_ref()
+        .expect("fields")
+        .text_digest
+        .clone();
+    for bad in [
+        digest[..63].to_owned(),
+        format!("{digest}0"),
+        digest.to_uppercase(),
+        format!("g{}", &digest[1..]),
+        String::new(),
+    ] {
+        node_refused(&f, at, |n| cf(n).text_digest = bad.clone(), "text_digest");
+    }
+}
+
+// ---- graph_clause: the span of a node ----
+
+#[test]
+fn the_span_of_a_clause_is_in_a_file_of_the_model() {
+    let f = clauses_fx();
+    let files = f.m.files.len();
+    node_refused(&f, releases(&f.m), |n| cf(n).span.file = files, "span file");
+    node_refused(
+        &f,
+        releases(&f.m),
+        |n| cf(n).span.file = usize::MAX,
+        "span file",
+    );
+}
+
+#[test]
+fn the_span_of_a_clause_is_in_the_file_that_has_the_path_of_the_node_on_that_side() {
+    let f = clauses_fx();
+    // Another file of the model, with a path of its own.
+    node_refused(&f, releases(&f.m), |n| cf(n).span.file = 1, "span path");
+    // A node at the path of another file.
+    node_refused(
+        &f,
+        releases(&f.m),
+        |n| {
+            n.path = "docs/adr/0100-example.md".to_owned();
+            n.path_bytes_hex = hex(n.path.as_bytes());
+        },
+        "span path",
+    );
+    // The new side of a deleted file: it has no new path.
+    node_refused(
+        &f,
+        retired(&f.m),
+        |n| {
+            n.state = DocState::Added;
+            let c = cf(n);
+            c.side = SpanSide::New;
+            c.span.side = SpanSide::New;
+        },
+        "span path",
+    );
+}
+
+/// A clause node for the file at `path`, forged to look like the one under
+/// `Releases`, with an edge from the first hunk of the file, over its new lines.
+fn smuggled(f: &Fx, path: &str) -> (Model, usize) {
+    let mut m = f.m.clone();
+    let h = hunk_of(&m, path).clone();
+    let mut n = m.nodes[releases(&m)].clone();
+    n.id = format!("{:064x}", 7);
+    n.path = path.to_owned();
+    n.path_bytes_hex = hex(path.as_bytes());
+    let span = new_span(&h);
+    cf(&mut n).span = span;
+    let e = Edge::new(
+        EdgeKind::InClause,
+        h.id.clone(),
+        n.id.clone(),
+        Provenance::Deterministic,
+        vec![span],
+        1,
+        None,
+    )
+    .expect("an edge");
+    m.nodes.push(n);
+    m.edges.push(e);
+    let m = sorted(m);
+    let i = node_by_id(&m, &format!("{:064x}", 7));
+    (m, i)
+}
+
+#[test]
+fn a_clause_node_in_a_file_that_is_not_governance_is_graph_clause() {
+    // `docs/guide.md` is Markdown of content kind `prose`: the gate of the stage
+    // refuses it, and so must the check.
+    let f = clauses_fx();
+    let (m, i) = smuggled(&f, "docs/guide.md");
+    let got = f.fails(&m, "graph_clause");
+    says(got, "graph_clause", &format!("node {i}: span content kind"));
+}
+
+#[test]
+fn a_clause_node_in_a_governance_file_that_is_not_markdown_is_graph_clause() {
+    let f = clauses_fx();
+    let (m, i) = smuggled(&f, "docs/adr/0104-data.txt");
+    let got = f.fails(&m, "graph_clause");
+    says(got, "graph_clause", &format!("node {i}: span not Markdown"));
+}
+
+#[test]
+fn a_clause_span_has_a_line_and_cannot_overflow() {
+    let f = clauses_fx();
+    node_refused(&f, releases(&f.m), |n| cf(n).span.len = 0, "span len");
+    node_refused(
+        &f,
+        releases(&f.m),
+        |n| {
+            cf(n).span.start = usize::MAX;
+            cf(n).span.len = 2;
+        },
+        "span range",
+    );
+}
+
+// ---- graph_clause: the span against the text ----
+
+#[test]
+fn a_span_that_is_not_the_lines_of_its_bytes_is_graph_clause() {
+    let f = clauses_fx();
+    let what = "span is not the lines of its bytes";
+    let span_of = |m: &Model, at: usize| m.nodes[at].clause.as_ref().expect("fields").span;
+    // A span one line too long, past the end of the file, and one that starts a
+    // line early and still meets its hunk.
+    let last = last_item(&f.m);
+    let mut long = span_of(&f.m, last);
+    long.len = 2;
+    let (m, i) = respan(&f.m, last, long);
+    says(
+        f.fails(&m, "graph_clause"),
+        "graph_clause",
+        &format!("node {i}: {what}"),
+    );
+    let at = row(&f.m);
+    let mut early = span_of(&f.m, at);
+    (early.start, early.len) = (11, 2);
+    let (m, i) = respan(&f.m, at, early);
+    says(
+        f.fails(&m, "graph_clause"),
+        "graph_clause",
+        &format!("node {i}: {what}"),
+    );
+    // The bytes of another line under the same span.
+    let at = releases(&f.m);
+    node_refused(&f, at, |n| cf(n).byte_start = 0, what);
+}
+
+#[test]
+fn the_bytes_of_a_clause_lie_inside_the_file() {
+    let f = clauses_fx();
+    node_refused(
+        &f,
+        releases(&f.m),
+        |n| cf(n).byte_len += 100_000,
+        "bytes past the file",
+    );
+    node_refused(
+        &f,
+        releases(&f.m),
+        |n| cf(n).byte_start += 100_000,
+        "bytes past the file",
+    );
+}
+
+#[test]
+fn a_shift_within_the_line_is_the_recompute_s_to_find() {
+    // The same line, so the lines of the bytes are the span: the check cannot
+    // tell, and the recompute can.
+    let f = clauses_fx();
+    let (m, _) = retouch_clause(&f.m, releases(&f.m), |n| cf(n).byte_start += 1);
+    only_the_recompute_knows(&f, &m, "nodes");
+}
+
+// ---- graph_clause: ids ----
+
+#[test]
+fn a_clause_id_twice_is_graph_order_and_a_clause_id_that_is_a_doc_id_is_refused() {
+    let f = clauses_fx();
+    let mut m = f.m.clone();
+    let dup = m.nodes[releases(&m)].clone();
+    m.nodes.push(dup);
+    m.nodes.sort();
+    f.fails(&m, "graph_order");
+    // A clause node that takes the id of a doc node: the edges that name the id
+    // cannot name both.
+    let doc =
+        f.m.nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::Doc)
+            .expect("a doc");
+    let (m, _) = retouch_clause(&f.m, releases(&f.m), |n| n.id = doc.id.clone());
+    let got = message(f.independent(&m, &Options::default()));
+    assert!(
+        got.starts_with("graph_endpoint (") || got.starts_with("graph_clause ("),
+        "{got}"
+    );
+}
+
+#[test]
+fn unsorted_clause_nodes_are_graph_order() {
+    let f = clauses_fx();
+    let mut m = f.m.clone();
+    let n = m.nodes.len();
+    m.nodes.swap(n - 1, n - 2);
+    f.fails(&m, "graph_order");
+}
+
+// ---- the edges ----
+
+#[test]
+fn an_in_clause_edge_runs_from_a_hunk_to_a_clause_node() {
+    let f = clauses_fx();
+    let at = releases(&f.m);
+    let doc =
+        f.m.nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::Doc)
+            .expect("a doc")
+            .id
+            .clone();
+    let other = f.m.nodes[row(&f.m)].id.clone();
+    let hunk = hunk_at(&f.m, 2);
+    // From a node that is not a hunk, and to a hunk or a node that is not a clause.
+    edge_refused(
+        &f,
+        at,
+        |e| e.from = doc.clone(),
+        "graph_endpoint",
+        "edge {e}: from",
+    );
+    edge_refused(
+        &f,
+        at,
+        |e| e.from = other.clone(),
+        "graph_endpoint",
+        "edge {e}: from",
+    );
+    edge_refused(
+        &f,
+        at,
+        |e| e.from = "f".repeat(64),
+        "graph_endpoint",
+        "edge {e}: from",
+    );
+    edge_refused(
+        &f,
+        at,
+        |e| e.to = hunk.clone(),
+        "graph_endpoint",
+        "edge {e}: to",
+    );
+    edge_refused(
+        &f,
+        at,
+        |e| e.to = doc.clone(),
+        "graph_endpoint",
+        "edge {e}: to",
+    );
+    edge_refused(
+        &f,
+        at,
+        |e| e.scope = Some(Scope::Directory),
+        "graph_endpoint",
+        "edge {e}: scope",
+    );
+}
+
+#[test]
+fn an_in_clause_edge_is_deterministic() {
+    let f = clauses_fx();
+    for p in [Provenance::Approximate, Provenance::Inferred] {
+        edge_refused(
+            &f,
+            releases(&f.m),
+            |e| e.provenance = p,
+            "graph_provenance",
+            "edge {e}",
+        );
+    }
+}
+
+#[test]
+fn the_hunk_of_an_in_clause_edge_is_in_the_file_of_the_clause() {
+    let f = clauses_fx();
+    // Hunk 3 is in `docs/adr/0100-example.md`, hunk 0 is in `AGENTS.md`.
+    let other = hunk_at(&f.m, 3);
+    edge_refused(
+        &f,
+        releases(&f.m),
+        |e| e.from = other.clone(),
+        "graph_clause",
+        "edge {e}: hunk is in another file",
+    );
+}
+
+#[test]
+fn the_range_of_the_hunk_meets_the_span_of_the_clause() {
+    let f = clauses_fx();
+    let miss = "edge {e}: hunk does not meet the clause";
+    // A hunk of the same file, away from the clause: old lines 2 to 3.
+    edge_refused(
+        &f,
+        row(&f.m),
+        |e| e.from = hunk_at(&f.m, 0),
+        "graph_clause",
+        miss,
+    );
+    // On its own side: the new range of hunk 1 is empty, and the clause is on
+    // the new side, in lines it does not hold.
+    edge_refused(
+        &f,
+        releases(&f.m),
+        |e| e.from = hunk_at(&f.m, 1),
+        "graph_clause",
+        miss,
+    );
+}
+
+#[test]
+fn a_hunk_with_no_lines_on_the_side_meets_nothing() {
+    // Hunk 2 inserts at old line 17 and has no old lines. A span over old lines
+    // 16 to 18 holds the point where it inserts, and a range test that did not
+    // read the length as "no lines" would call that a meeting. The span is the
+    // old side of `AGENTS.md`, which has 17 lines, so this checks the rule of
+    // the edge and not the lines of the bytes: the rule of the node would also
+    // refuse the span, so the node's refusal must not come first. It cannot: the
+    // check of the node reads the edges before the text.
+    let f = clauses_fx();
+    let at = row(&f.m);
+    let span = Span {
+        file: 0,
+        side: SpanSide::Old,
+        start: 16,
+        len: 3,
+    };
+    let (m, _) = respan(&f.m, at, span);
+    let to = m.nodes[at].id.clone();
+    let (m, e) = retouch_edge(&m, &to, |e| e.from = hunk_at(&f.m, 2));
+    let got = message(f.independent(&m, &Options::default()));
+    says(
+        got,
+        "graph_clause",
+        &format!("edge {e}: hunk does not meet the clause"),
+    );
+}
+
+#[test]
+fn an_in_clause_edge_shows_the_one_span_of_its_clause_and_a_total_of_one() {
+    let f = clauses_fx();
+    let at = releases(&f.m);
+    let own = f.m.nodes[at].clause.as_ref().expect("fields").span;
+    let shifted = Span {
+        start: own.start + 1,
+        ..own
+    };
+    let other_side = Span {
+        side: SpanSide::Old,
+        ..own
+    };
+    let other_file = Span { file: 1, ..own };
+    let bad_edges: [(&str, Box<dyn Fn(&mut Edge)>); 7] = [
+        ("two spans", Box::new(move |e| e.evidence = vec![own, own])),
+        ("no span", Box::new(|e| e.evidence = Vec::new())),
+        ("total 2", Box::new(|e| e.evidence_total = 2)),
+        ("total 0", Box::new(|e| e.evidence_total = 0)),
+        ("shifted", Box::new(move |e| e.evidence = vec![shifted])),
+        (
+            "other side",
+            Box::new(move |e| e.evidence = vec![other_side]),
+        ),
+        (
+            "other file",
+            Box::new(move |e| e.evidence = vec![other_file]),
+        ),
+    ];
+    for (name, change) in bad_edges {
+        let to = f.m.nodes[at].id.clone();
+        let (m, e) = retouch_edge(&f.m, &to, change);
+        let got = f.fails(&m, "graph_clause");
+        assert_eq!(got, format!("graph_clause (edge {e}: evidence)"), "{name}");
+    }
+}
+
+#[test]
+fn a_repeated_in_clause_edge_and_edges_out_of_order_are_graph_order() {
+    let f = clauses_fx();
+    let k = kind_at(&f.m, EdgeKind::InClause);
+    let mut m = f.m.clone();
+    let dup = m.edges[k].clone();
+    m.edges.insert(k, dup);
+    f.fails(&m, "graph_order");
+    let mut m = f.m.clone();
+    m.edges.swap(k, k + 1);
+    f.fails(&m, "graph_order");
+}
+
+// ---- what the recompute alone catches ----
+
+#[test]
+fn a_forged_clause_id_fails_the_recompute() {
+    let f = clauses_fx();
+    let (m, _) = retouch_clause(&f.m, releases(&f.m), |n| n.id = format!("{:064x}", 9));
+    only_the_recompute_knows(&f, &m, "nodes");
+}
+
+#[test]
+fn a_forged_digest_kind_container_or_heading_that_fits_its_rules_fails_the_recompute() {
+    let f = clauses_fx();
+    let at = releases(&f.m);
+    let forgeries: [(&str, Box<dyn Fn(&mut Node)>); 5] = [
+        ("digest", Box::new(|n| cf(n).text_digest = "0".repeat(64))),
+        (
+            "block kind",
+            Box::new(|n| cf(n).block_kind = BlockKind::CodeBlock),
+        ),
+        (
+            "containers",
+            Box::new(|n| cf(n).containers = vec![Container::ListItem]),
+        ),
+        (
+            "heading",
+            Box::new(|n| {
+                cf(n).heading_path[1] = "Releasez".to_owned();
+                cf(n).heading_path_hex[1] = hex(b"Releasez");
+            }),
+        ),
+        (
+            "one heading fewer",
+            Box::new(|n| {
+                cf(n).heading_path.pop();
+                cf(n).heading_path_hex.pop();
+            }),
+        ),
+    ];
+    for (name, change) in forgeries {
+        let (m, _) = retouch_clause(&f.m, at, change);
+        f.independent(&m, &Options::default())
+            .unwrap_or_else(|e| panic!("{name}: independent_checks: {e}"));
+        only_the_recompute_knows(&f, &m, "nodes");
+    }
+}
+
+#[test]
+fn a_clause_node_that_is_left_out_fails_the_recompute() {
+    let f = clauses_fx();
+    let at = row(&f.m);
+    let id = f.m.nodes[at].id.clone();
+    let mut m = f.m.clone();
+    m.nodes.remove(at);
+    m.edges
+        .retain(|e| !(e.kind == EdgeKind::InClause && e.to == id));
+    only_the_recompute_knows(&f, &m, "nodes");
+}
+
+#[test]
+fn an_extra_clause_node_with_its_edge_fails_the_recompute() {
+    let f = clauses_fx();
+    let at = releases(&f.m);
+    let one = f.m.nodes[at].clone();
+    let mut m = f.m.clone();
+    let id = format!("{:064x}", 5);
+    m.nodes.push(Node {
+        id: id.clone(),
+        ..one
+    });
+    m.edges.push(
+        Edge::new(
+            EdgeKind::InClause,
+            hunk_at(&m, 2),
+            id,
+            Provenance::Deterministic,
+            vec![m.nodes[at].clause.as_ref().expect("fields").span],
+            1,
+            None,
+        )
+        .expect("an edge"),
+    );
+    let m = sorted(m);
+    only_the_recompute_knows(&f, &m, "nodes");
+}
+
+#[test]
+fn an_in_clause_edge_left_out_of_a_two_hunk_clause_fails_the_recompute() {
+    let block = |a: &str, e: &str| {
+        format!("# Notes\n\n```\n{a}\nline b\nline c\nline d\n{e}\n```\n").into_bytes()
+    };
+    let mut repo = RepoBuilder::new();
+    repo.write("docs/adr/0500-block.md", &block("line a", "line e"));
+    let base = repo.commit("base");
+    repo.write("docs/adr/0500-block.md", &block("line A", "line E"));
+    let head = repo.commit("head");
+    let f = fx(Scenario { repo, base, head });
+    // Drop one of the two edges of the code block: the model that is left is
+    // well formed (the node keeps an edge) and not what the engine builds.
+    let at = clause_where(&f.m, "code block", |n, c| {
+        c.block_kind == BlockKind::CodeBlock && n.state == DocState::Added
+    });
+    let id = f.m.nodes[at].id.clone();
+    let mut m = f.m.clone();
+    let k = m
+        .edges
+        .iter()
+        .position(|e| e.kind == EdgeKind::InClause && e.to == id)
+        .expect("an edge");
+    m.edges.remove(k);
+    only_the_recompute_knows(&f, &m, "edges");
 }
