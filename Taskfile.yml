@@ -26,6 +26,11 @@ tasks:
 
   test:
     desc: Run all tests
+    # Four test threads, the count of a hosted runner, on every machine. On a
+    # ten-core laptop the default runs ten heavy debug tests at once, and the
+    # time-limited scale tests (#14) then miss their limit by load alone (#156).
+    env:
+      RUST_TEST_THREADS: "4"
     cmds:
       - cargo test --workspace
 
