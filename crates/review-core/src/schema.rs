@@ -45,8 +45,8 @@ mod tests {
     use crate::Tier;
     use crate::model::classify::Flag;
     use crate::model::graph::{
-        BlockKind, Container, DocState, Edge, EdgeKind, Node, NodeKind, Provenance, Scope, Span,
-        SpanSide, SymKind, SymbolFields,
+        BlockKind, ClauseFields, Container, DocState, Edge, EdgeKind, Node, NodeKind, Provenance,
+        Scope, Span, SpanSide, SymKind, SymbolFields,
     };
     use crate::model::language::Language;
     use crate::model::{ChangeKind, Config, ContentKind, Reason};
@@ -259,5 +259,169 @@ mod tests {
             len: 3,
         });
         valid_for("Node", &node);
+    }
+
+    fn clause_node(state: DocState, cut: Option<bool>) -> Node {
+        let side = if state == DocState::Removed {
+            SpanSide::Old
+        } else {
+            SpanSide::New
+        };
+        Node {
+            kind: NodeKind::Clause,
+            id: "d".repeat(64),
+            path: "docs/adr/0100-example.md".to_owned(),
+            path_bytes_hex: "646f63732f6164722f303130302d6578616d706c652e6d64".to_owned(),
+            state,
+            symbol: None,
+            clause: Some(ClauseFields {
+                side,
+                block_kind: BlockKind::TableRow,
+                containers: vec![Container::BlockQuote, Container::ListItem],
+                heading_path: vec!["Status".to_owned()],
+                heading_path_hex: vec!["537461747573".to_owned()],
+                heading_cut: cut,
+                text_digest: "e".repeat(64),
+                span: Span {
+                    file: 0,
+                    side,
+                    start: 3,
+                    len: 2,
+                },
+                byte_start: 12,
+                byte_len: 30,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_clause_node_of_each_state_is_allowed() {
+        valid_for("Node", &clause_node(DocState::Added, None));
+        valid_for("Node", &clause_node(DocState::Removed, Some(true)));
+    }
+
+    #[test]
+    fn a_clause_node_writes_its_fields_in_order_and_heading_cut_only_when_set() {
+        let keys = |node: &Node| -> Vec<String> {
+            serde_json::to_value(node)
+                .expect("serializes")
+                .as_object()
+                .expect("an object")
+                .keys()
+                .cloned()
+                .collect()
+        };
+        let mut want = vec![
+            "kind",
+            "id",
+            "path",
+            "path_bytes_hex",
+            "state",
+            "side",
+            "block_kind",
+            "containers",
+            "heading_path",
+            "heading_path_hex",
+            "text_digest",
+            "span",
+            "byte_start",
+            "byte_len",
+        ];
+        // serde_json keeps keys sorted, so compare as sets of names.
+        let mut got = keys(&clause_node(DocState::Added, None));
+        got.sort();
+        want.sort_unstable();
+        assert_eq!(got, want);
+        let mut got = keys(&clause_node(DocState::Added, Some(true)));
+        got.sort();
+        want.push("heading_cut");
+        want.sort_unstable();
+        assert_eq!(got, want);
+        // The text order of the JSON is the order of the fields.
+        let text = serde_json::to_string(&clause_node(DocState::Added, Some(true))).expect("json");
+        let order = [
+            "\"kind\"",
+            "\"id\"",
+            "\"path\"",
+            "\"path_bytes_hex\"",
+            "\"state\"",
+            "\"side\"",
+            "\"block_kind\"",
+            "\"containers\"",
+            "\"heading_path\"",
+            "\"heading_path_hex\"",
+            "\"heading_cut\"",
+            "\"text_digest\"",
+            "\"span\"",
+            "\"byte_start\"",
+            "\"byte_len\"",
+        ];
+        let at: Vec<usize> = order
+            .iter()
+            .map(|k| text.find(k).unwrap_or_else(|| panic!("no {k} in {text}")))
+            .collect();
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "{text}");
+    }
+
+    #[test]
+    fn an_in_clause_edge_is_allowed_and_takes_only_the_deterministic_provenance() {
+        let span = Span {
+            file: 0,
+            side: SpanSide::New,
+            start: 3,
+            len: 2,
+        };
+        let make = |p| {
+            Edge::new(
+                EdgeKind::InClause,
+                "a".repeat(64),
+                "b".repeat(64),
+                p,
+                vec![span],
+                1,
+                None,
+            )
+        };
+        let edge = make(Provenance::Deterministic).expect("a deterministic in_clause edge");
+        valid_for("Edge", &edge);
+        assert!(make(Provenance::Approximate).is_none());
+        assert!(make(Provenance::Inferred).is_none());
+        // `in_clause` takes no scope.
+        assert!(
+            Edge::new(
+                EdgeKind::InClause,
+                "a".repeat(64),
+                "b".repeat(64),
+                Provenance::Deterministic,
+                vec![span],
+                1,
+                Some(Scope::Glob),
+            )
+            .is_none()
+        );
+        assert_eq!(
+            serde_json::to_value(EdgeKind::InClause).expect("json"),
+            json!("in_clause")
+        );
+    }
+
+    #[test]
+    fn the_new_values_have_their_json_names() {
+        assert_eq!(
+            serde_json::to_value(Reason::ClauseBudgetExceeded).expect("json"),
+            json!("clause_budget_exceeded")
+        );
+        assert_eq!(
+            serde_json::to_value(NodeKind::Clause).expect("json"),
+            json!("clause")
+        );
+        assert_eq!(
+            serde_json::to_value(BlockKind::CodeBlock).expect("json"),
+            json!("code_block")
+        );
+        assert_eq!(
+            serde_json::to_value(Container::FootnoteDefinition).expect("json"),
+            json!("footnote_definition")
+        );
     }
 }

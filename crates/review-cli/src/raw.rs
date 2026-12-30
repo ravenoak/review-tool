@@ -1740,4 +1740,31 @@ mod tests {
             assert!(!c.contains("# not analyzed"), "{path}: {c}");
         }
     }
+
+    /// M3.1: `clause_budget_exceeded` is a note too. Each hostile Markdown file
+    /// keeps its plain diff hunks and names its reason on a `# note:` line.
+    #[test]
+    fn the_clause_reasons_are_notes_and_the_files_keep_their_hunks() {
+        let s = review_testkit::hostile_markdown();
+        let opts = Options::default();
+        let model = model_of(&s, &opts);
+        let (text, missing) = render_text(&s, &model, &opts);
+        assert_eq!(missing, 0);
+        let chunk = |path: &str| -> String {
+            let start = text.find(&format!("+++ b/{path}\n")).expect(path);
+            let rest = &text[start..];
+            let end = rest.find("\n--- ").map_or(rest.len(), |i| i + 1);
+            rest[..end].to_owned()
+        };
+        for (path, reason) in [
+            ("docs/adr/0200-too-large.md", "parse_budget_exceeded"),
+            ("docs/adr/0201-table.md", "parse_budget_exceeded"),
+            ("docs/adr/0202-paragraphs.md", "clause_budget_exceeded"),
+        ] {
+            let c = chunk(path);
+            assert!(c.contains(&format!("# note: {reason}\n")), "{path}");
+            assert!(c.contains("@@ "), "{path} keeps its hunks");
+            assert!(!c.contains("# not analyzed"), "{path}");
+        }
+    }
 }

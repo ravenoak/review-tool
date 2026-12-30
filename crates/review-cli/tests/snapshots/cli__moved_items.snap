@@ -3,7 +3,7 @@ source: crates/review-cli/tests/cli.rs
 expression: redact(out.stdout_text())
 ---
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "analyzer_version": "[redacted]",
   "revisions": {
     "base": "449d6f0b73d7db4efb56991e1a9ecab35651f3c4",

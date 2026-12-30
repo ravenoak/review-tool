@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use super::changed::{Changes, FileChanged, HunkRange, MAX_MODEL_LINKS, changed_symbols};
 use super::classify::{Flag, classify_files, finish_config, hunk_flags, with_content_flags};
-use super::clause_stage::{MdFile, Meters as ClauseMeters, clause_graph, is_markdown_path};
+use super::clause_stage::{MdFile, claim_parse_budget, clause_graph, is_markdown_path};
 use super::facts::{self, SideFacts};
 use super::flags::{
     LockBaselineBudget, MAX_LOCK_BASELINE_BYTES, baseline_is_old, empty_baseline_flag,
@@ -1014,13 +1014,25 @@ pub(crate) fn build_model_inner(
             && classified.files[index].content_kind == ContentKind::Governance
             && is_markdown_path(display_path(c))
         {
-            md_files.push(MdFile {
-                file: index,
-                hunk_base: hunks.len(),
-                hunk_len: line_hunks.len(),
-                old: c.old_oid.map(|_| Rc::clone(&old)),
-                new: c.new_oid.map(|_| Rc::clone(&new)),
-            });
+            // The sides are charged to the parse budget here, in file order, as
+            // tree-sitter sides are (R56): a spent budget refuses every later
+            // file, whatever its language.
+            let lens = [c.old_oid.map(|_| old.len()), c.new_oid.map(|_| new.len())];
+            match claim_parse_budget(
+                lens,
+                opts.max_total_parse_bytes,
+                &mut work.parse_used,
+                &mut work.parse_spent,
+            ) {
+                Some(reason) => not_analyzed.push((display_path(c).to_vec(), reason, index)),
+                None => md_files.push(MdFile {
+                    file: index,
+                    hunk_base: hunks.len(),
+                    hunk_len: line_hunks.len(),
+                    old: c.old_oid.map(|_| Rc::clone(&old)),
+                    new: c.new_oid.map(|_| Rc::clone(&new)),
+                }),
+            }
         }
         // The move items of the file (R71), in file order: their hunk numbers
         // become model-wide and their file the index. A file that is not parsed
@@ -1180,19 +1192,9 @@ pub(crate) fn build_model_inner(
         &globs_ok,
     )?;
     edges.extend(found.edges);
-    // The clauses of the changed governance Markdown files (M3.1). Their bytes
-    // are charged to the parse budget the tree-sitter parses share (R56).
-    let clauses = clause_graph(
-        &md_files,
-        &paths,
-        &hunks,
-        &files,
-        opts,
-        ClauseMeters {
-            parse_used: &mut work.parse_used,
-            parse_spent: &mut work.parse_spent,
-        },
-    );
+    // The clauses of the changed governance Markdown files (M3.1), whose sides
+    // were charged to the parse budget in the file loop.
+    let clauses = clause_graph(&md_files, &paths, &hunks, &files, opts);
     for &(file, reason) in &clauses.reasons {
         let path = paths
             .get(file)
