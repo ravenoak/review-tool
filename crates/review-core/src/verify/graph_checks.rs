@@ -688,7 +688,7 @@ pub(super) fn check_clause_kinds(model: &Model) -> Result<(), Error> {
 /// `MAX_HEADING_DEPTH`, each source lowercase hex of at most
 /// `MAX_HEADING_BYTES` bytes (bounded before it is decoded) and valid UTF-8,
 /// and each text the one `shown_heading` makes of the source, which is the text
-/// the stage made it from, unchanged by a second cut. `heading_cut` is `true`
+/// the stage made it from. `heading_cut` is `true`
 /// or absent. The full heading is not in the model, so the check cannot tell a
 /// cut that happened from one that did not: a cut keeps at least
 /// `MAX_HEADING_BYTES - 3` bytes (it steps back over at most three bytes of a
@@ -709,14 +709,15 @@ fn check_headings(c: &ClauseFields) -> Result<(), String> {
     for (j, (text, source)) in texts.iter().zip(sources).enumerate() {
         let hex_bad = || format!("heading_path_hex {j}");
         if source.len() > 2 * MAX_HEADING_BYTES {
-            return Err(hex_bad());
+            return Err(format!("{}: over {MAX_HEADING_BYTES} bytes", hex_bad()));
         }
         let bytes = unhex(source).ok_or_else(hex_bad)?;
         let shown = std::str::from_utf8(&bytes).map_err(|_| hex_bad())?;
+        // At most 256 bytes escape to at most 1,024 (no character escapes to more
+        // than four bytes for each byte it has), so the second cut of
+        // `shown_heading` never takes anything here: the text is the one the stage
+        // made, and the source is the one it kept.
         let made = shown_heading(shown, MAX_HEADING_BYTES, MAX_HEADING_ESCAPED_BYTES);
-        if made.cut {
-            return Err(hex_bad());
-        }
         if *made.text != **text {
             return Err(format!("heading_path {j}"));
         }

@@ -4854,6 +4854,22 @@ fn the_text_of_a_heading_is_the_text_the_stage_shows_for_its_bytes() {
     only_the_recompute_knows(&f, &m, "nodes");
 }
 
+/// The check of a heading does not look for the second cut of `shown_heading`
+/// (at 1,024 escaped bytes), because at most 256 source bytes never reach it. That
+/// holds if no character escapes to more than four bytes for each byte it has.
+#[test]
+fn no_character_escapes_to_more_than_four_bytes_for_each_byte_it_has() {
+    let mut buf = [0u8; 4];
+    for c in '\0'..=char::MAX {
+        let bytes = c.encode_utf8(&mut buf).as_bytes();
+        assert!(
+            escape_text(bytes).len() <= 4 * bytes.len(),
+            "{:x}",
+            c as u32
+        );
+    }
+}
+
 #[test]
 fn heading_cut_is_true_only_where_an_entry_could_have_been_cut() {
     let f = clauses_fx();
