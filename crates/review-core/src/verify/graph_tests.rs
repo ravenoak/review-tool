@@ -7330,6 +7330,27 @@ fn a_modal_range_that_is_empty_or_leaves_its_clause_is_refused() {
 }
 
 #[test]
+fn a_modal_range_that_wraps_at_the_end_of_the_address_space_is_refused() {
+    // A clause that ends at `usize::MAX` (the stage never makes one) and a modal
+    // whose end wraps: `start + len` must be checked, not saturated.
+    let f = wording_fx();
+    let at = nodes_of(&f.m).weak_new;
+    let mut m = f.m.clone();
+    let c = cf(&mut m.nodes[at]);
+    c.byte_start = usize::MAX - 10;
+    c.byte_len = 10;
+    let w = c.wording.as_mut().expect("wording");
+    w.modals[0].start = usize::MAX - 2;
+    w.modals[0].len = 6;
+    let got = message(structural(&m));
+    assert_eq!(got, format!("graph_wording (node {at}: modal 0: range)"));
+    // The same range with a length that does not wrap is inside.
+    let c = cf(&mut m.nodes[at]);
+    c.wording.as_mut().expect("wording").modals[0].len = 2;
+    structural(&m).expect("a range that ends at the end of the clause");
+}
+
+#[test]
 fn modal_words_are_in_byte_order_and_do_not_overlap() {
     let f = wording_fx();
     let at = nodes_of(&f.m).both_new;
