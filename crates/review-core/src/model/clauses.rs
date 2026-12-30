@@ -1341,6 +1341,40 @@ mod tests {
         }
     }
 
+    // ---- ids are pinned -----------------------------------------------------
+
+    /// A document with every kind of heading and block. The digest below is the
+    /// SHA-256 of the ids of both sides, recorded before `heading_key` was added
+    /// to `Clause` (M3.2, Task 52): a field that is not in the id must not move
+    /// an id. A change of the id layout changes this value, and needs ADR 0013.
+    const PINNED: &str = concat!(
+        "---\ntitle: x\n---\n\n",
+        "# Top #\n\nIntro   text.\n\n",
+        "Setext heading\n---\n\nBody one.\n\nBody one.\n\n",
+        "#hashtag\n===\n\n",
+        "## Same\n\nA.\n\n## Same\n\nA.\n\n",
+        "### Deep\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n",
+        "- item\n  - nested\n\n> quoted\n> ## In quote\n\n",
+        "```\ncode\n```\n\n<div>html</div>\n\n[ref]: /x\n",
+    );
+
+    #[test]
+    fn the_ids_of_a_fixed_document_are_pinned() {
+        let mut all = Sha256::new();
+        let items = cut(PINNED).items;
+        assert_eq!(items.len(), 21);
+        for c in &items {
+            for side in [SpanSide::Old, SpanSide::New] {
+                all.update(clause_id(b"docs/p.md", side, c).as_bytes());
+            }
+        }
+        let digest: String = all.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            digest,
+            "cc29443202c5b824668875fbb2ea0c730210cb307bd32840955ed5ac523ab343"
+        );
+    }
+
     // ---- deterministic, and the repo's own documents -----------------------
 
     #[test]
