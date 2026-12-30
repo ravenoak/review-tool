@@ -8,9 +8,13 @@
 //! rules and what a class does not mean.
 //!
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
-use super::lexicon::{ENTRIES, Found, Polarity, find_modals_in, mask};
+use super::lexicon::{
+    CONDITION_WORDS, ENTRIES, Found, Polarity, QUANTIFIER_WORDS, find_modals_in, is_word, mask,
+};
+use super::sentences::code_span_ranges;
 
 /// A class of change in the wording of a clause. A class says where a modal word
 /// moved on the lexicon scale, or that the scope changed. It is no verdict.
@@ -254,8 +258,155 @@ pub(crate) fn judge_pair(base: &str, head: &str, b: &Scan, h: &Scan, work: &mut 
     }
     let mut set = RuleSet::default();
     modal_rules(&b.found, &h.found, work, &mut set);
-    let signals = Vec::new();
+    let mut signals = Vec::new();
+    if set.is_empty() && !b.found.is_empty() && !h.found.is_empty() {
+        signals = scope_rules(base, head, b, h, work, &mut set);
+    }
     judgement(&set, lowest(&[&b.found, &h.found]), signals)
+}
+
+/// The scope words of one side: for each word of the two lists, the byte ranges
+/// of its occurrences in the masked text, in order. A word is a run of the bytes
+/// that `lexicon::is_word` accepts, compared in ASCII lower case. No lexicon
+/// word is a scope word (a test holds this), so the modal ranges need not be
+/// taken out first.
+type Words = BTreeMap<(Rule, &'static str), Vec<Range<usize>>>;
+
+fn scope_words(masked: &[u8], work: &mut u64) -> Words {
+    // The longest scope word is `otherwise`, nine bytes.
+    const LONGEST: usize = 9;
+    let mut words = Words::new();
+    let mut i = 0;
+    while let Some(&c) = masked.get(i) {
+        *work += 1;
+        if !is_word(c) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while masked.get(i).copied().is_some_and(is_word) {
+            *work += 1;
+            i += 1;
+        }
+        let Some(word) = masked.get(start..i) else {
+            continue;
+        };
+        if (2..=LONGEST).contains(&word.len()) {
+            // One look at each of the twenty words.
+            *work += (CONDITION_WORDS.len() + QUANTIFIER_WORDS.len()) as u64;
+            let hit = CONDITION_WORDS
+                .iter()
+                .map(|&w| (Rule::ScopeCondition, w))
+                .chain(QUANTIFIER_WORDS.iter().map(|&w| (Rule::ScopeQuantifier, w)))
+                .find(|(_, w)| w.as_bytes().eq_ignore_ascii_case(word));
+            if let Some(key) = hit {
+                words.entry(key).or_default().push(start..i);
+            }
+        }
+    }
+    words
+}
+
+/// Keep the `cap` ranges with the smallest start in `kept`, in order.
+fn keep_smallest(kept: &mut Vec<Range<usize>>, range: Range<usize>, cap: usize) {
+    let at = kept.partition_point(|r| r.start < range.start);
+    if at < cap {
+        kept.insert(at, range);
+        kept.truncate(cap);
+    }
+}
+
+/// The code spans of `text` (the first `MAX_EXAMINED_SPANS`) whose inner text,
+/// in ASCII lower case, is not a substring of `other` in lower case. A span with
+/// no inner text is skipped. The ranges include the backticks.
+fn missing_spans(text: &str, other: &str, work: &mut u64) -> Vec<Range<usize>> {
+    let mut lowered: Option<String> = None;
+    let mut missing = Vec::new();
+    for span in code_span_ranges(text.as_bytes(), work)
+        .into_iter()
+        .take(MAX_EXAMINED_SPANS)
+    {
+        let Some(slice) = text.get(span.clone()) else {
+            continue;
+        };
+        // Both runs of backticks have the length of the first.
+        let ticks = slice.bytes().take_while(|&c| c == b'`').count();
+        let inner = slice
+            .get(ticks..slice.len().saturating_sub(ticks))
+            .unwrap_or_default();
+        if inner.is_empty() {
+            continue;
+        }
+        let hay = lowered.get_or_insert_with(|| other.to_ascii_lowercase());
+        *work += (hay.len() + inner.len()) as u64;
+        if !hay.contains(inner.to_ascii_lowercase().as_str()) {
+            missing.push(span);
+        }
+    }
+    missing
+}
+
+/// The scope rules of a pair with modal words on both sides and no modal rule:
+/// a condition word or a quantifier word that one side has more often than the
+/// other, and a code span of one side that the other side lacks. Returns the
+/// signals, at most `MAX_SIGNALS`, ordered by rule, side and start.
+fn scope_rules(
+    base: &str,
+    head: &str,
+    b: &Scan,
+    h: &Scan,
+    work: &mut u64,
+    set: &mut RuleSet,
+) -> Vec<Signal> {
+    let (bw, hw) = (scope_words(&b.text, work), scope_words(&h.text, work));
+    // Condition on the base, on the head, then the same for quantifiers.
+    let mut groups: [Vec<Range<usize>>; 4] = Default::default();
+    let keys = bw.keys().chain(hw.keys().filter(|k| !bw.contains_key(*k)));
+    for key in keys {
+        let none = Vec::new();
+        let (on_b, on_h) = (bw.get(key).unwrap_or(&none), hw.get(key).unwrap_or(&none));
+        let (side, more, surplus) = if on_h.len() > on_b.len() {
+            (Side::Head, on_h, on_h.len() - on_b.len())
+        } else if on_b.len() > on_h.len() {
+            (Side::Base, on_b, on_b.len() - on_h.len())
+        } else {
+            continue;
+        };
+        set.add(key.0);
+        let quantifier = if key.0 == Rule::ScopeQuantifier { 2 } else { 0 };
+        let head_side = usize::from(side == Side::Head);
+        if let Some(kept) = groups.get_mut(quantifier + head_side) {
+            // The last `surplus` occurrences.
+            let from = more.len() - surplus;
+            for range in more.get(from..).unwrap_or_default() {
+                *work += 8;
+                keep_smallest(kept, range.clone(), MAX_SIGNALS);
+            }
+        }
+    }
+    let [cond_base, cond_head, quant_base, quant_head] = groups;
+    let ref_base = missing_spans(base, head, work);
+    let ref_head = missing_spans(head, base, work);
+    if !ref_base.is_empty() || !ref_head.is_empty() {
+        set.add(Rule::ScopeReference);
+    }
+    let ordered = [
+        (Rule::ScopeCondition, Side::Base, cond_base),
+        (Rule::ScopeCondition, Side::Head, cond_head),
+        (Rule::ScopeQuantifier, Side::Base, quant_base),
+        (Rule::ScopeQuantifier, Side::Head, quant_head),
+        (Rule::ScopeReference, Side::Base, ref_base),
+        (Rule::ScopeReference, Side::Head, ref_head),
+    ];
+    ordered
+        .into_iter()
+        .flat_map(|(rule, side, ranges)| {
+            ranges
+                .into_iter()
+                .map(move |range| Signal { rule, side, range })
+        })
+        .take(MAX_SIGNALS)
+        .collect()
 }
 
 /// Judge a clause with no partner: `Add` on the head side, `Remove` on the base
