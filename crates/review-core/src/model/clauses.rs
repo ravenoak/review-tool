@@ -51,7 +51,7 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use super::graph::SpanSide;
-use super::markdown::{BlockKind, Chain, MdDoc, line_starts};
+use super::markdown::{BlockKind, Chain, MdDoc, heading_text_span, line_starts};
 use super::sentences::{Rules, split_counted};
 use crate::escape_text;
 
@@ -394,8 +394,15 @@ fn digest_of(s: &str) -> [u8; 32] {
 /// it from the text it already has (M3.2).
 #[allow(dead_code)] // the matcher of Task 52 reads it
 pub(crate) fn heading_key(text: &str, c: &Clause) -> Option<[u8; 32]> {
-    let _ = (text, c);
-    None
+    if c.kind != BlockKind::Heading || c.chain != Chain::NONE {
+        return None;
+    }
+    let source = text.get(c.range.clone())?;
+    // An ATX heading is one line. A setext heading has its underline on a line
+    // of its own, so it has at least two.
+    let setext = source.contains(['\n', '\r']);
+    let span = heading_text_span(source, setext);
+    Some(digest_of(&normalized(source.get(span)?)))
 }
 
 /// The id of a clause: lowercase hex SHA-256 over the domain `cla1`, the path
@@ -1381,6 +1388,11 @@ mod tests {
         );
         // A two line setext heading is one text.
         assert_eq!(keys("two\nlines\n===\n"), [some("two lines")]);
+        // Up to three spaces of indent, before the marks and before the underline.
+        assert_eq!(
+            keys("   # Indented\n\n  Under\n  ---\n"),
+            [some("Indented"), some("Under")]
+        );
         // An empty heading has the digest of the empty text.
         assert_eq!(keys("#\n\nx\n"), [some(""), None]);
     }
