@@ -74,6 +74,18 @@
 //!   nodes and edges or not at all. The `clause_matches` edge is `deterministic`
 //!   when the normalized texts are equal (score 1000) and `approximate` when
 //!   they are not (`Edge::new_match`), with one old span and one new span.
+//! * **Wording** (M3.3). A heading, paragraph or table-row clause that becomes a
+//!   node is read once (`wording::scan`) and gets `wording` when it has a modal
+//!   word or a class (`unit_wording`). The modal words of a node are its own, in
+//!   byte order, at most `MAX_MODALS` (`modals_cut` says more were found; the
+//!   classes read all of them). A clause with no partner is `added` (head) or
+//!   `removed` (base). A matched pair is judged by `judge_pair` on both texts,
+//!   and its classes, rules, confidence and signals go on the head node: the
+//!   base node of the pair keeps its modals. A pair of equal digests has no
+//!   class. A node paired later by the exact pass across files (equal digests)
+//!   loses the class it was made with and keeps its modals. Other block kinds
+//!   have no wording. The scan is counted (`WORDING_STEPS` in tests) and is
+//!   linear in the text of the nodes.
 //! * **Heading text.** `heading_path` is the escaped text of each enclosing
 //!   heading, and `heading_path_hex` is the lowercase hex of the source bytes
 //!   that text was made from: the heading text cut to at most 256 bytes and its
@@ -88,8 +100,10 @@
 //!   (`in_clause` and `clause_matches` together) in a model, and `MAX_CLAUSE_BYTES` (8 MiB) of JSON for the fields of a node that
 //!   grow with its file, its headings and its nesting, summed over all the nodes:
 //!   `path`, `path_bytes_hex`, `heading_path`, `heading_path_hex` and
-//!   `containers` (`node_bytes`; a backslash and a quote count two, and a name
-//!   in `containers` counts its length, its quotes and a comma). At the first
+//!   `containers`, and from M3.3 `wording` (`node_bytes`; a backslash and a quote
+//!   count two, a name in `containers` counts its length, its quotes and a comma,
+//!   and a wording counts `wording_bytes`: 64 and 160 for each modal and signal,
+//!   an estimate). At the first
 //!   unit that would pass one
 //!   the stage stops, reads no more files and says `clause_nodes`, `clause_edges`
 //!   or `clause_bytes` in `graph.incomplete`. A file the stage did not reach has
@@ -98,10 +112,12 @@
 //!   clauses of a file with a path of 4,096 bytes (12 KiB each) 240 MiB, and a
 //!   clause 262,000 quotes deep lists 262,000 names (3.6 MB). The other fields
 //!   of a node are of a fixed size, under 1 KiB for each node, so the JSON of
-//!   all the nodes is at most the budget plus 1 KiB for each node. The cost of a
+//!   all the nodes is at most the budget plus 1 KiB for each node, and the
+//!   wording of a node is at most 64 + 160 * 32 bytes. The cost of a
 //!   node is read before the node is made (`stage_cost`): the path and the
-//!   headings of the side and the clause, and the names of the containers from the
-//!   JSON bytes kept on the chain of the clause, in O(1). The names are copied
+//!   headings of the side and the clause, the names of the containers from the
+//!   JSON bytes kept on the chain of the clause, in O(1), and its wording, which
+//!   the stage reads first. The names are copied
 //!   (`MdDoc::containers`) only for a node that is made, so a clause that the
 //!   budget refuses copies nothing, and no clause costs work in its depth until it
 //!   is a node. The arena of containers is kept with the side (`SideRead::doc`).
@@ -125,12 +141,14 @@ use super::clause_match::{
 use super::clauses::{Clause, ClauseStop, Clauses, clause_id, clauses_of};
 use super::governs::FilePaths;
 use super::graph::{
-    ClauseFields, ClauseMatch, ClauseRelation, ClauseVia, DocState, Edge, EdgeKind, Node, NodeKind,
-    Provenance, Span, SpanSide, Wording, hex,
+    ClauseFields, ClauseMatch, ClauseRelation, ClauseVia, DocState, Edge, EdgeKind, Modal, Node,
+    NodeKind, Provenance, Span, SpanSide, Wording, WordingClass, WordingRule, WordingSignal, hex,
 };
+use super::lexicon::ENTRIES;
 use super::markdown::{
     BlockKind, Container, MAX_MARKDOWN_SIDE_BYTES, MdDoc, MdStop, parse_markdown,
 };
+use super::wording::{Class, Judgement, Rule, Scan, Side, judge_alone, judge_pair, scan};
 use super::{ModelHunk, Reason};
 use crate::escape_text;
 
@@ -153,6 +171,10 @@ pub(crate) const MAX_CLAUSE_EDGES: usize = 50_000;
 /// nodes are made and `graph.incomplete` says `clause_bytes`. The name keeps
 /// `clause_bytes` for the fields it counts, not only the headings.
 pub(crate) const MAX_CLAUSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// The most modal words a node lists. A node that has more says so
+/// (`modals_cut`); its classes are read from all of them.
+pub(crate) const MAX_MODALS: usize = 16;
 
 #[cfg(test)]
 thread_local! {
@@ -203,6 +225,14 @@ fn line_steps(n: usize) {
     let _ = n;
 }
 
+/// Count `n` steps of reading wording.
+fn wording_steps(n: u64) {
+    #[cfg(test)]
+    WORDING_STEPS.with(|c| c.set(c.get().saturating_add(n)));
+    #[cfg(not(test))]
+    let _ = n;
+}
+
 /// The most bytes of headings in a model, or what a test set.
 pub(crate) fn clause_byte_cap() -> usize {
     #[cfg(test)]
@@ -245,8 +275,10 @@ pub(crate) fn containers_bytes(containers: &[Container]) -> usize {
 /// estimate that the stage and the verifier share. Nothing for a node with no
 /// wording.
 pub(crate) fn wording_bytes(w: Option<&Wording>) -> usize {
-    let _ = w;
-    0
+    w.map_or(0, |w| {
+        64usize
+            .saturating_add(160usize.saturating_mul(w.modals.len().saturating_add(w.signals.len())))
+    })
 }
 
 /// What a node writes of the values that grow with its file, its headings and
@@ -721,15 +753,6 @@ pub(crate) fn clause_graph(
                     .fold(usize::from(matched_edge.is_some()), |sum, e| {
                         sum.saturating_add(e.placed.meets.len())
                     });
-                // The cost of each node comes from the chain, in O(1), before
-                // anything is copied: a unit that is refused copies nothing,
-                // however deep it is.
-                // The wording is read before the cost is checked: it is part of
-                // what a node costs. Only a unit that is about to be made is read.
-                let wordings = unit_wording(&ends, matched_edge.is_some());
-                let cost = ends.iter().zip(&wordings).fold(0usize, |sum, (e, w)| {
-                    sum.saturating_add(stage_cost(e.read, e.clause, w.as_ref()))
-                });
                 if out.nodes.len().saturating_add(ends.len()) > node_cap {
                     out.incomplete.push("clause_nodes");
                     break 'files;
@@ -738,6 +761,17 @@ pub(crate) fn clause_graph(
                     out.incomplete.push("clause_edges");
                     break 'files;
                 }
+                // The wording of each node is read before the byte budget is
+                // checked, since it is part of what a node costs (M3.3). Only the
+                // unit that is about to be made is read, and a unit that a cap
+                // refuses ends the stage.
+                let wordings = unit_wording(&ends, matched_edge.is_some());
+                // The cost of each node comes from the chain, in O(1), before
+                // anything is copied: a unit that is refused copies nothing,
+                // however deep it is.
+                let cost = ends.iter().zip(&wordings).fold(0usize, |sum, (e, w)| {
+                    sum.saturating_add(stage_cost(e.read, e.clause, w.as_ref()))
+                });
                 if byte_total.saturating_add(cost) > byte_cap {
                     out.incomplete.push("clause_bytes");
                     break 'files;
@@ -846,6 +880,26 @@ fn pair_across_files(out: &mut ClauseGraph, edge_cap: usize) {
         out.edges.push(edge);
         for k in [b, h] {
             out.nodes[k].state = DocState::Modified;
+            // The nodes were made `removed` and `added`, each with a class. A
+            // pair of equal digests has none (M3.3): what is left is the modal
+            // words of each node.
+            if let Some(fields) = out.nodes[k].clause.as_mut() {
+                clear_classes(fields);
+            }
+        }
+    }
+}
+
+/// Takes the classes, the rules, the confidence and the signals off a node, and
+/// leaves its modal words. A node with no modal word is left with no wording.
+fn clear_classes(f: &mut ClauseFields) {
+    if let Some(w) = f.wording.as_mut() {
+        w.classes.clear();
+        w.rules.clear();
+        w.confidence_milli = None;
+        w.signals.clear();
+        if w.modals.is_empty() {
+            f.wording = None;
         }
     }
 }
@@ -936,9 +990,129 @@ fn stage_cost(read: &SideRead<'_>, clause: &Clause, wording: Option<&Wording>) -
 /// The wording of each node of a unit, in the order of `ends`: the base clause
 /// then the head clause of a pair, or the one clause of a unit that has no
 /// partner.
+///
+/// Only a heading, a paragraph and a table row are read: the other kinds are
+/// code, markup and metadata, which have no wording and an empty scan. A pair
+/// puts its classes, rules, confidence and signals on the head node, and the
+/// base node keeps its modal words only. A pair whose digests are equal has no
+/// class. A clause with no partner is `added` (head side) or `removed` (base
+/// side) when it has a modal word. A node has wording when it has a modal word
+/// or a class.
 fn unit_wording(ends: &[End<'_, '_>], paired: bool) -> Vec<Option<Wording>> {
-    let _ = paired;
-    ends.iter().map(|_| None).collect()
+    let mut steps = 0u64;
+    let texts: Vec<&str> = ends
+        .iter()
+        .map(|e| match e.clause.kind {
+            BlockKind::Heading | BlockKind::Paragraph | BlockKind::TableRow => {
+                e.read.text.get(e.clause.range.clone()).unwrap_or_default()
+            }
+            _ => "",
+        })
+        .collect();
+    let scans: Vec<Scan> = texts.iter().map(|t| scan(t, &mut steps)).collect();
+    let judged: Vec<Judgement> = match (ends, texts.as_slice(), scans.as_slice(), paired) {
+        ([b, h], [bt, ht], [bs, hs], true) => {
+            let head = if b.clause.text_digest == h.clause.text_digest {
+                Judgement::default()
+            } else {
+                judge_pair(bt, ht, bs, hs, &mut steps)
+            };
+            vec![Judgement::default(), head]
+        }
+        _ => ends
+            .iter()
+            .zip(&scans)
+            .map(|(e, sc)| {
+                judge_alone(
+                    sc,
+                    match e.read.side {
+                        SpanSide::Old => Side::Base,
+                        SpanSide::New => Side::Head,
+                    },
+                )
+            })
+            .collect(),
+    };
+    wording_steps(steps);
+    // The byte offset in the file of the start of the clause on each side of a
+    // pair, which the signals of the head node are relative to.
+    let start = |side: Side| match (side, ends) {
+        (Side::Base, [b, _]) => b.clause.range.start,
+        (Side::Head, [_, h]) => h.clause.range.start,
+        _ => 0,
+    };
+    ends.iter()
+        .zip(&scans)
+        .zip(judged)
+        .map(|((e, sc), j)| {
+            let modals: Vec<Modal> = sc
+                .found
+                .iter()
+                .take(MAX_MODALS)
+                .filter_map(|f| {
+                    Some(Modal {
+                        start: e.clause.range.start.saturating_add(f.range.start),
+                        len: f.range.len(),
+                        entry: ENTRIES.get(f.entry)?.id.to_owned(),
+                        confidence_milli: f.confidence_milli,
+                    })
+                })
+                .collect();
+            let has_class = !j.classes.is_empty();
+            (!modals.is_empty() || has_class).then(|| Wording {
+                classes: j.classes.iter().map(|&c| c.into()).collect(),
+                rules: j.rules.iter().map(|&r| r.into()).collect(),
+                confidence_milli: j.confidence_milli,
+                modals,
+                modals_cut: (sc.found.len() > MAX_MODALS).then_some(true),
+                signals: j
+                    .signals
+                    .iter()
+                    .map(|x| WordingSignal {
+                        rule: x.rule.into(),
+                        side: match x.side {
+                            Side::Base => SpanSide::Old,
+                            Side::Head => SpanSide::New,
+                        },
+                        start: start(x.side).saturating_add(x.range.start),
+                        len: x.range.len(),
+                    })
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
+impl From<Class> for WordingClass {
+    fn from(c: Class) -> WordingClass {
+        match c {
+            Class::Added => WordingClass::Added,
+            Class::Removed => WordingClass::Removed,
+            Class::Strengthened => WordingClass::Strengthened,
+            Class::Weakened => WordingClass::Weakened,
+            Class::Rescoped => WordingClass::Rescoped,
+            Class::Reversed => WordingClass::Reversed,
+        }
+    }
+}
+
+impl From<Rule> for WordingRule {
+    fn from(r: Rule) -> WordingRule {
+        match r {
+            Rule::Add => WordingRule::Add,
+            Rule::Remove => WordingRule::Remove,
+            Rule::Up => WordingRule::Up,
+            Rule::Down => WordingRule::Down,
+            Rule::UpMax => WordingRule::UpMax,
+            Rule::DownMax => WordingRule::DownMax,
+            Rule::AddModal => WordingRule::AddModal,
+            Rule::RemoveModal => WordingRule::RemoveModal,
+            Rule::Flip => WordingRule::Flip,
+            Rule::ScopeCondition => WordingRule::ScopeCondition,
+            Rule::ScopeQuantifier => WordingRule::ScopeQuantifier,
+            Rule::ScopeReference => WordingRule::ScopeReference,
+        }
+    }
 }
 
 fn node(
@@ -2197,6 +2371,69 @@ mod tests {
         }
     }
 
+    /// `UpMax` as `up_max`.
+    fn snake(name: &str) -> String {
+        let mut out = String::new();
+        for (i, c) in name.chars().enumerate() {
+            if c.is_ascii_uppercase() && i > 0 {
+                out.push('_');
+            }
+            out.push(c.to_ascii_lowercase());
+        }
+        out
+    }
+
+    /// Each class and rule of the rules module has the model value of the same
+    /// name and rank, so the lists of the model and of the rules cannot drift.
+    #[test]
+    fn each_class_and_rule_maps_to_the_model_value_of_its_name_and_rank() {
+        use crate::model::wording::{Class, Rule};
+        let classes = [
+            Class::Added,
+            Class::Removed,
+            Class::Strengthened,
+            Class::Weakened,
+            Class::Rescoped,
+            Class::Reversed,
+        ];
+        assert_eq!(classes.len(), WordingClass::ALL.len());
+        for c in classes {
+            let w = WordingClass::from(c);
+            assert_eq!(w.rank(), c.rank(), "{c:?}");
+            assert_eq!(
+                serde_json::to_value(w).expect("json"),
+                snake(&format!("{c:?}"))
+            );
+            assert_eq!(WordingClass::ALL[usize::from(c.rank())], w);
+        }
+        let rules = [
+            Rule::Add,
+            Rule::Remove,
+            Rule::Up,
+            Rule::Down,
+            Rule::UpMax,
+            Rule::DownMax,
+            Rule::AddModal,
+            Rule::RemoveModal,
+            Rule::Flip,
+            Rule::ScopeCondition,
+            Rule::ScopeQuantifier,
+            Rule::ScopeReference,
+        ];
+        assert_eq!(rules.len(), WordingRule::ALL.len());
+        for r in rules {
+            let w = WordingRule::from(r);
+            assert_eq!(w.rank(), r.rank(), "{r:?}");
+            assert_eq!(
+                serde_json::to_value(w).expect("json"),
+                snake(&format!("{r:?}"))
+            );
+            assert_eq!(WordingRule::ALL[usize::from(r.rank())], w);
+            // The class of a rule is the model class the model rule gives.
+            assert_eq!(WordingClass::from(r.class()).rank(), r.class().rank());
+        }
+    }
+
     #[test]
     fn the_wording_of_a_node_costs_64_and_160_for_each_modal_and_each_signal() {
         assert_eq!(wording_bytes(None), 0);
@@ -2302,7 +2539,7 @@ mod tests {
         let under = with_byte_cap(total - 1, || build(&s));
         assert!(has(&under, "clause_bytes"));
         assert_eq!(counts(&under).0, nodes - 1);
-        assert!(byte_total(&under) <= total - 1);
+        assert!(byte_total(&under) < total);
     }
 
     /// The whole of `hostile_wording`, at the real budget: the stage stops in the
@@ -2391,7 +2628,7 @@ note: teams must plan
 
 Teams must plan.
 
-| Role | Duty |
+| Role must | Duty |
 | --- | --- |
 | Owner | must plan |
 

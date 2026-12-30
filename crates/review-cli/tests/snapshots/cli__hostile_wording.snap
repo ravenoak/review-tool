@@ -1,0 +1,29 @@
+---
+source: crates/review-cli/tests/cli.rs
+expression: wording_summary(out.stdout_text())
+---
+clause nodes by file, side, state and wording:
+  <long path> new added: classes=[added] modals=1 signals=0: 11611
+  <long path> old removed: none: 1
+  docs/adr/0600-must.md new added: classes=[added] modals=16 cut signals=0: 1
+  docs/adr/0600-must.md old removed: none: 1
+  docs/adr/0601-ticks.md new added: none: 1
+  docs/adr/0601-ticks.md old removed: none: 1
+  docs/adr/0602-spans.md new modified: classes=[rescoped] modals=1 signals=4: 1
+  docs/adr/0602-spans.md old modified: classes=[] modals=1 signals=0: 1
+nodes by path and state:
+  docs/adr/0600-must.md added: 1
+  docs/adr/0600-must.md removed: 1
+  docs/adr/0601-ticks.md added: 1
+  docs/adr/0601-ticks.md removed: 1
+  docs/adr/0602-spans.md modified: 2
+  docs/adr/0603-many-clauses-with-one-modal-word-each-in-a-file-whose-name-is-long-enough-to-make-every-node-of-the-file-cost-a-good-deal-of-the-byte-budget.md added: 11611
+  docs/adr/0603-many-clauses-with-one-modal-word-each-in-a-file-whose-name-is-long-enough-to-make-every-node-of-the-file-cost-a-good-deal-of-the-byte-budget.md removed: 1
+edges by kind:
+  clause_matches: 1
+  in_clause: 11618
+matches by via and relation:
+  block_similar in_place ambiguous=false: 1
+not analyzed:
+graph.incomplete: ["clause_bytes"]
+hunks: 4

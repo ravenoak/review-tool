@@ -701,6 +701,11 @@ fn the_wording_of_16000_clauses_stops_the_stage_with_clause_bytes() {
         &m,
         "-whose-name-is-long-enough-to-make-every-node-of-the-file-cost-a-good-deal-of-the-byte-budget.md",
     );
+    // The removed paragraph `One rule.` of the base has no modal word.
+    let nodes: Vec<_> = nodes
+        .into_iter()
+        .filter(|n| n.clause.as_ref().expect("fields").side == NEW)
+        .collect();
     assert!(nodes.len() > 1_000 && nodes.len() < review_testkit::HOSTILE_WORDING_CLAUSES);
     for n in &nodes {
         let w = n
