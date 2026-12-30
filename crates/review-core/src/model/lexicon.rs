@@ -175,7 +175,8 @@ pub(crate) const LEXICON_VERSION: u32 = 1;
 
 /// SHA-256 (lower-case hex) of the canonical text of the table (see the test
 /// `the_hash_is_the_hash_of_the_table`).
-pub(crate) const LEXICON_HASH: &str = "8ee1d0ce30aff36bf7909c5a0d8b40f3bd9a3f18d19603731a90c98baab2fa98";
+pub(crate) const LEXICON_HASH: &str =
+    "8ee1d0ce30aff36bf7909c5a0d8b40f3bd9a3f18d19603731a90c98baab2fa98";
 
 /// A modal word found in a text: its byte range, the index of its entry in
 /// `ENTRIES` and its confidence (the entry's, or the ALL CAPS value).
@@ -348,10 +349,10 @@ pub(crate) fn find_modals(text: &str, work: &mut u64) -> Vec<Found> {
         *work += ENTRIES.len() as u64;
         let mut best: Option<(usize, usize)> = None;
         for (index, e) in ENTRIES.iter().enumerate() {
-            if let Some(end) = match_entry(&b, i, e) {
-                if best.is_none_or(|(_, longest)| end > longest) {
-                    best = Some((index, end));
-                }
+            if let Some(end) = match_entry(&b, i, e)
+                && best.is_none_or(|(_, longest)| end > longest)
+            {
+                best = Some((index, end));
             }
         }
         let Some((index, end)) = best else {
@@ -1086,6 +1087,9 @@ mod tests {
         one("MAY 5 use", "MAY", "caps.may", 1000);
         one("MAY, 2026", "MAY", "caps.may", 1000);
         one("MAY 5thing", "MAY", "caps.may", 1000);
+        // An ordinal suffix with no day is no month.
+        one("MAY st use", "MAY", "caps.may", 1000);
+        one("MAY th", "MAY", "caps.may", 1000);
     }
 
     #[test]
@@ -1209,6 +1213,11 @@ mod tests {
         assert_eq!(slices("a < b must"), ["must"]);
         assert_eq!(slices("<3 never"), ["never"]);
         assert_eq!(slices("<b never > must"), ["must"]);
+        // Only a letter, `/`, `!` or `?` opens a tag.
+        assert_eq!(slices("a < never > b"), ["never"]);
+        assert_eq!(slices("<3 never >"), ["never"]);
+        assert_eq!(slices("<_ never >"), ["never"]);
+        assert_eq!(slices("<\u{e9} never >"), ["never"]);
     }
 
     #[test]
@@ -1400,5 +1409,31 @@ mod tests {
             }
             assert_eq!(found, find_modals(&text, &mut 0), "{text:?}");
         }
+    }
+
+    #[test]
+    fn the_step_counter_counts_what_the_scan_reads() {
+        let mask_steps = |text: &str| {
+            let mut work = 0;
+            let _ = mask(text, &mut work);
+            work
+        };
+        assert!(mask_steps("plain words") >= 11);
+        // A search that runs to the end is counted, and the pass then reads the
+        // same bytes once more.
+        let rest = "a".repeat(1000);
+        assert!(mask_steps(&format!("]({rest}")) >= 2000);
+        assert!(mask_steps(&format!("<b {rest}")) >= 2000);
+        // `find_modals` adds a pass, and a few steps for each entry at a word start.
+        let mut work = 0;
+        let _ = find_modals("a b c d", &mut work);
+        assert!(work >= (4 * ENTRIES.len()) as u64, "work {work}");
+        // A byte that starts no word costs a step or two.
+        let text = "!".repeat(1 << 16);
+        let mut work = 0;
+        let _ = find_modals(&text, &mut work);
+        assert!(work <= 4 * text.len() as u64, "work {work}");
+        // The mask reads each byte once and so does the scan.
+        assert!(work >= 2 * text.len() as u64, "work {work}");
     }
 }
