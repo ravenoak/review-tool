@@ -528,6 +528,23 @@ mod tests {
         assert!(!blocks.contains(&4), "{blocks:?}");
     }
 
+    /// Adjacent tables in different containers of the same kinds (two list
+    /// items) are two tables: each loses its own delimiter row. Before the
+    /// container arena (R101) the check compared lists of kinds, counted them as
+    /// one table, and kept the second delimiter row as a clause (review G1).
+    #[test]
+    fn adjacent_tables_in_two_list_items_each_lose_their_delimiter_row() {
+        use BlockKind::TableRow;
+        assert_eq!(
+            kt("- | a |\n  | - |\n- | b |\n  | - |\n"),
+            [(TableRow, "| a |"), (TableRow, "| b |")]
+        );
+        assert_eq!(
+            kt("> - | a |\n>   | - |\n> - | b |\n>   | - |\n"),
+            [(TableRow, "| a |"), (TableRow, "| b |")]
+        );
+    }
+
     #[test]
     fn the_delimiter_row_is_dropped_only_where_it_is_one() {
         use BlockKind::TableRow;
