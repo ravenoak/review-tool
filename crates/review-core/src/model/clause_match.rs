@@ -1,9 +1,77 @@
 //! Matching the clauses of two sides of a Markdown file (M3.2, Task 52; spike B).
 //!
-//! RED stub: `match_clauses` fails closed.
+//! `match_clauses` pairs each clause of the base side with at most one clause of
+//! the head side, and says which pass made the pair, how alike the two are, and
+//! where the clause went. It is pure: no clock, no I/O, no recursion. The work is
+//! counted in `Work`, and a pair of sides that needs more than its limit gives
+//! `MatchStop::Budget` and no pairs at all.
+//!
+//! * **Sections.** Inside the matcher, a *section* is the run of clauses under
+//!   one heading that opens a section (`heading_key`; the heading is the first
+//!   clause of its section). Clauses before the first heading are the root
+//!   section. The sections form a tree by the heading chain. A heading in a quote
+//!   or a list opens nothing: it is a clause of the section around it. Sections
+//!   are never output. The heading clause of a section pair is the pair that
+//!   shows a renamed or a moved heading.
+//! * **Passes, in order** (spike B, question 2). Each pairs only clauses that no
+//!   earlier pass paired, and a clause is in at most one pair.
+//!   1. `SectionExact`: sections whose subtree hash is equal (SHA-256 over the
+//!      heading key, the kind and text digest of each clause in order, and the
+//!      hashes of the child sections), largest first. The section on the same
+//!      path first, else the one the hash is unique for on both sides. A pair
+//!      claims the whole subtree: the headings and the clauses, in order.
+//!   2. `BlockExact`: equal kind and text digest, on the same path in document
+//!      order, then unique on both sides.
+//!   3. Section correspondence: sections that share exact pairs (at least half of
+//!      the smaller section; on a tie the same path first), then the same path in
+//!      order, then a section with no clauses of its own through its paired
+//!      children (at most 8 rounds). The two roots always correspond. The heading
+//!      clauses of corresponding sections pair here: `BlockExact` when the text
+//!      is equal, else `BlockSimilar` with the Dice score of the words, whatever
+//!      it is. A heading is never paired by its words alone.
+//!   4. `BlockExact` again, for the duplicates left: inside corresponding
+//!      sections in order, then by document order and `ambiguous`.
+//!   5. `Label`: a paragraph with a bold lead-in or a table row with a first cell
+//!      that is unique on both sides inside a pair of corresponding sections, with
+//!      Dice 0.15 or more.
+//!   6. `BlockSimilar`: Dice 0.5 or more, first inside corresponding sections (all
+//!      pairs when there are at most 1,024 for a section pair, else a window of 4
+//!      each side by relative rank), then across sections (an index of words with
+//!      at most 32 postings, the 6 clauses that share most words, and the window).
+//!      Candidates are taken by score, then the same section, then the nearer
+//!      position, then the lower indices: a total order.
+//!   7. Relations. A pair whose sections do not correspond is `Moved`. Inside one
+//!      pair of sections, the pairs off the longest increasing run are
+//!      `Reordered`. A heading pair is `Moved` when the parents of its sections do
+//!      not correspond, and `Reordered` off the longest run of its siblings.
+//! * **Kind gate.** Paragraph, HTML block, link definition and code block are one
+//!   class. A table row pairs with a table row, front matter with front matter, a
+//!   heading with a heading.
+//! * **Score.** `score_milli` is 1000 for a pair of equal text digests, and else
+//!   the Dice score of the lower-cased Unicode words as sets, in thousandths,
+//!   rounded, at most 999: a score of 1000 means the text is equal (the verifier of
+//!   M3.2 checks it). Above 128 distinct words a set is its 128 smallest hashes and
+//!   the score is estimated from the 128 smallest of the union (bottom-k), which
+//!   costs at most 128 steps for a pair of clauses of any size. A clause with no
+//!   words has no evidence: two such clauses pair only when their text is equal.
+//! * **Work (I5).** Every step that is not one step for each clause of the input
+//!   ticks `Work`. The equal clauses of a section or a text wait in a queue, so
+//!   that finding the next free one is one pop and a pair that is already claimed
+//!   is never scanned again (spike B found two quadratic scans there). Sorts tick
+//!   `n log n`. A `HashMap` is only looked up, never iterated.
+//!
+//! The matcher says nothing about meaning (P3): a pair is a statement about text.
+//! A pair of unrelated clauses is a wrong match and a miss is a removed clause and
+//! an added one; the first is the dearer error, and the thresholds lean to the second.
 
-use super::clauses::Clause;
-use super::markdown::MdDoc;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+
+use sha2::{Digest, Sha256};
+use unicode_segmentation::UnicodeSegmentation;
+
+use super::clauses::{Clause, heading_key, normalized};
+use super::markdown::{BlockKind, MdDoc};
 
 /// The most units of work for the matching of one file pair.
 pub(crate) const MAX_FILE_PAIR_WORK: u64 = 64 << 20;
@@ -11,7 +79,84 @@ pub(crate) const MAX_FILE_PAIR_WORK: u64 = 64 << 20;
 /// The most units of work for all file pairs of one model.
 pub(crate) const MAX_MODEL_WORK: u64 = 256 << 20;
 
-/// One side of a file pair, as `clauses_of` made it from `text`.
+/// The least Dice score, in thousandths, of a pair of similar clauses.
+const THRESHOLD_MILLI: u16 = 500;
+
+/// The least Dice score of two clauses with the same label.
+const LABEL_MILLI: u16 = 150;
+
+/// The most distinct words of a clause that a score reads: its smallest hashes.
+const SKETCH: usize = 128;
+
+/// A word that is in more clauses than this is not looked up in the index.
+const MAX_POSTINGS: usize = 32;
+
+/// The clauses an index lookup gives for one head clause.
+const INDEX_CANDIDATES: usize = 6;
+
+/// Each side of the window: the clauses of the same relative rank, and this many
+/// on each side of it.
+const WINDOW: usize = 4;
+
+/// A pair of sections with this many pairs of clauses or fewer is scored in full.
+const ALL_PAIRS: usize = 1024;
+
+/// The rounds of the rule that pairs a section through its children.
+const ROUNDS: usize = 8;
+
+/// The longest label: bytes of a lead-in, and of a first cell.
+const MAX_LEAD_IN: usize = 80;
+const MAX_CELL: usize = 60;
+
+/// "No section", "no clause".
+const NONE: usize = usize::MAX;
+
+/// The counter of the work of one matching, or of all the matchings of a model.
+/// The caller makes one for each file pair, with `Work::pair` on the model's, and
+/// adds what it spent with `charge`. A counter that has tripped stays tripped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Work {
+    /// Units spent. It saturates, and it passes `limit` by the tick that trips.
+    pub used: u64,
+    pub limit: u64,
+}
+
+/// Why `match_clauses` has no pairs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MatchStop {
+    /// The work passed the limit.
+    Budget,
+}
+
+impl Work {
+    pub(crate) fn new(limit: u64) -> Work {
+        Work { used: 0, limit }
+    }
+
+    /// Spend `n` units. `Err` once more have been spent than the limit.
+    pub(crate) fn tick(&mut self, n: u64) -> Result<(), MatchStop> {
+        self.used = self.used.saturating_add(n);
+        if self.used > self.limit {
+            Err(MatchStop::Budget)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The counter for one file pair, to be charged to `self`, the counter of the
+    /// model: the limit of a pair, or what is left of the model's, if that is less.
+    pub(crate) fn pair(&self) -> Work {
+        Work::new(MAX_FILE_PAIR_WORK.min(self.limit.saturating_sub(self.used)))
+    }
+
+    /// Add the work of a pair, tripped or not. `Err` if that passes the limit.
+    pub(crate) fn charge(&mut self, pair: &Work) -> Result<(), MatchStop> {
+        self.tick(pair.used)
+    }
+}
+
+/// One side of a file pair, as `clauses_of` made it from `text`. `doc` is the
+/// parse the clauses came from; the matcher reads the text and the clauses only.
 pub(crate) struct SideInput<'a> {
     pub clauses: &'a [Clause],
     pub text: &'a str,
@@ -21,9 +166,14 @@ pub(crate) struct SideInput<'a> {
 /// Which pass made a pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Via {
+    /// The section, with everything in it, is equal on both sides.
     SectionExact,
+    /// The kind and the text are equal, or a heading of equal text in a section
+    /// that corresponds.
     BlockExact,
+    /// The same bold lead-in or first cell of a row, unique in the section pair.
     Label,
+    /// The words are alike (Dice 0.5), or a heading in a section that corresponds.
     BlockSimilar,
 }
 
@@ -31,91 +181,1132 @@ pub(crate) enum Via {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Relation {
     InPlace,
+    /// In a section that does not correspond to the one it was in; for a
+    /// heading, under a parent that does not correspond.
     Moved,
+    /// In the corresponding section, off the longest run of clauses that kept
+    /// their order.
     Reordered,
 }
 
+/// A base clause and a head clause that are the same clause, as indices into the
+/// two `clauses` slices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Pair {
     pub base: usize,
     pub head: usize,
     pub via: Via,
+    /// 1000 exactly when `text_equal`, else the Dice score, at most 999.
     pub score_milli: u16,
+    /// The normalized texts are equal (equal `text_digest`).
     pub text_equal: bool,
     pub relation: Relation,
+    /// Paired by order among equal clauses that nothing told apart.
     pub ambiguous: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Matching {
+    /// Sorted by head index, then base index.
     pub pairs: Vec<Pair>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MatchStop {
-    Budget,
+// ---- words and scores --------------------------------------------------------
+
+/// The distinct lower-cased words of a text, as sorted hashes: at most `SKETCH`
+/// of them, the smallest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Tokens {
+    pub set: Vec<u64>,
+    /// There were more than `SKETCH` words and `set` is the smallest of them.
+    pub sketched: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Work {
-    pub used: u64,
-    pub limit: u64,
+/// FNV-1a with a finalizer, so that short words spread. A hash of text that is
+/// compared and never trusted: a collision makes one score a little wrong.
+fn h64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^ (h >> 33)
 }
 
-impl Work {
-    pub(crate) fn new(limit: u64) -> Work {
-        Work { used: 0, limit }
-    }
+fn mix(a: u64, b: u64) -> u64 {
+    let mut h = a ^ b.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h = h.rotate_left(27).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
 
-    pub(crate) fn tick(&mut self, n: u64) -> Result<(), MatchStop> {
-        let _ = n;
-        Err(MatchStop::Budget)
-    }
+/// The first 8 bytes of a digest, as a number.
+fn head_u64(d: &[u8; 32]) -> u64 {
+    let [a, b, c, e, f, g, h, i, ..] = *d;
+    u64::from_le_bytes([a, b, c, e, f, g, h, i])
+}
 
-    pub(crate) fn pair(&self) -> Work {
-        Work::new(0)
-    }
+/// `floor(log2 n) + 1`, and 0 for 0.
+fn lg(n: usize) -> u64 {
+    u64::from(usize::BITS - n.leading_zeros())
+}
 
-    pub(crate) fn charge(&mut self, pair: &Work) -> Result<(), MatchStop> {
-        let _ = pair;
-        Err(MatchStop::Budget)
+/// The work of sorting `n` items.
+fn sort_cost(n: usize) -> u64 {
+    (n as u64).saturating_mul(lg(n))
+}
+
+/// The words of `source` and what it cost: the bytes read and the sort.
+fn tokenize(source: &str) -> (Tokens, u64) {
+    let mut set: Vec<u64> = source
+        .unicode_words()
+        .map(|w| h64(w.to_lowercase().as_bytes()))
+        .collect();
+    let cost = (source.len() as u64).saturating_add(sort_cost(set.len())) + 1;
+    set.sort_unstable();
+    set.dedup();
+    let sketched = set.len() > SKETCH;
+    set.truncate(SKETCH);
+    (Tokens { set, sketched }, cost)
+}
+
+#[cfg(test)]
+pub(crate) fn tokens(source: &str) -> Tokens {
+    tokenize(source).0
+}
+
+/// The Dice score of two token sets in thousandths, rounded, and the steps it
+/// took. With a sketch on either side it is estimated from the smallest 128
+/// hashes of the union, `2 * both / (taken + both)`, which is the exact score when
+/// no set is cut. No words on a side is a score of 0.
+pub(crate) fn dice_milli(a: &Tokens, b: &Tokens) -> (u16, u64) {
+    if a.set.is_empty() || b.set.is_empty() {
+        return (0, 1);
+    }
+    let limit = if a.sketched || b.sketched {
+        SKETCH
+    } else {
+        usize::MAX
+    };
+    let (mut i, mut j, mut taken, mut both) = (0usize, 0usize, 0u64, 0u64);
+    while taken < limit as u64 {
+        match (a.set.get(i), b.set.get(j)) {
+            (Some(x), Some(y)) => match x.cmp(y) {
+                Ordering::Equal => {
+                    both += 1;
+                    i += 1;
+                    j += 1;
+                }
+                Ordering::Less => i += 1,
+                Ordering::Greater => j += 1,
+            },
+            (Some(_), None) => i += 1,
+            (None, Some(_)) => j += 1,
+            (None, None) => break,
+        }
+        taken += 1;
+    }
+    let size = taken + both;
+    let milli = (4000 * both + size) / (2 * size);
+    (u16::try_from(milli).unwrap_or(1000), taken + 1)
+}
+
+/// Which elements of `seq` stay on a longest strictly increasing run (patience
+/// sorting, O(n log n)). The run is the one that ends with the last of the
+/// shortest tails, so it is the same for the same input.
+pub(crate) fn lis_keep(seq: &[usize]) -> Vec<bool> {
+    let mut tails: Vec<usize> = Vec::new();
+    let mut prev = vec![NONE; seq.len()];
+    for (i, &v) in seq.iter().enumerate() {
+        let pos = tails.partition_point(|&t| seq.get(t).is_some_and(|&x| x < v));
+        if let Some(&before) = pos.checked_sub(1).and_then(|k| tails.get(k))
+            && let Some(slot) = prev.get_mut(i)
+        {
+            *slot = before;
+        }
+        match tails.get_mut(pos) {
+            Some(t) => *t = i,
+            None => tails.push(i),
+        }
+    }
+    let mut keep = vec![false; seq.len()];
+    let mut at = tails.last().copied().unwrap_or(NONE);
+    while at != NONE {
+        if let Some(k) = keep.get_mut(at) {
+            *k = true;
+        }
+        at = prev.get(at).copied().unwrap_or(NONE);
+    }
+    keep
+}
+
+/// Paragraph, HTML block, link definition and code block are one class of text.
+fn kinds_pair(a: BlockKind, b: BlockKind) -> bool {
+    let text_like = |k| {
+        matches!(
+            k,
+            BlockKind::Paragraph
+                | BlockKind::HtmlBlock
+                | BlockKind::LinkDefinition
+                | BlockKind::CodeBlock
+        )
+    };
+    a == b || (text_like(a) && text_like(b))
+}
+
+// ---- the sections of a side --------------------------------------------------
+
+struct Section {
+    /// `NONE` for the root.
+    parent: usize,
+    /// The clause of the heading, `None` for the root.
+    heading: Option<usize>,
+    /// The digest of the heading text, zero for the root.
+    key: [u8; 32],
+    /// A hash of the keys from the root to this section.
+    path: u64,
+    /// The clauses of the section that are not its heading, in order.
+    body: Vec<usize>,
+    children: Vec<usize>,
+    /// Over the key, the body and the hashes of the children.
+    hash: [u8; 32],
+    /// The clauses in the subtree, the headings too.
+    size: usize,
+}
+
+struct Side {
+    /// In document order, a parent before its children: the root is 0.
+    sections: Vec<Section>,
+    /// The section of each clause; for a heading that opens one, its own.
+    section_of: Vec<usize>,
+}
+
+impl Side {
+    fn opens(&self, clause: usize) -> bool {
+        self.section_of
+            .get(clause)
+            .and_then(|&s| self.sections.get(s))
+            .is_some_and(|s| s.heading == Some(clause))
     }
 }
 
+fn build(input: &SideInput<'_>, work: &mut Work) -> Result<Side, MatchStop> {
+    work.tick(input.clauses.len() as u64 + 1)?;
+    let mut sections = vec![Section {
+        parent: NONE,
+        heading: None,
+        key: [0; 32],
+        path: 0,
+        body: Vec::new(),
+        children: Vec::new(),
+        hash: [0; 32],
+        size: 0,
+    }];
+    let mut section_of = Vec::with_capacity(input.clauses.len());
+    // The sections open now, the root first: strictly rising levels.
+    let mut open = vec![0usize];
+    for (i, c) in input.clauses.iter().enumerate() {
+        let Some(key) = heading_key(input.text, c) else {
+            let s = open.last().copied().unwrap_or(0);
+            if let Some(sec) = sections.get_mut(s) {
+                sec.body.push(i);
+            }
+            section_of.push(s);
+            continue;
+        };
+        work.tick(c.range.end.saturating_sub(c.range.start) as u64)?;
+        // The chain of a heading holds its ancestors: the root and that many.
+        open.truncate(c.heading_chain.len().saturating_add(1).max(1));
+        let parent = open.last().copied().unwrap_or(0);
+        let id = sections.len();
+        let path = mix(sections.get(parent).map_or(0, |p| p.path), head_u64(&key));
+        sections.push(Section {
+            parent,
+            heading: Some(i),
+            key,
+            path,
+            body: Vec::new(),
+            children: Vec::new(),
+            hash: [0; 32],
+            size: 0,
+        });
+        if let Some(p) = sections.get_mut(parent) {
+            p.children.push(id);
+        }
+        open.push(id);
+        section_of.push(id);
+    }
+    // Children come after their parent, so the subtree hashes go backwards.
+    for i in (0..sections.len()).rev() {
+        let (hash, size) = {
+            let s = &sections[i];
+            work.tick((s.body.len() + s.children.len()) as u64 + 1)?;
+            let mut sha = Sha256::new();
+            sha.update([u8::from(i != 0)]);
+            sha.update(s.key);
+            sha.update((s.body.len() as u64).to_le_bytes());
+            for &b in &s.body {
+                if let Some(c) = input.clauses.get(b) {
+                    sha.update([c.kind as u8]);
+                    sha.update(c.text_digest);
+                }
+            }
+            sha.update((s.children.len() as u64).to_le_bytes());
+            let mut size = usize::from(s.heading.is_some()) + s.body.len();
+            for &ch in &s.children {
+                if let Some(c) = sections.get(ch) {
+                    sha.update(c.hash);
+                    size = size.saturating_add(c.size);
+                }
+            }
+            (<[u8; 32]>::from(sha.finalize()), size)
+        };
+        sections[i].hash = hash;
+        sections[i].size = size;
+    }
+    Ok(Side {
+        sections,
+        section_of,
+    })
+}
+
+// ---- the state of one matching -----------------------------------------------
+
+/// What does not change.
+struct Cx<'a> {
+    b: &'a SideInput<'a>,
+    h: &'a SideInput<'a>,
+    bs: Side,
+    hs: Side,
+}
+
+/// What the passes build.
+struct State {
+    bclaim: Vec<bool>,
+    hclaim: Vec<bool>,
+    /// The head section of each base section, or `NONE`; and the reverse.
+    bsec: Vec<usize>,
+    hsec: Vec<usize>,
+    /// The pairs of sections, in the order they were made.
+    sec_pairs: Vec<(usize, usize)>,
+    pairs: Vec<Pair>,
+}
+
+impl State {
+    fn new(cx: &Cx<'_>) -> State {
+        State {
+            bclaim: vec![false; cx.b.clauses.len()],
+            hclaim: vec![false; cx.h.clauses.len()],
+            bsec: vec![NONE; cx.bs.sections.len()],
+            hsec: vec![NONE; cx.hs.sections.len()],
+            sec_pairs: Vec::new(),
+            pairs: Vec::new(),
+        }
+    }
+
+    fn free(&self, b: usize, h: usize) -> bool {
+        !self.bclaim.get(b).copied().unwrap_or(true) && !self.hclaim.get(h).copied().unwrap_or(true)
+    }
+
+    /// Pair two clauses that are free. The score of a pair of equal text is 1000
+    /// and no other score is; `score` is the Dice score of the words.
+    fn claim(&mut self, cx: &Cx<'_>, b: usize, h: usize, via: Via, score: u16, ambiguous: bool) {
+        let text_equal = match (cx.b.clauses.get(b), cx.h.clauses.get(h)) {
+            (Some(x), Some(y)) => x.text_digest == y.text_digest,
+            _ => false,
+        };
+        if let Some(f) = self.bclaim.get_mut(b) {
+            *f = true;
+        }
+        if let Some(f) = self.hclaim.get_mut(h) {
+            *f = true;
+        }
+        self.pairs.push(Pair {
+            base: b,
+            head: h,
+            via,
+            score_milli: if text_equal { 1000 } else { score.min(999) },
+            text_equal,
+            relation: Relation::InPlace,
+            ambiguous,
+        });
+    }
+
+    fn pair_sections(&mut self, a: usize, b: usize) {
+        if let (Some(x), Some(y)) = (self.bsec.get_mut(a), self.hsec.get_mut(b)) {
+            *x = b;
+            *y = a;
+            self.sec_pairs.push((a, b));
+        }
+    }
+}
+
+fn source<'a>(input: &SideInput<'a>, i: usize) -> &'a str {
+    input
+        .clauses
+        .get(i)
+        .and_then(|c| input.text.get(c.range.clone()))
+        .unwrap_or("")
+}
+
+fn digest_equal(cx: &Cx<'_>, b: usize, h: usize) -> bool {
+    match (cx.b.clauses.get(b), cx.h.clauses.get(h)) {
+        (Some(x), Some(y)) => x.text_digest == y.text_digest,
+        _ => false,
+    }
+}
+
+/// Pair the heading clauses `b` and `h` of two sections that correspond, when
+/// both are free. `via` is fixed for a section that is equal as a whole; else it
+/// is `BlockExact` for a heading of equal text and `BlockSimilar` for another one.
+fn pair_headings(
+    cx: &Cx<'_>,
+    st: &mut State,
+    work: &mut Work,
+    b: usize,
+    h: usize,
+    via: Option<Via>,
+) -> Result<(), MatchStop> {
+    if !st.free(b, h) {
+        return Ok(());
+    }
+    let equal = digest_equal(cx, b, h);
+    let score = if equal {
+        1000
+    } else {
+        let (x, cost_b) = tokenize(source(cx.b, b));
+        let (y, cost_h) = tokenize(source(cx.h, h));
+        let (score, steps) = dice_milli(&x, &y);
+        work.tick(cost_b.saturating_add(cost_h).saturating_add(steps))?;
+        score
+    };
+    let via = via.unwrap_or(if equal {
+        Via::BlockExact
+    } else {
+        Via::BlockSimilar
+    });
+    st.claim(cx, b, h, via, score, false);
+    Ok(())
+}
+
+// ---- P0: sections that are equal as a whole -----------------------------------
+
+fn section_exact(cx: &Cx<'_>, st: &mut State, work: &mut Work) -> Result<(), MatchStop> {
+    let (bs, hs) = (&cx.bs, &cx.hs);
+    // The head sections of each (hash, path) wait in a queue in document order:
+    // the next free one is a pop, however many are equal.
+    let mut queue: BTreeMap<([u8; 32], u64), VecDeque<usize>> = BTreeMap::new();
+    let mut head_count: BTreeMap<[u8; 32], (usize, usize)> = BTreeMap::new();
+    let mut base_count: BTreeMap<[u8; 32], usize> = BTreeMap::new();
+    work.tick(sort_cost(hs.sections.len()) + sort_cost(bs.sections.len()))?;
+    for (i, s) in hs.sections.iter().enumerate() {
+        if s.size == 0 {
+            continue;
+        }
+        queue.entry((s.hash, s.path)).or_default().push_back(i);
+        head_count.entry(s.hash).or_insert((0, i)).0 += 1;
+    }
+    for s in bs.sections.iter().filter(|s| s.size > 0) {
+        *base_count.entry(s.hash).or_default() += 1;
+    }
+    let mut order: Vec<usize> = (0..bs.sections.len())
+        .filter(|&i| bs.sections.get(i).is_some_and(|s| s.size > 0))
+        .collect();
+    work.tick(sort_cost(order.len()))?;
+    order.sort_unstable_by_key(|&i| (Reverse(bs.sections.get(i).map_or(0, |s| s.size)), i));
+    for s in order {
+        work.tick(1)?;
+        if st.bsec.get(s).copied().unwrap_or(NONE) != NONE {
+            continue;
+        }
+        let Some(sec) = bs.sections.get(s) else {
+            continue;
+        };
+        let mut pick = None;
+        if let Some(q) = queue.get_mut(&(sec.hash, sec.path)) {
+            while let Some(t) = q.pop_front() {
+                work.tick(1)?;
+                if st.hsec.get(t).copied().unwrap_or(NONE) == NONE {
+                    pick = Some(t);
+                    break;
+                }
+            }
+        }
+        if pick.is_none()
+            && base_count.get(&sec.hash) == Some(&1)
+            && let Some(&(1, t)) = head_count.get(&sec.hash)
+            && st.hsec.get(t).copied().unwrap_or(NONE) == NONE
+        {
+            pick = Some(t);
+        }
+        let Some(t) = pick else { continue };
+        claim_subtree(cx, st, work, s, t)?;
+    }
+    Ok(())
+}
+
+/// Pair the section `a` and `b`, which have an equal hash, and everything under
+/// them: headings, clauses and child sections, in order. A stack, not recursion.
+fn claim_subtree(
+    cx: &Cx<'_>,
+    st: &mut State,
+    work: &mut Work,
+    a: usize,
+    b: usize,
+) -> Result<(), MatchStop> {
+    let (bs, hs) = (&cx.bs, &cx.hs);
+    let mut stack = vec![(a, b)];
+    while let Some((x, y)) = stack.pop() {
+        let (Some(sx), Some(sy)) = (bs.sections.get(x), hs.sections.get(y)) else {
+            continue;
+        };
+        work.tick((sx.body.len() + sx.children.len()) as u64 + 1)?;
+        if st.bsec.get(x).copied().unwrap_or(NONE) != NONE
+            || st.hsec.get(y).copied().unwrap_or(NONE) != NONE
+        {
+            continue;
+        }
+        st.pair_sections(x, y);
+        if let (Some(p), Some(q)) = (sx.heading, sy.heading) {
+            pair_headings(cx, st, work, p, q, Some(Via::SectionExact))?;
+        }
+        for (&p, &q) in sx.body.iter().zip(&sy.body) {
+            if st.free(p, q) && digest_equal(cx, p, q) {
+                st.claim(cx, p, q, Via::SectionExact, 1000, false);
+            }
+        }
+        stack.extend(sx.children.iter().copied().zip(sy.children.iter().copied()));
+    }
+    Ok(())
+}
+
+// ---- P1: clauses with equal text ---------------------------------------------
+
+/// The clauses of equal kind and text that are left over after pairing those on
+/// the same path and the unique ones: not one each side.
+type Duplicates = Vec<(Vec<usize>, Vec<usize>)>;
+
+/// The base and the head clauses of each kind and text digest.
+type Groups = BTreeMap<(BlockKind, [u8; 32]), (Vec<usize>, Vec<usize>)>;
+
+/// The pairs of sections that share clauses, with the number of pairs shared.
+type Votes = BTreeMap<(usize, usize), u32>;
+
+/// Votes, best first.
+type Ranked = Vec<((usize, usize), u32)>;
+
+fn exact_blocks(cx: &Cx<'_>, st: &mut State, work: &mut Work) -> Result<Duplicates, MatchStop> {
+    let (bs, hs) = (&cx.bs, &cx.hs);
+    let mut groups: Groups = BTreeMap::new();
+    let n = cx.b.clauses.len() + cx.h.clauses.len();
+    work.tick(n as u64 * lg(n))?;
+    for (i, c) in cx.b.clauses.iter().enumerate() {
+        if !st.bclaim[i] && !bs.opens(i) {
+            groups.entry((c.kind, c.text_digest)).or_default().0.push(i);
+        }
+    }
+    for (i, c) in cx.h.clauses.iter().enumerate() {
+        if !st.hclaim[i] && !hs.opens(i) {
+            groups.entry((c.kind, c.text_digest)).or_default().1.push(i);
+        }
+    }
+    let path_of = |side: &Side, i: usize| {
+        side.section_of
+            .get(i)
+            .and_then(|&s| side.sections.get(s))
+            .map_or(0, |s| s.path)
+    };
+    let mut rem = Vec::new();
+    for (_, (bl, hl)) in groups {
+        if bl.is_empty() || hl.is_empty() {
+            continue;
+        }
+        work.tick(sort_cost(bl.len()) + sort_cost(hl.len()))?;
+        let mut bp: Vec<(u64, usize)> = bl.iter().map(|&i| (path_of(bs, i), i)).collect();
+        let mut hp: Vec<(u64, usize)> = hl.iter().map(|&i| (path_of(hs, i), i)).collect();
+        bp.sort_unstable();
+        hp.sort_unstable();
+        // The same path, in document order: both lists are sorted by path.
+        let (mut i, mut j) = (0, 0);
+        let (mut rb, mut rh) = (Vec::new(), Vec::new());
+        while let (Some(&(pb, x)), Some(&(ph, y))) = (bp.get(i), hp.get(j)) {
+            match pb.cmp(&ph) {
+                Ordering::Equal => {
+                    st.claim(cx, x, y, Via::BlockExact, 1000, false);
+                    i += 1;
+                    j += 1;
+                }
+                Ordering::Less => {
+                    rb.push(x);
+                    i += 1;
+                }
+                Ordering::Greater => {
+                    rh.push(y);
+                    j += 1;
+                }
+            }
+        }
+        rb.extend(bp.iter().skip(i).map(|p| p.1));
+        rh.extend(hp.iter().skip(j).map(|p| p.1));
+        rb.sort_unstable();
+        rh.sort_unstable();
+        match (rb.as_slice(), rh.as_slice()) {
+            ([], _) | (_, []) => {}
+            (&[x], &[y]) => st.claim(cx, x, y, Via::BlockExact, 1000, false),
+            _ => rem.push((rb, rh)),
+        }
+    }
+    Ok(rem)
+}
+
+/// The duplicates left: pair inside corresponding sections, in order, then the
+/// rest by document order, flagged `ambiguous`.
+fn exact_duplicates(
+    cx: &Cx<'_>,
+    st: &mut State,
+    work: &mut Work,
+    rem: Duplicates,
+) -> Result<(), MatchStop> {
+    for (rb, rh) in rem {
+        work.tick(sort_cost(rb.len() + rh.len()) + 1)?;
+        let mut by_section: BTreeMap<usize, VecDeque<usize>> = BTreeMap::new();
+        for &y in &rh {
+            let s = cx.hs.section_of.get(y).copied().unwrap_or(NONE);
+            by_section.entry(s).or_default().push_back(y);
+        }
+        let mut left = Vec::new();
+        for &x in &rb {
+            let t = cx
+                .bs
+                .section_of
+                .get(x)
+                .and_then(|&s| st.bsec.get(s))
+                .copied()
+                .unwrap_or(NONE);
+            match by_section.get_mut(&t).and_then(VecDeque::pop_front) {
+                Some(y) => st.claim(cx, x, y, Via::BlockExact, 1000, false),
+                None => left.push(x),
+            }
+        }
+        let mut rest: Vec<usize> = by_section.into_values().flatten().collect();
+        rest.sort_unstable();
+        for (&x, &y) in left.iter().zip(&rest) {
+            st.claim(cx, x, y, Via::BlockExact, 1000, true);
+        }
+    }
+    Ok(())
+}
+
+// ---- S: sections that correspond ---------------------------------------------
+
+/// Sections by the votes of their pairs of clauses, best first: more votes, then
+/// the same path, then the lower indices.
+fn ranked(cx: &Cx<'_>, votes: Votes, work: &mut Work) -> Result<Ranked, MatchStop> {
+    let mut v: Ranked = votes.into_iter().collect();
+    work.tick(sort_cost(v.len()))?;
+    let same_path = |a: usize, b: usize| matches!((cx.bs.sections.get(a), cx.hs.sections.get(b)), (Some(x), Some(y)) if x.path == y.path);
+    v.sort_unstable_by_key(|&((a, b), c)| (Reverse(c), Reverse(same_path(a, b)), a, b));
+    Ok(v)
+}
+
+fn sections_correspond(cx: &Cx<'_>, st: &mut State, work: &mut Work) -> Result<(), MatchStop> {
+    let (bs, hs) = (&cx.bs, &cx.hs);
+    // The two roots are always a pair: what comes before the first heading.
+    if st.bsec.first() == Some(&NONE) && st.hsec.first() == Some(&NONE) {
+        st.pair_sections(0, 0);
+    }
+    // Votes: the pairs of clauses two unpaired sections share.
+    work.tick(st.pairs.len() as u64 + 1)?;
+    let mut votes: Votes = BTreeMap::new();
+    for p in &st.pairs {
+        let a = bs.section_of.get(p.base).copied().unwrap_or(NONE);
+        let b = hs.section_of.get(p.head).copied().unwrap_or(NONE);
+        if st.bsec.get(a) == Some(&NONE) && st.hsec.get(b) == Some(&NONE) {
+            *votes.entry((a, b)).or_default() += 1;
+        }
+    }
+    for ((a, b), c) in ranked(cx, votes, work)? {
+        if st.bsec.get(a) != Some(&NONE) || st.hsec.get(b) != Some(&NONE) {
+            continue;
+        }
+        let small = match (bs.sections.get(a), hs.sections.get(b)) {
+            (Some(x), Some(y)) => x.body.len().min(y.body.len()),
+            _ => continue,
+        };
+        // At least half of the smaller section.
+        if u64::from(c) * 2 >= small.max(1) as u64 {
+            st.pair_sections(a, b);
+        }
+    }
+    // The same path, in order.
+    work.tick(sort_cost(hs.sections.len()) + sort_cost(bs.sections.len()))?;
+    let mut by_path: BTreeMap<u64, VecDeque<usize>> = BTreeMap::new();
+    for (i, s) in hs.sections.iter().enumerate().skip(1) {
+        if st.hsec.get(i) == Some(&NONE) {
+            by_path.entry(s.path).or_default().push_back(i);
+        }
+    }
+    for (a, s) in bs.sections.iter().enumerate().skip(1) {
+        if st.bsec.get(a) != Some(&NONE) {
+            continue;
+        }
+        if let Some(b) = by_path.get_mut(&s.path).and_then(VecDeque::pop_front) {
+            st.pair_sections(a, b);
+        }
+    }
+    // A section with no clauses of its own, through its paired children.
+    for _ in 0..ROUNDS {
+        work.tick(st.sec_pairs.len() as u64 + 1)?;
+        let mut votes: Votes = BTreeMap::new();
+        for &(a, b) in &st.sec_pairs {
+            let pa = bs.sections.get(a).map_or(NONE, |s| s.parent);
+            let pb = hs.sections.get(b).map_or(NONE, |s| s.parent);
+            if st.bsec.get(pa) == Some(&NONE) && st.hsec.get(pb) == Some(&NONE) {
+                *votes.entry((pa, pb)).or_default() += 1;
+            }
+        }
+        if votes.is_empty() {
+            break;
+        }
+        let mut changed = false;
+        for ((a, b), c) in ranked(cx, votes, work)? {
+            if st.bsec.get(a) != Some(&NONE) || st.hsec.get(b) != Some(&NONE) {
+                continue;
+            }
+            let small = match (bs.sections.get(a), hs.sections.get(b)) {
+                (Some(x), Some(y)) => x.children.len().min(y.children.len()),
+                _ => continue,
+            };
+            if u64::from(c) * 2 >= small.max(1) as u64 {
+                st.pair_sections(a, b);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // The headings of the sections that correspond.
+    work.tick(st.sec_pairs.len() as u64 + 1)?;
+    for (a, b) in st.sec_pairs.clone() {
+        if let (Some(p), Some(q)) = (
+            bs.sections.get(a).and_then(|s| s.heading),
+            hs.sections.get(b).and_then(|s| s.heading),
+        ) {
+            pair_headings(cx, st, work, p, q, None)?;
+        }
+    }
+    Ok(())
+}
+
+// ---- L and P2: labels and similar clauses ------------------------------------
+
+/// The name of a clause: a bold lead-in of a paragraph, or the first cell of a
+/// table row, normalized and hashed.
+fn label(input: &SideInput<'_>, i: usize) -> Option<u64> {
+    let c = input.clauses.get(i)?;
+    let src = input.text.get(c.range.clone())?;
+    let name = match c.kind {
+        BlockKind::TableRow => {
+            let cell = src.trim_start().trim_start_matches('|').split('|').next()?;
+            let cell = normalized(cell);
+            (cell.len() <= MAX_CELL).then_some(cell)?
+        }
+        BlockKind::Paragraph => {
+            let rest = src.strip_prefix("**")?;
+            let end = rest.find("**")?;
+            (end <= MAX_LEAD_IN).then_some(normalized(rest.get(..end)?))?
+        }
+        _ => return None,
+    };
+    (!name.is_empty()).then(|| h64(name.as_bytes()))
+}
+
+/// The clauses that no pass has paired and that are not headings of a section,
+/// in document order, and the words of each.
+struct Leftover {
+    clauses: Vec<usize>,
+    /// By clause index; `None` for a clause that is not left over.
+    tokens: Vec<Option<Tokens>>,
+}
+
+fn leftover(
+    input: &SideInput<'_>,
+    side: &Side,
+    claimed: &[bool],
+    work: &mut Work,
+) -> Result<Leftover, MatchStop> {
+    let mut clauses = Vec::new();
+    let mut tokens: Vec<Option<Tokens>> = vec![None; input.clauses.len()];
+    for i in 0..input.clauses.len() {
+        if claimed.get(i).copied().unwrap_or(true) || side.opens(i) {
+            continue;
+        }
+        let (t, cost) = tokenize(source(input, i));
+        work.tick(cost)?;
+        clauses.push(i);
+        if let Some(slot) = tokens.get_mut(i) {
+            *slot = Some(t);
+        }
+    }
+    Ok(Leftover { clauses, tokens })
+}
+
+struct Candidate {
+    score: u16,
+    same_section: bool,
+    distance: usize,
+    base: usize,
+    head: usize,
+}
+
+/// Score `b` against `h`, and keep the pair when it passes the kind gate and the
+/// threshold.
+fn consider(
+    cx: &Cx<'_>,
+    work: &mut Work,
+    (bl, hl): (&Leftover, &Leftover),
+    (b, h): (usize, usize),
+    same_section: bool,
+    out: &mut Vec<Candidate>,
+) -> Result<(), MatchStop> {
+    work.tick(1)?;
+    let (Some(x), Some(y)) = (cx.b.clauses.get(b), cx.h.clauses.get(h)) else {
+        return Ok(());
+    };
+    if !kinds_pair(x.kind, y.kind) {
+        return Ok(());
+    }
+    let (Some(Some(tb)), Some(Some(th))) = (bl.tokens.get(b), hl.tokens.get(h)) else {
+        return Ok(());
+    };
+    let (score, steps) = dice_milli(tb, th);
+    work.tick(steps)?;
+    if score >= THRESHOLD_MILLI {
+        out.push(Candidate {
+            score,
+            same_section,
+            distance: b.abs_diff(h),
+            base: b,
+            head: h,
+        });
+    }
+    Ok(())
+}
+
+/// Take the candidates best first, each pair of free clauses once.
+fn select(
+    cx: &Cx<'_>,
+    st: &mut State,
+    work: &mut Work,
+    mut cands: Vec<Candidate>,
+) -> Result<(), MatchStop> {
+    work.tick(sort_cost(cands.len()))?;
+    cands.sort_unstable_by_key(|c| {
+        (
+            Reverse(c.score),
+            Reverse(c.same_section),
+            c.distance,
+            c.base,
+            c.head,
+        )
+    });
+    for c in cands {
+        if st.free(c.base, c.head) {
+            st.claim(cx, c.base, c.head, Via::BlockSimilar, c.score, false);
+        }
+    }
+    Ok(())
+}
+
+/// A lead-in or a first cell that one clause has on each side, inside a pair of
+/// corresponding sections.
+fn labels(
+    cx: &Cx<'_>,
+    st: &mut State,
+    work: &mut Work,
+    (bl, hl): (&Leftover, &Leftover),
+) -> Result<(), MatchStop> {
+    work.tick(
+        (bl.clauses.len() + hl.clauses.len()) as u64
+            + sort_cost(bl.clauses.len() + hl.clauses.len()),
+    )?;
+    let mut base: BTreeMap<(usize, u64), Vec<usize>> = BTreeMap::new();
+    let mut head: BTreeMap<(usize, u64), Vec<usize>> = BTreeMap::new();
+    for &i in &bl.clauses {
+        let sec = cx
+            .bs
+            .section_of
+            .get(i)
+            .and_then(|&s| st.bsec.get(s))
+            .copied()
+            .unwrap_or(NONE);
+        if sec == NONE || st.bclaim[i] {
+            continue;
+        }
+        if let Some(l) = label(cx.b, i) {
+            base.entry((sec, l)).or_default().push(i);
+        }
+    }
+    for &i in &hl.clauses {
+        let sec = cx.hs.section_of.get(i).copied().unwrap_or(NONE);
+        if st.hclaim[i] {
+            continue;
+        }
+        if let Some(l) = label(cx.h, i) {
+            head.entry((sec, l)).or_default().push(i);
+        }
+    }
+    for (key, xs) in &base {
+        let (&[b], Some(&[h])) = (xs.as_slice(), head.get(key).map(Vec::as_slice)) else {
+            continue;
+        };
+        let same_kind = matches!((cx.b.clauses.get(b), cx.h.clauses.get(h)), (Some(x), Some(y)) if x.kind == y.kind);
+        if !same_kind || !st.free(b, h) {
+            continue;
+        }
+        let (Some(Some(tb)), Some(Some(th))) = (bl.tokens.get(b), hl.tokens.get(h)) else {
+            continue;
+        };
+        let (score, steps) = dice_milli(tb, th);
+        work.tick(steps)?;
+        if score >= LABEL_MILLI {
+            st.claim(cx, b, h, Via::Label, score, false);
+        }
+    }
+    Ok(())
+}
+
+/// Similar clauses inside two corresponding sections.
+fn similar_in_sections(
+    cx: &Cx<'_>,
+    st: &mut State,
+    work: &mut Work,
+    lefts: (&Leftover, &Leftover),
+) -> Result<(), MatchStop> {
+    let (bl, hl) = lefts;
+    let mut base: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut head: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    work.tick(sort_cost(bl.clauses.len() + hl.clauses.len()) + 1)?;
+    for &i in bl.clauses.iter().filter(|&&i| !st.bclaim[i]) {
+        base.entry(cx.bs.section_of.get(i).copied().unwrap_or(NONE))
+            .or_default()
+            .push(i);
+    }
+    for &i in hl.clauses.iter().filter(|&&i| !st.hclaim[i]) {
+        head.entry(cx.hs.section_of.get(i).copied().unwrap_or(NONE))
+            .or_default()
+            .push(i);
+    }
+    let mut cands = Vec::new();
+    for (s, xs) in &base {
+        let t = st.bsec.get(*s).copied().unwrap_or(NONE);
+        let Some(ys) = head.get(&t) else { continue };
+        if xs.len().saturating_mul(ys.len()) <= ALL_PAIRS {
+            for &b in xs {
+                for &h in ys {
+                    consider(cx, work, lefts, (b, h), true, &mut cands)?;
+                }
+            }
+        } else {
+            let (m, n) = (xs.len(), ys.len());
+            for (j, &h) in ys.iter().enumerate() {
+                let centre = j * m / n;
+                let (lo, hi) = (centre.saturating_sub(WINDOW), (centre + WINDOW + 1).min(m));
+                for &b in xs.get(lo..hi).unwrap_or(&[]) {
+                    consider(cx, work, lefts, (b, h), true, &mut cands)?;
+                }
+            }
+        }
+    }
+    select(cx, st, work, cands)
+}
+
+/// Similar clauses anywhere: the head clauses are looked up in an index of the
+/// words of the base clauses, and the nearest by rank are tried too.
+fn similar_elsewhere(
+    cx: &Cx<'_>,
+    st: &mut State,
+    work: &mut Work,
+    lefts: (&Leftover, &Leftover),
+) -> Result<(), MatchStop> {
+    let (bl, hl) = lefts;
+    let bfree: Vec<usize> = bl
+        .clauses
+        .iter()
+        .copied()
+        .filter(|&i| !st.bclaim[i])
+        .collect();
+    let hfree: Vec<usize> = hl
+        .clauses
+        .iter()
+        .copied()
+        .filter(|&i| !st.hclaim[i])
+        .collect();
+    if bfree.is_empty() || hfree.is_empty() {
+        return Ok(());
+    }
+    // A word with more postings than the cap is not looked up: one more than the
+    // cap is kept so that the list says it is over.
+    let mut index: HashMap<u64, Vec<usize>> = HashMap::new();
+    for &b in &bfree {
+        let Some(Some(t)) = bl.tokens.get(b) else {
+            continue;
+        };
+        work.tick(t.set.len() as u64 + 1)?;
+        for &w in &t.set {
+            let e = index.entry(w).or_default();
+            if e.len() <= MAX_POSTINGS {
+                e.push(b);
+            }
+        }
+    }
+    let mut cands = Vec::new();
+    let (m, n) = (bfree.len(), hfree.len());
+    let section_of = |side: &Side, i: usize| side.section_of.get(i).copied().unwrap_or(NONE);
+    for (j, &h) in hfree.iter().enumerate() {
+        let Some(Some(t)) = hl.tokens.get(h) else {
+            continue;
+        };
+        let mut hits: Vec<usize> = Vec::new();
+        work.tick(t.set.len() as u64 + 1)?;
+        for w in &t.set {
+            if let Some(e) = index.get(w).filter(|e| e.len() <= MAX_POSTINGS) {
+                work.tick(e.len() as u64)?;
+                hits.extend(e.iter().copied());
+            }
+        }
+        work.tick(sort_cost(hits.len()))?;
+        hits.sort_unstable();
+        // The base clauses that share most words, then the lower index.
+        let mut counted: Vec<(u32, usize)> = Vec::new();
+        for &b in &hits {
+            match counted.last_mut() {
+                Some((c, last)) if *last == b => *c += 1,
+                _ => counted.push((1, b)),
+            }
+        }
+        work.tick(sort_cost(counted.len()))?;
+        counted.sort_unstable_by_key(|&(c, b)| (Reverse(c), b));
+        let mut chosen: Vec<usize> = counted
+            .iter()
+            .take(INDEX_CANDIDATES)
+            .map(|&(_, b)| b)
+            .collect();
+        let centre = j * m / n;
+        let (lo, hi) = (centre.saturating_sub(WINDOW), (centre + WINDOW + 1).min(m));
+        for &b in bfree.get(lo..hi).unwrap_or(&[]) {
+            if !chosen.contains(&b) {
+                chosen.push(b);
+            }
+        }
+        for b in chosen {
+            let same = st.bsec.get(section_of(&cx.bs, b)).copied() == Some(section_of(&cx.hs, h))
+                && section_of(&cx.hs, h) != NONE;
+            consider(cx, work, lefts, (b, h), same, &mut cands)?;
+        }
+    }
+    select(cx, st, work, cands)
+}
+
+// ---- M: where the pairs went -------------------------------------------------
+
+/// Mark each pair `Moved` when its sections do not correspond, and `Reordered`
+/// when it is off the longest run of its section pair.
+fn relations(cx: &Cx<'_>, st: &mut State, work: &mut Work) -> Result<(), MatchStop> {
+    let (bs, hs) = (&cx.bs, &cx.hs);
+    work.tick(st.pairs.len() as u64 + 1)?;
+    let State { bsec, pairs, .. } = st;
+    for p in pairs.iter_mut() {
+        let sb = bs.section_of.get(p.base).copied().unwrap_or(NONE);
+        let sh = hs.section_of.get(p.head).copied().unwrap_or(NONE);
+        let heading = hs.opens(p.head);
+        // A heading is in the section it opens: it moved when its parent did.
+        let (cb, ch) = if heading {
+            (
+                bs.sections.get(sb).map_or(NONE, |s| s.parent),
+                hs.sections.get(sh).map_or(NONE, |s| s.parent),
+            )
+        } else {
+            (sb, sh)
+        };
+        if bsec.get(cb).copied() != Some(ch) {
+            p.relation = Relation::Moved;
+        }
+    }
+    // The pairs that stayed in a pair of sections, by head section and position;
+    // headings are grouped by the parent of their section, apart from clauses.
+    let mut keyed: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for (k, p) in pairs.iter().enumerate() {
+        if p.relation != Relation::InPlace {
+            continue;
+        }
+        let sh = hs.section_of.get(p.head).copied().unwrap_or(NONE);
+        let heading = hs.opens(p.head);
+        let group = if heading {
+            hs.sections.get(sh).map_or(NONE, |s| s.parent)
+        } else {
+            sh
+        };
+        keyed.push((usize::from(heading), group, p.head, k));
+    }
+    work.tick(sort_cost(keyed.len()))?;
+    keyed.sort_unstable();
+    let mut start = 0;
+    while let Some(&(tag, group, _, _)) = keyed.get(start) {
+        let len = keyed
+            .iter()
+            .skip(start)
+            .take_while(|e| (e.0, e.1) == (tag, group))
+            .count();
+        let run = keyed.get(start..start + len).unwrap_or(&[]);
+        let seq: Vec<usize> = run
+            .iter()
+            .map(|e| pairs.get(e.3).map_or(0, |p| p.base))
+            .collect();
+        work.tick(sort_cost(seq.len()) + 1)?;
+        for (e, kept) in run.iter().zip(lis_keep(&seq)) {
+            if let (false, Some(p)) = (kept, pairs.get_mut(e.3)) {
+                p.relation = Relation::Reordered;
+            }
+        }
+        start += len;
+    }
+    Ok(())
+}
+
+/// Pair the clauses of two sides of a file. `Err` when the work passes the limit
+/// of `work`; `work.used` is then what was spent.
 pub(crate) fn match_clauses(
     base: &SideInput<'_>,
     head: &SideInput<'_>,
     work: &mut Work,
 ) -> Result<Matching, MatchStop> {
-    let _ = (base, head, work);
-    Err(MatchStop::Budget)
-}
-
-/// The distinct lower-cased words of a source text, as sorted hashes: at most
-/// `SKETCH` of them, the smallest.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Tokens {
-    pub set: Vec<u64>,
-    pub sketched: bool,
-}
-
-pub(crate) fn tokens(source: &str) -> Tokens {
-    let _ = source;
-    Tokens {
-        set: Vec::new(),
-        sketched: false,
+    work.tick(1)?;
+    if base.clauses.is_empty() || head.clauses.is_empty() {
+        return Ok(Matching { pairs: Vec::new() });
     }
-}
-
-/// The Dice score of two token sets in thousandths, and the steps it took.
-pub(crate) fn dice_milli(a: &Tokens, b: &Tokens) -> (u16, u64) {
-    let _ = (a, b);
-    (0, 0)
-}
-
-/// Which elements of `seq` stay on the longest strictly increasing run.
-pub(crate) fn lis_keep(seq: &[usize]) -> Vec<bool> {
-    vec![false; seq.len()]
+    let cx = Cx {
+        bs: build(base, work)?,
+        hs: build(head, work)?,
+        b: base,
+        h: head,
+    };
+    let mut st = State::new(&cx);
+    section_exact(&cx, &mut st, work)?;
+    let duplicates = exact_blocks(&cx, &mut st, work)?;
+    sections_correspond(&cx, &mut st, work)?;
+    exact_duplicates(&cx, &mut st, work, duplicates)?;
+    let bl = leftover(base, &cx.bs, &st.bclaim, work)?;
+    let hl = leftover(head, &cx.hs, &st.hclaim, work)?;
+    labels(&cx, &mut st, work, (&bl, &hl))?;
+    similar_in_sections(&cx, &mut st, work, (&bl, &hl))?;
+    similar_elsewhere(&cx, &mut st, work, (&bl, &hl))?;
+    relations(&cx, &mut st, work)?;
+    work.tick(sort_cost(st.pairs.len()))?;
+    st.pairs.sort_unstable_by_key(|p| (p.head, p.base));
+    Ok(Matching { pairs: st.pairs })
 }
 
 #[cfg(test)]
@@ -1127,8 +2318,8 @@ mod tests {
         assert_eq!(w.tick(1), Err(MatchStop::Budget));
         assert_eq!(w.tick(0), Err(MatchStop::Budget));
         assert_eq!(w.used, 11);
-        let mut big = Work::new(u64::MAX);
-        assert_eq!(big.tick(u64::MAX), Ok(()));
+        let mut big = Work::new(u64::MAX - 1);
+        assert_eq!(big.tick(u64::MAX - 1), Ok(()));
         assert_eq!(big.tick(u64::MAX), Err(MatchStop::Budget));
         assert_eq!(big.used, u64::MAX, "saturates");
     }
@@ -1261,8 +2452,12 @@ mod tests {
     // ---- many clauses: the work is linear ----------------------------------
 
     /// The bound on work: `C * n * (log2 n + 1)`, for `n` clauses on the larger
-    /// side. `C` is the number measured in the tests that use it.
-    const C: u64 = 64;
+    /// side. Measured on the cases below, `work.used / (n * (log2 n + 1))` is
+    /// 5.7 (20,000 siblings), 7.5 (100,000 identical clauses), 7.6 (30,000
+    /// duplicates), 8.0 (30,000 identical sections) and 31.9 (20,000 near equal
+    /// paragraphs, which are scored). 40 leaves a quarter above the worst; a loop
+    /// that is quadratic in a hundred thousand clauses is hundreds of times over.
+    const C: u64 = 40;
 
     fn bound(n: usize) -> u64 {
         let n = n as u64;

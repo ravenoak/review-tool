@@ -369,7 +369,7 @@ fn strip_prefixes(source: &str, depth: usize, quotes: usize) -> Cow<'_, str> {
 }
 
 /// Runs of white space made one space, trimmed. Case is kept.
-fn normalized(s: &str) -> String {
+pub(super) fn normalized(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for word in s.split_whitespace() {
         if !out.is_empty() {
@@ -392,7 +392,6 @@ fn digest_of(s: &str) -> [u8; 32] {
 /// key. `None` for every other clause, and for a range that is not in `text`.
 /// It is not part of the id, and a `Clause` does not hold it: the matcher reads
 /// it from the text it already has (M3.2).
-#[allow(dead_code)] // the matcher of Task 52 reads it
 pub(crate) fn heading_key(text: &str, c: &Clause) -> Option<[u8; 32]> {
     if c.kind != BlockKind::Heading || c.chain != Chain::NONE {
         return None;
