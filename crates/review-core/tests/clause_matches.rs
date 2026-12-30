@@ -520,6 +520,24 @@ fn the_exact_pass_reads_a_removed_paragraph_and_an_added_one_of_two_files_in_eit
     }
 }
 
+#[test]
+fn a_copy_inserted_above_its_twin_is_a_pair_that_says_ambiguous() {
+    // The head has `A` at the top and again after `X`: a pure insertion. No hunk
+    // meets the base `A`. It pairs with a head `A` by order, and nothing tells
+    // which of the two copies is the old one, so the pair says `ambiguous`.
+    let mut repo = review_testkit::RepoBuilder::new();
+    repo.write(adr("0900-twins.md"), b"X\n\nA\n");
+    let base = repo.commit("base");
+    repo.write(adr("0900-twins.md"), b"A\n\nX\n\nA\n");
+    let head = repo.commit("head");
+    let m = checked(&Scenario { repo, base, head });
+    let all = pairs(&m);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0].via, ClauseVia::BlockExact);
+    assert!(all[0].text_equal);
+    assert!(all[0].ambiguous, "{all:?}");
+}
+
 // ---- determinism --------------------------------------------------------------------------
 
 #[test]

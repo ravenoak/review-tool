@@ -6646,6 +6646,36 @@ fn ambiguous_is_for_a_block_exact_pair_only() {
     );
 }
 
+#[test]
+fn a_section_exact_pair_may_be_ambiguous_and_a_label_or_block_similar_pair_may_not() {
+    // F1: the pass that pairs equal sections by order flags a pair too, so the
+    // local rule lets `section_exact` carry `ambiguous`. The recompute says if
+    // the pair is one the matcher makes.
+    let f = pairs_fx();
+    pair_recomputed(
+        &f,
+        rewrap(&f.m),
+        |e| {
+            matched_of(e).via = ClauseVia::SectionExact;
+            matched_of(e).ambiguous = true;
+        },
+        "edges",
+    );
+    let what = "ambiguous, and not block_exact or section_exact";
+    pair_refused(&f, sim_a(&f.m), |e| matched_of(e).ambiguous = true, what);
+    for via in [ClauseVia::Label, ClauseVia::BlockSimilar] {
+        pair_refused(
+            &f,
+            rewrap(&f.m),
+            |e| {
+                matched_of(e).via = via;
+                matched_of(e).ambiguous = true;
+            },
+            what,
+        );
+    }
+}
+
 // ---- the evidence ----
 
 #[test]

@@ -1535,6 +1535,40 @@ mod tests {
         );
     }
 
+    /// The ambiguous flags of the pairs of one pass.
+    fn flags_via(base: &str, head: &str, via: Via) -> Vec<bool> {
+        let (b, h, m) = run(base, head);
+        got(&b, &h, &m)
+            .into_iter()
+            .filter(|g| g.via == via)
+            .map(|g| g.ambiguous)
+            .collect()
+    }
+
+    #[test]
+    fn p0_two_equal_sections_on_the_head_side_make_every_pair_of_the_subtree_ambiguous() {
+        // The base has one `## S` with a child; the head has two. The two head
+        // sections have one hash and one path, so the pair of the first one is
+        // by order: its heading, its clause, its child heading and its clause.
+        let base = "# A\n\nZebra yoga.\n\n## S\n\nShared.\n\n### T\n\nInner.\n";
+        let head = "# A\n\nQuartz xenon.\n\n## S\n\nShared.\n\n### T\n\nInner.\n\n## S\n\nShared.\n\n### T\n\nInner.\n";
+        assert_eq!(flags_via(base, head, SectionExact), [true; 4]);
+    }
+
+    #[test]
+    fn p0_two_equal_sections_on_the_base_side_make_every_pair_of_the_subtree_ambiguous() {
+        let base = "# A\n\nZebra yoga.\n\n## S\n\nShared.\n\n### T\n\nInner.\n\n## S\n\nShared.\n\n### T\n\nInner.\n";
+        let head = "# A\n\nQuartz xenon.\n\n## S\n\nShared.\n\n### T\n\nInner.\n";
+        assert_eq!(flags_via(base, head, SectionExact), [true; 4]);
+    }
+
+    #[test]
+    fn p0_one_section_on_each_side_is_not_ambiguous() {
+        let base = "# A\n\nZebra yoga.\n\n## S\n\nShared.\n\n### T\n\nInner.\n";
+        let head = "# A\n\nQuartz xenon.\n\n## S\n\nShared.\n\n### T\n\nInner.\n";
+        assert_eq!(flags_via(base, head, SectionExact), [false; 4]);
+    }
+
     #[test]
     fn p0_a_level_change_keeps_the_pair_and_the_text_differs() {
         // The key of a heading has no level, so the subtree hash is equal. The
@@ -1570,14 +1604,90 @@ mod tests {
         let head = "# T\n\nSame.\n\nSame.\n\nQuartz xenon.\n";
         let (b, h, m) = run(base, head);
         assert_eq!(ix(&m), [(0, 0), (1, 1), (2, 2)]);
+        // Two equal clauses on each side: nothing tells the pairs apart.
         assert_eq!(
             got(&b, &h, &m),
             [
                 same("# T", BlockExact, InPlace),
-                same("Same.", BlockExact, InPlace),
-                same("Same.", BlockExact, InPlace),
+                ambiguous(same("Same.", BlockExact, InPlace)),
+                ambiguous(same("Same.", BlockExact, InPlace)),
             ]
         );
+    }
+
+    /// The pairs of a text, as `(ambiguous, relation)` for each, in order.
+    fn flags_of(base: &str, head: &str, text: &str) -> Vec<(bool, Relation)> {
+        let (b, h, m) = run(base, head);
+        got(&b, &h, &m)
+            .into_iter()
+            .filter(|g| g.base == text)
+            .map(|g| (g.ambiguous, g.relation))
+            .collect()
+    }
+
+    #[test]
+    fn p1a_one_equal_clause_on_each_side_is_not_ambiguous() {
+        assert_eq!(
+            flags_of(
+                "# T\n\nSame.\n\nZebra yoga.\n",
+                "# T\n\nSame.\n\nQuartz xenon.\n",
+                "Same."
+            ),
+            [(false, InPlace)]
+        );
+    }
+
+    #[test]
+    fn p1a_one_equal_clause_against_two_is_ambiguous() {
+        assert_eq!(
+            flags_of("# T\n\nSame.\n", "# T\n\nSame.\n\nSame.\n", "Same."),
+            [(true, InPlace)]
+        );
+    }
+
+    #[test]
+    fn p1a_two_equal_clauses_against_one_are_ambiguous() {
+        assert_eq!(
+            flags_of("# T\n\nSame.\n\nSame.\n", "# T\n\nSame.\n", "Same."),
+            [(true, InPlace)]
+        );
+    }
+
+    #[test]
+    fn p1a_two_equal_clauses_against_two_are_ambiguous() {
+        assert_eq!(
+            flags_of(
+                "# T\n\nSame.\n\nSame.\n",
+                "# T\n\nSame.\n\nSame.\n",
+                "Same."
+            ),
+            [(true, InPlace), (true, InPlace)]
+        );
+    }
+
+    #[test]
+    fn p1a_an_equal_clause_on_another_path_does_not_make_a_pair_ambiguous() {
+        // `Same.` is once in each `## S`: the groups of the same path have one
+        // clause each, though the text is twice in the file. The sections are
+        // different, so P0 does not pair them.
+        let base = "# T\n\n## S\n\nSame.\n\nZebra yoga.\n\n## U\n\nSame.\n\nMango kiwi.\n";
+        let head = "# T\n\n## S\n\nSame.\n\nQuartz xenon.\n\n## U\n\nSame.\n\nPlum lime.\n";
+        assert_eq!(
+            flags_of(base, head, "Same."),
+            [(false, InPlace), (false, InPlace)]
+        );
+    }
+
+    #[test]
+    fn an_inserted_copy_at_the_top_pairs_the_first_copy_and_says_ambiguous() {
+        // The head has `A` at the top and again after `X`. Nothing says which
+        // copy is the old one, so the pair says so.
+        let (b, h, m) = run("X\n\nA\n", "A\n\nX\n\nA\n");
+        let pairs = got(&b, &h, &m);
+        let a: Vec<_> = pairs.iter().filter(|g| g.base == "A").collect();
+        assert_eq!(a.len(), 1, "{pairs:?}");
+        assert!(a[0].ambiguous, "{pairs:?}");
+        assert_eq!(a[0].via, BlockExact);
     }
 
     #[test]
