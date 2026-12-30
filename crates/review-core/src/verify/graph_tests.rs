@@ -4169,6 +4169,10 @@ use crate::model::clause_stage::{json_len, node_bytes};
 use crate::model::graph::ClauseFields;
 use crate::model::markdown::{BlockKind, Container, MAX_MARKDOWN_SIDE_BYTES};
 
+/// A change to an edge or a node, with a name to say which one failed.
+type EdgeChange = Box<dyn Fn(&mut Edge)>;
+type NodeChange = Box<dyn Fn(&mut Node)>;
+
 fn clauses_fx() -> Fx {
     fx(review_testkit::governance_clauses())
 }
@@ -4937,7 +4941,9 @@ fn the_span_of_a_clause_is_in_the_file_that_has_the_path_of_the_node_on_that_sid
 
 /// A clause node for the file at `path`, forged to look like the one under
 /// `Releases`, with an edge from the first hunk of the file, over its new lines.
-fn smuggled(f: &Fx, path: &str) -> (Model, usize) {
+/// `bytes` is the byte range of the first changed line, so the text of the file
+/// agrees with the span and only the rule of the gate is broken.
+fn smuggled(f: &Fx, path: &str, bytes: (usize, usize)) -> (Model, usize) {
     let mut m = f.m.clone();
     let h = hunk_of(&m, path).clone();
     let mut n = m.nodes[releases(&m)].clone();
@@ -4946,6 +4952,7 @@ fn smuggled(f: &Fx, path: &str) -> (Model, usize) {
     n.path_bytes_hex = hex(path.as_bytes());
     let span = new_span(&h);
     cf(&mut n).span = span;
+    (cf(&mut n).byte_start, cf(&mut n).byte_len) = bytes;
     let e = Edge::new(
         EdgeKind::InClause,
         h.id.clone(),
@@ -4968,7 +4975,7 @@ fn a_clause_node_in_a_file_that_is_not_governance_is_graph_clause() {
     // `docs/guide.md` is Markdown of content kind `prose`: the gate of the stage
     // refuses it, and so must the check.
     let f = clauses_fx();
-    let (m, i) = smuggled(&f, "docs/guide.md");
+    let (m, i) = smuggled(&f, "docs/guide.md", (9, 88));
     let got = f.fails(&m, "graph_clause");
     says(got, "graph_clause", &format!("node {i}: span content kind"));
 }
@@ -4976,7 +4983,7 @@ fn a_clause_node_in_a_file_that_is_not_governance_is_graph_clause() {
 #[test]
 fn a_clause_node_in_a_governance_file_that_is_not_markdown_is_graph_clause() {
     let f = clauses_fx();
-    let (m, i) = smuggled(&f, "docs/adr/0104-data.txt");
+    let (m, i) = smuggled(&f, "docs/adr/0104-data.txt", (0, 8));
     let got = f.fails(&m, "graph_clause");
     says(got, "graph_clause", &format!("node {i}: span not Markdown"));
 }
@@ -5057,7 +5064,7 @@ fn a_shift_within_the_line_is_the_recompute_s_to_find() {
 // ---- graph_clause: ids ----
 
 #[test]
-fn a_clause_id_twice_is_graph_order_and_a_clause_id_that_is_a_doc_id_is_refused() {
+fn a_clause_id_twice_is_graph_order_and_one_that_is_a_doc_id_is_graph_endpoint() {
     let f = clauses_fx();
     let mut m = f.m.clone();
     let dup = m.nodes[releases(&m)].clone();
@@ -5073,10 +5080,9 @@ fn a_clause_id_twice_is_graph_order_and_a_clause_id_that_is_a_doc_id_is_refused(
             .expect("a doc");
     let (m, _) = retouch_clause(&f.m, releases(&f.m), |n| n.id = doc.id.clone());
     let got = message(f.independent(&m, &Options::default()));
-    assert!(
-        got.starts_with("graph_endpoint (") || got.starts_with("graph_clause ("),
-        "{got}"
-    );
+    // The edge of the doc finds a clause node under its id: no node of two kinds
+    // can be named by an edge, so the repeat across kinds is `graph_endpoint`'s.
+    assert!(got.starts_with("graph_endpoint ("), "{got}");
 }
 
 #[test]
@@ -5102,7 +5108,8 @@ fn an_in_clause_edge_runs_from_a_hunk_to_a_clause_node() {
             .id
             .clone();
     let other = f.m.nodes[row(&f.m)].id.clone();
-    let hunk = hunk_at(&f.m, 2);
+    // Another hunk than its own, which would be a self edge.
+    let hunk = hunk_at(&f.m, 0);
     // From a node that is not a hunk, and to a hunk or a node that is not a clause.
     edge_refused(
         &f,
@@ -5241,7 +5248,7 @@ fn an_in_clause_edge_shows_the_one_span_of_its_clause_and_a_total_of_one() {
         ..own
     };
     let other_file = Span { file: 1, ..own };
-    let bad_edges: [(&str, Box<dyn Fn(&mut Edge)>); 7] = [
+    let bad_edges: [(&str, EdgeChange); 7] = [
         ("two spans", Box::new(move |e| e.evidence = vec![own, own])),
         ("no span", Box::new(|e| e.evidence = Vec::new())),
         ("total 2", Box::new(|e| e.evidence_total = 2)),
@@ -5290,7 +5297,7 @@ fn a_forged_clause_id_fails_the_recompute() {
 fn a_forged_digest_kind_container_or_heading_that_fits_its_rules_fails_the_recompute() {
     let f = clauses_fx();
     let at = releases(&f.m);
-    let forgeries: [(&str, Box<dyn Fn(&mut Node)>); 5] = [
+    let forgeries: [(&str, NodeChange); 5] = [
         ("digest", Box::new(|n| cf(n).text_digest = "0".repeat(64))),
         (
             "block kind",

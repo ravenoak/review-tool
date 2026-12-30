@@ -282,11 +282,8 @@ fn read_side<'a>(
         .iter()
         .enumerate()
         .filter_map(|(i, h)| {
-            let (start, len) = match side {
-                SpanSide::Old => (h.old_start, h.old_len),
-                SpanSide::New => (h.new_start, h.new_len),
-            };
-            (len > 0).then(|| (hunk_base.saturating_add(i), start, len))
+            let (start, len) = side_range(h, side)?;
+            Some((hunk_base.saturating_add(i), start, len))
         })
         .collect();
     Ok(SideRead {
@@ -432,10 +429,22 @@ pub(crate) fn clause_graph(
     out
 }
 
+/// The changed lines of a hunk on a side, as (first line, line count), or `None`
+/// when it has none there: an insertion has no old lines and a deletion no new
+/// ones, and an empty range meets nothing. The verifier reads the rule from here
+/// (`graph_clause`), so the stage and the check cannot disagree.
+pub(crate) fn side_range(h: &ModelHunk, side: SpanSide) -> Option<(usize, usize)> {
+    let (start, len) = match side {
+        SpanSide::Old => (h.old_start, h.old_len),
+        SpanSide::New => (h.new_start, h.new_len),
+    };
+    (len > 0).then_some((start, len))
+}
+
 /// The hunks (by model index) whose changed lines meet the lines `start..start+len`.
 /// `ranges` are sorted and do not overlap, so the first that can meet is found
 /// by a search and the walk ends at the first that begins too late.
-fn meeting(ranges: &[(usize, usize, usize)], start: usize, len: usize) -> Vec<usize> {
+pub(crate) fn meeting(ranges: &[(usize, usize, usize)], start: usize, len: usize) -> Vec<usize> {
     let end = start.saturating_add(len);
     let first = ranges.partition_point(|&(_, s, l)| s.saturating_add(l) <= start);
     ranges

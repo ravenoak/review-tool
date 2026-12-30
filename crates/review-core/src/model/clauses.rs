@@ -110,7 +110,7 @@ pub(crate) enum ClauseStop {
 const CLAUSE_DOMAIN: &[u8] = b"cla1";
 
 /// The enclosing headings of a block: at most this many, as the parser keeps.
-const MAX_HEADING_DEPTH: usize = 6;
+pub(crate) const MAX_HEADING_DEPTH: usize = 6;
 
 /// The clauses of `doc`, which `parse_markdown` made from `text`.
 pub(crate) fn clauses_of(text: &str, doc: &MdDoc) -> Result<Clauses, ClauseStop> {
