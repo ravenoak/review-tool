@@ -20,8 +20,10 @@
 //!      hashes of the child sections), largest first. The section on the same
 //!      path first, else the one the hash is unique for on both sides. A pair
 //!      claims the whole subtree: the headings and the clauses, in order. When
-//!      more than one section of that hash and path waits on either side, the
-//!      order alone pairs them, and every pair of the subtree is `ambiguous`.
+//!      more than one section of that hash and path stands on either side of the
+//!      file (counted before any pair is made, so a section that an earlier pair
+//!      claimed still counts), the order alone pairs them, and every pair of the
+//!      subtree is `ambiguous`.
 //!   2. `BlockExact`: equal kind and text digest, on the same path in document
 //!      order (`ambiguous` when a path has more than one such clause on either
 //!      side), then unique among the clauses that this same-path pass left: one
@@ -209,8 +211,10 @@ pub(crate) struct Pair {
     pub relation: Relation,
     /// Paired by order among equal clauses (or equal sections) that nothing
     /// told apart: the same kind and text digest, on one path, with more than
-    /// one on either side; or the duplicates left over after those passes. It
-    /// is on a `block_exact` pair or a `section_exact` pair.
+    /// one on either side (for sections: the same subtree hash and path); or the
+    /// duplicates that the last exact pass pairs by document order. The leftovers
+    /// that two earlier passes pair inside corresponding sections are not flagged
+    /// (#177). It is on a `block_exact` pair or a `section_exact` pair.
     pub ambiguous: bool,
 }
 
@@ -1599,6 +1603,22 @@ mod tests {
         let base = "# A\n\nZebra yoga.\n\n## S\n\nShared.\n\n### T\n\nInner.\n\n## S\n\nShared.\n\n### T\n\nInner.\n";
         let head = "# A\n\nQuartz xenon.\n\n## S\n\nShared.\n\n### T\n\nInner.\n";
         assert_eq!(flags_via(base, head, SectionExact), [true; 4]);
+    }
+
+    #[test]
+    fn p0_counts_the_sections_of_a_hash_and_path_over_the_whole_file_not_the_free_ones() {
+        // Pins the behaviour that review round 2 (G1) found. Two `### S` of one
+        // hash and one path stand on each side, one under each `## A`. The
+        // subtree of the first `## A` (body `foo`) is claimed first and carries
+        // its own `### S`, unflagged. The `### S` under the second `## A` (body
+        // `bar` and `baz`, which differ) is then the only one still free on each
+        // side, and it says `ambiguous`, because two stood on a side when the
+        // pass began. The flag only adds attention (P4), and the ADR says so.
+        let base = "# T\n\n## A\n\nfoo.\n\n### S\n\nX.\n\n## A\n\nbar.\n\n### S\n\nX.\n";
+        let head = "# T\n\n## A\n\nfoo.\n\n### S\n\nX.\n\n## A\n\nbaz.\n\n### S\n\nX.\n";
+        let flags = flags_via(base, head, SectionExact);
+        assert_eq!(flags.iter().filter(|&&f| f).count(), 2, "{flags:?}");
+        assert_eq!(flags.iter().filter(|&&f| !f).count(), 4, "{flags:?}");
     }
 
     #[test]

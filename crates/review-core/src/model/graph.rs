@@ -424,7 +424,9 @@ pub struct ClauseMatch {
     pub relation: ClauseRelation,
     /// Paired by order among equal clauses (or equal sections) that nothing
     /// told apart: more than one on either side with the same kind and text, on
-    /// the same section path, or the duplicates left over after that pass.
+    /// the same section path (for sections: the same subtree hash and path), or
+    /// the duplicates that the last exact pass pairs by document order. Some
+    /// leftovers of a group of duplicates are not flagged (#177).
     pub ambiguous: bool,
 }
 
