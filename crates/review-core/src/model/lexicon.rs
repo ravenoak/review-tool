@@ -175,7 +175,7 @@ pub(crate) const LEXICON_VERSION: u32 = 1;
 
 /// SHA-256 (lower-case hex) of the canonical text of the table (see the test
 /// `the_hash_is_the_hash_of_the_table`).
-pub(crate) const LEXICON_HASH: &str = "";
+pub(crate) const LEXICON_HASH: &str = "8ee1d0ce30aff36bf7909c5a0d8b40f3bd9a3f18d19603731a90c98baab2fa98";
 
 /// A modal word found in a text: its byte range, the index of its entry in
 /// `ENTRIES` and its confidence (the entry's, or the ALL CAPS value).
