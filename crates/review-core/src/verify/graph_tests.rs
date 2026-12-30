@@ -4610,6 +4610,72 @@ fn a_clause_node_needs_its_clause_fields_and_no_symbol_fields() {
     );
 }
 
+/// Clause fields that cost a lot to count: 3,000,000 container names.
+fn heavy_clause_fields() -> ClauseFields {
+    ClauseFields {
+        side: SpanSide::New,
+        block_kind: BlockKind::Paragraph,
+        containers: vec![Container::BlockQuote; 3_000_000],
+        heading_path: Vec::new(),
+        heading_path_hex: Vec::new(),
+        heading_cut: None,
+        text_digest: "0".repeat(64),
+        span: Span {
+            file: 0,
+            side: SpanSide::New,
+            start: 0,
+            len: 1,
+        },
+        byte_start: 0,
+        byte_len: 1,
+    }
+}
+
+/// F3 of the review of M3.1: only a clause node may carry `clause` fields. A
+/// doc, a changed symbol, an affected symbol or a test node with them is
+/// refused by `graph_clause` before the bytes of the clause nodes are counted,
+/// so the 8 MiB byte budget cannot be skipped by using another kind.
+#[test]
+fn a_node_of_another_kind_with_clause_fields_is_graph_clause_before_any_byte_count() {
+    let sym = symbols();
+    let renamed = rename_fx();
+    let cov = cover();
+    let cases: [(&Fx, NodeKind); 4] = [
+        (&sym, NodeKind::Doc),
+        (&sym, NodeKind::ChangedSymbol),
+        (&renamed, NodeKind::AffectedSymbol),
+        (&cov, NodeKind::Test),
+    ];
+    for (f, kind) in cases {
+        let at =
+            f.m.nodes
+                .iter()
+                .position(|n| n.kind == kind)
+                .unwrap_or_else(|| panic!("no {kind:?} node"));
+        let mut m = f.m.clone();
+        m.nodes[at].clause = Some(heavy_clause_fields());
+        let got = f.fails(&m, "graph_clause");
+        says(
+            got,
+            "graph_clause",
+            &format!("node {at}: clause fields on a node that is not a clause"),
+        );
+    }
+}
+
+/// A clause node with `symbol` fields, and clause fields that would break the
+/// byte budget: the refusal is the fields, not the count of bytes.
+#[test]
+fn a_clause_node_with_symbol_fields_is_refused_before_any_byte_count() {
+    let f = clauses_fx();
+    let at = releases(&f.m);
+    let mut m = f.m.clone();
+    cf(&mut m.nodes[at]).containers = vec![Container::BlockQuote; 3_000_000];
+    m.nodes[at].symbol = forged_symbol(0, NodeKind::ChangedSymbol, DocState::Added).symbol;
+    let got = f.fails(&m, "graph_clause");
+    says(got, "graph_clause", &format!("node {at}: clause fields"));
+}
+
 #[test]
 fn a_clause_node_that_no_edge_uses_is_graph_clause() {
     // The edge of the node is gone and a spare edge keeps the counts level, so
