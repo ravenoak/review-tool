@@ -1,0 +1,1168 @@
+//! The clause stage (M3.1, Task 50): `clause` nodes and `in_clause` edges for
+//! the changed governance Markdown files of a model.
+//!
+//! * **Which files.** A file is read only if its content kind is `governance`
+//!   (ADR 0021: the built-in list and the `[[governs]]` docs of the rules
+//!   commit, never of head, I4) and its display path ends in `.md` or `.markdown`,
+//!   case folded (`is_markdown_path`). The display path is the new path, or the
+//!   old path for a deleted file, and it is the gate for both sides: a file
+//!   renamed from `a.txt` to `a.md` has clause nodes on both sides (the base side
+//!   at `a.txt`), and one renamed from `a.md` to `a.txt` has none, only its plain
+//!   hunks. The verifier tests the display path of the file of the span, not the
+//!   path of the node. The builder picks them while it walks the
+//!   files, with line hunks and UTF-8 text. A file with another note, such as
+//!   `non_utf8`, is not read. Each side that exists is read from the bytes the
+//!   line diff already read: the base side for a deleted, modified or renamed
+//!   file, the head side for an added, modified or renamed one. A deleted file
+//!   has one hunk over all its lines, so all its clauses are `removed`. An added
+//!   file's clauses are all `added`.
+//! * **The budget.** `claim_parse_budget` charges the length of each side to
+//!   `max_total_parse_bytes` in file order, in the file loop of the builder,
+//!   before tree-sitter or this stage reads the next file (R56). The counter and
+//!   the spent flag are the ones tree-sitter uses, so a file of either kind that
+//!   comes after a spent budget is `parse_budget_exceeded`. A Markdown side is
+//!   charged its length and nothing more: the parser serves no extra bytes, and
+//!   its own bounds (side cap, cancel, node budget) are counters. Every path is
+//!   charged, even one that holds a pair of blobs seen before: a copy parses
+//!   again, and the budget bounds the copies. That is stricter than the
+//!   once-for-each-pair rule of tree-sitter (R56).
+//! * **Per side.** `parse_markdown`, then `clauses_of`. Both sides are read
+//!   before any node is made, so a file with a side that trips has no node on
+//!   the other side either, only its reason (I6): `parse_budget_exceeded` for a
+//!   Markdown stop (`SideTooLarge`, `Cancelled`, `NodeBudget`),
+//!   `clause_budget_exceeded` for `ClauseStop::Budget`. The file keeps its plain
+//!   hunks.
+//! * **Which clauses are nodes.** A clause is a node only if its lines meet the
+//!   changed lines of its side of some hunk of the file: the old range for the
+//!   base text, the new range for the head text. A range that is empty meets
+//!   nothing (an insertion has no old lines, a deletion no new ones), so a
+//!   clause next to an insertion is not a node. Lines meet when
+//!   `start < other_start + other_len` on both sides. The state is `removed` for
+//!   the base side and `added` for the head side. M3.2 adds the paired states.
+//! * **Lines.** The lines of a clause are those of the line diff: a line ends at
+//!   `\n` only (`linediff::lines`). `clauses_of` counts a lone `\r` as a line end
+//!   too, as comrak does, so for a side that holds a lone `\r` the lines are
+//!   placed again from the byte range of the clause. Otherwise the lines of
+//!   `Clause::lines` are used. A clause on such a side is then placed by what the
+//!   diff calls a line, and meets the hunk the diff made.
+//! * **Edges.** One `in_clause` edge from the id of each hunk the clause meets
+//!   (a clause that spans two hunks has two edges), `deterministic`, with one
+//!   evidence span equal to the span of the node. A node is made with all its
+//!   edges or not at all.
+//! * **Heading text.** `heading_path` is the escaped text of each enclosing
+//!   heading, and `heading_path_hex` is the lowercase hex of the source bytes
+//!   that text was made from: the heading text cut to at most 256 bytes and its
+//!   escaped text to at most 1 KiB, each on a character boundary (the escape of
+//!   a character is never split). So `heading_path[i]` is `escape_text` of the
+//!   bytes `heading_path_hex[i]` names. A heading that was cut says so:
+//!   `heading_cut` is `true` when any entry was cut and is left out otherwise
+//!   (P6: the text shown is never passed off as the whole). The id and the digest
+//!   use the whole text. Every node repeats its headings, so the output is
+//!   bounded twice: by the two cuts, and by the byte budget below.
+//! * **Caps.** At most `MAX_CLAUSE_NODES` nodes and `MAX_CLAUSE_EDGES` edges in a
+//!   model, and `MAX_CLAUSE_BYTES` (8 MiB) of JSON for the fields of a node that
+//!   grow with its file, its headings and its nesting, summed over all the nodes:
+//!   `path`, `path_bytes_hex`, `heading_path`, `heading_path_hex` and
+//!   `containers` (`node_bytes`; a backslash and a quote count two, and a name
+//!   in `containers` counts its length, its quotes and a comma). At the first
+//!   clause that would pass one
+//!   the stage stops, reads no more files and says `clause_nodes`, `clause_edges`
+//!   or `clause_bytes` in `graph.incomplete`. A file the stage did not reach has
+//!   no reason of its own. Without the byte budget, 20,000 clauses under six
+//!   full headings (about 10 KiB of JSON each) would write 200 MiB, and 20,000
+//!   clauses of a file with a path of 4,096 bytes (12 KiB each) 240 MiB, and a
+//!   clause 262,000 quotes deep lists 262,000 names (3.6 MB). The other fields
+//!   of a node are of a fixed size, under 1 KiB for each node, so the JSON of
+//!   all the nodes is at most the budget plus 1 KiB for each node. The cost of a
+//!   node is read before the node is made (`stage_cost`): the path and the
+//!   headings of the side and the clause, and the names of the containers from the
+//!   JSON bytes kept on the chain of the clause, in O(1). The names are copied
+//!   (`MdDoc::containers`) only for a node that is made, so a clause that the
+//!   budget refuses copies nothing, and no clause costs work in its depth until it
+//!   is a node. The arena of containers is kept with the side (`SideRead::doc`).
+//!   `node_bytes` of the node made, which the verifier counts, is the cost the
+//!   stage charged, and a test says so.
+//! * **Work.** For a side with a lone `\r` the lines of the diff are found from
+//!   the offsets of its newlines, built once for the side, and a clause is placed
+//!   by two binary searches: the work is linear in the text and the number of
+//!   clauses. A scan from the file start for each clause was quadratic.
+//! * **Order.** Files in file order, the base side before the head side, clauses
+//!   in document order. `graph::finish` sorts the nodes by (kind, id) and the
+//!   edges by (kind rank, from, to). Nothing here reads a map in order.
+
+use std::ops::Range;
+use std::rc::Rc;
+
+use super::clauses::{Clause, ClauseStop, Clauses, clause_id, clauses_of};
+use super::governs::FilePaths;
+use super::graph::{
+    ClauseFields, DocState, Edge, EdgeKind, Node, NodeKind, Provenance, Span, SpanSide, hex,
+};
+use super::markdown::{Container, MAX_MARKDOWN_SIDE_BYTES, MdDoc, MdStop, parse_markdown};
+use super::{ModelHunk, Reason};
+use crate::escape_text;
+
+/// The most `clause` nodes in a model. Past it no more are made and
+/// `graph.incomplete` says `clause_nodes`.
+pub(crate) const MAX_CLAUSE_NODES: usize = 20_000;
+
+/// The most `in_clause` edges in a model. Past it no more are made and
+/// `graph.incomplete` says `clause_edges`.
+pub(crate) const MAX_CLAUSE_EDGES: usize = 50_000;
+
+/// The most bytes, in JSON, that the repeated strings of all the clause nodes of
+/// a model may hold (8 MiB): `path`, `path_bytes_hex`, `heading_path` and
+/// `heading_path_hex`, which each node copies from its file and its headings,
+/// and `containers`, one name for each level of nesting around the clause.
+/// Without this a 512 KiB file could write hundreds of MiB. Past it no more
+/// nodes are made and `graph.incomplete` says `clause_bytes`. The name keeps
+/// `clause_bytes` for the fields it counts, not only the headings.
+pub(crate) const MAX_CLAUSE_BYTES: usize = 8 * 1024 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// The caps a test runs the stage with, on this thread, in place of
+    /// `MAX_CLAUSE_NODES`, `MAX_CLAUSE_EDGES` and `MAX_CLAUSE_BYTES`: a test
+    /// cannot afford the real ones for every case.
+    pub(crate) static CLAUSE_NODES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(MAX_CLAUSE_NODES) };
+    pub(crate) static CLAUSE_EDGES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(MAX_CLAUSE_EDGES) };
+    pub(crate) static CLAUSE_BYTES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(MAX_CLAUSE_BYTES) };
+    /// The steps the stage took to place clauses on the lines of the diff, on
+    /// this thread: one for each byte it read and each probe of a search. A test
+    /// reads it to see that the work is linear in the text.
+    pub(crate) static LINE_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count `n` steps of placing clauses on lines.
+fn line_steps(n: usize) {
+    #[cfg(test)]
+    LINE_STEPS.with(|c| c.set(c.get().saturating_add(n as u64)));
+    #[cfg(not(test))]
+    let _ = n;
+}
+
+/// The most bytes of headings in a model, or what a test set.
+pub(crate) fn clause_byte_cap() -> usize {
+    #[cfg(test)]
+    return CLAUSE_BYTES.with(|c| c.get());
+    #[cfg(not(test))]
+    MAX_CLAUSE_BYTES
+}
+
+/// The bytes of `s` in a JSON string: a backslash and a quote take two.
+pub(crate) fn json_len(s: &str) -> usize {
+    s.len()
+        .saturating_add(s.bytes().filter(|&b| b == b'\\' || b == b'"').count())
+}
+
+/// What the headings of a node write: `heading_path` and `heading_path_hex`.
+pub(crate) fn heading_bytes(f: &ClauseFields) -> usize {
+    f.heading_path
+        .iter()
+        .chain(&f.heading_path_hex)
+        .fold(0, |sum, s| sum.saturating_add(json_len(s)))
+}
+
+/// The bytes of the JSON string of one container, with its quotes (`Container::
+/// json_len`, which a test compares with serde_json for each variant).
+pub(crate) fn container_json_len(c: Container) -> usize {
+    c.json_len()
+}
+
+/// What `containers` writes in JSON bytes: for each entry the length of its
+/// name as a JSON string, and a comma. A clause nested N deep lists N names, so
+/// this is not short: a 512 KiB side can hold about 512K entries in all.
+pub(crate) fn containers_bytes(containers: &[Container]) -> usize {
+    containers.iter().fold(0usize, |sum, c| {
+        sum.saturating_add(container_json_len(*c).saturating_add(1))
+    })
+}
+
+/// What a node writes of the values that grow with its file, its headings and
+/// its nesting, in JSON bytes, as the byte budget counts it: `path`,
+/// `path_bytes_hex`, `heading_path`, `heading_path_hex` and `containers` (one
+/// name for each quote or item around the clause, so as many as its depth). The
+/// other fields are of a fixed size: ids and digests are 64 bytes, the span and
+/// the offsets are numbers.
+pub(crate) fn node_bytes(n: &Node) -> usize {
+    json_len(&n.path)
+        .saturating_add(n.path_bytes_hex.len())
+        .saturating_add(n.clause.as_ref().map_or(0, heading_bytes))
+        .saturating_add(
+            n.clause
+                .as_ref()
+                .map_or(0, |f| containers_bytes(&f.containers)),
+        )
+}
+
+/// The most clause nodes, or what a test set.
+pub(crate) fn clause_node_cap() -> usize {
+    #[cfg(test)]
+    return CLAUSE_NODES.with(|c| c.get());
+    #[cfg(not(test))]
+    MAX_CLAUSE_NODES
+}
+
+/// The most `in_clause` edges, or what a test set.
+pub(crate) fn clause_edge_cap() -> usize {
+    #[cfg(test)]
+    return CLAUSE_EDGES.with(|c| c.get());
+    #[cfg(not(test))]
+    MAX_CLAUSE_EDGES
+}
+
+/// Whether a path names a Markdown file: it ends in `.md` or `.markdown`, with
+/// ASCII case folded.
+pub(crate) fn is_markdown_path(path: &[u8]) -> bool {
+    [&b".md"[..], b".markdown"].iter().any(|ext| {
+        path.len() >= ext.len() && path[path.len() - ext.len()..].eq_ignore_ascii_case(ext)
+    })
+}
+
+/// A changed governance Markdown file, as the builder found it: its index, its
+/// model hunks and the bytes of each side that exists.
+pub(crate) struct MdFile {
+    pub file: usize,
+    /// The index in the model's hunks of the first hunk of the file, and how
+    /// many it has.
+    pub hunk_base: usize,
+    pub hunk_len: usize,
+    pub old: Option<Rc<Vec<u8>>>,
+    pub new: Option<Rc<Vec<u8>>>,
+}
+
+/// Charges the sides of a Markdown file to the parse budget the tree-sitter
+/// parses share (R56), in file order, before the stage reads anything. The old
+/// side comes first and a side that is refused ends the file.
+///
+/// A side over the Markdown side cap is never parsed and costs no charge. A side
+/// whose length does not fit what is left of `budget`, or any side once the
+/// budget is spent, spends it and refuses the file, with no parse: every later
+/// file is refused too. A side that fits is charged its length. An empty side
+/// costs nothing, and is refused only when the budget was spent before it.
+///
+/// `lens` is the length of the old and of the new side, `None` for a side that
+/// does not exist. The answer is the reason the file gets, if any.
+pub(crate) fn claim_parse_budget(
+    lens: [Option<usize>; 2],
+    budget: u64,
+    used: &mut u64,
+    spent: &mut bool,
+) -> Option<Reason> {
+    for len in lens.into_iter().flatten() {
+        if len > MAX_MARKDOWN_SIDE_BYTES {
+            return Some(Reason::ParseBudgetExceeded);
+        }
+        let len = u64::try_from(len).unwrap_or(u64::MAX);
+        // A sum that overflows does not fit.
+        match used.checked_add(len) {
+            Some(total) if !*spent && total <= budget => *used = total,
+            _ => {
+                *spent = true;
+                return Some(Reason::ParseBudgetExceeded);
+            }
+        }
+    }
+    None
+}
+
+/// What the stage made.
+#[derive(Default)]
+pub(crate) struct ClauseGraph {
+    pub nodes: Vec<Node>,
+    pub edges: Vec<Edge>,
+    /// `graph.incomplete` codes: `clause_nodes`, `clause_edges`, `clause_bytes`.
+    pub incomplete: Vec<&'static str>,
+    /// The files that have no clause nodes and why, as (file index, reason).
+    pub reasons: Vec<(usize, Reason)>,
+}
+
+/// One side of a file, read: its clauses and where its lines are counted.
+struct SideRead<'a> {
+    side: SpanSide,
+    path: &'a [u8],
+    /// The blocks and the arena of containers the clauses point into. A clause
+    /// has a handle, and a node copies the names of its containers from here
+    /// only when it is made.
+    doc: MdDoc,
+    /// The JSON bytes a node at `path` writes of the path: `path` and
+    /// `path_bytes_hex`. The same for every node of the side.
+    path_cost: usize,
+    clauses: Clauses,
+    /// Set when a lone `\r` is in the text, so that `Clause::lines` is not the
+    /// lines of the diff: the newlines of the text, to place a clause by them.
+    diff_lines: Option<DiffLines>,
+    /// The changed lines of this side: (hunk index in the model, first line,
+    /// line count) for each hunk that has lines on it, in line order.
+    ranges: Vec<(usize, usize, usize)>,
+}
+
+/// The reason a side gives a file, or `None` if its bytes are not UTF-8 (the
+/// builder has noted that already).
+enum Stop {
+    Reason(Reason),
+    NotUtf8,
+}
+
+fn read_side<'a>(
+    side: SpanSide,
+    path: &'a [u8],
+    bytes: &'a [u8],
+    file_hunks: &[ModelHunk],
+    hunk_base: usize,
+) -> Result<SideRead<'a>, Stop> {
+    let text = std::str::from_utf8(bytes).map_err(|_| Stop::NotUtf8)?;
+    let doc = parse_markdown(text).map_err(|stop| match stop {
+        MdStop::SideTooLarge | MdStop::Cancelled | MdStop::NodeBudget => {
+            Stop::Reason(Reason::ParseBudgetExceeded)
+        }
+    })?;
+    let clauses = clauses_of(text, &doc).map_err(|stop| match stop {
+        ClauseStop::Budget => Stop::Reason(Reason::ClauseBudgetExceeded),
+    })?;
+    let ranges = file_hunks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| {
+            let (start, len) = side_range(h, side)?;
+            Some((hunk_base.saturating_add(i), start, len))
+        })
+        .collect();
+    Ok(SideRead {
+        side,
+        path,
+        doc,
+        path_cost: json_len(&escape_text(path)).saturating_add(path.len().saturating_mul(2)),
+        clauses,
+        diff_lines: has_lone_cr(bytes).then(|| DiffLines::of(bytes)),
+        ranges,
+    })
+}
+
+/// Whether a `\r` is not followed by `\n`.
+fn has_lone_cr(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'\r' && bytes.get(i + 1) != Some(&b'\n'))
+}
+
+/// Where the lines of the diff end in a side: the byte offset of each `\n`, in
+/// order. Built in one pass for a side with a lone `\r`, so a clause is placed
+/// by two searches and not by a scan from the file start.
+struct DiffLines {
+    newlines: Vec<usize>,
+}
+
+impl DiffLines {
+    fn of(bytes: &[u8]) -> Self {
+        line_steps(bytes.len());
+        let newlines = bytes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &b)| (b == b'\n').then_some(i))
+            .collect();
+        DiffLines { newlines }
+    }
+
+    /// The number of `\n` before byte `at`: the line a byte is on.
+    fn line_of(&self, at: usize) -> usize {
+        // The probes of a binary search: the bits of the length, and one more.
+        line_steps(1 + (usize::BITS - self.newlines.len().leading_zeros()) as usize);
+        self.newlines.partition_point(|&n| n < at)
+    }
+
+    /// The first line and the number of lines of a byte range, counting a line
+    /// as the line diff does: it ends at `\n` only.
+    fn lines_of(&self, range: &Range<usize>) -> (usize, usize) {
+        let first = self.line_of(range.start);
+        let last = self.line_of(range.end.saturating_sub(1).max(range.start));
+        (first, last - first + 1)
+    }
+}
+
+/// The nodes and `in_clause` edges of the changed governance Markdown files.
+pub(crate) fn clause_graph(
+    inputs: &[MdFile],
+    paths: &[FilePaths],
+    hunks: &[ModelHunk],
+) -> ClauseGraph {
+    let mut out = ClauseGraph::default();
+    let (node_cap, edge_cap, byte_cap) = (clause_node_cap(), clause_edge_cap(), clause_byte_cap());
+    let mut byte_total = 0usize;
+    'files: for input in inputs {
+        let Some(&(old_path, new_path)) = paths.get(input.file) else {
+            continue;
+        };
+        let Some(file_hunks) =
+            hunks.get(input.hunk_base..input.hunk_base.saturating_add(input.hunk_len))
+        else {
+            continue;
+        };
+        // Both sides are read before a node is made: a side that trips leaves
+        // the file with its reason and no node.
+        let mut sides: Vec<SideRead<'_>> = Vec::with_capacity(2);
+        for (side, path, bytes) in [
+            (SpanSide::Old, old_path, input.old.as_deref()),
+            (SpanSide::New, new_path, input.new.as_deref()),
+        ] {
+            let (Some(path), Some(bytes)) = (path, bytes) else {
+                continue;
+            };
+            match read_side(side, path, bytes, file_hunks, input.hunk_base) {
+                Ok(read) => sides.push(read),
+                Err(Stop::Reason(reason)) => {
+                    out.reasons.push((input.file, reason));
+                    continue 'files;
+                }
+                Err(Stop::NotUtf8) => continue 'files,
+            }
+        }
+        for read in &sides {
+            for clause in &read.clauses.items {
+                let (start, len) = match &read.diff_lines {
+                    Some(lines) => lines.lines_of(&clause.range),
+                    None => (clause.lines.0 as usize, clause.lines.1 as usize),
+                };
+                let meets = meeting(&read.ranges, start, len);
+                if meets.is_empty() {
+                    continue;
+                }
+                if out.nodes.len() >= node_cap {
+                    out.incomplete.push("clause_nodes");
+                    break 'files;
+                }
+                if out.edges.len().saturating_add(meets.len()) > edge_cap {
+                    out.incomplete.push("clause_edges");
+                    break 'files;
+                }
+                // The cost of the node comes from the chain, in O(1), before
+                // anything is copied: a node that is refused copies nothing,
+                // however deep it is.
+                let cost = stage_cost(read, clause);
+                if byte_total.saturating_add(cost) > byte_cap {
+                    out.incomplete.push("clause_bytes");
+                    break 'files;
+                }
+                byte_total = byte_total.saturating_add(cost);
+                let span = Span {
+                    file: input.file,
+                    side: read.side,
+                    start,
+                    len,
+                };
+                let id = clause_id(read.path, read.side, clause);
+                let made = node(read, clause, id.clone(), span);
+                for hunk in meets {
+                    let Some(h) = hunks.get(hunk).filter(|h| h.file == input.file) else {
+                        continue;
+                    };
+                    out.edges.extend(Edge::new(
+                        EdgeKind::InClause,
+                        h.id.clone(),
+                        id.clone(),
+                        Provenance::Deterministic,
+                        vec![span],
+                        1,
+                        None,
+                    ));
+                }
+                out.nodes.push(made);
+            }
+        }
+    }
+    out.incomplete.sort_unstable();
+    out.incomplete.dedup();
+    out
+}
+
+/// The changed lines of a hunk on a side, as (first line, line count), or `None`
+/// when it has none there: an insertion has no old lines and a deletion no new
+/// ones, and an empty range meets nothing. The verifier reads the rule from here
+/// (`graph_clause`), so the stage and the check cannot disagree.
+pub(crate) fn side_range(h: &ModelHunk, side: SpanSide) -> Option<(usize, usize)> {
+    let (start, len) = match side {
+        SpanSide::Old => (h.old_start, h.old_len),
+        SpanSide::New => (h.new_start, h.new_len),
+    };
+    (len > 0).then_some((start, len))
+}
+
+/// The hunks (by model index) whose changed lines meet the lines `start..start+len`.
+/// `ranges` are sorted and do not overlap, so the first that can meet is found
+/// by a search and the walk ends at the first that begins too late.
+pub(crate) fn meeting(ranges: &[(usize, usize, usize)], start: usize, len: usize) -> Vec<usize> {
+    let end = start.saturating_add(len);
+    let first = ranges.partition_point(|&(_, s, l)| s.saturating_add(l) <= start);
+    ranges
+        .iter()
+        .skip(first)
+        .take_while(|&&(_, s, _)| s < end)
+        .map(|&(hunk, _, _)| hunk)
+        .collect()
+}
+
+/// What the stage charges for a clause to the byte budget, before it makes the
+/// node: the bytes `node_bytes` counts of the node it would make.
+///
+/// It is read from the side and the clause without making the node: the path
+/// (`path_cost`), the headings of the clause (the JSON length of each escaped
+/// text, and its source as hex, which has nothing to escape) and the names of the
+/// containers from the chain (`MdDoc::json_bytes`, O(1)). A test compares it with
+/// `node_bytes` of the node that is made, which is what the verifier counts.
+fn stage_cost(read: &SideRead<'_>, clause: &Clause) -> usize {
+    let headings = clause.heading_text.iter().fold(0usize, |sum, h| {
+        sum.saturating_add(json_len(&h.text))
+            .saturating_add(h.source.len().saturating_mul(2))
+    });
+    read.path_cost
+        .saturating_add(headings)
+        .saturating_add(read.doc.json_bytes(clause.chain))
+}
+
+fn node(read: &SideRead<'_>, clause: &Clause, id: String, span: Span) -> Node {
+    Node {
+        kind: NodeKind::Clause,
+        id,
+        path: escape_text(read.path),
+        path_bytes_hex: hex(read.path),
+        state: match read.side {
+            SpanSide::Old => DocState::Removed,
+            SpanSide::New => DocState::Added,
+        },
+        symbol: None,
+        clause: Some(ClauseFields {
+            side: read.side,
+            block_kind: clause.kind,
+            containers: read.doc.containers(clause.chain),
+            heading_path: clause
+                .heading_text
+                .iter()
+                .map(|h| h.text.to_string())
+                .collect(),
+            heading_path_hex: clause
+                .heading_text
+                .iter()
+                .map(|h| hex(h.source.as_bytes()))
+                .collect(),
+            heading_cut: clause.heading_text.iter().any(|h| h.cut).then_some(true),
+            text_digest: hex(&clause.text_digest),
+            span,
+            byte_start: clause.range.start,
+            byte_len: clause.range.len(),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::graph::{EdgeKind, NodeKind};
+    use crate::model::markdown::MAX_MARKDOWN_SIDE_BYTES;
+    use crate::{Model, Options, build_model};
+    use review_testkit::{RepoBuilder, Scenario, governance_clauses};
+
+    const CAP: usize = MAX_MARKDOWN_SIDE_BYTES;
+
+    // ---- the gate on the path --------------------------------------------------
+
+    #[test]
+    fn markdown_paths_end_in_md_or_markdown_with_the_case_folded() {
+        for (path, yes) in [
+            ("a.md", true),
+            ("docs/adr/0001-x.MD", true),
+            ("a.Md", true),
+            ("a.markdown", true),
+            ("a.MARKDOWN", true),
+            (".md", true),
+            ("md", false),
+            ("a.mdx", false),
+            ("a.md.txt", false),
+            ("a.markdow", false),
+            ("a.mkd", false),
+            ("amd", false),
+            ("a.m", false),
+            ("", false),
+        ] {
+            assert_eq!(is_markdown_path(path.as_bytes()), yes, "{path:?}");
+        }
+        // Bytes that are not UTF-8 do not matter: the name is read as bytes.
+        assert!(is_markdown_path(b"\xff\xfe/a.md"));
+        assert!(!is_markdown_path(b"a.md\xff"));
+    }
+
+    // ---- the charge against the parse budget (R56) -----------------------------
+
+    /// `claim_parse_budget` on fresh counters, or on `(used, spent)`.
+    fn claim(
+        lens: [Option<usize>; 2],
+        budget: u64,
+        start: (u64, bool),
+    ) -> (Option<Reason>, u64, bool) {
+        let (mut used, mut spent) = start;
+        let got = claim_parse_budget(lens, budget, &mut used, &mut spent);
+        (got, used, spent)
+    }
+
+    #[test]
+    fn two_sides_that_fit_are_charged_their_lengths() {
+        assert_eq!(
+            claim([Some(10), Some(20)], 30, (0, false)),
+            (None, 30, false)
+        );
+        assert_eq!(
+            claim([Some(10), Some(20)], 40, (5, false)),
+            (None, 35, false)
+        );
+        assert_eq!(claim([None, Some(20)], 20, (0, false)), (None, 20, false));
+        assert_eq!(claim([Some(10), None], 10, (0, false)), (None, 10, false));
+        assert_eq!(claim([None, None], 0, (0, false)), (None, 0, false));
+    }
+
+    #[test]
+    fn a_side_that_does_not_fit_refuses_the_file_and_spends_the_budget() {
+        // The old side was charged before the new side was refused, as for tree-sitter.
+        assert_eq!(
+            claim([Some(10), Some(20)], 29, (0, false)),
+            (Some(Reason::ParseBudgetExceeded), 10, true)
+        );
+        // The old side itself does not fit: no charge.
+        assert_eq!(
+            claim([Some(10), Some(2)], 9, (0, false)),
+            (Some(Reason::ParseBudgetExceeded), 0, true)
+        );
+        assert_eq!(
+            claim([None, Some(21)], 20, (0, false)),
+            (Some(Reason::ParseBudgetExceeded), 0, true)
+        );
+    }
+
+    #[test]
+    fn a_spent_budget_refuses_every_later_file_even_an_empty_one() {
+        for lens in [[Some(1), None], [None, Some(1)], [Some(0), Some(0)]] {
+            assert_eq!(
+                claim(lens, 1_000_000, (0, true)),
+                (Some(Reason::ParseBudgetExceeded), 0, true),
+                "{lens:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_side_costs_nothing_while_the_budget_is_not_spent() {
+        assert_eq!(claim([Some(0), Some(0)], 0, (0, false)), (None, 0, false));
+        assert_eq!(claim([Some(0), Some(7)], 7, (0, false)), (None, 7, false));
+        // Used up exactly, not spent: an empty side still fits.
+        assert_eq!(claim([Some(0), None], 10, (10, false)), (None, 10, false));
+        assert_eq!(
+            claim([Some(1), None], 10, (10, false)),
+            (Some(Reason::ParseBudgetExceeded), 10, true)
+        );
+    }
+
+    #[test]
+    fn a_side_over_the_side_cap_is_refused_with_no_charge_and_no_spend() {
+        assert_eq!(
+            claim([Some(CAP + 1), Some(1)], u64::MAX, (0, false)),
+            (Some(Reason::ParseBudgetExceeded), 0, false)
+        );
+        // An old side that fit stays charged; the new side over the cap is not.
+        assert_eq!(
+            claim([Some(5), Some(CAP + 1)], u64::MAX, (0, false)),
+            (Some(Reason::ParseBudgetExceeded), 5, false)
+        );
+        // Exactly the cap is a side that is parsed.
+        assert_eq!(
+            claim([Some(CAP), None], CAP as u64, (0, false)),
+            (None, CAP as u64, false)
+        );
+    }
+
+    #[test]
+    fn the_charge_cannot_overflow() {
+        assert_eq!(
+            claim([Some(10), None], u64::MAX, (u64::MAX - 5, false)),
+            (Some(Reason::ParseBudgetExceeded), u64::MAX - 5, true)
+        );
+    }
+
+    // ---- the model-wide caps ---------------------------------------------------
+
+    fn build(s: &Scenario) -> Model {
+        build_model(s.repo.path(), &s.base, &s.head, None, &Options::default())
+            .unwrap_or_else(|e| panic!("build_model: {e}"))
+    }
+
+    fn counts(m: &Model) -> (usize, usize) {
+        (
+            m.nodes
+                .iter()
+                .filter(|n| n.kind == NodeKind::Clause)
+                .count(),
+            m.edges
+                .iter()
+                .filter(|e| e.kind == EdgeKind::InClause)
+                .count(),
+        )
+    }
+
+    fn with_byte_cap<T>(bytes: usize, f: impl FnOnce() -> T) -> T {
+        CLAUSE_BYTES.with(|c| c.set(bytes));
+        let out = f();
+        CLAUSE_BYTES.with(|c| c.set(MAX_CLAUSE_BYTES));
+        out
+    }
+
+    fn with_caps<T>(nodes: usize, edges: usize, f: impl FnOnce() -> T) -> T {
+        CLAUSE_NODES.with(|c| c.set(nodes));
+        CLAUSE_EDGES.with(|c| c.set(edges));
+        let out = f();
+        CLAUSE_NODES.with(|c| c.set(MAX_CLAUSE_NODES));
+        CLAUSE_EDGES.with(|c| c.set(MAX_CLAUSE_EDGES));
+        out
+    }
+
+    fn has(m: &Model, code: &str) -> bool {
+        m.graph.incomplete.iter().any(|c| c == code)
+    }
+
+    #[test]
+    fn the_real_caps_are_20000_nodes_and_50000_edges() {
+        assert_eq!((MAX_CLAUSE_NODES, MAX_CLAUSE_EDGES), (20_000, 50_000));
+        assert_eq!((clause_node_cap(), clause_edge_cap()), (20_000, 50_000));
+    }
+
+    #[test]
+    fn a_model_inside_the_caps_has_no_incomplete_code() {
+        let m = build(&governance_clauses());
+        assert_eq!(counts(&m), (16, 16));
+        assert!(!has(&m, "clause_nodes") && !has(&m, "clause_edges"));
+    }
+
+    #[test]
+    fn past_the_node_cap_the_stage_stops_and_says_clause_nodes() {
+        let s = governance_clauses();
+        for cap in [0, 1, 3, 15] {
+            let m = with_caps(cap, 50_000, || build(&s));
+            let (nodes, edges) = counts(&m);
+            assert_eq!(nodes, cap, "cap {cap}");
+            assert_eq!(edges, cap, "each node keeps its one edge, cap {cap}");
+            assert!(has(&m, "clause_nodes"), "cap {cap}");
+            assert!(!has(&m, "clause_edges"), "cap {cap}");
+        }
+        // Exactly the number of clauses is no excess.
+        let m = with_caps(16, 50_000, || build(&s));
+        assert_eq!(counts(&m), (16, 16));
+        assert!(!has(&m, "clause_nodes"));
+    }
+
+    #[test]
+    fn past_the_edge_cap_the_stage_stops_and_says_clause_edges() {
+        let s = governance_clauses();
+        for cap in [0, 1, 3, 15] {
+            let m = with_caps(20_000, cap, || build(&s));
+            let (nodes, edges) = counts(&m);
+            assert_eq!((nodes, edges), (cap, cap), "cap {cap}");
+            assert!(has(&m, "clause_edges"), "cap {cap}");
+            assert!(!has(&m, "clause_nodes"), "cap {cap}");
+        }
+        let m = with_caps(20_000, 16, || build(&s));
+        assert_eq!(counts(&m), (16, 16));
+        assert!(!has(&m, "clause_edges"));
+    }
+
+    /// A node is made with all its edges or not at all.
+    #[test]
+    fn a_node_that_would_pass_the_edge_cap_with_its_edges_is_not_made() {
+        let block = |a: &str, e: &str| {
+            format!("# Notes\n\n```\n{a}\nline b\nline c\nline d\n{e}\n```\n").into_bytes()
+        };
+        let mut repo = RepoBuilder::new();
+        repo.write("docs/adr/0500-block.md", &block("line a", "line e"));
+        let base = repo.commit("base");
+        repo.write("docs/adr/0500-block.md", &block("line A", "line E"));
+        let head = repo.commit("head");
+        let s = Scenario { repo, base, head };
+        assert_eq!(counts(&build(&s)), (2, 4));
+        let m = with_caps(20_000, 4, || build(&s));
+        assert_eq!(counts(&m), (2, 4));
+        assert!(!has(&m, "clause_edges"));
+        // The first node has two edges and fits; the second needs two and has one left.
+        let m = with_caps(20_000, 3, || build(&s));
+        assert_eq!(counts(&m), (1, 2));
+        assert!(has(&m, "clause_edges"));
+    }
+
+    /// The bytes of the clause nodes of a model, as the stage counts them.
+    fn byte_total(m: &Model) -> usize {
+        m.nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::Clause)
+            .map(node_bytes)
+            .sum()
+    }
+
+    #[test]
+    fn a_node_is_charged_its_path_its_hex_and_its_headings() {
+        let m = build(&governance_clauses());
+        let mut with_headings = 0;
+        for n in m.nodes.iter().filter(|n| n.kind == NodeKind::Clause) {
+            let f = n.clause.as_ref().expect("clause fields");
+            let path = json_len(&n.path) + n.path_bytes_hex.len();
+            assert!(path > 0);
+            let containers = containers_bytes(&f.containers);
+            assert_eq!(
+                node_bytes(n),
+                path + heading_bytes(f) + containers,
+                "{}",
+                n.path
+            );
+            with_headings += usize::from(heading_bytes(f) > 0);
+        }
+        assert!(with_headings > 0, "some node has a heading above it");
+    }
+
+    /// The JSON of a container name is its length and two quotes, and a comma
+    /// follows each entry. Compared with serde_json for every variant, so a new
+    /// variant is checked as soon as it is in `Container::ALL` (the schema test
+    /// makes sure it is).
+    #[test]
+    fn a_container_is_charged_the_length_of_its_json_name_and_a_comma() {
+        for &c in Container::ALL {
+            let json = serde_json::to_string(&c).expect("a container is JSON");
+            assert_eq!(container_json_len(c), json.len(), "{json}");
+            assert_eq!(containers_bytes(&[c]), json.len() + 1, "{json}");
+        }
+        assert_eq!(container_json_len(Container::ListItem), 11);
+        assert_eq!(container_json_len(Container::BlockQuote), 13);
+        assert_eq!(container_json_len(Container::FootnoteDefinition), 21);
+        assert_eq!(containers_bytes(&[]), 0);
+        let each: usize = Container::ALL
+            .iter()
+            .map(|c| serde_json::to_string(c).expect("json").len() + 1)
+            .sum();
+        assert_eq!(containers_bytes(Container::ALL), each);
+        let twice = [
+            Container::BlockQuote,
+            Container::ListItem,
+            Container::BlockQuote,
+        ];
+        assert_eq!(containers_bytes(&twice), 14 + 12 + 14);
+    }
+
+    /// A node is charged for the names in its `containers`: the sum of the JSON
+    /// of each entry and a comma, on top of its path and headings.
+    #[test]
+    fn a_node_is_charged_its_containers_by_the_json_of_each_name() {
+        let m = build(&governance_clauses());
+        let mut nested = 0;
+        for n in m.nodes.iter().filter(|n| n.kind == NodeKind::Clause) {
+            let f = n.clause.as_ref().expect("clause fields");
+            let names: usize = f
+                .containers
+                .iter()
+                .map(|c| serde_json::to_string(c).expect("json").len() + 1)
+                .sum();
+            let rest = json_len(&n.path) + n.path_bytes_hex.len() + heading_bytes(f);
+            assert_eq!(node_bytes(n), rest + names, "{}", n.path);
+            nested += usize::from(names > 0);
+        }
+        assert!(nested > 0, "some clause is inside a quote or an item");
+    }
+
+    /// A clause 100,000 quotes deep lists 100,000 names, 14 bytes each in JSON.
+    /// The byte budget charges them: a cap under their total stops the stage,
+    /// and a cap at it does not.
+    #[test]
+    fn a_clause_nested_100000_quotes_deep_is_charged_for_its_containers() {
+        let deep = format!("{}text\n", "> ".repeat(100_000));
+        let mut repo = RepoBuilder::new();
+        repo.write("AGENTS.md", b"# Rules\n");
+        let base = repo.commit("base");
+        repo.write("AGENTS.md", deep.as_bytes());
+        let head = repo.commit("head");
+        let s = Scenario { repo, base, head };
+        let m = build(&s);
+        let at = m
+            .nodes
+            .iter()
+            .find(|n| {
+                n.clause
+                    .as_ref()
+                    .is_some_and(|f| f.containers.len() == 100_000)
+            })
+            .expect("the clause nested 100,000 deep");
+        assert_eq!(
+            node_bytes(at),
+            json_len(&at.path) + at.path_bytes_hex.len() + 100_000 * 14
+        );
+        let total = byte_total(&m);
+        assert!(total >= 1_400_000, "{total}");
+        let nodes = counts(&m).0;
+        assert!(!has(&m, "clause_bytes"));
+        crate::check_conservation(s.repo.path(), &m, &Options::default()).expect("conserved");
+        // At the total there is no excess.
+        let kept = with_byte_cap(total, || build(&s));
+        assert_eq!(kept.to_json(), m.to_json());
+        // One byte under it, the stage stops and the nodes it made fit the cap.
+        let cap = total - 1;
+        let short = with_byte_cap(cap, || {
+            let short = build(&s);
+            crate::check_conservation(s.repo.path(), &short, &Options::default())
+                .expect("conserved");
+            short
+        });
+        assert!(has(&short, "clause_bytes"));
+        assert!(counts(&short).0 < nodes);
+        assert_eq!(counts(&short).0, counts(&short).1);
+        assert!(byte_total(&short) <= cap);
+    }
+
+    #[test]
+    fn the_real_byte_budget_is_8_mib_and_a_json_byte_count_doubles_a_backslash_and_a_quote() {
+        assert_eq!(MAX_CLAUSE_BYTES, 8 * 1024 * 1024);
+        assert_eq!(json_len("abc"), 3);
+        assert_eq!(json_len("a\\b\"c"), 5 + 2);
+    }
+
+    #[test]
+    fn a_model_under_the_byte_budget_is_unchanged() {
+        let s = governance_clauses();
+        let m = build(&s);
+        let total = byte_total(&m);
+        assert!(total > 0, "the scenario has paths and headings");
+        // At exactly the total there is no excess.
+        let at = with_byte_cap(total, || build(&s));
+        assert_eq!(at.to_json(), m.to_json());
+        assert!(!has(&at, "clause_bytes"));
+    }
+
+    #[test]
+    fn past_the_byte_budget_the_stage_stops_and_says_clause_bytes() {
+        let s = governance_clauses();
+        let full = byte_total(&build(&s));
+        for cap in [0, 1, full / 2, full - 1] {
+            let m = with_byte_cap(cap, || build(&s));
+            let (nodes, edges) = counts(&m);
+            assert!(has(&m, "clause_bytes"), "cap {cap}");
+            assert!(!has(&m, "clause_nodes") && !has(&m, "clause_edges"));
+            assert!(nodes < 16, "cap {cap}: {nodes} nodes");
+            assert_eq!(edges, nodes, "each node keeps its one edge, cap {cap}");
+            assert!(byte_total(&m) <= cap, "cap {cap}");
+        }
+    }
+
+    /// Every node has a path, so a cap under the cost of the shortest path makes
+    /// no node and says `clause_bytes`.
+    #[test]
+    fn a_cap_under_the_first_node_makes_no_node() {
+        let s = governance_clauses();
+        let m = with_byte_cap(1, || build(&s));
+        assert_eq!(counts(&m), (0, 0));
+        assert!(has(&m, "clause_bytes"));
+    }
+
+    /// Placing clauses on the lines of the diff costs a number of steps in the
+    /// text, not one in the text for each clause: 5,000 paragraphs and 10,000 on
+    /// one side with a lone CR take about twice the steps.
+    #[test]
+    fn placing_the_clauses_of_a_lone_cr_side_is_linear_in_the_text() {
+        fn text(n: usize) -> String {
+            (0..n)
+                .map(|i| format!("paragraph {i:05} of the note\r\r"))
+                .collect()
+        }
+        fn steps(n: usize) -> (u64, usize) {
+            let mut repo = RepoBuilder::new();
+            repo.write("AGENTS.md", b"# Rules\r");
+            let base = repo.commit("base");
+            repo.write("AGENTS.md", text(n).as_bytes());
+            let head = repo.commit("head");
+            let s = Scenario { repo, base, head };
+            LINE_STEPS.with(|c| c.set(0));
+            let m = build(&s);
+            (LINE_STEPS.with(|c| c.get()), counts(&m).0)
+        }
+        let (small, small_nodes) = steps(5_000);
+        let (large, large_nodes) = steps(10_000);
+        assert!(small_nodes >= 5_000 && large_nodes >= 10_000);
+        assert!(small >= 5_000, "the steps are counted: {small}");
+        assert!(
+            large <= small * 2 + 1_000,
+            "{small} steps for 5,000 clauses and {large} for 10,000"
+        );
+    }
+
+    /// The lines of the first scan, which the index replaces: the number of
+    /// `\n` before the start and before the last byte.
+    fn scanned(text: &str, range: &Range<usize>) -> (usize, usize) {
+        let before = |at: usize| {
+            text.as_bytes()[..at]
+                .iter()
+                .filter(|&&c| c == b'\n')
+                .count()
+        };
+        let first = before(range.start);
+        let last = before(range.end.saturating_sub(1).max(range.start));
+        (first, last - first + 1)
+    }
+
+    #[test]
+    fn the_newline_index_places_every_range_as_the_scan_did() {
+        for text in [
+            "",
+            "\n",
+            "a",
+            "a\r\rb\n\nc\r",
+            "\n\n\na\n",
+            "ab\r\ncd\re\n",
+            "x\ny",
+        ] {
+            let index = DiffLines::of(text.as_bytes());
+            for start in 0..=text.len() {
+                for end in start..=text.len() {
+                    // `0..0` is no clause; the scan and the index agree on it anyway.
+                    let range = start..end;
+                    assert_eq!(
+                        index.lines_of(&range),
+                        scanned(text, &range),
+                        "{text:?} {range:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // ---- F1 of the review of M3.1: deep nesting and the byte budget -------------
+
+    /// A repository with `AGENTS.md` that becomes `head`.
+    fn agents_becomes(head: &str) -> Scenario {
+        let mut repo = RepoBuilder::new();
+        repo.write("AGENTS.md", b"# Rules\n");
+        let base = repo.commit("base");
+        repo.write("AGENTS.md", head.as_bytes());
+        let head = repo.commit("head");
+        Scenario { repo, base, head }
+    }
+
+    /// Only the nodes that the stage makes copy their containers. With the byte
+    /// cap at the heading and three lazy lines and a half, the next line is
+    /// refused by its cost, which comes from the chain without a copy: the stage
+    /// has copied the containers of three nodes and no more.
+    #[test]
+    fn a_node_is_costed_before_its_containers_are_copied() {
+        use crate::model::markdown::{CONTAINER_ENTRIES, heavy, lazy_definitions};
+        let _heavy = heavy();
+        let (d, n) = (60_000, 20_000);
+        let s = agents_becomes(&lazy_definitions(d, n));
+        // The removed heading `# Rules` of the base side is the first node: it
+        // costs the path and its hex, 27 bytes. Each lazy line costs that and 14
+        // bytes for each quote (13 for the name and one for the comma).
+        let (heading, each) = (27, 14 * d + 27);
+        let cap = heading + 3 * each + each / 2;
+        let (m, copied) = with_byte_cap(cap, || {
+            CONTAINER_ENTRIES.with(|c| c.set(0));
+            let m = build(&s);
+            let copied = CONTAINER_ENTRIES.with(|c| c.get());
+            crate::check_conservation(s.repo.path(), &m, &Options::default()).expect("conserved");
+            (m, copied)
+        });
+        assert!(has(&m, "clause_bytes"), "{:?}", m.graph.incomplete);
+        assert_eq!(counts(&m), (4, 4), "the heading and three lazy lines");
+        assert_eq!(byte_total(&m), heading + 3 * each);
+        assert_eq!(
+            copied,
+            3 * d as u64,
+            "the three nodes copied their containers, the fourth did not"
+        );
+    }
+
+    /// The cost the stage charges is `node_bytes` of the node it then makes, for a
+    /// deep clause, a clause under headings and a path that escapes.
+    #[test]
+    fn the_cost_the_stage_charges_is_the_node_bytes_of_the_node_it_makes() {
+        let text = format!(
+            "# Title with \"quotes\" and a \\ back\u{1}slash\n\n## Sub\n\n{}deep clause\n\n- item\n\n> quote\n",
+            "> ".repeat(5_000)
+        );
+        let mut deep = 0;
+        for path in [
+            &b"docs/adr/0001-a.md"[..],
+            b"docs/a\\b\"c.md",
+            b"\xff/\x01.md",
+        ] {
+            let read = read_side(SpanSide::Old, path, text.as_bytes(), &[], 0)
+                .unwrap_or_else(|_| panic!("reads"));
+            assert!(read.clauses.items.len() > 4);
+            for clause in &read.clauses.items {
+                let span = Span {
+                    file: 0,
+                    side: SpanSide::Old,
+                    start: 0,
+                    len: 1,
+                };
+                let id = clause_id(path, SpanSide::Old, clause);
+                let made = node(&read, clause, id, span);
+                assert_eq!(stage_cost(&read, clause), node_bytes(&made), "{path:?}");
+                let f = made.clause.as_ref().expect("fields");
+                deep = deep.max(f.containers.len());
+                assert!(heading_bytes(f) > 0 || f.heading_path.is_empty());
+            }
+        }
+        assert_eq!(deep, 5_000);
+    }
+
+    /// The largest file of this shape that the side cap lets in: 131,000 quotes
+    /// and 43,000 lines, 520,000 bytes. It passes the shipped parse bounds and
+    /// has 43,000 blocks, which is over the 20,000 clauses of a side, so the
+    /// stage ends with `clause_budget_exceeded` and no node, and the work is
+    /// still linear.
+    #[test]
+    fn the_largest_deep_lazy_file_of_the_side_cap_ends_in_the_clause_budget() {
+        use crate::model::clauses::{ClauseStop, clauses_counted};
+        use crate::model::markdown::{CONTAINER_ENTRIES, heavy, lazy_definitions, parse_markdown};
+        let _heavy = heavy();
+        let (d, n) = (131_000, 43_000);
+        let text = lazy_definitions(d, n);
+        assert_eq!(text.len(), 2 * d + 6 * n);
+        assert!(text.len() <= CAP, "{} bytes", text.len());
+        {
+            let doc = parse_markdown(&text).expect("passes the shipped parse bounds");
+            assert_eq!(doc.blocks.len(), n);
+            assert_eq!(doc.chains.len(), d);
+            let (r, steps) = clauses_counted(&text, &doc);
+            assert_eq!(r, Err(ClauseStop::Budget));
+            assert!(
+                steps <= 8 * text.len() as u64 + 4096,
+                "{steps} steps for {} bytes",
+                text.len()
+            );
+        }
+        let s = agents_becomes(&text);
+        CONTAINER_ENTRIES.with(|c| c.set(0));
+        let m = build(&s);
+        assert_eq!(counts(&m), (0, 0));
+        assert!(
+            m.not_analyzed
+                .iter()
+                .any(|a| a.reason == Reason::ClauseBudgetExceeded),
+            "{:?}",
+            m.not_analyzed
+        );
+        assert_eq!(
+            CONTAINER_ENTRIES.with(|c| c.get()),
+            0,
+            "no node was made, so no container was copied"
+        );
+        crate::check_conservation(s.repo.path(), &m, &Options::default()).expect("conserved");
+    }
+
+    #[test]
+    fn two_builds_of_one_scenario_are_the_same_bytes() {
+        let s = governance_clauses();
+        assert_eq!(build(&s).to_json(), build(&s).to_json());
+    }
+}

@@ -334,7 +334,7 @@ pub fn cohorts_of(hunk_ids: &[&str], nodes: &[Node], edges: &[Edge]) -> Vec<Coho
                     first => joins.push((first, h)),
                 }
             }
-            EdgeKind::Uses | EdgeKind::Governs | EdgeKind::LikelyCovers => {}
+            EdgeKind::Uses | EdgeKind::Governs | EdgeKind::LikelyCovers | EdgeKind::InClause => {}
         }
     }
     let mut order: Vec<(u32, u32)> = Vec::new();

@@ -22,6 +22,7 @@ use super::{ModelFile, ModelHunk};
 use crate::escape_text;
 
 pub use super::language::Language;
+pub use super::markdown::{BlockKind, Container};
 pub(crate) use super::symbols::MAX_NAME_BYTES;
 pub use super::symbols::SymKind;
 
@@ -71,7 +72,8 @@ pub(crate) fn symbol_edge_cap() -> usize {
 }
 
 /// The kind of a node other than a hunk, in the order of the rank that sorts
-/// them (R77, R82): `doc` 0, `changed_symbol` 1, `affected_symbol` 2, `test` 3.
+/// them (R77, R82): `doc` 0, `changed_symbol` 1, `affected_symbol` 2, `test` 3,
+/// `clause` 4 (M3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeKind {
@@ -81,6 +83,10 @@ pub enum NodeKind {
     /// A test file, or the in-file tests of a source file (R82). Its JSON is
     /// the one of a `doc` node: `state` is `unchanged`, `modified` or `added`.
     Test,
+    /// A clause of a changed governance Markdown file (M3.1): a heading or a
+    /// block of it that meets a changed line of its side. `state` is `added`
+    /// for a clause of the head side and `removed` for one of the base side.
+    Clause,
 }
 
 #[cfg(test)]
@@ -92,6 +98,7 @@ impl NodeKind {
         NodeKind::ChangedSymbol,
         NodeKind::AffectedSymbol,
         NodeKind::Test,
+        NodeKind::Clause,
     ];
 }
 
@@ -135,18 +142,51 @@ pub struct SymbolFields {
     pub name_bytes_hex: String,
     pub symbol_kind: SymKind,
     pub lang: Language,
-    /// The side of the file the symbol is on: `new`, or `old` for a removed one.
+    /// The side of the file the symbol or clause is on: `new`, or `old` for a
+    /// removed one.
     pub side: SpanSide,
     /// The 0-based line offset and the line count of the definition on `side`.
     pub start: usize,
     pub len: usize,
 }
 
+/// The fields a clause node adds to a doc node's (M3.1). They serialize after
+/// `state`, in this order, and are left out of a doc node and a symbol node.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+pub struct ClauseFields {
+    /// The side of the file the symbol or clause is on: `new`, or `old` for a
+    /// removed one.
+    pub side: SpanSide,
+    pub block_kind: BlockKind,
+    /// The list items, quotes and footnote definitions around the clause,
+    /// outermost first.
+    pub containers: Vec<Container>,
+    /// The text of each heading above the clause, outermost first, at most 6:
+    /// `escape_text` of at most 256 source bytes of each.
+    pub heading_path: Vec<String>,
+    /// The source bytes `heading_path` was made from, one lowercase hex string
+    /// for each entry: the heading text, cut to at most 256 bytes on a
+    /// character boundary.
+    pub heading_path_hex: Vec<String>,
+    /// `true` when any heading above the clause was cut. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub heading_cut: Option<bool>,
+    /// Lowercase hex SHA-256 of the text of the clause with each run of white
+    /// space made one space.
+    pub text_digest: String,
+    /// The lines of the clause on `side`.
+    pub span: Span,
+    /// Where the clause lies in the file's bytes on `side`.
+    pub byte_start: usize,
+    pub byte_len: usize,
+}
+
 /// A node that is not a hunk. The fields serialize in the order declared here.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 pub struct Node {
     pub kind: NodeKind,
-    /// Lowercase hex SHA-256 from `doc_id` or `symbol_id`.
+    /// Lowercase hex SHA-256 from `doc_id`, `symbol_id`, `test_id` or `clause_id`.
     pub id: String,
     /// `escape_text` of the path bytes.
     pub path: String,
@@ -156,6 +196,9 @@ pub struct Node {
     /// Present on a symbol node, absent on a doc node (R77).
     #[serde(flatten)]
     pub symbol: Option<SymbolFields>,
+    /// Present on a clause node, absent on the others (M3.1).
+    #[serde(flatten)]
+    pub clause: Option<ClauseFields>,
 }
 
 /// The kind of an edge. The variants are declared in rank order (R68), so the
@@ -174,6 +217,9 @@ pub enum EdgeKind {
     /// A test node to a hunk of the source file it may cover (R82). Never
     /// called "covers": it says a name or an import points at the file.
     LikelyCovers,
+    /// A hunk to a clause of a changed governance Markdown file whose lines meet
+    /// the hunk's lines on the clause's side (M3.1).
+    InClause,
 }
 
 #[cfg(test)]
@@ -188,13 +234,14 @@ impl EdgeKind {
         EdgeKind::Defines,
         EdgeKind::Uses,
         EdgeKind::LikelyCovers,
+        EdgeKind::InClause,
     ];
 }
 
 impl EdgeKind {
     /// The rank that orders edges (R68, R77, R82): `moved_from` 0,
     /// `same_edit_as` 1, `deviates_from` 2, `governs` 3, `defines` 4, `uses` 5,
-    /// `likely_covers` 6.
+    /// `likely_covers` 6, `in_clause` 7.
     pub fn rank(self) -> u8 {
         match self {
             EdgeKind::MovedFrom => 0,
@@ -204,6 +251,7 @@ impl EdgeKind {
             EdgeKind::Defines => 4,
             EdgeKind::Uses => 5,
             EdgeKind::LikelyCovers => 6,
+            EdgeKind::InClause => 7,
         }
     }
 }
@@ -358,7 +406,8 @@ pub fn provenance_allowed(kind: EdgeKind, provenance: Provenance) -> bool {
         EdgeKind::LikelyCovers => {
             matches!(provenance, Provenance::Approximate | Provenance::Inferred)
         }
-        EdgeKind::MovedFrom | EdgeKind::SameEditAs | EdgeKind::Governs => {
+        // The clause is on the lines of the hunk: a fact of the parse (M3.1).
+        EdgeKind::MovedFrom | EdgeKind::SameEditAs | EdgeKind::Governs | EdgeKind::InClause => {
             provenance == Provenance::Deterministic
         }
         EdgeKind::DeviatesFrom => {
@@ -639,6 +688,7 @@ pub(crate) fn defines_edges(
                         .saturating_sub(def.first_row as usize)
                         .saturating_add(1),
                 }),
+                clause: None,
             });
         }
     }
@@ -826,6 +876,7 @@ mod tests {
             path_bytes_hex: "4147454e54532e6d64".to_owned(),
             state: DocState::Unchanged,
             symbol: None,
+            clause: None,
         }
     }
 
@@ -1761,6 +1812,7 @@ mod symbol_tests {
                 path_bytes_hex: hex(path),
                 state,
                 symbol: None,
+                clause: None,
             };
             assert_eq!(
                 serde_json::to_string(&n).expect("json"),
@@ -1781,6 +1833,7 @@ mod symbol_tests {
             path_bytes_hex: "4147454e54532e6d64".into(),
             state: DocState::Modified,
             symbol: None,
+            clause: None,
         };
         assert_eq!(
             serde_json::to_string(&n).expect("json"),
@@ -1805,6 +1858,7 @@ mod symbol_tests {
                 start: 7,
                 len: 3,
             }),
+            clause: None,
         };
         assert_eq!(
             serde_json::to_string(&n).expect("json"),

@@ -92,6 +92,7 @@ fn node(kind: NodeKind, id: &str) -> Node {
         path_bytes_hex: String::new(),
         state: DocState::Modified,
         symbol: None,
+        clause: None,
     }
 }
 

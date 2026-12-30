@@ -2,8 +2,8 @@
 //!
 //! `check_graph` reads the model alone. It runs before any blob is read, and
 //! it reads every count before it walks or allocates for what the count
-//! measures: edges, nodes, the entries of `graph.incomplete`, and the spans of
-//! an edge. The model is hostile, so a list that is longer than the engine
+//! measures: edges, nodes (clause nodes and their bytes among them), the entries
+//! of `graph.incomplete`, and the spans of an edge. The model is hostile, so a list that is longer than the engine
 //! could have made is refused by its length. `check_graph_bytes` is the one
 //! check that reads blobs (`graph_move_bytes`, the range and the id of a symbol,
 //! `graph_uses_text`), and it runs after the per-file checks of step 4, so the
@@ -24,21 +24,33 @@ use super::*;
 use crate::changes::MAX_PATH_BYTES;
 use crate::escape_text;
 use crate::model::ContentKind;
+use crate::model::clause_stage::{
+    MAX_CLAUSE_BYTES, MAX_CLAUSE_EDGES, MAX_CLAUSE_NODES, is_markdown_path, meeting, node_bytes,
+    side_range,
+};
+use crate::model::clauses::{
+    MAX_HEADING_BYTES, MAX_HEADING_DEPTH, MAX_HEADING_ESCAPED_BYTES, shown_heading,
+};
 use crate::model::cohort_id;
 use crate::model::governs::MAX_DOCS_PER_HUNK;
 use crate::model::graph::{
-    DocState, Edge, EdgeKind, Language, MAX_COVERS_EDGES, MAX_COVERS_PER_HUNK, MAX_NAME_BYTES,
-    MAX_SYMBOL_EDGES, MAX_SYMBOL_NODES, MAX_TEST_NODES, Node, NodeKind, Span, SpanSide, SymKind,
-    SymbolFields, TEST_LINKS_CHECKED, TEST_LINKS_INCOMPLETE, TestKind, doc_id, provenance_allowed,
-    span_side, symbol_id, test_id,
+    ClauseFields, DocState, Edge, EdgeKind, Language, MAX_COVERS_EDGES, MAX_COVERS_PER_HUNK,
+    MAX_NAME_BYTES, MAX_SYMBOL_EDGES, MAX_SYMBOL_NODES, MAX_TEST_NODES, Node, NodeKind, Span,
+    SpanSide, SymKind, SymbolFields, TEST_LINKS_CHECKED, TEST_LINKS_INCOMPLETE, TestKind, doc_id,
+    provenance_allowed, span_side, symbol_id, test_id,
 };
 use crate::model::items::{MAX_EVIDENCE_ITEMS, MAX_MOVE_ITEMS, trimmed_lines};
+use crate::model::markdown::MAX_MARKDOWN_SIDE_BYTES;
 use crate::model::uses::{MAX_EDGES_PER_NODE_DIR, MAX_EVIDENCE_SITES};
 use crate::model::whitespace::line_starts;
 
-/// The codes `graph.incomplete` may hold (R73, R81, R87), in order.
-const KNOWN_INCOMPLETE: [&str; 18] = [
+/// The codes `graph.incomplete` may hold (R73, R81, R87, R96), in order. Whether
+/// a code should be there is the recompute's to say.
+const KNOWN_INCOMPLETE: [&str; 21] = [
     "bad_object",
+    "clause_bytes",
+    "clause_edges",
+    "clause_nodes",
     "dir_entries",
     "docs_per_hunk",
     "move_items",
@@ -149,7 +161,7 @@ fn inside(s: &Span, h: &ModelHunk) -> bool {
 
 /// The checks that read the model alone: `graph_order`, `graph_self_edge`,
 /// `graph_provenance`, `graph_endpoint`, `graph_span`, `graph_edge_count`,
-/// `graph_doc`, `graph_symbol` and `graph_test_node`. `graph_test_links` is
+/// `graph_doc`, `graph_symbol`, `graph_test_node` and `graph_clause`. `graph_test_links` is
 /// `check_test_links`, which runs after the checks of the files.
 ///
 /// Linear in the nodes, the edges and their spans, each of which is bounded
@@ -160,10 +172,12 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
     let (nodes, edges) = (&model.nodes, &model.edges);
 
     // Counts first. No model has more nodes than twice the cap of a symbol kind,
-    // the test nodes (R82) and the docs that its hunks allow (R72, R77): the
-    // length alone refuses the rest, before any node is read, even to be counted.
+    // the test nodes (R82), the clause nodes (R96) and the docs that its hunks
+    // allow (R72, R77): the length alone refuses the rest, before any node is
+    // read, even to be counted.
     let most = (2 * MAX_SYMBOL_NODES)
         .saturating_add(MAX_TEST_NODES)
+        .saturating_add(MAX_CLAUSE_NODES)
         .saturating_add(model.hunks.len().saturating_mul(MAX_DOCS_PER_HUNK));
     if nodes.len() > most {
         return Err(fail(
@@ -172,21 +186,50 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
         ));
     }
     let cap = edge_cap(model);
-    if edges.len() > cap {
+    // The `in_clause` edges have a cap of their own (R96), and `cap` is for the
+    // other kinds. The length alone is refused first, so no kind is read for a
+    // list that no model could hold.
+    let (both, only) = (cap.saturating_add(MAX_CLAUSE_EDGES), edges.len());
+    if only > both {
+        return Err(fail("graph_span", format!("{only} edges, at most {both}")));
+    }
+    let clause_edges = edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::InClause)
+        .count();
+    if clause_edges > MAX_CLAUSE_EDGES {
         return Err(fail(
-            "graph_span",
-            format!("{} edges, at most {cap}", edges.len()),
+            "graph_clause",
+            format!("{clause_edges} in_clause edges, at most {MAX_CLAUSE_EDGES}"),
         ));
+    }
+    if only - clause_edges > cap {
+        return Err(fail("graph_span", format!("{only} edges, at most {cap}")));
     }
     // No more symbol nodes of a kind than the engine makes (R77), counted before
     // any node is read: there is one pass over the nodes, none of which is
     // decoded.
-    let (mut changed, mut affected, mut tests) = (0usize, 0usize, 0usize);
-    for n in nodes {
+    let (mut changed, mut affected, mut tests, mut clauses) = (0usize, 0usize, 0usize, 0usize);
+    for (i, n) in nodes.iter().enumerate() {
+        // Only a clause node has `clause` fields, and it has no `symbol` fields
+        // (R99). Checked here, before any count of the bytes of the clause
+        // fields, so that a node of another kind cannot carry what the byte
+        // budget would have counted.
+        if n.kind == NodeKind::Clause {
+            if n.clause.is_none() || n.symbol.is_some() {
+                return Err(fail("graph_clause", format!("node {i}: clause fields")));
+            }
+        } else if n.clause.is_some() {
+            return Err(fail(
+                "graph_clause",
+                format!("node {i}: clause fields on a node that is not a clause"),
+            ));
+        }
         match n.kind {
             NodeKind::ChangedSymbol => changed += 1,
             NodeKind::AffectedSymbol => affected += 1,
             NodeKind::Test => tests += 1,
+            NodeKind::Clause => clauses += 1,
             NodeKind::Doc => {}
         }
     }
@@ -196,6 +239,27 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
         return Err(fail(
             "graph_test_node",
             format!("{tests} test nodes, at most {MAX_TEST_NODES}"),
+        ));
+    }
+    // The clause nodes, and the bytes of the values each grows with (its path,
+    // its headings and the names in its `containers`, as `node_bytes` counts
+    // them), counted before any node is decoded (R96). The bytes are the length
+    // of strings and lists that are in memory already: nothing is decoded,
+    // hashed or allocated.
+    if clauses > MAX_CLAUSE_NODES {
+        return Err(fail(
+            "graph_clause",
+            format!("{clauses} clause nodes, at most {MAX_CLAUSE_NODES}"),
+        ));
+    }
+    let bytes = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Clause)
+        .fold(0usize, |sum, n| sum.saturating_add(node_bytes(n)));
+    if bytes > MAX_CLAUSE_BYTES {
+        return Err(fail(
+            "graph_clause",
+            format!("{bytes} bytes of paths, headings and containers, at most {MAX_CLAUSE_BYTES}"),
         ));
     }
     for (count, what) in [(changed, "changed_symbol"), (affected, "affected_symbol")] {
@@ -316,6 +380,8 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
         let governs = e.kind == EdgeKind::Governs;
         let defines = e.kind == EdgeKind::Defines;
         let likely = e.kind == EdgeKind::LikelyCovers;
+        // `in_clause` runs from a hunk to a clause node (R96).
+        let in_clause = e.kind == EdgeKind::InClause;
         if e.scope.is_some() != governs {
             return Err(fail("graph_endpoint", format!("edge {i}: scope")));
         }
@@ -351,6 +417,9 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
         };
         let to_hunk = if defines || uses {
             node_of(&e.to, &[NodeKind::ChangedSymbol], "to")?;
+            None
+        } else if in_clause {
+            node_of(&e.to, &[NodeKind::Clause], "to")?;
             None
         } else {
             let Some(&h) = hunks.get(e.to.as_str()) else {
@@ -394,6 +463,13 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
                     e.evidence_total
                 ),
             ));
+        }
+
+        // An `in_clause` edge shows the one span of its clause, which may reach
+        // past the hunk, so it is not held inside the hunk here. `check_clauses`
+        // holds it to the span of the node and the hunk to the node's file.
+        if in_clause {
+            continue;
         }
 
         // Evidence.
@@ -445,7 +521,281 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
         }
     }
 
-    check_docs(model, &used)
+    check_docs(model, &used)?;
+    check_clauses(model, &used)
+}
+
+/// Whether `s` is `len` lowercase hex digits.
+fn is_lower_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// `graph_clause` (R99), from the model alone. `check_graph` has counted the
+/// clause nodes, their bytes and the `in_clause` edges against their caps before
+/// it reads any of them, and the loop over the edges has put each `in_clause`
+/// edge between a hunk and a clause node and marked the node used. What is left:
+///
+/// - Each node: its fields (`clause`, and no `symbol`), an edge, an id of 64
+///   lowercase hex digits, a `state` that follows its `side` (`added` on the
+///   new side, `removed` on the old), a byte range that does not wrap, the path
+///   as hex bounded before it is decoded and its text the escape of the bytes
+///   (I3), at most six headings, each hex of at most 256 bytes bounded before it
+///   is decoded, valid UTF-8, whose text is what `shown_heading` makes of it (the
+///   one code path of the stage), `heading_cut` only where an entry could have
+///   been cut, at most as many containers as a side has bytes, a text digest of
+///   64 lowercase hex digits, and a span in a file whose path on that side is
+///   the node's, and a file whose display path (the new path, or the old one for
+///   a deleted file) ends in `.md` or `.markdown`.
+/// - Each edge: the hunk is in the file of the clause, the evidence is the one
+///   span of the clause and the total is one, and the range of the hunk on the
+///   side of the span meets it, by the rule of the stage (`meeting`: a hunk with
+///   no lines on that side meets nothing).
+///
+/// That the file is of content kind `governance` is `check_clause_kinds`'s: the
+/// kind of a hunk is only vouched for by `check_classification`, and the check
+/// reads it after that.
+///
+/// The order and the repeats of nodes and edges are `graph_order`'s: with edges
+/// strictly sorted and each from a hunk of the file of its clause, a clause has at
+/// most as many edges as its file has hunks. What the checks cannot know is the
+/// recompute's: the id (the digests of the text and the occurrence are not all in
+/// the model), the digest, the kind and containers, `heading_cut` where it is
+/// absent, and whether a clause or an edge should exist. The lines of the span
+/// against the bytes of the file need the blob: `check_graph_bytes`.
+///
+/// The work is linear in the nodes and edges, which are counted already, and each
+/// decode is bounded by a field's own cap.
+fn check_clauses(model: &Model, used: &[bool]) -> Result<(), Error> {
+    let nodes = &model.nodes;
+    if !nodes.iter().any(|n| n.kind == NodeKind::Clause) {
+        return Ok(());
+    }
+    for (i, n) in nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.kind == NodeKind::Clause)
+    {
+        let bad = |what: &str| fail("graph_clause", format!("node {i}: {what}"));
+        let (Some(c), None) = (n.clause.as_ref(), n.symbol.as_ref()) else {
+            return Err(bad("clause fields"));
+        };
+        if !used.get(i).copied().unwrap_or(false) {
+            return Err(bad("no edge"));
+        }
+        if !is_lower_hex(&n.id, 64) {
+            return Err(bad("id"));
+        }
+        if c.side != c.span.side {
+            return Err(bad("side"));
+        }
+        if !matches!(
+            (n.state, c.side),
+            (DocState::Added, SpanSide::New) | (DocState::Removed, SpanSide::Old)
+        ) {
+            return Err(bad("state"));
+        }
+        if c.byte_start.checked_add(c.byte_len).is_none() {
+            return Err(bad("byte range"));
+        }
+        if n.path_bytes_hex.len() > 2 * MAX_PATH_BYTES {
+            return Err(bad("path_bytes_hex"));
+        }
+        let Some(path) = unhex(&n.path_bytes_hex).filter(|b| !b.is_empty()) else {
+            return Err(bad("path_bytes_hex"));
+        };
+        if n.path != escape_text(&path) {
+            return Err(bad("path"));
+        }
+        check_headings(c).map_err(|what| bad(&what))?;
+        if c.containers.len() > MAX_MARKDOWN_SIDE_BYTES {
+            return Err(bad("containers"));
+        }
+        if !is_lower_hex(&c.text_digest, 64) {
+            return Err(bad("text_digest"));
+        }
+        let s = c.span;
+        let Some(file) = model.files.get(s.file) else {
+            return Err(bad("span file"));
+        };
+        let on_side = match s.side {
+            SpanSide::Old => &file.old_path_bytes_hex,
+            SpanSide::New => &file.new_path_bytes_hex,
+        };
+        if on_side.as_deref() != Some(n.path_bytes_hex.as_str()) {
+            return Err(bad("span path"));
+        }
+        // The gate is the display path of the file, for both sides: the new
+        // path, or the old one for a deleted file (as the builder reads it).
+        // A file renamed from `.txt` to `.md` has clause nodes on its old side
+        // at the old path, and a file renamed to `.txt` has none.
+        let display = file
+            .new_path_bytes_hex
+            .as_deref()
+            .or(file.old_path_bytes_hex.as_deref());
+        let markdown = if display == Some(n.path_bytes_hex.as_str()) {
+            is_markdown_path(&path)
+        } else {
+            display
+                .filter(|h| h.len() <= 2 * MAX_PATH_BYTES)
+                .and_then(unhex)
+                .is_some_and(|b| is_markdown_path(&b))
+        };
+        if !markdown {
+            return Err(bad("span not Markdown"));
+        }
+        if s.len == 0 {
+            return Err(bad("span len"));
+        }
+        if s.start.checked_add(s.len).is_none() {
+            return Err(bad("span range"));
+        }
+    }
+
+    let hunks: HashMap<&str, &ModelHunk> = model.hunks.iter().map(|h| (h.id.as_str(), h)).collect();
+    let node_at: HashMap<&str, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.as_str(), i))
+        .collect();
+    for (i, e) in model
+        .edges
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.kind == EdgeKind::InClause)
+    {
+        let bad = |what: &str| fail("graph_clause", format!("edge {i}: {what}"));
+        // The loop over the edges in `check_graph` has put each end where it
+        // belongs, and the loop above has vouched for the fields of the node.
+        let (Some(h), Some(c)) = (
+            hunks.get(e.from.as_str()),
+            node_at
+                .get(e.to.as_str())
+                .and_then(|&k| nodes.get(k))
+                .and_then(|n| n.clause.as_ref()),
+        ) else {
+            continue;
+        };
+        if h.file != c.span.file {
+            return Err(bad("hunk is in another file"));
+        }
+        if e.evidence.as_slice() != [c.span] || e.evidence_total != 1 {
+            return Err(bad("evidence"));
+        }
+        let meets = side_range(h, c.span.side).is_some_and(|(start, len)| {
+            !meeting(&[(0, start, len)], c.span.start, c.span.len).is_empty()
+        });
+        if !meets {
+            return Err(bad("hunk does not meet the clause"));
+        }
+    }
+    Ok(())
+}
+
+/// `graph_clause`, the content kind: each clause node lies in a file of content
+/// kind `governance`, the kind of its first hunk (the engine's own rule, as in
+/// `check_test_links`). It runs after `check_classification`, which has put the
+/// kind of each hunk equal to the one the rules give its path, so a model that
+/// lies about a kind says `content_kind_mismatch` first, and the kind read here
+/// is the true one.
+pub(super) fn check_clause_kinds(model: &Model) -> Result<(), Error> {
+    let mut kind_of: Vec<Option<ContentKind>> = vec![None; model.files.len()];
+    for h in &model.hunks {
+        if let Some(slot) = kind_of.get_mut(h.file) {
+            slot.get_or_insert(h.content_kind);
+        }
+    }
+    for (i, n) in model.nodes.iter().enumerate() {
+        let Some(c) = n.clause.as_ref().filter(|_| n.kind == NodeKind::Clause) else {
+            continue;
+        };
+        let kind = kind_of.get(c.span.file).copied().flatten();
+        if kind != Some(ContentKind::Governance) {
+            return Err(fail("graph_clause", format!("node {i}: span content kind")));
+        }
+    }
+    Ok(())
+}
+
+/// The headings of a clause node: as many texts as sources, at most
+/// `MAX_HEADING_DEPTH`, each source lowercase hex of at most
+/// `MAX_HEADING_BYTES` bytes (bounded before it is decoded) and valid UTF-8,
+/// and each text the one `shown_heading` makes of the source, which is the text
+/// the stage made it from. `heading_cut` is `true`
+/// or absent. The full heading is not in the model, so the check cannot tell a
+/// cut that happened from one that did not: a cut keeps at least
+/// `MAX_HEADING_BYTES - 3` bytes (it steps back over at most three bytes of a
+/// character), so `true` needs an entry that long. Whether it was cut is the
+/// recompute's. The error is the text after `node {i}: `.
+fn check_headings(c: &ClauseFields) -> Result<(), String> {
+    let (texts, sources) = (&c.heading_path, &c.heading_path_hex);
+    if texts.len() != sources.len() {
+        return Err("heading_path and heading_path_hex differ in length".to_owned());
+    }
+    if texts.len() > MAX_HEADING_DEPTH {
+        return Err(format!(
+            "{} headings, at most {MAX_HEADING_DEPTH}",
+            texts.len()
+        ));
+    }
+    let mut longest = 0usize;
+    for (j, (text, source)) in texts.iter().zip(sources).enumerate() {
+        let hex_bad = || format!("heading_path_hex {j}");
+        if source.len() > 2 * MAX_HEADING_BYTES {
+            return Err(format!("{}: over {MAX_HEADING_BYTES} bytes", hex_bad()));
+        }
+        let bytes = unhex(source).ok_or_else(hex_bad)?;
+        let shown = std::str::from_utf8(&bytes).map_err(|_| hex_bad())?;
+        // At most 256 bytes escape to at most 1,024 (no character escapes to more
+        // than four bytes for each byte it has), so the second cut of
+        // `shown_heading` never takes anything here: the text is the one the stage
+        // made, and the source is the one it kept.
+        let made = shown_heading(shown, MAX_HEADING_BYTES, MAX_HEADING_ESCAPED_BYTES);
+        if *made.text != **text {
+            return Err(format!("heading_path {j}"));
+        }
+        longest = longest.max(bytes.len());
+    }
+    match c.heading_cut {
+        None => Ok(()),
+        Some(true) if longest.saturating_add(3) >= MAX_HEADING_BYTES => Ok(()),
+        Some(_) => Err("heading_cut".to_owned()),
+    }
+}
+
+/// The number of `\n` before byte `at` of a blob, from its line starts: the
+/// first line of a byte, and the same count the stage uses to place a clause.
+fn newlines_before(blob: &[u8], starts: &[u32], at: usize) -> usize {
+    if at < blob.len() {
+        starts
+            .partition_point(|&s| usize::try_from(s).is_ok_and(|s| s <= at))
+            .saturating_sub(1)
+    } else {
+        // At or past the end: every newline, the last of which starts no line.
+        starts
+            .len()
+            .saturating_sub(1)
+            .saturating_add(usize::from(blob.last() == Some(&b'\n')))
+    }
+}
+
+/// `graph_clause`, from the text: the bytes of a clause node lie inside its side
+/// of its file, and its span is the lines they are on, counted as the stage
+/// counts them (the number of `\n` before the first byte, and before the last),
+/// so a span cannot reach past the file, nor name lines that its bytes are not
+/// on. Which bytes are the clause is the recompute's.
+fn check_clause_text(i: usize, c: &ClauseFields, blob: &[u8], starts: &[u32]) -> Result<(), Error> {
+    let bad = |what: &str| fail("graph_clause", format!("node {i}: {what}"));
+    let end = c
+        .byte_start
+        .checked_add(c.byte_len)
+        .filter(|&end| end <= blob.len())
+        .ok_or_else(|| bad("bytes past the file"))?;
+    let first = newlines_before(blob, starts, c.byte_start);
+    let last = newlines_before(blob, starts, end.saturating_sub(1).max(c.byte_start));
+    if (c.span.start, c.span.len) != (first, last.saturating_sub(first).saturating_add(1)) {
+        return Err(bad("span is not the lines of its bytes"));
+    }
+    Ok(())
 }
 
 /// The files by the exact bytes of their paths, the old and the new. A path
@@ -506,6 +856,10 @@ fn check_docs(model: &Model, used: &[bool]) -> Result<(), Error> {
             // R82, R86: the fields, the id, the state and the path of a test node.
             // They have a code of their own, so none of the checks below runs.
             check_test_node(model, &homes, i, n, used.get(i).copied().unwrap_or(false))?;
+            continue;
+        }
+        // A clause node has its own code and its own checks, `check_clauses`.
+        if n.kind == NodeKind::Clause {
             continue;
         }
         let bad = |what: &str| fail("graph_doc", format!("node {i}: {what}"));
@@ -1057,6 +1411,8 @@ struct Wants {
     symbols: Vec<usize>,
     /// The `uses` edges with a span on this side, each once.
     uses: Vec<usize>,
+    /// The clause nodes whose span is on this side.
+    clauses: Vec<usize>,
 }
 
 /// The sides of the files that some check wants, by file index and side.
@@ -1109,6 +1465,8 @@ fn wrong_id(
 ///   of its file (`start + len` is at most the line count), and its id is
 ///   `symbol_id` of its own fields for some ordinal (see `wrong_id`; spent
 ///   hashes leave the rest to the recompute).
+/// - `graph_clause`: the bytes of a clause node lie inside its side of its file,
+///   and its span is the lines they are on (`check_clause_text`).
 /// - `graph_uses_text`: for each evidence span of a `uses` edge, the line of the
 ///   span on the new side of its file holds the bytes of the name of the target.
 ///   For a removed target that is the old name, which a use that was not updated
@@ -1166,6 +1524,13 @@ pub(super) fn check_graph_bytes(repo: &Repo, model: &Model, opts: &Options) -> R
             && let Some(file) = homes.of(&n.path_bytes_hex, s.side)
         {
             wanted.entry((file, s.side)).or_default().symbols.push(i);
+        }
+        if let Some(c) = n.clause.as_ref().filter(|_| n.kind == NodeKind::Clause) {
+            wanted
+                .entry((c.span.file, c.span.side))
+                .or_default()
+                .clauses
+                .push(i);
         }
     }
     let node_at: HashMap<&str, usize> = model
@@ -1225,6 +1590,13 @@ pub(super) fn check_graph_bytes(repo: &Repo, model: &Model, opts: &Options) -> R
         for (key, members) in groups {
             if let Some(i) = wrong_id(model, &members, key, side, blob.len(), &mut hashes_left) {
                 return Err(fail("graph_symbol", format!("node {i}: id")));
+            }
+        }
+
+        // The bytes and the lines of each clause.
+        for &i in &w.clauses {
+            if let Some(c) = model.nodes.get(i).and_then(|n| n.clause.as_ref()) {
+                check_clause_text(i, c, &blob, &starts)?;
             }
         }
 

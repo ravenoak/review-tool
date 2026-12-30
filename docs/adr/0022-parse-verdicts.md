@@ -31,7 +31,7 @@ Markdown (comrak):
 - Python `~in ` at 1 MiB stops in 0.3 ms (it ran for hours unbounded), `\t=~` at 8 KiB in 2.6 ms (15 s unbounded), and Rust `r#"` at 1 MiB is bounded by the read cap (0.86 s).
 - Zero false rejects and zero false accepts on 5,289 Rust and 19,653 Python real files.
 - The logger makes valid parses about four times slower: 0.31 us/byte against 0.077 us/byte.
-- Markdown (comrak 1.4.0), kept for the later part: every 1 MiB adversarial case finished under 100 ms, with up to 265 MiB peak. `try_parse_document` cancels after `len / 16 + 1024` steps (the highest real use is 20 calls per KiB), and block quotes reach depth 1,048,577, so walks must be iterative there too.
+- Markdown (comrak 1.4.0), kept for the later part: every 1 MiB adversarial case finished under 100 ms, with up to 265 MiB peak. `try_parse_document` cancels after `len / 16 + 1024` steps (the highest real use is 20 calls per KiB; **corrected by ADR 0030 in M3.1:** `>` repeated needs 32 calls per KiB, a hostile table 70, and real documents at most 4.1, so the budget is `len / 64 + 1024`), and block quotes reach depth 1,048,577, so walks must be iterative there too.
 
 ## Consequences
 Every Python and Rust file gets a verdict, and a file that does not parse is a plain diff that stays listed. The model gains three reasons. A new build requirement (a C compiler) and nine crates come with it. Parsing runs twice in `check` (the engine, then the recompute), so the cost of a check is two bounded parses per file.

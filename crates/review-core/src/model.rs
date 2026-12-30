@@ -7,10 +7,11 @@ use crate::Tier;
 pub use cohorts::{Cohort, cohort_id, cohorts_of};
 pub use content::ContentKind;
 
-/// The schema version of the model JSON. 1 from M1.7: the shape is frozen by
-/// ADR 0012, and a later version only adds fields. The printed JSON Schema pins
-/// this number with a `const`.
-pub const SCHEMA_VERSION: u32 = 1;
+/// The schema version of the model JSON. 1 from M1.7, when the shape was frozen
+/// by ADR 0012. 2 from M3.1, which adds the node kind `clause`, the edge kind
+/// `in_clause` and a reason, and stays unstable until the M3.5 freeze. The
+/// printed JSON Schema pins this number with a `const`.
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// The revisions the model is a function of, as full lowercase hex ids.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
@@ -180,13 +181,13 @@ pub struct ModelHunk {
 
 /// Why a file is not fully analyzed.
 ///
-/// A file listed in `not_analyzed` has exactly one zero-line hunk, with five
+/// A file listed in `not_analyzed` has exactly one zero-line hunk, with six
 /// exceptions (R27, R59): `NonUtf8`, `RenameLimitExceeded`,
-/// `UnsupportedLanguage`, `ParseError` and `ParseBudgetExceeded` are notes, not
-/// degradations. A file with any of them keeps its line hunks (a file that
-/// changed has them, and one that did not has the zero-line hunk). So
-/// "listed" does not mean "one zero-line hunk". None of the five excuses a file
-/// that has no line hunks.
+/// `UnsupportedLanguage`, `ParseError`, `ParseBudgetExceeded` and
+/// `ClauseBudgetExceeded` are notes, not degradations. A file with any of them
+/// keeps its line hunks (a file that changed has them, and one that did not has
+/// the zero-line hunk). So "listed" does not mean "one zero-line hunk". None of
+/// the six excuses a file that has no line hunks.
 ///
 /// `max_hunks` bounds line hunks only. Zero-line hunks are one per file that
 /// has no line hunks, and are not counted against it.
@@ -226,9 +227,17 @@ pub enum Reason {
     ParseError,
     /// The parse of a Python or Rust file was cut off by a bound (R54, R56): the
     /// bytes served, the callbacks, a side over the 1 MiB parse cap, or
-    /// `Options::max_total_parse_bytes`. A note:
-    /// the file keeps its line hunks (R59).
+    /// `Options::max_total_parse_bytes`. A changed governance Markdown file gets
+    /// it too (M3.1): a side over 512 KiB, a parse cut by its work bound, or
+    /// `Options::max_total_parse_bytes`. A note: the file keeps its line hunks
+    /// (R59).
     ParseBudgetExceeded,
+    /// A changed governance Markdown file whose clauses passed a bound (M3.1):
+    /// more than 20,000 clauses or 50,000 sentences on a side, or a sum of
+    /// clause lengths over four times the text. A note: the file keeps its line
+    /// hunks and has no clause nodes. A side the Markdown parser refuses (over
+    /// 512 KiB, or cut by its work bound) is `ParseBudgetExceeded`.
+    ClauseBudgetExceeded,
 }
 
 #[cfg(test)]
@@ -250,6 +259,7 @@ impl Reason {
         Reason::UnsupportedLanguage,
         Reason::ParseError,
         Reason::ParseBudgetExceeded,
+        Reason::ClauseBudgetExceeded,
     ];
 }
 
@@ -313,6 +323,8 @@ pub const CONFIG_PATH: &str = ".review-tool/config.toml";
 mod builder;
 pub(crate) mod changed;
 pub(crate) mod classify;
+pub(crate) mod clause_stage;
+pub(crate) mod clauses;
 pub(crate) mod content;
 pub(crate) mod test_links;
 pub(crate) mod test_links_imports;
@@ -328,9 +340,11 @@ mod groups;
 pub(crate) mod items;
 pub(crate) mod kinds;
 pub(crate) mod language;
+pub(crate) mod markdown;
 mod moves;
 mod not_analyzed;
 pub(crate) mod rules;
+pub(crate) mod sentences;
 mod symbols;
 #[allow(dead_code)]
 pub(crate) mod test_links_rules;

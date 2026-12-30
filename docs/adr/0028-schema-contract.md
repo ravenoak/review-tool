@@ -2,6 +2,8 @@
 
 Status: Accepted, 2026-12-27 (M1.7)
 
+Amended 2026-12-29 (M3.1, ADR 0030, R98): M3 adds node, edge and reason values in four parts. It bumps `schema_version` once, to 2 in M3.1, and keeps it unstable until the M3.5 freeze, so version 2 is the first version this ADR freezes after M1. Nobody outside this repo reads version 1. The rules below hold from the M3.5 freeze.
+
 ## Context
 ADR 0012 says the model JSON carries `schema_version`, that it is `0` until M2 consumes it, and that after the freeze "the schema only grows by adding fields". M1 is done when the engine's shape is final, so M1.7 freezes it: `schema_version` becomes 1, and `review-tool schema` prints a JSON Schema that says the shape. Spike M1.7 (`docs/superpowers/spikes/2026-12-27-m1-7-schema.md`, macOS arm64, debug builds, public data only) measured schemars 1.2.3 on the real types, the other ways to check a model against a schema, and what a reader of the schema trips on. This ADR holds the decisions and the rulings R93 and R94 (rows in ADR 0018). The rename of `coverage` to `test_links` (#122) is R94 and is part of the freeze: after version 1 it would be a break.
 

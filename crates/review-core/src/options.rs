@@ -65,7 +65,9 @@ pub struct Options {
     /// file order, like the diff budgets (R30, R36); a side that tipped it keeps
     /// its verdict. The total ends past the limit by at most one side's cap. A
     /// side over 1 MiB is never parsed and not charged.
-    /// A pair seen again in the same language is charged once. It bounds the
+    /// A pair seen again in the same language is charged once. The sides of a
+    /// changed governance Markdown file are charged their length, for each path,
+    /// in file order (M3.1). It bounds the
     /// lexer work and, with the callback cap, the parse actions of the whole
     /// model, with counters only: no clock (I5). Must be above 0.
     pub max_total_parse_bytes: u64,

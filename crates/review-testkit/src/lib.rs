@@ -56,6 +56,10 @@ pub use scenarios::{
     test_links_tests_dir, test_links_wide_tests, tree_scenario, unrelated, unsorted_tree, uses,
     whitespace_changes, wide_directory, wide_siblings, with_alternates, with_grafts,
 };
+pub use scenarios::{
+    HOSTILE_MARKDOWN_SIDE_CAP, governance_clauses, hostile_markdown, hostile_table,
+    many_paragraphs, one_long_paragraph,
+};
 
 const AUTHOR_NAME: &str = "Fixture Author";
 const AUTHOR_EMAIL: &str = "fixture@example.invalid";
@@ -324,6 +328,8 @@ pub fn openable_scenarios() -> Vec<(&'static str, Scenario)> {
         ("test_links", test_links()),
         ("test_links_py", test_links_py()),
         ("cohorts", cohorts()),
+        ("governance_clauses", governance_clauses()),
+        ("hostile_markdown", hostile_markdown()),
     ]
 }
 
@@ -427,6 +433,8 @@ pub fn git_safe_scenarios() -> Vec<(&'static str, Scenario)> {
         ("test_links", test_links()),
         ("test_links_py", test_links_py()),
         ("cohorts", cohorts()),
+        ("governance_clauses", governance_clauses()),
+        ("hostile_markdown", hostile_markdown()),
     ]
 }
 

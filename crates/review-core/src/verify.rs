@@ -107,7 +107,12 @@ pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
 ///    path is bounded before it is decoded) and `graph_symbol` (a symbol node: at
 ///    most 20,000 of a kind, the name at most 256 bytes and the escape of its
 ///    hex, the language of its path, a kind of that language, `removed` on the old
-///    side only, one line or more, a changed symbol in a changed file).
+///    side only, one line or more, a changed symbol in a changed file) and
+///    `graph_clause` (M3.1, R99: at most 20,000 clause nodes, 50,000 `in_clause`
+///    edges and 8 MiB of the strings the nodes repeat, each counted before any is
+///    read; each node's fields, headings and span against its file; each edge
+///    from a hunk of the file of its clause, whose lines meet the span, with
+///    that one span as its evidence).
 /// 4. Per file, from the blobs named by the model. A file with one zero-line
 ///    hunk must have no line changes (`zero_line_changed`): equal bytes, or a
 ///    symlink, submodule, bad-object, over-cap, binary or LFS-pointer file, or a claimed
@@ -185,6 +190,9 @@ fn independent_checks_with_lock_cap(
     // first, with the code it always had.
     check_parse_reasons(model)?;
     check_classification(repo, model, opts, &content)?;
+    // After the kinds of the hunks are vouched for: a clause node is in a file of
+    // content kind `governance`.
+    graph_checks::check_clause_kinds(model)?;
     // Last of the model-only checks: `test_links` is judged against the files, the
     // hunks and the reasons that the checks above have vouched for, and a model
     // that fails one of them says that code first.

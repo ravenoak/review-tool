@@ -43,6 +43,21 @@ schemars = { version = "=1.2.3", default-features = false, features = ["derive"]
 tree-sitter = { version = "=0.27.3", default-features = false }
 tree-sitter-python = "=0.25.0"
 tree-sitter-rust = "=0.24.2"
+# Markdown parser for the governance view (M3.1, spike A). Pinned with `=`: it had three
+# quadratic-time advisories in 2026, the cancel budget counts its steps, and the
+# position rules of `model/markdown.rs` follow its output, so a bump needs the spike's
+# hostile-input matrix again. `default-features = false` drops `cli` (clap, xdg,
+# shell-words, emojis, unicode-width) and `syntect-onig` (the Oniguruma C library);
+# nothing here renders HTML or reads a file. BSD-2-Clause. Pure Rust: one build script
+# (`entities` table to a perfect-hash map, written to `OUT_DIR`) and one proc macro
+# (`fearless_simd_macros`), neither reads anything outside its own sources.
+comrak = { version = "=1.4.0", default-features = false }
+# Sentence boundaries for clause text (M3.1, spike A section 6): `split_sentence_bound_indices`
+# of UAX #29, plus a four-rule post-pass in `model/sentences.rs`. MIT OR Apache-2.0, no
+# dependencies, no build script, `no_std`. Pinned with `=`: the boundaries follow Unicode
+# tables and rule text that a release can change, and the 40-case test in `sentences.rs`
+# pins what a bump may do. (1.13.0 and 1.13.1 are yanked.)
+unicode-segmentation = "=1.14.0"
 
 [build-dependencies]
 # build.rs hashes src/ for the analyzer version (ADR 0012).

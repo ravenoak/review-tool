@@ -66,9 +66,9 @@ fn the_schema_is_the_same_bytes_every_time() {
 }
 
 #[test]
-fn schema_version_is_one_and_the_schema_pins_it_with_a_const() {
-    // The freeze (ADR 0012): the version is 1 from M1.7.
-    assert_eq!(SCHEMA_VERSION, 1);
+fn schema_version_is_two_and_the_schema_pins_it_with_a_const() {
+    // M3.1 bumped it from the frozen 1: 2 is unstable until the M3.5 freeze.
+    assert_eq!(SCHEMA_VERSION, 2);
     let schema = schema();
     let version = &schema["properties"]["schema_version"];
     assert_eq!(version["const"], SCHEMA_VERSION, "{version}");
@@ -264,6 +264,91 @@ fn uses_model() -> Value {
     assert!(!model["nodes"].as_array().expect("nodes").is_empty());
     assert!(!model["hunks"].as_array().expect("hunks").is_empty());
     model
+}
+
+/// M3.1: the closed schema allows the clause node and the `in_clause` edge that a
+/// real model holds, and refuses a clause node with a value it does not list.
+#[test]
+fn the_closed_schema_covers_the_clause_node_and_the_in_clause_edge() {
+    let schema = closed_schema();
+    let model = model_json(&review_testkit::governance_clauses()).expect("a model");
+    validate(&schema, &model).expect("the model of governance_clauses is valid");
+    let nodes = model["nodes"].as_array().expect("nodes");
+    let at = nodes
+        .iter()
+        .position(|n| n["kind"] == "clause")
+        .expect("a clause node");
+    let edge = model["edges"]
+        .as_array()
+        .expect("edges")
+        .iter()
+        .position(|e| e["kind"] == "in_clause")
+        .expect("an in_clause edge");
+    for (what, pointer, value, names) in [
+        (
+            "unknown block kind",
+            format!("/nodes/{at}/block_kind"),
+            json!("section"),
+            format!("$.nodes[{at}].block_kind"),
+        ),
+        (
+            "unknown container",
+            format!("/nodes/{at}/containers"),
+            json!(["table"]),
+            format!("$.nodes[{at}].containers[0]"),
+        ),
+        (
+            "heading_path is not a list",
+            format!("/nodes/{at}/heading_path"),
+            json!("Title"),
+            format!("$.nodes[{at}].heading_path"),
+        ),
+        (
+            "span has no side",
+            format!("/nodes/{at}/span/side"),
+            json!("both"),
+            format!("$.nodes[{at}].span.side"),
+        ),
+        (
+            "byte_len is negative",
+            format!("/nodes/{at}/byte_len"),
+            json!(-1),
+            format!("$.nodes[{at}].byte_len"),
+        ),
+        (
+            "unknown edge kind",
+            format!("/edges/{edge}/kind"),
+            json!("in_section"),
+            format!("$.edges[{edge}].kind"),
+        ),
+    ] {
+        let mut bad = model.clone();
+        *bad.pointer_mut(&pointer).expect("a value") = value;
+        let err = validate(&schema, &bad).expect_err(what);
+        assert!(err.contains(&names), "{what}: {err}");
+    }
+    // The clause fields are in the schema of `Node`, so they are allowed there.
+    let props = &schema["$defs"]["Node"]["properties"];
+    for field in [
+        "side",
+        "block_kind",
+        "containers",
+        "heading_path",
+        "heading_path_hex",
+        "heading_cut",
+        "text_digest",
+        "span",
+        "byte_start",
+        "byte_len",
+    ] {
+        assert!(props.get(field).is_some(), "Node lacks {field}");
+    }
+    // `heading_cut` is never written as `null`.
+    assert!(
+        !props["heading_cut"].to_string().contains("null"),
+        "{}",
+        props["heading_cut"]
+    );
 }
 
 #[test]

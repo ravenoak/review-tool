@@ -16,6 +16,11 @@ allow = [
     # unicode-ident, unicode-normalization: the data tables carry this license
     # next to MIT OR Apache-2.0. Permissive, OSI approved.
     "Unicode-3.0",
+    # comrak (Markdown parser, M3.1): permissive, OSI approved, GPL-compatible.
+    "BSD-2-Clause",
+    # finl_unicode (comrak): its expression is `(MIT OR Apache-2.0) AND Unicode-DFS-2016`,
+    # so the AND part must be allowed. The data tables carry it. Permissive, OSI approved.
+    "Unicode-DFS-2016",
 ]
 confidence-threshold = 0.93
 # Check dev-only crates too (proptest and later insta, tempfile).

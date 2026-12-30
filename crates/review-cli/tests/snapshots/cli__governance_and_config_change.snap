@@ -3,7 +3,7 @@ source: crates/review-cli/tests/cli.rs
 expression: redact(out.stdout_text())
 ---
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "analyzer_version": "[redacted]",
   "revisions": {
     "base": "977ecded1babc6780291182bb0967f7ecf6f5963",
@@ -208,6 +208,27 @@ expression: redact(out.stdout_text())
       "side": "new",
       "start": 1,
       "len": 1
+    },
+    {
+      "kind": "clause",
+      "id": "a18dda777934db5971c176f644888a1e6da7655ab564e98142f2c6adee6a498f",
+      "path": "AGENTS.md",
+      "path_bytes_hex": "4147454e54532e6d64",
+      "state": "added",
+      "side": "new",
+      "block_kind": "paragraph",
+      "containers": [],
+      "heading_path": [],
+      "heading_path_hex": [],
+      "text_digest": "7747ed620b30ee32190d0f82024201721900de71d748f32d9053551ee0c05f41",
+      "span": {
+        "file": 1,
+        "side": "new",
+        "start": 0,
+        "len": 2
+      },
+      "byte_start": 0,
+      "byte_len": 17
     }
   ],
   "edges": [
@@ -285,6 +306,21 @@ expression: redact(out.stdout_text())
           "side": "new",
           "start": 1,
           "len": 1
+        }
+      ],
+      "evidence_total": 1
+    },
+    {
+      "kind": "in_clause",
+      "from": "2f6eae29928785084796659ea1aba9482fd38e0ec784f95234efc1283ac486d1",
+      "to": "a18dda777934db5971c176f644888a1e6da7655ab564e98142f2c6adee6a498f",
+      "provenance": "deterministic",
+      "evidence": [
+        {
+          "file": 1,
+          "side": "new",
+          "start": 0,
+          "len": 2
         }
       ],
       "evidence_total": 1

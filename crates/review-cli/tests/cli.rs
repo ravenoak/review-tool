@@ -154,6 +154,33 @@ fn output_is_identical_across_two_processes() {
     assert_eq!(ids, 8, "{}", &text[at..at + end]);
 }
 
+/// M3.1, I5: the clause nodes and their ids are the same bytes in two processes
+/// and in two builds of the same history. Each process seeds its `HashMap`s
+/// differently, so an order that reached the output would show here.
+#[test]
+fn clause_output_is_identical_across_two_processes() {
+    let s = review_testkit::governance_clauses();
+    let first = run(&cmd_args("model", &s, &[]));
+    let second = run(&cmd_args("model", &s, &[]));
+    assert_eq!(first.code, Some(0), "{}", first.stderr_text());
+    assert_eq!(first.stdout, second.stdout, "two runs differ");
+    let text = first.stdout_text();
+    assert_eq!(text.matches("\"kind\": \"clause\"").count(), 16);
+    assert_eq!(text.matches("\"kind\": \"in_clause\"").count(), 16);
+    // The same history built again in another directory: the same ids.
+    let other = review_testkit::governance_clauses();
+    assert_ne!(s.repo.path(), other.repo.path());
+    let third = run(&cmd_args("model", &other, &[]));
+    assert_eq!(first.stdout, third.stdout, "the model depends on the path");
+
+    let h = review_testkit::hostile_markdown();
+    let one = run(&cmd_args("model", &h, &[]));
+    let two = run(&cmd_args("model", &h, &[]));
+    assert_eq!(one.code, Some(0), "{}", one.stderr_text());
+    assert_eq!(one.stdout, two.stdout);
+    assert!(!one.stdout_text().contains("\"kind\": \"clause\""));
+}
+
 #[test]
 fn model_json_ends_with_single_newline() {
     let out = run(&cmd_args("model", &rename_edit(), &[]));
@@ -231,6 +258,8 @@ fn model_snapshots() {
         ("test_links", review_testkit::test_links()),
         ("test_links_py", review_testkit::test_links_py()),
         ("cohorts", review_testkit::cohorts()),
+        ("governance_clauses", review_testkit::governance_clauses()),
+        ("hostile_markdown", review_testkit::hostile_markdown()),
     ] {
         let out = run(&cmd_args("model", &scenario, &[]));
         assert_eq!(out.code, Some(0), "{name}: {}", out.stderr_text());
@@ -1361,7 +1390,7 @@ fn the_schema_is_identical_across_two_processes() {
 }
 
 /// The schema names the version the model prints: a bump of `SCHEMA_VERSION`
-/// changes both, and the model snapshots say 1.
+/// changes both, and the model snapshots say 2.
 #[test]
 fn the_schema_pins_the_version_that_the_model_prints() {
     let schema = run(&os(&["schema"]));
@@ -1372,7 +1401,7 @@ fn the_schema_pins_the_version_that_the_model_prints() {
         schema["properties"]["schema_version"]["const"],
         model["schema_version"]
     );
-    assert_eq!(model["schema_version"], 1);
+    assert_eq!(model["schema_version"], 2);
 }
 
 /// The printed schema is a reviewed diff: a change to a model type, to a doc
