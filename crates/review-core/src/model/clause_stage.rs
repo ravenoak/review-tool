@@ -3,8 +3,13 @@
 //!
 //! * **Which files.** A file is read only if its content kind is `governance`
 //!   (ADR 0021: the built-in list and the `[[governs]]` docs of the rules
-//!   commit, never of head, I4) and its path ends in `.md` or `.markdown`, case
-//!   folded (`is_markdown_path`). The builder picks them while it walks the
+//!   commit, never of head, I4) and its display path ends in `.md` or `.markdown`,
+//!   case folded (`is_markdown_path`). The display path is the new path, or the
+//!   old path for a deleted file, and it is the gate for both sides: a file
+//!   renamed from `a.txt` to `a.md` has clause nodes on both sides (the base side
+//!   at `a.txt`), and one renamed from `a.md` to `a.txt` has none, only its plain
+//!   hunks. The verifier tests the display path of the file of the span, not the
+//!   path of the node. The builder picks them while it walks the
 //!   files, with line hunks and UTF-8 text. A file with another note, such as
 //!   `non_utf8`, is not read. Each side that exists is read from the bytes the
 //!   line diff already read: the base side for a deleted, modified or renamed

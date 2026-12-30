@@ -544,7 +544,8 @@ fn is_lower_hex(s: &str, len: usize) -> bool {
 ///   one code path of the stage), `heading_cut` only where an entry could have
 ///   been cut, at most as many containers as a side has bytes, a text digest of
 ///   64 lowercase hex digits, and a span in a file whose path on that side is
-///   the node's and ends in `.md` or `.markdown`.
+///   the node's, and a file whose display path (the new path, or the old one for
+///   a deleted file) ends in `.md` or `.markdown`.
 /// - Each edge: the hunk is in the file of the clause, the evidence is the one
 ///   span of the clause and the total is one, and the range of the hunk on the
 ///   side of the span meets it, by the rule of the stage (`meeting`: a hunk with
@@ -623,7 +624,23 @@ fn check_clauses(model: &Model, used: &[bool]) -> Result<(), Error> {
         if on_side.as_deref() != Some(n.path_bytes_hex.as_str()) {
             return Err(bad("span path"));
         }
-        if !is_markdown_path(&path) {
+        // The gate is the display path of the file, for both sides: the new
+        // path, or the old one for a deleted file (as the builder reads it).
+        // A file renamed from `.txt` to `.md` has clause nodes on its old side
+        // at the old path, and a file renamed to `.txt` has none.
+        let display = file
+            .new_path_bytes_hex
+            .as_deref()
+            .or(file.old_path_bytes_hex.as_deref());
+        let markdown = if display == Some(n.path_bytes_hex.as_str()) {
+            is_markdown_path(&path)
+        } else {
+            display
+                .filter(|h| h.len() <= 2 * MAX_PATH_BYTES)
+                .and_then(unhex)
+                .is_some_and(|b| is_markdown_path(&b))
+        };
+        if !markdown {
             return Err(bad("span not Markdown"));
         }
         if s.len == 0 {
