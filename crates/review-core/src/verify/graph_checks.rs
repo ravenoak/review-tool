@@ -545,7 +545,8 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
     }
 
     check_docs(model, &used)?;
-    check_clauses(model, &used)
+    check_clauses(model, &used)?;
+    check_matches(model, &node_at)
 }
 
 /// Whether `s` is `len` lowercase hex digits.
@@ -729,6 +730,28 @@ fn check_clauses(model: &Model, used: &[bool]) -> Result<(), Error> {
             return Err(bad("hunk does not meet the clause"));
         }
     }
+    Ok(())
+}
+
+// The steps of `check_matches`, for the tests that count them.
+#[cfg(test)]
+thread_local! {
+    static MATCH_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The steps `check_matches` has taken on this thread since the last reset.
+#[cfg(test)]
+pub(super) fn match_steps() -> usize {
+    MATCH_STEPS.with(|c| c.get())
+}
+
+#[cfg(test)]
+pub(super) fn reset_match_steps() {
+    MATCH_STEPS.with(|c| c.set(0));
+}
+
+/// RED stub (M3.2 Task 54): the check is not written yet.
+pub(super) fn check_matches(_model: &Model, _node_at: &HashMap<&str, usize>) -> Result<(), Error> {
     Ok(())
 }
 

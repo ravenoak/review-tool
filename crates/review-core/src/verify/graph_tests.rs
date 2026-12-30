@@ -5896,3 +5896,947 @@ fn the_in_clause_and_match_edges_share_one_cap_that_is_counted_before_any_edge_i
     let got = message(f.independent(&forged, &Options::default()));
     assert!(!got.contains("in_clause and clause_matches"), "{got}");
 }
+
+// ---- `graph_match`: the `clause_matches` edges (M3.2 Task 54) ----
+//
+// The model is hostile. Each model here is an honest one with one rule forged,
+// and the checks that read the model alone must say `graph_match` at that edge.
+// A forged field is a value of the Rust type (the model has no JSON reader). The
+// states of the clause nodes are settled after a forge (`settle`: `modified`
+// exactly for an end of a match edge), so no test fails on the state rule of
+// `graph_clause` by accident, and each message names the rule it is for. What the
+// checks cannot know, a pair the matcher would not make, is the recompute's: the
+// last tests show it refuses a pair that passes every rule here.
+
+use std::collections::HashMap;
+
+use super::graph_checks::{check_matches, match_steps, reset_match_steps};
+
+/// Three governance files. `0200-pairs.md` (file 0) has three pairs in place:
+/// two reworded paragraphs (`block_similar`, new lines 2 and 4) and one that was
+/// only re-wrapped (`block_exact`, text equal, new line 6). A paragraph leaves
+/// `0201-source.md` (file 1, old line 2) and the same text enters
+/// `0202-target.md` (file 2, new line 4): the pair across two files. A hunk
+/// meets both ends of each pair.
+fn pairs_fx() -> Fx {
+    let mut repo = RepoBuilder::new();
+    repo.write(
+        "docs/adr/0200-pairs.md",
+        b"# Pairs\n\nThe owner reviews every change before it merges today.\n\nBuilders run the full gate before they open a request.\n\nTags are signed with the key\nof the owner at release.\n",
+    );
+    repo.write(
+        "docs/adr/0201-source.md",
+        b"# Source\n\nReleases are cut from main only after the gate passes.\n\nKeep this line.\n",
+    );
+    repo.write("docs/adr/0202-target.md", b"# Target\n\nKeep that line.\n");
+    let base = repo.commit("base");
+    repo.write(
+        "docs/adr/0200-pairs.md",
+        b"# Pairs\n\nThe owner reviews every change before it merges to main.\n\nBuilders run the full gate before they open a pull request.\n\nTags are signed with the key of the owner at release.\n",
+    );
+    repo.write("docs/adr/0201-source.md", b"# Source\n\nKeep this line.\n");
+    repo.write(
+        "docs/adr/0202-target.md",
+        b"# Target\n\nKeep that line.\n\nReleases are cut from main only after the gate passes.\n",
+    );
+    let head = repo.commit("head");
+    fx(Scenario { repo, base, head })
+}
+
+/// A heading that only changed its level: the matcher pairs the two headings by
+/// `section_exact` with the texts unequal (the `#` marks are in the text).
+fn heading_fx() -> Fx {
+    let mut repo = RepoBuilder::new();
+    repo.write(
+        "docs/adr/0300-level.md",
+        b"# Title\n\nSome rule text here stays.\n",
+    );
+    let base = repo.commit("base");
+    repo.write(
+        "docs/adr/0300-level.md",
+        b"## Title\n\nSome rule text here stays.\n",
+    );
+    let head = repo.commit("head");
+    fx(Scenario { repo, base, head })
+}
+
+/// The match edge whose head clause starts at new line `start` of `file`.
+fn pair_at(m: &Model, file: usize, start: usize) -> usize {
+    m.edges
+        .iter()
+        .position(|e| {
+            e.kind == EdgeKind::ClauseMatches
+                && e.evidence
+                    .get(1)
+                    .is_some_and(|s| s.file == file && s.start == start)
+        })
+        .unwrap_or_else(|| panic!("no pair at file {file}, line {start}"))
+}
+
+/// The first reworded paragraph (new line 2), the second (4), the re-wrapped one
+/// (6) and the pair across two files.
+fn sim_a(m: &Model) -> usize {
+    pair_at(m, 0, 2)
+}
+fn sim_b(m: &Model) -> usize {
+    pair_at(m, 0, 4)
+}
+fn rewrap(m: &Model) -> usize {
+    pair_at(m, 0, 6)
+}
+fn across(m: &Model) -> usize {
+    pair_at(m, 2, 4)
+}
+
+/// The nodes of a match edge: (head, base).
+fn ends(m: &Model, at: usize) -> (usize, usize) {
+    (
+        node_by_id(m, &m.edges[at].from),
+        node_by_id(m, &m.edges[at].to),
+    )
+}
+
+fn edge_between(m: &Model, from: &str, to: &str) -> usize {
+    m.edges
+        .iter()
+        .position(|e| e.kind == EdgeKind::ClauseMatches && e.from == from && e.to == to)
+        .expect("the match edge")
+}
+
+fn span_of(m: &Model, node: usize) -> Span {
+    m.nodes[node].clause.as_ref().expect("clause fields").span
+}
+
+/// The model with the state of each clause node settled (`modified` exactly for
+/// an end of a match edge, else `removed` or `added` by its side), and sorted.
+fn settle(mut m: Model) -> Model {
+    let ends: std::collections::HashSet<String> = m
+        .edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::ClauseMatches)
+        .flat_map(|e| [e.from.clone(), e.to.clone()])
+        .collect();
+    for n in m.nodes.iter_mut().filter(|n| n.kind == NodeKind::Clause) {
+        let side = n.clause.as_ref().expect("clause fields").side;
+        n.state = match (ends.contains(&n.id), side) {
+            (true, _) => DocState::Modified,
+            (false, SpanSide::Old) => DocState::Removed,
+            (false, SpanSide::New) => DocState::Added,
+        };
+    }
+    sorted(m)
+}
+
+/// The model with match edge `at` changed and the states settled, and the index
+/// of that edge in it.
+fn forge_pair(m: &Model, at: usize, change: impl FnOnce(&mut Edge)) -> (Model, usize) {
+    let mut m = m.clone();
+    change(&mut m.edges[at]);
+    let (from, to) = (m.edges[at].from.clone(), m.edges[at].to.clone());
+    let m = settle(m);
+    let i = edge_between(&m, &from, &to);
+    (m, i)
+}
+
+/// The `matched` field of a match edge, for a change.
+fn matched_of(e: &mut Edge) -> &mut ClauseMatch {
+    e.matched.as_mut().expect("a matched field")
+}
+
+/// Asserts that `graph_match` refuses the model at edge `i` with `what`.
+fn refused(f: &Fx, m: &Model, i: usize, what: &str) {
+    let got = f.fails(m, "graph_match");
+    says(got, "graph_match", &format!("edge {i}: {what}"));
+}
+
+/// Match edge `at`, changed, is refused by `graph_match` with `what`.
+fn pair_refused(f: &Fx, at: usize, change: impl FnOnce(&mut Edge), what: &str) {
+    let (m, i) = forge_pair(&f.m, at, change);
+    refused(f, &m, i, what);
+}
+
+/// Match edge `at`, changed, passes every check that reads the model alone, and
+/// the recompute refuses it in `part`.
+fn pair_recomputed(f: &Fx, at: usize, change: impl FnOnce(&mut Edge), part: &str) {
+    let (m, _) = forge_pair(&f.m, at, change);
+    f.recompute_fails(&m, part);
+}
+
+const FILES: &str = "two files, and not an exact move";
+
+#[test]
+fn the_pairs_fixture_has_the_shapes_the_graph_match_tests_rely_on() {
+    let f = pairs_fx();
+    let m = &f.m;
+    let want = |at: usize,
+                via: ClauseVia,
+                text_equal: bool,
+                relation: ClauseRelation,
+                prov: Provenance| {
+        let e = &m.edges[at];
+        let x = e.matched.expect("matched");
+        assert_eq!(
+            (x.via, x.text_equal, x.relation, e.provenance),
+            (via, text_equal, relation, prov),
+            "edge {at}"
+        );
+        assert_eq!(
+            (x.similarity_milli == 1000, x.ambiguous),
+            (text_equal, false)
+        );
+    };
+    let (a, b, w, x) = (sim_a(m), sim_b(m), rewrap(m), across(m));
+    want(
+        a,
+        ClauseVia::BlockSimilar,
+        false,
+        ClauseRelation::InPlace,
+        Provenance::Approximate,
+    );
+    want(
+        b,
+        ClauseVia::BlockSimilar,
+        false,
+        ClauseRelation::InPlace,
+        Provenance::Approximate,
+    );
+    want(
+        w,
+        ClauseVia::BlockExact,
+        true,
+        ClauseRelation::InPlace,
+        Provenance::Deterministic,
+    );
+    want(
+        x,
+        ClauseVia::BlockExact,
+        true,
+        ClauseRelation::Moved,
+        Provenance::Deterministic,
+    );
+    assert_eq!(
+        m.edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::ClauseMatches)
+            .count(),
+        4
+    );
+    // The two ends of the pair across two files are in two files.
+    let (h, bs) = ends(m, x);
+    assert_ne!(span_of(m, h).file, span_of(m, bs).file);
+    // The text of a pair that is equal has equal digests, of one that is not,
+    // unequal ones.
+    for (at, equal) in [(a, false), (b, false), (w, true), (x, true)] {
+        let (h, bs) = ends(m, at);
+        let digest = |n: usize| {
+            m.nodes[n]
+                .clause
+                .as_ref()
+                .expect("fields")
+                .text_digest
+                .clone()
+        };
+        assert_eq!(digest(h) == digest(bs), equal, "edge {at}");
+    }
+    // Every end has an `in_clause` edge: a hunk meets both ends of each pair.
+    for at in [a, b, w, x] {
+        let (h, bs) = ends(m, at);
+        for n in [h, bs] {
+            assert!(
+                m.edges
+                    .iter()
+                    .any(|e| e.kind == EdgeKind::InClause && e.to == m.nodes[n].id),
+                "edge {at}: node {n} has no hunk"
+            );
+        }
+    }
+    f.passes(m);
+}
+
+#[test]
+fn a_heading_pair_of_section_exact_with_unequal_text_is_honest_and_passes() {
+    let f = heading_fx();
+    let at = kind_at(&f.m, EdgeKind::ClauseMatches);
+    let x = f.m.edges[at].matched.expect("matched");
+    assert_eq!(
+        (x.via, x.text_equal, x.similarity_milli),
+        (ClauseVia::SectionExact, false, 999)
+    );
+    let (h, b) = ends(&f.m, at);
+    for n in [h, b] {
+        assert_eq!(
+            f.m.nodes[n].clause.as_ref().expect("fields").block_kind,
+            BlockKind::Heading
+        );
+    }
+    f.passes(&f.m);
+}
+
+// ---- counts first ----
+
+#[test]
+fn more_match_edges_than_half_the_clause_nodes_are_refused_before_any_edge_is_read() {
+    let f = pairs_fx();
+    let mut m = f.m.clone();
+    let clauses = m
+        .nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Clause)
+        .count();
+    assert_eq!(clauses, 8);
+    // A fifth edge, a copy of the first: each edge needs two clause nodes of its
+    // own, so four is the most that eight nodes hold. A check that read an edge
+    // would find the repeat (`graph_order`), not the count.
+    let extra = m.edges[sim_a(&m)].clone();
+    m.edges.push(extra);
+    m.edges.sort();
+    reset_match_steps();
+    let got = f.fails(&m, "graph_match");
+    says(
+        got,
+        "graph_match",
+        "5 clause_matches edges for 8 clause nodes, at most half as many",
+    );
+    assert_eq!(match_steps(), 0, "no edge was read");
+}
+
+#[test]
+fn fifty_thousand_match_edges_are_refused_by_their_count_and_no_edge_is_read() {
+    let f = pairs_fx();
+    let mut m = f.m.clone();
+    let one = m.edges[sim_a(&m)].clone();
+    // The most the shared cap allows: 50,000 edges of the two kinds in all.
+    m.edges
+        .retain(|e| !matches!(e.kind, EdgeKind::InClause | EdgeKind::ClauseMatches));
+    m.edges.extend((0..MAX_CLAUSE_EDGES).map(|_| one.clone()));
+    reset_match_steps();
+    let got = message(f.independent(&m, &Options::default()));
+    assert_eq!(
+        got,
+        format!(
+            "graph_match ({MAX_CLAUSE_EDGES} clause_matches edges for 8 clause nodes, at most half as many)"
+        )
+    );
+    assert_eq!(match_steps(), 0, "no edge was read");
+}
+
+/// `n` pairs of paragraphs, each end with an `in_clause` edge, in a model that is
+/// not honest in any other way: only the edges and the nodes of the match check.
+fn synthetic_pairs(f: &Fx, n: usize) -> Model {
+    let mut m = f.m.clone();
+    let at = sim_a(&m);
+    let (h, b) = ends(&m, at);
+    let (head, base) = (m.nodes[h].clone(), m.nodes[b].clone());
+    let hunk = m.hunks[0].id.clone();
+    m.nodes.clear();
+    m.edges.clear();
+    for k in 0..n {
+        let ids = [format!("{:064x}", 2 * k + 1), format!("{:064x}", 2 * k + 2)];
+        let mut nodes = [head.clone(), base.clone()];
+        let mut spans = [span_of(&f.m, h), span_of(&f.m, b)];
+        for (j, node) in nodes.iter_mut().enumerate() {
+            node.id = ids[j].clone();
+            node.state = DocState::Modified;
+            spans[j].start = k;
+            let c = cf(node);
+            c.span = spans[j];
+            c.text_digest = format!("{:064x}", 2 * k + 1 + j);
+        }
+        m.edges.push(
+            Edge::new(
+                EdgeKind::InClause,
+                hunk.clone(),
+                ids[0].clone(),
+                Provenance::Deterministic,
+                vec![spans[0]],
+                1,
+                None,
+            )
+            .expect("an edge"),
+        );
+        m.edges.push(
+            Edge::new_match(
+                ids[0].clone(),
+                ids[1].clone(),
+                Provenance::Approximate,
+                vec![spans[1], spans[0]],
+                a_match(),
+            )
+            .expect("a match edge"),
+        );
+        m.nodes.extend(nodes);
+    }
+    m
+}
+
+fn index_of(m: &Model) -> HashMap<&str, usize> {
+    m.nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.as_str(), i))
+        .collect()
+}
+
+#[test]
+fn the_steps_of_the_match_check_are_counted_and_linear_in_the_edges() {
+    let f = pairs_fx();
+    // The most pairs the node cap holds: 10,000 pairs, 20,000 nodes and edges.
+    let pairs = MAX_CLAUSE_NODES / 2;
+    let m = synthetic_pairs(&f, pairs);
+    assert_eq!(m.edges.len(), 2 * pairs);
+    reset_match_steps();
+    check_matches(&m, &index_of(&m)).unwrap_or_else(|e| panic!("check_matches: {e}"));
+    // One step for each edge, to find the ends that a hunk meets, and one for
+    // each match edge.
+    assert_eq!(match_steps(), m.edges.len() + pairs);
+
+    // A hostile model: every head clause paired with one base clause. The check
+    // stops at the second edge and does not loop on.
+    let mut hostile = m.clone();
+    let base = hostile
+        .edges
+        .iter()
+        .find(|e| e.kind == EdgeKind::ClauseMatches)
+        .map(|e| (e.to.clone(), e.evidence[0]))
+        .expect("a match edge");
+    for e in hostile
+        .edges
+        .iter_mut()
+        .filter(|e| e.kind == EdgeKind::ClauseMatches)
+    {
+        e.to = base.0.clone();
+        e.evidence[0] = base.1;
+    }
+    reset_match_steps();
+    let got = message(check_matches(&hostile, &index_of(&hostile)));
+    assert!(got.starts_with("graph_match (edge "), "{got}");
+    assert!(got.ends_with(": base clause in two matches)"), "{got}");
+    assert_eq!(match_steps(), hostile.edges.len() + 2);
+}
+
+// ---- the ends ----
+
+#[test]
+fn a_match_edge_goes_from_a_head_clause() {
+    let f = pairs_fx();
+    // The ends swapped: the base clause is the `from`.
+    pair_refused(
+        &f,
+        sim_a(&f.m),
+        |e| std::mem::swap(&mut e.from, &mut e.to),
+        "from is not a head clause",
+    );
+}
+
+#[test]
+fn a_match_edge_goes_to_a_base_clause() {
+    let f = pairs_fx();
+    let other = ends(&f.m, sim_b(&f.m)).0;
+    let id = f.m.nodes[other].id.clone();
+    // To the head clause of another pair.
+    pair_refused(
+        &f,
+        sim_a(&f.m),
+        |e| e.to = id.clone(),
+        "to is not a base clause",
+    );
+}
+
+#[test]
+fn two_files_are_paired_only_by_the_exact_move() {
+    let f = pairs_fx();
+    let at = across(&f.m);
+    // Each field of the exact pass forged: a pair of two files with any other
+    // value is refused.
+    type Change = Box<dyn Fn(&mut Edge)>;
+    let changes: Vec<(&str, Change)> = vec![
+        (
+            "via label",
+            Box::new(|e| matched_of(e).via = ClauseVia::Label),
+        ),
+        (
+            "via section_exact",
+            Box::new(|e| matched_of(e).via = ClauseVia::SectionExact),
+        ),
+        (
+            "via block_similar",
+            Box::new(|e| matched_of(e).via = ClauseVia::BlockSimilar),
+        ),
+        (
+            "in place",
+            Box::new(|e| matched_of(e).relation = ClauseRelation::InPlace),
+        ),
+        (
+            "reordered",
+            Box::new(|e| matched_of(e).relation = ClauseRelation::Reordered),
+        ),
+        (
+            "text not equal",
+            Box::new(|e| {
+                matched_of(e).text_equal = false;
+                matched_of(e).similarity_milli = 999;
+                e.provenance = Provenance::Approximate;
+            }),
+        ),
+        ("ambiguous", Box::new(|e| matched_of(e).ambiguous = true)),
+    ];
+    for (what, change) in changes {
+        let (m, i) = forge_pair(&f.m, at, change);
+        let got = f.fails(&m, "graph_match");
+        assert_eq!(got, format!("graph_match (edge {i}: {FILES})"), "{what}");
+    }
+    // The kinds of the two ends differ (two kinds of the one text-like class).
+    let (head, _) = ends(&f.m, at);
+    let mut m = f.m.clone();
+    cf(&mut m.nodes[head]).block_kind = BlockKind::HtmlBlock;
+    let m = sorted(m);
+    refused(&f, &m, at, FILES);
+}
+
+#[test]
+fn a_pair_of_two_files_that_is_not_the_exact_pass_is_refused() {
+    let f = pairs_fx();
+    // The head clause of a pair of one file, and the base clause of the pair
+    // across two files: the two texts differ and the score is the Dice of the
+    // words.
+    let (head, _) = ends(&f.m, sim_a(&f.m));
+    let (_, base) = ends(&f.m, across(&f.m));
+    let (h, b) = (f.m.nodes[head].id.clone(), f.m.nodes[base].id.clone());
+    let mut m = f.m.clone();
+    let spans = vec![span_of(&m, base), span_of(&m, head)];
+    let at = sim_a(&m);
+    m.edges[at] = Edge::new_match(
+        h.clone(),
+        b.clone(),
+        Provenance::Approximate,
+        spans,
+        a_match(),
+    )
+    .expect("a match edge");
+    let at = across(&m);
+    m.edges.remove(at);
+    let m = settle(m);
+    let i = edge_between(&m, &h, &b);
+    refused(&f, &m, i, FILES);
+}
+
+#[test]
+fn an_exact_move_in_one_file_is_fine_and_the_recompute_says_if_it_happened() {
+    let f = pairs_fx();
+    // The matcher can say `block_exact` and `moved` of two clauses of one file.
+    pair_recomputed(
+        &f,
+        rewrap(&f.m),
+        |e| matched_of(e).relation = ClauseRelation::Moved,
+        "edges",
+    );
+}
+
+// ---- the fields ----
+
+#[test]
+fn a_score_above_1000_is_refused() {
+    let f = pairs_fx();
+    pair_refused(
+        &f,
+        sim_a(&f.m),
+        |e| matched_of(e).similarity_milli = 1001,
+        "similarity_milli above 1000",
+    );
+}
+
+#[test]
+fn a_score_of_1000_is_exactly_a_text_that_is_equal() {
+    let f = pairs_fx();
+    let what = "similarity_milli is 1000 exactly when text_equal";
+    // Equal text, a score under 1000.
+    pair_refused(
+        &f,
+        rewrap(&f.m),
+        |e| matched_of(e).similarity_milli = 999,
+        what,
+    );
+    // Unequal text, a score of 1000.
+    pair_refused(
+        &f,
+        sim_a(&f.m),
+        |e| matched_of(e).similarity_milli = 1000,
+        what,
+    );
+}
+
+#[test]
+fn the_provenance_is_deterministic_exactly_when_the_text_is_equal() {
+    let f = pairs_fx();
+    let what = "provenance is deterministic exactly when text_equal";
+    pair_refused(
+        &f,
+        rewrap(&f.m),
+        |e| e.provenance = Provenance::Approximate,
+        what,
+    );
+    pair_refused(
+        &f,
+        sim_a(&f.m),
+        |e| e.provenance = Provenance::Deterministic,
+        what,
+    );
+}
+
+#[test]
+fn text_equal_is_whether_the_two_text_digests_are_equal() {
+    let f = pairs_fx();
+    let what = "text_equal is not whether the text digests are equal";
+    // Says equal, over two digests that differ: every other field agrees.
+    pair_refused(
+        &f,
+        sim_a(&f.m),
+        |e| {
+            matched_of(e).text_equal = true;
+            matched_of(e).similarity_milli = 1000;
+            e.provenance = Provenance::Deterministic;
+        },
+        what,
+    );
+    // Says unequal, over two digests that are equal.
+    pair_refused(
+        &f,
+        rewrap(&f.m),
+        |e| {
+            let x = matched_of(e);
+            x.text_equal = false;
+            x.similarity_milli = 999;
+            x.via = ClauseVia::BlockSimilar;
+            e.provenance = Provenance::Approximate;
+        },
+        what,
+    );
+    // A digest of an end changed in the node: the same.
+    let at = rewrap(&f.m);
+    let (head, _) = ends(&f.m, at);
+    let mut m = f.m.clone();
+    cf(&mut m.nodes[head]).text_digest = "f".repeat(64);
+    refused(&f, &m, at, what);
+}
+
+#[test]
+fn the_kinds_of_the_two_ends_must_be_ones_the_matcher_pairs() {
+    let f = pairs_fx();
+    let at = sim_a(&f.m);
+    let (head, _) = ends(&f.m, at);
+    for kind in [
+        BlockKind::TableRow,
+        BlockKind::Heading,
+        BlockKind::FrontMatter,
+    ] {
+        let mut m = f.m.clone();
+        cf(&mut m.nodes[head]).block_kind = kind;
+        refused(&f, &m, at, "kinds do not pair");
+    }
+}
+
+#[test]
+fn the_text_like_kinds_pair_across_kinds() {
+    let f = pairs_fx();
+    let at = sim_a(&f.m);
+    let (head, _) = ends(&f.m, at);
+    for kind in [
+        BlockKind::HtmlBlock,
+        BlockKind::CodeBlock,
+        BlockKind::LinkDefinition,
+    ] {
+        let mut m = f.m.clone();
+        cf(&mut m.nodes[head]).block_kind = kind;
+        // The model passes the checks that read it alone. The kind is the
+        // recompute's to say.
+        f.recompute_fails(&m, "nodes");
+    }
+}
+
+#[test]
+fn what_each_via_needs() {
+    let f = pairs_fx();
+    // `section_exact` of two texts that differ, and not a heading pair.
+    pair_refused(
+        &f,
+        sim_a(&f.m),
+        |e| matched_of(e).via = ClauseVia::SectionExact,
+        "section_exact with unequal text, and not a heading pair",
+    );
+    // `block_exact` of two texts that differ.
+    pair_refused(
+        &f,
+        sim_a(&f.m),
+        |e| matched_of(e).via = ClauseVia::BlockExact,
+        "block_exact with unequal text",
+    );
+    // `section_exact` of equal text is fine whatever the kind: the recompute
+    // says whether the pass made it.
+    pair_recomputed(
+        &f,
+        rewrap(&f.m),
+        |e| matched_of(e).via = ClauseVia::SectionExact,
+        "edges",
+    );
+    // `label` and `block_similar` take any score, equal text too.
+    pair_recomputed(
+        &f,
+        rewrap(&f.m),
+        |e| matched_of(e).via = ClauseVia::Label,
+        "edges",
+    );
+    pair_recomputed(
+        &f,
+        rewrap(&f.m),
+        |e| matched_of(e).via = ClauseVia::BlockSimilar,
+        "edges",
+    );
+    pair_recomputed(
+        &f,
+        sim_a(&f.m),
+        |e| matched_of(e).via = ClauseVia::Label,
+        "edges",
+    );
+    pair_recomputed(
+        &f,
+        sim_a(&f.m),
+        |e| matched_of(e).similarity_milli = 500,
+        "edges",
+    );
+}
+
+#[test]
+fn a_heading_pair_of_unequal_text_is_section_exact_or_similar_and_not_block_exact() {
+    let f = heading_fx();
+    let at = kind_at(&f.m, EdgeKind::ClauseMatches);
+    pair_refused(
+        &f,
+        at,
+        |e| matched_of(e).via = ClauseVia::BlockExact,
+        "block_exact with unequal text",
+    );
+    pair_recomputed(
+        &f,
+        at,
+        |e| matched_of(e).via = ClauseVia::BlockSimilar,
+        "edges",
+    );
+}
+
+#[test]
+fn ambiguous_is_for_a_block_exact_pair_only() {
+    let f = pairs_fx();
+    let what = "ambiguous, and not block_exact";
+    pair_refused(&f, sim_a(&f.m), |e| matched_of(e).ambiguous = true, what);
+    pair_refused(
+        &f,
+        rewrap(&f.m),
+        |e| {
+            matched_of(e).via = ClauseVia::Label;
+            matched_of(e).ambiguous = true;
+        },
+        what,
+    );
+    // A `block_exact` pair may be ambiguous: the recompute says if it is.
+    pair_recomputed(
+        &f,
+        rewrap(&f.m),
+        |e| matched_of(e).ambiguous = true,
+        "edges",
+    );
+}
+
+// ---- the evidence ----
+
+#[test]
+fn the_evidence_is_the_base_span_then_the_head_span_and_two_in_all() {
+    let f = pairs_fx();
+    let at = sim_a(&f.m);
+    let (head, base) = ends(&f.m, at);
+    let (h, b) = (span_of(&f.m, head), span_of(&f.m, base));
+    pair_refused(&f, at, |e| e.evidence_total = 1, "evidence_total is not 2");
+    pair_refused(&f, at, |e| e.evidence_total = 3, "evidence_total is not 2");
+    let what = "evidence is not the base span and the head span";
+    type Change = Box<dyn Fn(&mut Edge)>;
+    let changes: Vec<(&str, Change)> = vec![
+        ("swapped", Box::new(move |e| e.evidence = vec![h, b])),
+        ("one span", Box::new(move |e| e.evidence = vec![b])),
+        ("no span", Box::new(|e| e.evidence = vec![])),
+        ("three spans", Box::new(move |e| e.evidence = vec![b, h, h])),
+        (
+            "head span moved",
+            Box::new(move |e| {
+                e.evidence = vec![
+                    b,
+                    Span {
+                        start: h.start + 1,
+                        ..h
+                    },
+                ]
+            }),
+        ),
+        (
+            "base span longer",
+            Box::new(move |e| {
+                e.evidence = vec![
+                    Span {
+                        len: b.len + 1,
+                        ..b
+                    },
+                    h,
+                ]
+            }),
+        ),
+        (
+            "base span in another file",
+            Box::new(move |e| e.evidence = vec![Span { file: 1, ..b }, h]),
+        ),
+        (
+            "head span of the other side",
+            Box::new(move |e| {
+                e.evidence = vec![
+                    b,
+                    Span {
+                        side: SpanSide::Old,
+                        ..h
+                    },
+                ]
+            }),
+        ),
+    ];
+    for (name, change) in changes {
+        let (m, i) = forge_pair(&f.m, at, change);
+        let got = f.fails(&m, "graph_match");
+        assert_eq!(got, format!("graph_match (edge {i}: {what})"), "{name}");
+    }
+}
+
+// ---- one match for each clause, and a hunk at one end ----
+
+#[test]
+fn a_head_clause_has_one_match_at_most() {
+    let f = pairs_fx();
+    // The pair of the second paragraph goes to the base clause of the first
+    // pair's head: the head of the first pair is in two matches.
+    let (a, b) = (sim_a(&f.m), sim_b(&f.m));
+    let (head_a, base_a) = ends(&f.m, a);
+    let (_, base_b) = ends(&f.m, b);
+    let mut m = f.m.clone();
+    // The second edge: from the head of A to the base of B.
+    m.edges[b] = Edge::new_match(
+        m.nodes[head_a].id.clone(),
+        m.nodes[base_b].id.clone(),
+        Provenance::Approximate,
+        vec![span_of(&m, base_b), span_of(&m, head_a)],
+        a_match(),
+    )
+    .expect("a match edge");
+    let m = settle(m);
+    let first = edge_between(&m, &m.nodes[head_a].id.clone(), &m.nodes[base_a].id.clone());
+    let second = edge_between(&m, &m.nodes[head_a].id.clone(), &m.nodes[base_b].id.clone());
+    refused(&f, &m, first.max(second), "head clause in two matches");
+}
+
+#[test]
+fn a_base_clause_has_one_match_at_most() {
+    let f = pairs_fx();
+    let (a, b) = (sim_a(&f.m), sim_b(&f.m));
+    let (_, base_a) = ends(&f.m, a);
+    let (head_b, _) = ends(&f.m, b);
+    let mut m = f.m.clone();
+    // The second edge: from the head of B to the base of A.
+    m.edges[b] = Edge::new_match(
+        m.nodes[head_b].id.clone(),
+        m.nodes[base_a].id.clone(),
+        Provenance::Approximate,
+        vec![span_of(&m, base_a), span_of(&m, head_b)],
+        a_match(),
+    )
+    .expect("a match edge");
+    let m = settle(m);
+    let (head_a, _) = ends(&f.m, a);
+    let first = edge_between(&m, &m.nodes[head_a].id.clone(), &m.nodes[base_a].id.clone());
+    let second = edge_between(&m, &m.nodes[head_b].id.clone(), &m.nodes[base_a].id.clone());
+    refused(&f, &m, first.max(second), "base clause in two matches");
+}
+
+#[test]
+fn a_pair_needs_a_hunk_at_one_end_at_least() {
+    let f = pairs_fx();
+    let at = sim_a(&f.m);
+    let (head, base) = ends(&f.m, at);
+    let (h, b) = (f.m.nodes[head].id.clone(), f.m.nodes[base].id.clone());
+    // One end without an `in_clause` edge is a partner node, and is fine.
+    let mut one = f.m.clone();
+    one.edges
+        .retain(|e| !(e.kind == EdgeKind::InClause && e.to == b));
+    f.independent(&one, &Options::default())
+        .unwrap_or_else(|e| panic!("independent_checks: {e}"));
+    // Neither end has one: the stage never makes such a pair.
+    let mut none = one.clone();
+    none.edges
+        .retain(|e| !(e.kind == EdgeKind::InClause && e.to == h));
+    let i = edge_between(&none, &h, &b);
+    refused(&f, &none, i, "no hunk at either end");
+}
+
+// ---- the recompute ----
+
+#[test]
+fn two_pairs_with_their_bases_swapped_pass_every_rule_and_fail_the_recompute() {
+    let f = pairs_fx();
+    let (a, b) = (sim_a(&f.m), sim_b(&f.m));
+    let ((head_a, base_a), (head_b, base_b)) = (ends(&f.m, a), ends(&f.m, b));
+    let mut m = f.m.clone();
+    for (at, head, base) in [(a, head_a, base_b), (b, head_b, base_a)] {
+        let x = m.edges[at].matched.expect("matched");
+        m.edges[at] = Edge::new_match(
+            m.nodes[head].id.clone(),
+            m.nodes[base].id.clone(),
+            Provenance::Approximate,
+            vec![span_of(&m, base), span_of(&m, head)],
+            x,
+        )
+        .expect("a match edge");
+    }
+    let m = settle(m);
+    f.recompute_fails(&m, "edges");
+}
+
+#[test]
+fn a_model_without_one_honest_pair_fails_the_recompute() {
+    let f = pairs_fx();
+    for at in [sim_a(&f.m), rewrap(&f.m), across(&f.m)] {
+        // The edge is gone and its two ends are `removed` and `added`: the model
+        // is well formed, and not what the engine builds.
+        let mut m = f.m.clone();
+        m.edges.remove(at);
+        let m = settle(m);
+        f.recompute_fails(&m, "nodes");
+        // The states left as they were: the model is not well formed.
+        let mut m = f.m.clone();
+        m.edges.remove(at);
+        let got = f.fails(&sorted(m), "graph_clause");
+        assert!(got.ends_with(": state)"), "{got}");
+    }
+}
+
+#[test]
+fn a_wrong_score_via_relation_or_flag_fails_the_recompute() {
+    let f = pairs_fx();
+    let a = sim_a(&f.m);
+    pair_recomputed(&f, a, |e| matched_of(e).similarity_milli += 1, "edges");
+    pair_recomputed(&f, a, |e| matched_of(e).via = ClauseVia::Label, "edges");
+    pair_recomputed(
+        &f,
+        a,
+        |e| matched_of(e).relation = ClauseRelation::Reordered,
+        "edges",
+    );
+    pair_recomputed(
+        &f,
+        rewrap(&f.m),
+        |e| matched_of(e).ambiguous = true,
+        "edges",
+    );
+}
