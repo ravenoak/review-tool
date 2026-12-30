@@ -505,11 +505,11 @@ fn the_exact_pass_reads_a_removed_paragraph_and_an_added_one_of_two_files_in_eit
     // on the order of the files.
     for (from, to) in [("0802-a.md", "0803-b.md"), ("0803-b.md", "0802-a.md")] {
         let mut repo = review_testkit::RepoBuilder::new();
-        repo.write(&adr(from), b"# T\n\nOwners rotate each quarter.\n");
-        repo.write(&adr(to), b"# U\n");
+        repo.write(adr(from), b"# T\n\nOwners rotate each quarter.\n");
+        repo.write(adr(to), b"# U\n");
         let base = repo.commit("base");
-        repo.write(&adr(from), b"# T\n");
-        repo.write(&adr(to), b"# U\n\nOwners rotate each quarter.\n");
+        repo.write(adr(from), b"# T\n");
+        repo.write(adr(to), b"# U\n\nOwners rotate each quarter.\n");
         let head = repo.commit("head");
         let m = checked(&Scenario { repo, base, head });
         let all = pairs(&m);

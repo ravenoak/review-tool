@@ -840,6 +840,9 @@ pub(crate) struct Loose<'a> {
     pub side: SpanSide,
 }
 
+/// The removed and the added clauses (by index) of one kind and digest.
+type Removed = (Vec<usize>, Vec<usize>);
+
 /// The exact pass across files (M3.2): the pairs (index of the base clause, index
 /// of the head clause) of the loose clauses of the model whose kind and text
 /// digest are the same, unique among the removed ones and unique among the added
@@ -847,7 +850,7 @@ pub(crate) struct Loose<'a> {
 pub(crate) fn cross_pairs(loose: &[Loose<'_>]) -> Vec<(usize, usize)> {
     // The removed and the added clauses of each (kind, digest). A `BTreeMap`: the
     // order of the keys is the order of the pairs (I5).
-    let mut groups: BTreeMap<(BlockKind, &str), (Vec<usize>, Vec<usize>)> = BTreeMap::new();
+    let mut groups: BTreeMap<(BlockKind, &str), Removed> = BTreeMap::new();
     for (i, l) in loose.iter().enumerate() {
         let entry = groups.entry((l.kind, l.digest)).or_default();
         match l.side {

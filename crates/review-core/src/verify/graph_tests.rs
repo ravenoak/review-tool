@@ -5799,7 +5799,8 @@ fn a_match_edge_runs_between_two_clause_nodes() {
         .iter()
         .find(|n| n.kind != NodeKind::Clause)
         .map(|n| n.id.clone());
-    let mut ends: Vec<(&str, Box<dyn Fn(&mut Edge)>)> = vec![
+    type Change = Box<dyn Fn(&mut Edge)>;
+    let mut ends: Vec<(&str, Change)> = vec![
         ("from", Box::new(|e| e.from = "f".repeat(64))),
         ("to", Box::new(|e| e.to = "f".repeat(64))),
         ("from", {
