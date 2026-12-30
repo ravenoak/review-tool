@@ -5700,10 +5700,13 @@ fn a_partner_node_has_only_its_match_edge_and_passes() {
 fn a_clause_node_with_no_edge_of_either_kind_is_still_refused() {
     let f = clauses_fx();
     let mut m = paired(&f.m);
-    let (old, _) = reworded(&m);
+    let (old, new) = reworded(&m);
     let id = m.nodes[old].id.clone();
     // Both edges of the old paragraph go, and a spare keeps the counts level.
+    // With no pair left the two paragraphs are unpaired again.
     m.edges.retain(|e| e.to != id);
+    m.nodes[old].state = DocState::Removed;
+    m.nodes[new].state = DocState::Added;
     let other = releases(&m);
     let spare = Edge::new(
         EdgeKind::InClause,

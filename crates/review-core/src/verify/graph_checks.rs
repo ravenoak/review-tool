@@ -203,7 +203,20 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
             format!("{clause_edges} in_clause edges, at most {MAX_CLAUSE_EDGES}"),
         ));
     }
-    if only - clause_edges > cap {
+    // The `clause_matches` edges (M3.2) share that cap: the stage counts both
+    // kinds against 50,000 (`clause_edges`).
+    let match_edges = edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::ClauseMatches)
+        .count();
+    let clause_both = clause_edges.saturating_add(match_edges);
+    if clause_both > MAX_CLAUSE_EDGES {
+        return Err(fail(
+            "graph_clause",
+            format!("{clause_both} in_clause and clause_matches edges, at most {MAX_CLAUSE_EDGES}"),
+        ));
+    }
+    if only - clause_both > cap {
         return Err(fail("graph_span", format!("{only} edges, at most {cap}")));
     }
     // No more symbol nodes of a kind than the engine makes (R77), counted before
@@ -382,8 +395,15 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
         let likely = e.kind == EdgeKind::LikelyCovers;
         // `in_clause` runs from a hunk to a clause node (R96).
         let in_clause = e.kind == EdgeKind::InClause;
+        // `clause_matches` runs between two clause nodes, head to base (M3.2).
+        // Its other rules (the sides, the span, the score) are `graph_match`'s.
+        let clause_match = e.kind == EdgeKind::ClauseMatches;
         if e.scope.is_some() != governs {
             return Err(fail("graph_endpoint", format!("edge {i}: scope")));
+        }
+        // `matched` belongs to `clause_matches` alone, and that kind has it.
+        if e.matched.is_some() != clause_match {
+            return Err(fail("graph_endpoint", format!("edge {i}: matched")));
         }
         // A node of one of the kinds the edge needs, and it is used.
         let mut node_of = |id: &str, kinds: &[NodeKind], what: &str| match node_at
@@ -398,6 +418,9 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
         };
         let from_hunk = if governs {
             node_of(&e.from, &[NodeKind::Doc], "from")?;
+            None
+        } else if clause_match {
+            node_of(&e.from, &[NodeKind::Clause], "from")?;
             None
         } else if uses {
             node_of(
@@ -418,7 +441,7 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
         let to_hunk = if defines || uses {
             node_of(&e.to, &[NodeKind::ChangedSymbol], "to")?;
             None
-        } else if in_clause {
+        } else if in_clause || clause_match {
             node_of(&e.to, &[NodeKind::Clause], "to")?;
             None
         } else {
@@ -468,7 +491,7 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
         // An `in_clause` edge shows the one span of its clause, which may reach
         // past the hunk, so it is not held inside the hunk here. `check_clauses`
         // holds it to the span of the node and the hunk to the node's file.
-        if in_clause {
+        if in_clause || clause_match {
             continue;
         }
 
@@ -535,9 +558,11 @@ fn is_lower_hex(s: &str, len: usize) -> bool {
 /// it reads any of them, and the loop over the edges has put each `in_clause`
 /// edge between a hunk and a clause node and marked the node used. What is left:
 ///
-/// - Each node: its fields (`clause`, and no `symbol`), an edge, an id of 64
-///   lowercase hex digits, a `state` that follows its `side` (`added` on the
-///   new side, `removed` on the old), a byte range that does not wrap, the path
+/// - Each node: its fields (`clause`, and no `symbol`), an edge (an `in_clause`
+///   edge, or a `clause_matches` edge for a partner that meets no hunk, M3.2),
+///   an id of 64 lowercase hex digits, a `state` that follows its `side`
+///   (`added` on the new side, `removed` on the old; `modified` for an end of a
+///   `clause_matches` edge and for no other clause), a byte range that does not wrap, the path
 ///   as hex bounded before it is decoded and its text the escape of the bytes
 ///   (I3), at most six headings, each hex of at most 256 bytes bounded before it
 ///   is decoded, valid UTF-8, whose text is what `shown_heading` makes of it (the
@@ -570,6 +595,14 @@ fn check_clauses(model: &Model, used: &[bool]) -> Result<(), Error> {
     if !nodes.iter().any(|n| n.kind == NodeKind::Clause) {
         return Ok(());
     }
+    // The ends of the `clause_matches` edges. The edges are bounded already, and
+    // the set holds at most two entries for each.
+    let paired: HashSet<&str> = model
+        .edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::ClauseMatches)
+        .flat_map(|e| [e.from.as_str(), e.to.as_str()])
+        .collect();
     for (i, n) in nodes
         .iter()
         .enumerate()
@@ -588,10 +621,18 @@ fn check_clauses(model: &Model, used: &[bool]) -> Result<(), Error> {
         if c.side != c.span.side {
             return Err(bad("side"));
         }
-        if !matches!(
-            (n.state, c.side),
-            (DocState::Added, SpanSide::New) | (DocState::Removed, SpanSide::Old)
-        ) {
+        // An end of a `clause_matches` edge is `modified`, on either side, and
+        // no other clause is (M3.2). The side rule is the one of an unpaired
+        // clause.
+        let fits = if paired.contains(n.id.as_str()) {
+            n.state == DocState::Modified
+        } else {
+            matches!(
+                (n.state, c.side),
+                (DocState::Added, SpanSide::New) | (DocState::Removed, SpanSide::Old)
+            )
+        };
+        if !fits {
             return Err(bad("state"));
         }
         if c.byte_start.checked_add(c.byte_len).is_none() {
