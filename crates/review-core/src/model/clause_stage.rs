@@ -144,6 +144,14 @@ pub(crate) fn heading_bytes(f: &ClauseFields) -> usize {
         .fold(0, |sum, s| sum.saturating_add(json_len(s)))
 }
 
+/// What a node writes of the values it repeats from its file and its headings,
+/// in JSON bytes, as the byte budget counts it.
+///
+/// STUB: the headings only, not the path.
+pub(crate) fn node_bytes(n: &Node) -> usize {
+    n.clause.as_ref().map_or(0, heading_bytes)
+}
+
 /// The most clause nodes, or what a test set.
 pub(crate) fn clause_node_cap() -> usize {
     #[cfg(test)]
@@ -332,7 +340,7 @@ pub(crate) fn clause_graph(
 ) -> ClauseGraph {
     let mut out = ClauseGraph::default();
     let (node_cap, edge_cap, byte_cap) = (clause_node_cap(), clause_edge_cap(), clause_byte_cap());
-    let mut heading_total = 0usize;
+    let mut byte_total = 0usize;
     'files: for input in inputs {
         let Some(&(old_path, new_path)) = paths.get(input.file) else {
             continue;
@@ -387,12 +395,12 @@ pub(crate) fn clause_graph(
                 };
                 let id = clause_id(read.path, read.side, clause);
                 let made = node(read, clause, id.clone(), span);
-                let cost = made.clause.as_ref().map_or(0, heading_bytes);
-                if heading_total.saturating_add(cost) > byte_cap {
+                let cost = node_bytes(&made);
+                if byte_total.saturating_add(cost) > byte_cap {
                     out.incomplete.push("clause_bytes");
                     break 'files;
                 }
-                heading_total += cost;
+                byte_total += cost;
                 for hunk in meets {
                     let Some(h) = hunks.get(hunk).filter(|h| h.file == input.file) else {
                         continue;
@@ -703,14 +711,27 @@ mod tests {
         assert!(has(&m, "clause_edges"));
     }
 
-    /// The bytes of the headings of the clause nodes of a model, as the stage
-    /// counts them.
-    fn heading_total(m: &Model) -> usize {
+    /// The bytes of the clause nodes of a model, as the stage counts them.
+    fn byte_total(m: &Model) -> usize {
         m.nodes
             .iter()
-            .filter_map(|n| n.clause.as_ref())
-            .map(heading_bytes)
+            .filter(|n| n.kind == NodeKind::Clause)
+            .map(node_bytes)
             .sum()
+    }
+
+    #[test]
+    fn a_node_is_charged_its_path_its_hex_and_its_headings() {
+        let m = build(&governance_clauses());
+        let mut with_headings = 0;
+        for n in m.nodes.iter().filter(|n| n.kind == NodeKind::Clause) {
+            let f = n.clause.as_ref().expect("clause fields");
+            let path = json_len(&n.path) + n.path_bytes_hex.len();
+            assert!(path > 0);
+            assert_eq!(node_bytes(n), path + heading_bytes(f), "{}", n.path);
+            with_headings += usize::from(heading_bytes(f) > 0);
+        }
+        assert!(with_headings > 0, "some node has a heading above it");
     }
 
     #[test]
@@ -724,8 +745,8 @@ mod tests {
     fn a_model_under_the_byte_budget_is_unchanged() {
         let s = governance_clauses();
         let m = build(&s);
-        let total = heading_total(&m);
-        assert!(total > 0, "the scenario has headings above its clauses");
+        let total = byte_total(&m);
+        assert!(total > 0, "the scenario has paths and headings");
         // At exactly the total there is no excess.
         let at = with_byte_cap(total, || build(&s));
         assert_eq!(at.to_json(), m.to_json());
@@ -735,7 +756,7 @@ mod tests {
     #[test]
     fn past_the_byte_budget_the_stage_stops_and_says_clause_bytes() {
         let s = governance_clauses();
-        let full = heading_total(&build(&s));
+        let full = byte_total(&build(&s));
         for cap in [0, 1, full / 2, full - 1] {
             let m = with_byte_cap(cap, || build(&s));
             let (nodes, edges) = counts(&m);
@@ -743,23 +764,18 @@ mod tests {
             assert!(!has(&m, "clause_nodes") && !has(&m, "clause_edges"));
             assert!(nodes < 16, "cap {cap}: {nodes} nodes");
             assert_eq!(edges, nodes, "each node keeps its one edge, cap {cap}");
-            assert!(heading_total(&m) <= cap, "cap {cap}");
+            assert!(byte_total(&m) <= cap, "cap {cap}");
         }
     }
 
-    /// A node that has a heading and would pass the budget stops the stage, even
-    /// when a later node has no heading and would fit.
+    /// Every node has a path, so a cap under the cost of the shortest path makes
+    /// no node and says `clause_bytes`.
     #[test]
-    fn the_stage_stops_at_the_first_node_over_the_byte_budget() {
+    fn a_cap_under_the_first_node_makes_no_node() {
         let s = governance_clauses();
         let m = with_byte_cap(1, || build(&s));
-        let costs: Vec<usize> = m
-            .nodes
-            .iter()
-            .filter_map(|n| n.clause.as_ref())
-            .map(heading_bytes)
-            .collect();
-        assert!(costs.iter().all(|&c| c == 0), "{costs:?}");
+        assert_eq!(counts(&m), (0, 0));
+        assert!(has(&m, "clause_bytes"));
     }
 
     /// Placing clauses on the lines of the diff costs a number of steps in the

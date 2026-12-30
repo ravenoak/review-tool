@@ -876,3 +876,54 @@ fn a_heading_over_256_source_bytes_is_cut_and_the_clause_says_so() {
     assert_eq!(body.heading_path_hex[0].len(), 512);
     assert_eq!(body.heading_cut, Some(true));
 }
+
+/// A path of exactly the longest the engine takes (`MAX_PATH_BYTES`, 4,096):
+/// 40 names of 100 bytes, one of 46 and `AGENTS.md`.
+fn longest_governance_path() -> String {
+    let mut path = String::new();
+    for _ in 0..40 {
+        path.push_str(&"x".repeat(100));
+        path.push('/');
+    }
+    path.push_str(&"y".repeat(46));
+    path.push('/');
+    path.push_str("AGENTS.md");
+    assert_eq!(path.len(), 4096);
+    path
+}
+
+/// Every node repeats its path (4,096 bytes) and the hex of it (8,192): 12 KiB
+/// for a node with no heading. They count to the same budget as the headings, so
+/// the file below, with many clauses, gives `clause_bytes` and the JSON of its
+/// nodes is the budget and a fixed part for each node: the other fields, at most
+/// 1 KiB.
+#[test]
+fn clauses_in_a_file_with_the_longest_path_hit_the_byte_budget_and_the_model_checks() {
+    use review_testkit::{TreeEnt, tree_scenario};
+    let path = longest_governance_path();
+    let head: String = (0..5_000).map(|i| format!("p{i}\n\n")).collect();
+    let s = tree_scenario(
+        &[(path.as_bytes(), TreeEnt::File(b"one\n"))],
+        &[(path.as_bytes(), Some(TreeEnt::File(head.as_bytes())))],
+    );
+    let m = checked(&s, &Options::default());
+    assert!(
+        m.graph.incomplete.iter().any(|c| c == "clause_bytes"),
+        "{:?}",
+        m.graph.incomplete
+    );
+    let nodes = clauses(&m);
+    // Each node costs 4,096 + 8,192 bytes and no heading: 682 fit in 8 MiB.
+    assert_eq!(nodes.len(), 8 * 1024 * 1024 / (4096 + 8192));
+    let json: usize = nodes
+        .iter()
+        .map(|n| serde_json::to_string(n).expect("a node is JSON").len())
+        .sum();
+    let budget = 8 * 1024 * 1024;
+    assert!(
+        json <= budget + 1024 * nodes.len(),
+        "{json} bytes of JSON for {} nodes",
+        nodes.len()
+    );
+    assert_eq!(in_clause(&m).len(), nodes.len());
+}
