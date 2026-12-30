@@ -341,7 +341,9 @@ pub(crate) fn lis_keep(seq: &[usize]) -> Vec<bool> {
 }
 
 /// Paragraph, HTML block, link definition and code block are one class of text.
-fn kinds_pair(a: BlockKind, b: BlockKind) -> bool {
+/// The verifier reads the rule from here (`graph_match`), so the matcher and the
+/// check cannot disagree.
+pub(crate) fn kinds_pair(a: BlockKind, b: BlockKind) -> bool {
     let text_like = |k| {
         matches!(
             k,

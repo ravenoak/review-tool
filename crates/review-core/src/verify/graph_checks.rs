@@ -24,6 +24,7 @@ use super::*;
 use crate::changes::MAX_PATH_BYTES;
 use crate::escape_text;
 use crate::model::ContentKind;
+use crate::model::clause_match::kinds_pair;
 use crate::model::clause_stage::{
     MAX_CLAUSE_BYTES, MAX_CLAUSE_EDGES, MAX_CLAUSE_NODES, is_markdown_path, meeting, node_bytes,
     side_range,
@@ -34,13 +35,13 @@ use crate::model::clauses::{
 use crate::model::cohort_id;
 use crate::model::governs::MAX_DOCS_PER_HUNK;
 use crate::model::graph::{
-    ClauseFields, DocState, Edge, EdgeKind, Language, MAX_COVERS_EDGES, MAX_COVERS_PER_HUNK,
-    MAX_NAME_BYTES, MAX_SYMBOL_EDGES, MAX_SYMBOL_NODES, MAX_TEST_NODES, Node, NodeKind, Span,
-    SpanSide, SymKind, SymbolFields, TEST_LINKS_CHECKED, TEST_LINKS_INCOMPLETE, TestKind, doc_id,
-    provenance_allowed, span_side, symbol_id, test_id,
+    ClauseFields, ClauseRelation, ClauseVia, DocState, Edge, EdgeKind, Language, MAX_COVERS_EDGES,
+    MAX_COVERS_PER_HUNK, MAX_NAME_BYTES, MAX_SYMBOL_EDGES, MAX_SYMBOL_NODES, MAX_TEST_NODES, Node,
+    NodeKind, Provenance, Span, SpanSide, SymKind, SymbolFields, TEST_LINKS_CHECKED,
+    TEST_LINKS_INCOMPLETE, TestKind, doc_id, provenance_allowed, span_side, symbol_id, test_id,
 };
 use crate::model::items::{MAX_EVIDENCE_ITEMS, MAX_MOVE_ITEMS, trimmed_lines};
-use crate::model::markdown::MAX_MARKDOWN_SIDE_BYTES;
+use crate::model::markdown::{BlockKind, MAX_MARKDOWN_SIDE_BYTES};
 use crate::model::uses::{MAX_EDGES_PER_NODE_DIR, MAX_EVIDENCE_SITES};
 use crate::model::whitespace::line_starts;
 
@@ -161,8 +162,8 @@ fn inside(s: &Span, h: &ModelHunk) -> bool {
 
 /// The checks that read the model alone: `graph_order`, `graph_self_edge`,
 /// `graph_provenance`, `graph_endpoint`, `graph_span`, `graph_edge_count`,
-/// `graph_doc`, `graph_symbol`, `graph_test_node` and `graph_clause`. `graph_test_links` is
-/// `check_test_links`, which runs after the checks of the files.
+/// `graph_doc`, `graph_symbol`, `graph_test_node`, `graph_clause` and `graph_match`.
+/// `graph_test_links` is `check_test_links`, which runs after the checks of the files.
 ///
 /// Linear in the nodes, the edges and their spans, each of which is bounded
 /// before it is walked. The work holds no allocation sized by a model value but
@@ -273,6 +274,18 @@ pub(super) fn check_graph(model: &Model) -> Result<(), Error> {
         return Err(fail(
             "graph_clause",
             format!("{bytes} bytes of paths, headings and containers, at most {MAX_CLAUSE_BYTES}"),
+        ));
+    }
+    // The `clause_matches` edges, counted before any edge is read (M3.2). A match
+    // takes a head clause and a base clause that no other match takes, so a model
+    // holds at most half as many matches as clause nodes. `match_edges` is bounded
+    // by the shared cap above.
+    if match_edges.saturating_mul(2) > clauses {
+        return Err(fail(
+            "graph_match",
+            format!(
+                "{match_edges} clause_matches edges for {clauses} clause nodes, at most half as many"
+            ),
         ));
     }
     for (count, what) in [(changed, "changed_symbol"), (affected, "affected_symbol")] {
@@ -750,8 +763,150 @@ pub(super) fn reset_match_steps() {
     MATCH_STEPS.with(|c| c.set(0));
 }
 
-/// RED stub (M3.2 Task 54): the check is not written yet.
-pub(super) fn check_matches(_model: &Model, _node_at: &HashMap<&str, usize>) -> Result<(), Error> {
+/// One step of `check_matches`, counted for the tests.
+fn tick() {
+    #[cfg(test)]
+    MATCH_STEPS.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+/// `graph_match` (M3.2), from the model alone. `check_graph` has counted the
+/// `clause_matches` edges (at most the shared cap of 50,000 with `in_clause`, and
+/// at most half the clause nodes), put each between two clause nodes, checked
+/// that `matched` is on this kind alone, and `check_clauses` has vouched for the
+/// fields of the nodes (the side, the span, the digest). Per edge, in this order:
+///
+/// - the `from` end is a head clause (side `new`) and the `to` end a base clause
+///   (side `old`);
+/// - the two ends are in one file, or, in two, the edge is the exact pass across
+///   files: `block_exact`, `moved`, equal text, not `ambiguous`, one kind;
+/// - `similarity_milli` is at most 1000 and is 1000 exactly when `text_equal`;
+///   the provenance is `deterministic` exactly when `text_equal`; and
+///   `text_equal` is whether the two text digests are equal;
+/// - the two kinds pair by the matcher's own gate (`kinds_pair`);
+/// - `block_exact` needs equal text, and `section_exact` too unless the two ends
+///   are headings (a heading's text has its `#` marks, which the key of a section
+///   leaves out, so a heading that changed its level is a `section_exact` pair of
+///   unequal text); `ambiguous` is the flag of the duplicates pass, `block_exact`
+///   alone;
+/// - the evidence is the span of the base clause, then the span of the head
+///   clause, two in all;
+/// - a clause is an end of one match edge at most;
+/// - a hunk meets one end at least: a pair that no hunk meets is never made.
+///
+/// What it does not say is the recompute's: which clauses the matcher pairs, the
+/// score of two clauses that differ, `via` of a pair of unequal text and `relation`
+/// (`in_place`, `moved` or `reordered` needs the sections of both sides).
+///
+/// Linear: a flag for each node (nodes are bounded already), two passes over the
+/// edges, and a lookup for each end. Each step is counted for the tests.
+pub(super) fn check_matches(model: &Model, node_at: &HashMap<&str, usize>) -> Result<(), Error> {
+    let (nodes, edges) = (&model.nodes, &model.edges);
+    if !edges.iter().any(|e| e.kind == EdgeKind::ClauseMatches) {
+        return Ok(());
+    }
+    // The nodes that a hunk meets: the end of an `in_clause` edge.
+    let mut has_hunk = vec![false; nodes.len()];
+    for e in edges {
+        tick();
+        if e.kind == EdgeKind::InClause
+            && let Some(flag) = node_at
+                .get(e.to.as_str())
+                .and_then(|&k| has_hunk.get_mut(k))
+        {
+            *flag = true;
+        }
+    }
+    // The ends of the match edges seen so far: a head clause and a base clause
+    // are different nodes (their sides differ), so one flag for each node does.
+    let mut taken = vec![false; nodes.len()];
+    for (i, e) in edges
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.kind == EdgeKind::ClauseMatches)
+    {
+        tick();
+        let bad = |what: &str| fail("graph_match", format!("edge {i}: {what}"));
+        let (Some(m), Some(&h), Some(&b)) = (
+            e.matched.as_ref(),
+            node_at.get(e.from.as_str()),
+            node_at.get(e.to.as_str()),
+        ) else {
+            return Err(bad("ends"));
+        };
+        let (Some(head), Some(base)) = (
+            nodes.get(h).and_then(|n| n.clause.as_ref()),
+            nodes.get(b).and_then(|n| n.clause.as_ref()),
+        ) else {
+            return Err(bad("ends"));
+        };
+        if head.side != SpanSide::New {
+            return Err(bad("from is not a head clause"));
+        }
+        if base.side != SpanSide::Old {
+            return Err(bad("to is not a base clause"));
+        }
+        if head.span.file != base.span.file
+            && !(m.via == ClauseVia::BlockExact
+                && m.relation == ClauseRelation::Moved
+                && m.text_equal
+                && !m.ambiguous
+                && head.block_kind == base.block_kind)
+        {
+            return Err(bad("two files, and not an exact move"));
+        }
+        if m.similarity_milli > 1000 {
+            return Err(bad("similarity_milli above 1000"));
+        }
+        if (m.similarity_milli == 1000) != m.text_equal {
+            return Err(bad("similarity_milli is 1000 exactly when text_equal"));
+        }
+        if (e.provenance == Provenance::Deterministic) != m.text_equal {
+            return Err(bad("provenance is deterministic exactly when text_equal"));
+        }
+        if m.text_equal != (head.text_digest == base.text_digest) {
+            return Err(bad("text_equal is not whether the text digests are equal"));
+        }
+        if !kinds_pair(base.block_kind, head.block_kind) {
+            return Err(bad("kinds do not pair"));
+        }
+        match m.via {
+            ClauseVia::SectionExact
+                if !m.text_equal
+                    && !(head.block_kind == BlockKind::Heading
+                        && base.block_kind == BlockKind::Heading) =>
+            {
+                return Err(bad(
+                    "section_exact with unequal text, and not a heading pair",
+                ));
+            }
+            ClauseVia::BlockExact if !m.text_equal => {
+                return Err(bad("block_exact with unequal text"));
+            }
+            _ => {}
+        }
+        if m.ambiguous && m.via != ClauseVia::BlockExact {
+            return Err(bad("ambiguous, and not block_exact"));
+        }
+        if e.evidence_total != 2 {
+            return Err(bad("evidence_total is not 2"));
+        }
+        if e.evidence.as_slice() != [base.span, head.span] {
+            return Err(bad("evidence is not the base span and the head span"));
+        }
+        for (k, what) in [
+            (h, "head clause in two matches"),
+            (b, "base clause in two matches"),
+        ] {
+            match taken.get_mut(k) {
+                Some(flag) if !*flag => *flag = true,
+                _ => return Err(bad(what)),
+            }
+        }
+        if !(has_hunk.get(h).copied().unwrap_or(false) || has_hunk.get(b).copied().unwrap_or(false))
+        {
+            return Err(bad("no hunk at either end"));
+        }
+    }
     Ok(())
 }
 
