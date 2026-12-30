@@ -126,6 +126,85 @@ expression: out.stdout_text()
         }
       ]
     },
+    "ClauseMatch": {
+      "description": "How a `clause_matches` edge paired its two clauses (M3.2). It is a statement\nabout text and position (P3): no field says the two mean the same, or that\none is better.",
+      "type": "object",
+      "properties": {
+        "ambiguous": {
+          "description": "Paired by order among equal clauses that nothing told apart.",
+          "type": "boolean"
+        },
+        "relation": {
+          "$ref": "#/$defs/ClauseRelation"
+        },
+        "similarity_milli": {
+          "description": "The Dice score of the words of the two clauses in thousandths, 0 to 1000.\n1000 exactly when `text_equal`.",
+          "type": "integer",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "text_equal": {
+          "description": "The two texts are equal once white space is collapsed (equal\n`text_digest`). A clause that was only re-wrapped has this true.",
+          "type": "boolean"
+        },
+        "via": {
+          "$ref": "#/$defs/ClauseVia"
+        }
+      },
+      "required": [
+        "via",
+        "similarity_milli",
+        "text_equal",
+        "relation",
+        "ambiguous"
+      ]
+    },
+    "ClauseRelation": {
+      "description": "Where a matched clause went (M3.2). A statement about position, not about\nmeaning.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "in_place"
+          ]
+        },
+        {
+          "description": "In a section that does not correspond to the one it was in.",
+          "type": "string",
+          "const": "moved"
+        },
+        {
+          "description": "In the corresponding section, off the longest run that kept its order.",
+          "type": "string",
+          "const": "reordered"
+        }
+      ]
+    },
+    "ClauseVia": {
+      "description": "Which pass of the matcher paired two clauses (M3.2).",
+      "oneOf": [
+        {
+          "description": "The section, with everything in it, is equal on both sides.",
+          "type": "string",
+          "const": "section_exact"
+        },
+        {
+          "description": "The kind and the normalized text are equal.",
+          "type": "string",
+          "const": "block_exact"
+        },
+        {
+          "description": "The same bold lead-in, or the same first cell of a table row.",
+          "type": "string",
+          "const": "label"
+        },
+        {
+          "description": "The words are alike (Dice score at least 0.5), or a heading in a section\nthat corresponds.",
+          "type": "string",
+          "const": "block_similar"
+        }
+      ]
+    },
     "Cohort": {
       "description": "One cohort (R90): hunks that relate by a join edge or one changed symbol.\n`hunks` are the member hunk ids, ascending as bytes. The fields serialize in\nthe order declared here.",
       "type": "object",
@@ -245,6 +324,10 @@ expression: out.stdout_text()
         "kind": {
           "$ref": "#/$defs/EdgeKind"
         },
+        "matched": {
+          "description": "How the two clauses of a `clause_matches` edge were paired. Present on\nthat kind and on no other (M3.2).",
+          "$ref": "#/$defs/ClauseMatch"
+        },
         "provenance": {
           "$ref": "#/$defs/Provenance"
         },
@@ -295,6 +378,11 @@ expression: out.stdout_text()
           "description": "A hunk to a clause of a changed governance Markdown file whose lines meet\nthe hunk's lines on the clause's side (M3.1).",
           "type": "string",
           "const": "in_clause"
+        },
+        {
+          "description": "A head clause to the base clause it is a match of (M3.2). It carries a\n`matched` field, which no other kind has.",
+          "type": "string",
+          "const": "clause_matches"
         }
       ]
     },

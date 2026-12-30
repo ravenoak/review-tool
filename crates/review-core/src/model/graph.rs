@@ -357,7 +357,7 @@ pub struct Edge {
     pub matched: Option<ClauseMatch>,
 }
 
-/// Which pass of the matcher paired two clauses (M3.2, ADR 0031).
+/// Which pass of the matcher paired two clauses (M3.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ClauseVia {
@@ -483,8 +483,12 @@ pub fn provenance_allowed(kind: EdgeKind, provenance: Provenance) -> bool {
         EdgeKind::LikelyCovers => {
             matches!(provenance, Provenance::Approximate | Provenance::Inferred)
         }
-        // RED stub: fails closed.
-        EdgeKind::ClauseMatches => false,
+        // Equal text is a fact of the parse. A pair by words is an approximation.
+        // Never inferred. `Edge::build` ties the choice to `text_equal` (M3.2).
+        EdgeKind::ClauseMatches => matches!(
+            provenance,
+            Provenance::Deterministic | Provenance::Approximate
+        ),
         // The clause is on the lines of the hunk: a fact of the parse (M3.1).
         EdgeKind::MovedFrom | EdgeKind::SameEditAs | EdgeKind::Governs | EdgeKind::InClause => {
             provenance == Provenance::Deterministic
@@ -568,13 +572,21 @@ impl Edge {
             return None;
         }
         if let Some(m) = matched {
+            // One span of the base clause, then one of the head clause. The
+            // provenance is `deterministic` exactly when the text is equal, and
+            // the score is 1000 exactly then.
             let one_each = matches!(
                 evidence.as_slice(),
                 [a, b] if a.side == SpanSide::Old && b.side == SpanSide::New
             );
-            // RED stub: fails closed.
-            let _ = (m, one_each);
-            return None;
+            let fits = one_each
+                && evidence_total == 2
+                && m.similarity_milli <= 1000
+                && (m.similarity_milli == 1000) == m.text_equal
+                && (provenance == Provenance::Deterministic) == m.text_equal;
+            if !fits {
+                return None;
+            }
         }
         Some(Edge {
             kind,
