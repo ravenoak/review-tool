@@ -1,6 +1,6 @@
-# ADR 0018: M0b rulings and later (R0 to R100)
+# ADR 0018: M0b rulings and later (R0 to R102)
 
-Status: Accepted, 2026-12-19 (M0b). R34 to R38 added 2026-12-24 (M0 close-out). R39 to R44 added 2026-12-25 (M1.1). R45 to R52 added 2026-12-25 (M1.2). R53 added 2026-12-25 (M1.2 review). R54 to R60 added 2026-12-25 (M1.3). R61 to R67 added 2026-12-25 (M1.4). R68 to R74 added 2026-12-26 (M1.5a). R75 to R81 added 2026-12-26 (M1.5b). R82 to R87 added 2026-12-26 (M1.5c). R88 to R92 added 2026-12-27 (M1.6). R93 to R95 added 2026-12-27 (M1.7). R96 to R100 added 2026-12-29 (M3.1).
+Status: Accepted, 2026-12-19 (M0b). R34 to R38 added 2026-12-24 (M0 close-out). R39 to R44 added 2026-12-25 (M1.1). R45 to R52 added 2026-12-25 (M1.2). R53 added 2026-12-25 (M1.2 review). R54 to R60 added 2026-12-25 (M1.3). R61 to R67 added 2026-12-25 (M1.4). R68 to R74 added 2026-12-26 (M1.5a). R75 to R81 added 2026-12-26 (M1.5b). R82 to R87 added 2026-12-26 (M1.5c). R88 to R92 added 2026-12-27 (M1.6). R93 to R95 added 2026-12-27 (M1.7). R96 to R102 added 2026-12-29 (M3.1).
 
 ## Context
 M0b was built task by task, with an independent review after each task. The plan left some points open and was wrong or silent on others. Each point that review or an automated security scan raised got a numbered ruling, so the same question was not decided twice. Code comments, tests, ADRs 0008 to 0017 and the spec cite these numbers (`R5`, `R27`, and so on). Until now the list lived only in an untracked working file. This ADR is the record. The numbers are stable. Where a ruling is long in its source, this table keeps the decision and the reason.
@@ -118,13 +118,15 @@ Update (M1.7): rows R82 to R87 are history and keep the names they were written 
 | R98 | The JSON of a clause (ADR 0030). Node kind `clause` (rank 4) and edge kind `in_clause` (rank 7, hunk to clause, `deterministic`, one span equal to the node's), reason `clause_budget_exceeded`. A clause meeting two hunks has two edges; an empty range meets nothing. `schema_version` is 2 and unstable until M3.5, one bump for all of M3 (ADR 0028, R93 amended). Undo: set the version back to 1 and remove the kinds. |
 | R99 | The verifier checks clauses (ADR 0030). `graph_clause`, counts before any decode, per-node and per-edge rules, the blob read for span text, and the recompute for ids, digests and completeness. It does not claim to recompute an id from the model alone. Undo: remove `check_clauses`; the recompute still finds a forged model. |
 | R100 | `task test` runs on four test threads (`RUST_TEST_THREADS=4`), as a hosted runner does, because ten threads on a ten-core machine made two 60 s scale tests fail by load alone (#156). No test changed. Undo: remove the `env` line of the `test` task in `Taskfile.yml`. |
+| R101 | The containers of a block are stored once (ADR 0030, review F1 of M3.1). `MdDoc::chains` is a parent-linked arena with one node for each container the walk sees open (parent, kind, depth, quote count and cumulative JSON bytes); `MdBlock` and `Clause` hold a 4-byte handle, and depth, quote count and JSON bytes are O(1). `containers(handle)` allocates and is called only for a node the stage makes, after its cost is charged from the chain. A deep quote followed by lazy link definitions took 4.9 GB with a copy for each block and takes 53 MB now. Undo: store a `Vec<Container>` in each block, which brings the quadratic memory back. |
+| R102 | The gate for clause nodes is the display path of the file (ADR 0030, review F2 of M3.1): the new path, or the old path for a deleted file, for both sides, in the stage and in the verifier. A file renamed from `.txt` to `.md` has clauses on both sides; one renamed from `.md` to `.txt` has none and keeps its plain hunks. Undo: gate each side on its own path in the stage and the verifier together. |
 
 Rulings without a number, each recorded in the PR body for M0b:
 - A tree entry in file mode that names a non-blob makes `build_model` fail with `Error::Git`. It does not fall back to builtin rules. Reason: a corrupt object store is an honest failure, and silent builtin rules would change governance unseen. R34 narrows this: it now holds for the config path of the rules commit only. A lying entry in the diff degrades that file.
 - The `exec-check` counts every exec call-start line, failed attempts included, and requires exactly one.
 
 ## Consequences
-The numbers in code and docs resolve. A new ruling is added here in the same PR that cites it. Rulings made after R100 continue from R101.
+The numbers in code and docs resolve. A new ruling is added here in the same PR that cites it. Rulings made after R102 continue from R103.
 
 ## Undo
 Delete this file and the citations lose their target. Each row names its own undo.
