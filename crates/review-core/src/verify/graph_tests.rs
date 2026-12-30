@@ -5124,6 +5124,82 @@ fn a_clause_node_in_a_governance_file_that_is_not_markdown_is_graph_clause() {
     says(got, "graph_clause", &format!("node {i}: span not Markdown"));
 }
 
+/// F2 of the review of M3.1: a file renamed from `.md` to `.txt` has the display
+/// path `.txt`, which the stage never reads. A clause node on its old side, at
+/// its old `.md` path, is forged: the check tests the display path of the file of
+/// the span and not the path of the node.
+#[test]
+fn a_clause_node_on_the_old_side_of_a_file_renamed_to_txt_is_graph_clause() {
+    let mut repo = RepoBuilder::new();
+    repo.write("AGENTS.md", b"# Rules\n\nOne rule.\n");
+    let note = |edit: &str| {
+        format!(
+            "# Notes\n\n{}{edit}\n",
+            "A paragraph of the note.\n\n".repeat(20)
+        )
+    };
+    repo.write("docs/adr/0200-x.md", note("Last one.").as_bytes());
+    let base = repo.commit("base");
+    repo.write("AGENTS.md", b"# Rules\n\nOne rule, edited.\n");
+    repo.remove("docs/adr/0200-x.md");
+    repo.write("docs/adr/0200-x.txt", note("Last one, edited.").as_bytes());
+    let head = repo.commit("head");
+    let f = fx(Scenario { repo, base, head });
+    let (old, new) = ("docs/adr/0200-x.md", "docs/adr/0200-x.txt");
+    let file = file_at(&f.m, new);
+    assert_eq!(f.m.files[file].status, "renamed");
+    assert!(
+        f.m.nodes
+            .iter()
+            .all(|n| n.kind != NodeKind::Clause || n.path == "AGENTS.md"),
+        "the honest model has no clause node in the renamed file"
+    );
+    f.passes(&f.m);
+    // A clause node of the old side, with an edge from the hunk of the file.
+    let mut m = f.m.clone();
+    let h = hunk_of(&m, new).clone();
+    let mut n = m.nodes[releases_or_first(&m)].clone();
+    n.id = format!("{:064x}", 9);
+    n.path = old.to_owned();
+    n.path_bytes_hex = hex(old.as_bytes());
+    n.state = DocState::Removed;
+    let span = Span {
+        file: h.file,
+        side: SpanSide::Old,
+        start: h.old_start,
+        len: h.old_len,
+    };
+    let c = cf(&mut n);
+    c.side = SpanSide::Old;
+    c.span = span;
+    (c.byte_start, c.byte_len) = (0, 8);
+    m.edges.push(
+        Edge::new(
+            EdgeKind::InClause,
+            h.id.clone(),
+            n.id.clone(),
+            Provenance::Deterministic,
+            vec![span],
+            1,
+            None,
+        )
+        .expect("an edge"),
+    );
+    m.nodes.push(n);
+    let m = sorted(m);
+    let i = node_by_id(&m, &format!("{:064x}", 9));
+    let got = f.fails(&m, "graph_clause");
+    says(got, "graph_clause", &format!("node {i}: span not Markdown"));
+}
+
+/// The first clause node of the model, to copy.
+fn releases_or_first(m: &Model) -> usize {
+    m.nodes
+        .iter()
+        .position(|n| n.kind == NodeKind::Clause)
+        .expect("a clause node")
+}
+
 #[test]
 fn a_clause_span_has_a_line_and_cannot_overflow() {
     let f = clauses_fx();

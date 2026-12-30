@@ -427,6 +427,60 @@ fn a_prose_markdown_file_and_a_governance_file_that_is_not_markdown_have_no_node
     assert_eq!(hunk.content_kind, ContentKind::Governance);
 }
 
+/// A note of 30 paragraphs, the eighth of them edited when `edited` is set.
+fn thirty_paragraphs(edited: bool) -> Vec<u8> {
+    let mut text = String::from("# Notes\n\n");
+    for i in 0..30 {
+        if edited && i == 7 {
+            text.push_str("Paragraph 07 was edited in the rename.\n\n");
+        } else {
+            text.push_str(&format!("Paragraph {i:02} of the note, as it was.\n\n"));
+        }
+    }
+    text.into_bytes()
+}
+
+/// F2 of the review of M3.1: the gate is the display path, the new path (the old
+/// one for a deleted file), for both sides. A note renamed from `.txt` to `.md`
+/// has clause nodes on both sides, the old one at its old path, and the model
+/// passes `check_conservation`.
+#[test]
+fn a_file_renamed_from_txt_to_md_has_clauses_on_both_sides_and_passes_the_check() {
+    let (old, new) = ("docs/adr/0200-x.txt", "docs/adr/0200-x.md");
+    let s = scenario(
+        &[(old, &thirty_paragraphs(false))],
+        &[(old, None), (new, Some(&thirty_paragraphs(true)))],
+    );
+    let m = checked(&s, &Options::default());
+    let file = &m.files[file_index(&m, new)];
+    assert_eq!(file.status, "renamed");
+    assert_eq!(file.old_path.as_deref(), Some(old));
+    let (removed, added) = (at(&m, old), at(&m, new));
+    assert_eq!(removed.len(), 1, "the edited paragraph, old side");
+    assert_eq!(added.len(), 1, "the edited paragraph, new side");
+    assert_eq!(removed[0].state, DocState::Removed);
+    assert_eq!(added[0].state, DocState::Added);
+    assert!(reasons(&m, new).is_empty());
+}
+
+/// The other way: the display path is `.txt`, so neither side is read. The file
+/// keeps its plain hunks and has no reason.
+#[test]
+fn a_file_renamed_from_md_to_txt_has_no_clause_and_passes_the_check() {
+    let (old, new) = ("docs/adr/0200-x.md", "docs/adr/0200-x.txt");
+    let s = scenario(
+        &[(old, &thirty_paragraphs(false))],
+        &[(old, None), (new, Some(&thirty_paragraphs(true)))],
+    );
+    let m = checked(&s, &Options::default());
+    let file = &m.files[file_index(&m, new)];
+    assert_eq!(file.status, "renamed");
+    assert!(clauses(&m).is_empty());
+    assert!(in_clause(&m).is_empty());
+    assert_eq!(line_hunks(&m, new), 1, "the file keeps its plain hunk");
+    assert!(reasons(&m, new).is_empty());
+}
+
 #[test]
 fn the_extension_is_case_folded_and_only_md_and_markdown_count() {
     let text = |t: &str| format!("# Title\n\nFirst rule.\n\n{t}\n").into_bytes();
