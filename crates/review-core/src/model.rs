@@ -356,7 +356,10 @@ pub(crate) mod test_links_rules;
 pub(crate) mod unchanged;
 pub(crate) mod uses;
 mod version;
+// Consumed by the clause stage (Task 57).
 pub(crate) mod whitespace;
+#[allow(dead_code)]
+pub(crate) mod wording;
 
 pub use builder::build_model;
 #[cfg(test)]
