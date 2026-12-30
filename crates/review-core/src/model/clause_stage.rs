@@ -2717,6 +2717,63 @@ teams must plan
         assert_eq!(hw.rules, [WordingRule::Add]);
     }
 
+    /// The digest of a clause makes each run of Unicode white space one space,
+    /// and the lexicon joins the two words of `must not` over ASCII bytes only. So
+    /// two clauses of equal digest can read differently: `must\u{a0}not` is a
+    /// plain `must`. The pair is judged by what the lexicon reads, not by the digest.
+    #[test]
+    fn a_pair_of_equal_digests_whose_modals_read_differently_is_judged() {
+        for (gap, what) in [
+            ("\u{a0}", "no-break space"),
+            ("\u{2003}", "em space"),
+            ("    ", "four spaces"),
+            (" \u{a0} ", "a space, a no-break space and a space"),
+        ] {
+            let base = "# Rules\n\nTeams must not tag the release.\n".to_owned();
+            let head = format!("# Rules\n\nTeams must{gap}not tag the release.\n");
+            // Both orders: the gap on the head side and on the base side.
+            for (b, h, class, rule) in [
+                (&base, &head, WordingClass::Reversed, WordingRule::Flip),
+                (&head, &base, WordingClass::Reversed, WordingRule::Flip),
+            ] {
+                let m = build(&agents_changes(b, h));
+                let edge = m.edges.iter().find(|e| e.kind == EdgeKind::ClauseMatches);
+                let edge = edge.unwrap_or_else(|| panic!("{what}: no pair"));
+                assert!(
+                    edge.matched.expect("matched").text_equal,
+                    "{what}: equal digests"
+                );
+                let (bw, hw) = (
+                    wording_on(&m, SpanSide::Old)[0].1.expect("base"),
+                    wording_on(&m, SpanSide::New)[0].1.expect("head"),
+                );
+                assert_eq!(hw.classes, [class], "{what}");
+                assert_eq!(hw.rules, [rule], "{what}");
+                assert!(bw.classes.is_empty() && bw.rules.is_empty(), "{what}");
+            }
+        }
+    }
+
+    /// Texts that differ in white space only, and whose modals read the same, have
+    /// no class, with a Unicode space, a longer gap or a break in the line.
+    #[test]
+    fn a_pair_that_differs_in_white_space_only_and_reads_the_same_has_no_class() {
+        for gap in ["\u{a0}", "\u{2003}", "  ", "\n", "\t"] {
+            let base = "# Rules\n\nTeams must tag the release.\n";
+            let head = format!("# Rules\n\nTeams must{gap}tag the release.\n");
+            let m = build(&agents_changes(base, &head));
+            for side in [SpanSide::Old, SpanSide::New] {
+                let w = wording_on(&m, side)[0].1.expect("modal words");
+                assert_eq!(w.modals.len(), 1, "{gap:?}");
+                assert!(w.classes.is_empty() && w.rules.is_empty(), "{gap:?}");
+                assert!(
+                    w.confidence_milli.is_none() && w.signals.is_empty(),
+                    "{gap:?}"
+                );
+            }
+        }
+    }
+
     /// A re-wrap inside a code span changes the span's text but not the digest of
     /// the clause. The pair has equal digests, so it has no class, though the rules
     /// would read the two spans as different.
