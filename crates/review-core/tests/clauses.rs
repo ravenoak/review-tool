@@ -38,6 +38,13 @@ fn in_clause(m: &Model) -> Vec<&Edge> {
         .collect()
 }
 
+fn matches(m: &Model) -> Vec<&Edge> {
+    m.edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::ClauseMatches)
+        .collect()
+}
+
 fn at<'a>(m: &'a Model, path: &str) -> Vec<&'a Node> {
     clauses(m).into_iter().filter(|n| n.path == path).collect()
 }
@@ -124,19 +131,24 @@ fn governance_clauses_has_sixteen_nodes_by_path_and_state() {
     }
     counts.sort();
     let mut want = vec![
-        ("AGENTS.md", DocState::Removed, 2),
-        ("AGENTS.md", DocState::Added, 3),
-        ("docs/adr/0100-example.md", DocState::Removed, 1),
-        ("docs/adr/0100-example.md", DocState::Added, 1),
+        // M3.2: a reworded paragraph is a pair, and a pair is `modified` on both
+        // sides. The removed row, the added section and the files that are
+        // deleted or added have no partner.
+        ("AGENTS.md", DocState::Modified, 2),
+        ("AGENTS.md", DocState::Removed, 1),
+        ("AGENTS.md", DocState::Added, 2),
+        ("docs/adr/0100-example.md", DocState::Modified, 2),
         ("docs/adr/0101-retired.md", DocState::Removed, 3),
         ("docs/adr/0102-added.md", DocState::Added, 4),
-        ("docs/adr/0103-old-name.md", DocState::Removed, 1),
-        ("docs/adr/0103-new-name.md", DocState::Added, 1),
+        ("docs/adr/0103-old-name.md", DocState::Modified, 1),
+        ("docs/adr/0103-new-name.md", DocState::Modified, 1),
     ];
     want.sort();
     assert_eq!(counts, want);
     assert_eq!(clauses(&m).len(), 16);
     assert_eq!(in_clause(&m).len(), 16);
+    // One pair for each of the three reworded paragraphs.
+    assert_eq!(matches(&m).len(), 3);
 }
 
 #[test]
@@ -146,9 +158,9 @@ fn the_agents_file_has_a_node_for_each_changed_clause_and_none_for_an_unchanged_
     let got = sorted_shapes(&at(&m, "AGENTS.md"));
     let rules = vec!["Working rules"];
     let mut want: Vec<Shape> = vec![
-        // The reworded paragraph, on both sides.
+        // The reworded paragraph, on both sides: a pair, so `modified` (M3.2).
         (
-            DocState::Removed,
+            DocState::Modified,
             BlockKind::Paragraph,
             rules.clone(),
             SpanSide::Old,
@@ -156,7 +168,7 @@ fn the_agents_file_has_a_node_for_each_changed_clause_and_none_for_an_unchanged_
             1,
         ),
         (
-            DocState::Added,
+            DocState::Modified,
             BlockKind::Paragraph,
             rules.clone(),
             SpanSide::New,
@@ -233,9 +245,13 @@ fn each_node_has_an_edge_from_a_hunk_whose_range_meets_its_span() {
             SpanSide::New => f.new_path.as_deref(),
         };
         assert_eq!(Some(n.path.as_str()), path);
-        let state = match c.span.side {
-            SpanSide::Old => DocState::Removed,
-            SpanSide::New => DocState::Added,
+        // The state is the side's own unless the clause is an end of a pair, and
+        // then it is `modified` (M3.2).
+        let paired = matches(&m).iter().any(|e| e.from == n.id || e.to == n.id);
+        let state = match (paired, c.span.side) {
+            (true, _) => DocState::Modified,
+            (false, SpanSide::Old) => DocState::Removed,
+            (false, SpanSide::New) => DocState::Added,
         };
         assert_eq!(n.state, state, "{}", n.path);
         assert_eq!(c.side, c.span.side);
@@ -284,8 +300,9 @@ fn a_renamed_file_has_the_old_path_on_the_base_clause_and_the_new_path_on_the_he
     let new = at(&m, "docs/adr/0103-new-name.md");
     assert_eq!(old.len(), 1);
     assert_eq!(new.len(), 1);
-    assert_eq!(old[0].state, DocState::Removed);
-    assert_eq!(new[0].state, DocState::Added);
+    // The reworded paragraph is a pair across the rename (M3.2).
+    assert_eq!(old[0].state, DocState::Modified);
+    assert_eq!(new[0].state, DocState::Modified);
     // The same file, on its two sides.
     let (a, b) = (
         old[0].clause.as_ref().expect("fields"),
@@ -458,8 +475,10 @@ fn a_file_renamed_from_txt_to_md_has_clauses_on_both_sides_and_passes_the_check(
     let (removed, added) = (at(&m, old), at(&m, new));
     assert_eq!(removed.len(), 1, "the edited paragraph, old side");
     assert_eq!(added.len(), 1, "the edited paragraph, new side");
-    assert_eq!(removed[0].state, DocState::Removed);
-    assert_eq!(added[0].state, DocState::Added);
+    // The two sides of the edited paragraph are a pair (M3.2).
+    assert_eq!(removed[0].state, DocState::Modified);
+    assert_eq!(added[0].state, DocState::Modified);
+    assert_eq!(matches(&m).len(), 1);
     assert!(reasons(&m, new).is_empty());
 }
 
@@ -576,8 +595,9 @@ fn a_crlf_file_gives_the_same_ids_and_lines_as_the_lf_file() {
     assert_eq!(
         shapes_of(&lf, path),
         [
-            (DocState::Added, BlockKind::Paragraph, 4, 1),
-            (DocState::Removed, BlockKind::Paragraph, 4, 1),
+            // M3.2: the reworded paragraph is a pair, `modified` on both sides.
+            (DocState::Modified, BlockKind::Paragraph, 4, 1),
+            (DocState::Modified, BlockKind::Paragraph, 4, 1),
         ]
     );
     assert_eq!(shapes_of(&crlf, path), shapes_of(&lf, path));
@@ -612,16 +632,17 @@ fn a_file_with_a_byte_order_mark_has_the_lines_of_the_file_without_it() {
         &Options::default(),
     );
     assert_eq!(shapes_of(&marked, path), shapes_of(&plain, path));
-    let start = |m: &Model, state: DocState| {
+    // The two sides of the pair (the state is `modified` on both, M3.2).
+    let start = |m: &Model, side: SpanSide| {
         at(m, path)
             .iter()
-            .find(|n| n.state == state)
-            .and_then(|n| n.clause.as_ref())
+            .filter_map(|n| n.clause.as_ref())
+            .find(|c| c.side == side)
             .map(|c| (c.byte_start, c.byte_len))
             .expect("a node")
     };
-    for state in [DocState::Added, DocState::Removed] {
-        let (p, m) = (start(&plain, state), start(&marked, state));
+    for side in [SpanSide::New, SpanSide::Old] {
+        let (p, m) = (start(&plain, side), start(&marked, side));
         assert_eq!(m.0, p.0 + 3, "the three bytes of the mark are counted");
         assert_eq!(m.1, p.1);
     }

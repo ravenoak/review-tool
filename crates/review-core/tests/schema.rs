@@ -258,6 +258,81 @@ fn every_fixture_model_validates_against_the_closed_schema() {
     assert_eq!(without, ["unrelated"], "only `unrelated` has no model");
 }
 
+/// M3.2: the closed schema allows the `clause_matches` edge and the `modified`
+/// clause nodes of a real model, and refuses a `matched` field with a value or a
+/// key it does not list.
+#[test]
+fn the_closed_schema_covers_the_clause_matches_edge() {
+    let schema = closed_schema();
+    let model = model_json(&review_testkit::clause_matches()).expect("a model");
+    validate(&schema, &model).expect("the model of clause_matches is valid");
+    let edge = model["edges"]
+        .as_array()
+        .expect("edges")
+        .iter()
+        .position(|e| e["kind"] == "clause_matches")
+        .expect("a clause_matches edge");
+    assert!(model["edges"][edge]["matched"].is_object());
+    for (what, pointer, value, names) in [
+        (
+            "unknown via",
+            format!("/edges/{edge}/matched/via"),
+            json!("sentence"),
+            format!("$.edges[{edge}].matched.via"),
+        ),
+        (
+            "unknown relation",
+            format!("/edges/{edge}/matched/relation"),
+            json!("split"),
+            format!("$.edges[{edge}].matched.relation"),
+        ),
+        (
+            "a score that is not a number",
+            format!("/edges/{edge}/matched/similarity_milli"),
+            json!("high"),
+            format!("$.edges[{edge}].matched.similarity_milli"),
+        ),
+        (
+            "text_equal is not a boolean",
+            format!("/edges/{edge}/matched/text_equal"),
+            json!("yes"),
+            format!("$.edges[{edge}].matched.text_equal"),
+        ),
+        (
+            "an unknown key",
+            format!("/edges/{edge}/matched/verdict"),
+            json!("same"),
+            format!("$.edges[{edge}].matched"),
+        ),
+    ] {
+        let mut bad = model.clone();
+        match what {
+            "an unknown key" => {
+                bad["edges"][edge]["matched"]["verdict"] = value;
+            }
+            _ => *bad.pointer_mut(&pointer).expect("a value") = value,
+        }
+        let err = validate(&schema, &bad).expect_err(what);
+        assert!(err.contains(&names), "{what}: {err}");
+    }
+    // A key the match lacks.
+    let mut bad = model.clone();
+    bad["edges"][edge]["matched"]
+        .as_object_mut()
+        .expect("an object")
+        .remove("ambiguous");
+    assert!(validate(&schema, &bad).is_err());
+    // `modified` is a state the schema already lists, and a clause node of that
+    // state is valid.
+    assert!(
+        model["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .any(|n| n["kind"] == "clause" && n["state"] == "modified")
+    );
+}
+
 fn uses_model() -> Value {
     let model = model_json(&uses()).expect("the `uses` fixture has a model");
     assert!(!model["edges"].as_array().expect("edges").is_empty());

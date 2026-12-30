@@ -57,8 +57,8 @@ pub use scenarios::{
     whitespace_changes, wide_directory, wide_siblings, with_alternates, with_grafts,
 };
 pub use scenarios::{
-    HOSTILE_MARKDOWN_SIDE_CAP, governance_clauses, hostile_markdown, hostile_table,
-    many_paragraphs, one_long_paragraph,
+    HOSTILE_MARKDOWN_SIDE_CAP, HOSTILE_SIBLINGS, clause_matches, governance_clauses,
+    hostile_clause_matching, hostile_markdown, hostile_table, many_paragraphs, one_long_paragraph,
 };
 
 const AUTHOR_NAME: &str = "Fixture Author";
@@ -330,6 +330,8 @@ pub fn openable_scenarios() -> Vec<(&'static str, Scenario)> {
         ("cohorts", cohorts()),
         ("governance_clauses", governance_clauses()),
         ("hostile_markdown", hostile_markdown()),
+        ("clause_matches", clause_matches()),
+        ("hostile_clause_matching", hostile_clause_matching()),
     ]
 }
 
@@ -435,6 +437,8 @@ pub fn git_safe_scenarios() -> Vec<(&'static str, Scenario)> {
         ("cohorts", cohorts()),
         ("governance_clauses", governance_clauses()),
         ("hostile_markdown", hostile_markdown()),
+        ("clause_matches", clause_matches()),
+        ("hostile_clause_matching", hostile_clause_matching()),
     ]
 }
 
