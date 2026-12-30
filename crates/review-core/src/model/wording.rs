@@ -7,12 +7,10 @@
 //! only, the signals (byte ranges) that decided it. `docs/lexicon.md` states the
 //! rules and what a class does not mean.
 //!
-//! RED stub: the enums and constants are in place, `scan` is empty and both
-//! judges return an empty judgement. The tests below fail until the next commits.
 
 use std::ops::Range;
 
-use super::lexicon::Found;
+use super::lexicon::{ENTRIES, Found, Polarity, find_modals_in, mask};
 
 /// A class of change in the wording of a clause. A class says where a modal word
 /// moved on the lexicon scale, or that the scope changed. It is no verdict.
@@ -106,29 +104,171 @@ pub(crate) struct Judgement {
     pub(crate) signals: Vec<Signal>,
 }
 
-/// Read a clause: mask it and find its modal words.
-pub(crate) fn scan(_text: &str, _work: &mut u64) -> Scan {
-    Scan {
-        text: Vec::new(),
-        found: Vec::new(),
+/// Every rule, in rank order.
+const RULES: [Rule; 12] = [
+    Rule::Add,
+    Rule::Remove,
+    Rule::Up,
+    Rule::Down,
+    Rule::UpMax,
+    Rule::DownMax,
+    Rule::AddModal,
+    Rule::RemoveModal,
+    Rule::Flip,
+    Rule::ScopeCondition,
+    Rule::ScopeQuantifier,
+    Rule::ScopeReference,
+];
+
+/// The rules that fired: a set, so a rule is listed once and in rank order.
+#[derive(Default)]
+struct RuleSet([bool; 12]);
+
+impl RuleSet {
+    fn add(&mut self, rule: Rule) {
+        if let Some(on) = self.0.get_mut(usize::from(rule.rank())) {
+            *on = true;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.0.iter().any(|&on| on)
+    }
+
+    fn rules(&self) -> Vec<Rule> {
+        RULES
+            .iter()
+            .zip(&self.0)
+            .filter_map(|(&rule, &on)| on.then_some(rule))
+            .collect()
     }
 }
 
-/// Judge a matched pair, base against head.
-pub(crate) fn judge_pair(
-    _base: &str,
-    _head: &str,
-    _b: &Scan,
-    _h: &Scan,
-    _work: &mut u64,
-) -> Judgement {
-    Judgement::default()
+/// Read a clause: mask it once and find its modal words in the mask.
+pub(crate) fn scan(text: &str, work: &mut u64) -> Scan {
+    let text = mask(text, work);
+    let found = find_modals_in(&text, work);
+    Scan { text, found }
+}
+
+/// The force and the polarity of a modal word.
+fn profile(f: &Found) -> (u8, Polarity) {
+    ENTRIES
+        .get(f.entry)
+        .map_or((0, Polarity::Pos), |e| (e.force, e.polarity))
+}
+
+/// The highest force among `found` (0 when there is none).
+fn top_force(found: &[Found]) -> u8 {
+    found.iter().map(|f| profile(f).0).max().unwrap_or(0)
+}
+
+/// The lowest confidence of all the modal words of the given sides.
+fn lowest(sides: &[&[Found]]) -> Option<u16> {
+    sides
+        .iter()
+        .flat_map(|s| s.iter())
+        .map(|f| f.confidence_milli)
+        .min()
+}
+
+/// The rules that compare the modal words of the two sides. Nothing fires when
+/// both sides have none. With equal counts the words are aligned by byte order.
+fn modal_rules(b: &[Found], h: &[Found], work: &mut u64, set: &mut RuleSet) {
+    match (b.len(), h.len()) {
+        (0, 0) => {}
+        (0, _) => set.add(Rule::Add),
+        (_, 0) => set.add(Rule::Remove),
+        (nb, nh) if nb == nh => {
+            *work += nb as u64;
+            for (x, y) in b.iter().zip(h) {
+                let ((fb, pb), (fh, ph)) = (profile(x), profile(y));
+                if fh > fb {
+                    set.add(Rule::Up);
+                } else if fh < fb {
+                    set.add(Rule::Down);
+                } else if pb != ph {
+                    set.add(Rule::Flip);
+                }
+            }
+        }
+        (nb, nh) => {
+            *work += (nb + nh) as u64;
+            let (top_b, top_h) = (top_force(b), top_force(h));
+            if top_h > top_b {
+                set.add(Rule::UpMax);
+            } else if top_h < top_b {
+                set.add(Rule::DownMax);
+            } else if nh > nb {
+                set.add(Rule::AddModal);
+            } else {
+                set.add(Rule::RemoveModal);
+            }
+        }
+    }
+}
+
+/// The classes of the rules, in rank order and without repeats.
+fn classes_of(rules: &[Rule]) -> Vec<Class> {
+    let mut on = [false; 6];
+    for rule in rules {
+        if let Some(x) = on.get_mut(usize::from(rule.class().rank())) {
+            *x = true;
+        }
+    }
+    [
+        Class::Added,
+        Class::Removed,
+        Class::Strengthened,
+        Class::Weakened,
+        Class::Rescoped,
+        Class::Reversed,
+    ]
+    .into_iter()
+    .zip(on)
+    .filter_map(|(class, on)| on.then_some(class))
+    .collect()
+}
+
+/// A judgement from the rules that fired: the classes, the confidence (present
+/// when there is a class) and the signals.
+fn judgement(set: &RuleSet, confidence: Option<u16>, signals: Vec<Signal>) -> Judgement {
+    let rules = set.rules();
+    let classes = classes_of(&rules);
+    let confidence_milli = if classes.is_empty() { None } else { confidence };
+    Judgement {
+        rules,
+        classes,
+        confidence_milli,
+        signals,
+    }
+}
+
+/// Judge a matched pair, base against head. With equal text there is nothing to
+/// say. With a modal word on one side only the rule is `Add` or `Remove`. With
+/// words on both sides the modal rules come first; the scope rules (`rescoped`)
+/// are read only when no modal rule fired.
+pub(crate) fn judge_pair(base: &str, head: &str, b: &Scan, h: &Scan, work: &mut u64) -> Judgement {
+    if base == head {
+        return Judgement::default();
+    }
+    let mut set = RuleSet::default();
+    modal_rules(&b.found, &h.found, work, &mut set);
+    let signals = Vec::new();
+    judgement(&set, lowest(&[&b.found, &h.found]), signals)
 }
 
 /// Judge a clause with no partner: `Add` on the head side, `Remove` on the base
 /// side, when it has a modal word.
-pub(crate) fn judge_alone(_scan: &Scan, _side: Side) -> Judgement {
-    Judgement::default()
+pub(crate) fn judge_alone(scan: &Scan, side: Side) -> Judgement {
+    let mut set = RuleSet::default();
+    if !scan.found.is_empty() {
+        set.add(match side {
+            Side::Head => Rule::Add,
+            Side::Base => Rule::Remove,
+        });
+    }
+    judgement(&set, lowest(&[&scan.found]), Vec::new())
 }
 
 #[cfg(test)]
