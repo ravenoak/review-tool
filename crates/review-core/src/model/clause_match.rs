@@ -1311,7 +1311,7 @@ pub(crate) fn match_clauses(
 #[cfg(test)]
 mod tests {
     use super::super::clauses::{Clauses, clauses_of};
-    use super::super::markdown::{MAX_MARKDOWN_SIDE_BYTES, MdDoc, heavy, parse_markdown};
+    use super::super::markdown::{MAX_MARKDOWN_SIDE_BYTES, heavy, parse_markdown};
     use super::*;
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
@@ -1321,10 +1321,9 @@ mod tests {
 
     // ---- fixtures ----------------------------------------------------------
 
-    /// A side made from Markdown text: the text, its blocks and its clauses.
+    /// A side made from Markdown text: the text and its clauses.
     struct Parsed {
         text: String,
-        doc: MdDoc,
         clauses: Clauses,
     }
 
@@ -1348,7 +1347,6 @@ mod tests {
         let clauses = clauses_of(text, &doc).expect("clauses");
         Parsed {
             text: text.to_string(),
-            doc,
             clauses,
         }
     }

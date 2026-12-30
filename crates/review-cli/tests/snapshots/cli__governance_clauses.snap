@@ -372,7 +372,7 @@ expression: redact(out.stdout_text())
       "id": "41968ca751f397065b0cb52d3beeb64c6aacd07e8eb5fc6d78458925bdc41ea1",
       "path": "docs/adr/0100-example.md",
       "path_bytes_hex": "646f63732f6164722f303130302d6578616d706c652e6d64",
-      "state": "removed",
+      "state": "modified",
       "side": "old",
       "block_kind": "paragraph",
       "containers": [],
@@ -445,7 +445,7 @@ expression: redact(out.stdout_text())
       "id": "a5f3d13757f23e49bf3df4855f4362389eb3c1f7b3abba259896bf50ce39d36a",
       "path": "AGENTS.md",
       "path_bytes_hex": "4147454e54532e6d64",
-      "state": "added",
+      "state": "modified",
       "side": "new",
       "block_kind": "paragraph",
       "containers": [],
@@ -518,7 +518,7 @@ expression: redact(out.stdout_text())
       "id": "cc3599316779a605b45b30306978022d4f748bf28ef462c1d81bdb530a3c9c19",
       "path": "docs/adr/0103-new-name.md",
       "path_bytes_hex": "646f63732f6164722f303130332d6e65772d6e616d652e6d64",
-      "state": "added",
+      "state": "modified",
       "side": "new",
       "block_kind": "paragraph",
       "containers": [],
@@ -543,7 +543,7 @@ expression: redact(out.stdout_text())
       "id": "cfb942a99f2470fb9fcb3205bbf306aeac9150423e7c49cbed5d60fb37f787b1",
       "path": "docs/adr/0100-example.md",
       "path_bytes_hex": "646f63732f6164722f303130302d6578616d706c652e6d64",
-      "state": "added",
+      "state": "modified",
       "side": "new",
       "block_kind": "paragraph",
       "containers": [],
@@ -597,7 +597,7 @@ expression: redact(out.stdout_text())
       "id": "e32e85140058f95cbb3f62748f429ee1035999c10a4c87334ea61790aa780d15",
       "path": "docs/adr/0103-old-name.md",
       "path_bytes_hex": "646f63732f6164722f303130332d6f6c642d6e616d652e6d64",
-      "state": "removed",
+      "state": "modified",
       "side": "old",
       "block_kind": "paragraph",
       "containers": [],
@@ -647,7 +647,7 @@ expression: redact(out.stdout_text())
       "id": "f28dcccadd85ec203aedfbdfe5cde3fb95e9acbeb2dd042f7cdcce4c06117d11",
       "path": "AGENTS.md",
       "path_bytes_hex": "4147454e54532e6d64",
-      "state": "removed",
+      "state": "modified",
       "side": "old",
       "block_kind": "paragraph",
       "containers": [],
@@ -1031,6 +1031,90 @@ expression: redact(out.stdout_text())
         }
       ],
       "evidence_total": 1
+    },
+    {
+      "kind": "clause_matches",
+      "from": "a5f3d13757f23e49bf3df4855f4362389eb3c1f7b3abba259896bf50ce39d36a",
+      "to": "f28dcccadd85ec203aedfbdfe5cde3fb95e9acbeb2dd042f7cdcce4c06117d11",
+      "provenance": "approximate",
+      "evidence": [
+        {
+          "file": 0,
+          "side": "old",
+          "start": 2,
+          "len": 1
+        },
+        {
+          "file": 0,
+          "side": "new",
+          "start": 2,
+          "len": 1
+        }
+      ],
+      "evidence_total": 2,
+      "matched": {
+        "via": "block_similar",
+        "similarity_milli": 897,
+        "text_equal": false,
+        "relation": "in_place",
+        "ambiguous": false
+      }
+    },
+    {
+      "kind": "clause_matches",
+      "from": "cc3599316779a605b45b30306978022d4f748bf28ef462c1d81bdb530a3c9c19",
+      "to": "e32e85140058f95cbb3f62748f429ee1035999c10a4c87334ea61790aa780d15",
+      "provenance": "approximate",
+      "evidence": [
+        {
+          "file": 4,
+          "side": "old",
+          "start": 4,
+          "len": 1
+        },
+        {
+          "file": 4,
+          "side": "new",
+          "start": 4,
+          "len": 1
+        }
+      ],
+      "evidence_total": 2,
+      "matched": {
+        "via": "block_similar",
+        "similarity_milli": 875,
+        "text_equal": false,
+        "relation": "in_place",
+        "ambiguous": false
+      }
+    },
+    {
+      "kind": "clause_matches",
+      "from": "cfb942a99f2470fb9fcb3205bbf306aeac9150423e7c49cbed5d60fb37f787b1",
+      "to": "41968ca751f397065b0cb52d3beeb64c6aacd07e8eb5fc6d78458925bdc41ea1",
+      "provenance": "approximate",
+      "evidence": [
+        {
+          "file": 1,
+          "side": "old",
+          "start": 8,
+          "len": 1
+        },
+        {
+          "file": 1,
+          "side": "new",
+          "start": 8,
+          "len": 1
+        }
+      ],
+      "evidence_total": 2,
+      "matched": {
+        "via": "block_similar",
+        "similarity_milli": 880,
+        "text_equal": false,
+        "relation": "in_place",
+        "ambiguous": false
+      }
     }
   ],
   "graph": {

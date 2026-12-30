@@ -308,14 +308,18 @@ pub const HOSTILE_SIBLINGS: usize = 9_999;
 /// Governance documents that are hard to match, each inside the caps of the
 /// Markdown stage (512 KiB a side, 20,000 clauses a side):
 ///
-/// * `0400-too-many.md`: 100,000 identical paragraphs on the head side, 300,000
-///   bytes. Over the clause cap, so `clause_budget_exceeded` and no matching.
+/// * `0400-too-many.md`: 100,000 identical one-letter paragraphs on the head side,
+///   300,000 bytes. The parse cancel stops it (`parse_budget_exceeded`) before any
+///   clause is made, and so before any matching.
+/// * `0405-over-the-cap.md`: 20,001 identical paragraphs on the head side, 520,026
+///   bytes. It parses, and it is one clause over the cap, so
+///   `clause_budget_exceeded` and no matching.
 /// * `0401-identical.md`: 19,999 identical paragraphs on both sides, and a few
 ///   words changed in 100 of them. Equal clauses, a queue of them for each
 ///   text.
 /// * `0402-siblings.md`: 9,999 sibling sections of a heading and a paragraph
 ///   each, the last section moved to the front and every tenth paragraph
-///   edited.
+///   edited (the words of one clause in six, and 380,000 bytes a side).
 /// * `0403-thousand.md`: the same paragraph 1,000 times, and every tenth one
 ///   edited.
 /// * `0404-near.md`: 1,500 paragraphs that share five of their six words with
@@ -333,7 +337,7 @@ pub fn hostile_clause_matching() -> Scenario {
             }
         })
     };
-    let sibling_text = |i: usize| format!("Section {i} holds one plain rule about topic {i}.");
+    let sibling_text = |i: usize| format!("Rule {i} stays as written.");
     let siblings = |head: bool| {
         let mut order: Vec<usize> = (0..HOSTILE_SIBLINGS).collect();
         if head {
@@ -341,7 +345,7 @@ pub fn hostile_clause_matching() -> Scenario {
         }
         sections("0402 Siblings", &order, |i| {
             if head && i % 10 == 3 {
-                format!("Section {i} holds one plain rule about topic {i}, and one more.")
+                format!("Rule {i} stays as written, or not.")
             } else {
                 sibling_text(i)
             }
@@ -371,6 +375,10 @@ pub fn hostile_clause_matching() -> Scenario {
     repo.write("docs/adr/0402-siblings.md", siblings(false).as_bytes());
     repo.write("docs/adr/0403-thousand.md", thousand(false).as_bytes());
     repo.write("docs/adr/0404-near.md", near(false).as_bytes());
+    repo.write(
+        "docs/adr/0405-over-the-cap.md",
+        b"# 0405 Over the cap\n\nOne rule.\n",
+    );
     let base = repo.commit("base");
     repo.write(
         "docs/adr/0400-too-many.md",
@@ -380,6 +388,13 @@ pub fn hostile_clause_matching() -> Scenario {
     repo.write("docs/adr/0402-siblings.md", siblings(true).as_bytes());
     repo.write("docs/adr/0403-thousand.md", thousand(true).as_bytes());
     repo.write("docs/adr/0404-near.md", near(true).as_bytes());
+    repo.write(
+        "docs/adr/0405-over-the-cap.md",
+        paragraphs("0405 Over the cap", 20_000, |_| {
+            "Keep it short and plain.".to_owned()
+        })
+        .as_bytes(),
+    );
     let head = repo.commit("hostile heads");
     Scenario { repo, base, head }
 }

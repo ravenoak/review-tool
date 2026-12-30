@@ -4450,7 +4450,14 @@ fn more_in_clause_edges_than_the_cap_are_refused_by_count_before_any_edge_is_rea
             MAX_CLAUSE_EDGES + 1
         ),
     );
-    m.edges.pop();
+    // One `in_clause` edge fewer. The last edge of the list is a `clause_matches`
+    // edge (M3.2), so it is not that one that goes.
+    let last = m
+        .edges
+        .iter()
+        .rposition(|e| e.kind == EdgeKind::InClause)
+        .expect("an in_clause edge");
+    m.edges.remove(last);
     let got = message(f.independent(&m, &Options::default()));
     assert!(!got.contains("in_clause edges, at most"), "{got}");
 }
@@ -5594,8 +5601,10 @@ fn an_in_clause_edge_left_out_of_a_two_hunk_clause_fails_the_recompute() {
     let f = fx(Scenario { repo, base, head });
     // Drop one of the two edges of the code block: the model that is left is
     // well formed (the node keeps an edge) and not what the engine builds.
-    let at = clause_where(&f.m, "code block", |n, c| {
-        c.block_kind == BlockKind::CodeBlock && n.state == DocState::Added
+    // The code block is a pair (M3.2): it is `modified` on both sides, so the
+    // head side is picked by its side.
+    let at = clause_where(&f.m, "code block", |_, c| {
+        c.block_kind == BlockKind::CodeBlock && c.span.side == SpanSide::New
     });
     let id = f.m.nodes[at].id.clone();
     let mut m = f.m.clone();
@@ -5664,7 +5673,10 @@ fn paired(m: &Model) -> Model {
     let mut m = m.clone();
     m.nodes[old].state = DocState::Modified;
     m.nodes[new].state = DocState::Modified;
-    m.edges.retain(|e| e.kind != EdgeKind::ClauseMatches);
+    // The stage may have paired the two already: that edge is replaced. The pairs
+    // of other paragraphs stay.
+    m.edges
+        .retain(|e| !(e.kind == EdgeKind::ClauseMatches && e.from == edge.from && e.to == edge.to));
     m.edges.push(edge);
     sorted(m)
 }
@@ -5673,12 +5685,14 @@ fn paired(m: &Model) -> Model {
 fn a_clause_node_that_is_an_end_of_a_match_edge_and_is_modified_passes_the_model_checks() {
     let f = clauses_fx();
     let m = paired(&f.m);
+    let pair = pair_edge(&m);
     assert_eq!(
         m.edges
             .iter()
-            .filter(|e| e.kind == EdgeKind::ClauseMatches)
+            .filter(|e| e.kind == EdgeKind::ClauseMatches && e.from == pair.from)
             .count(),
-        1
+        1,
+        "the pair of the test, once"
     );
     f.independent(&m, &Options::default())
         .unwrap_or_else(|e| panic!("independent_checks: {e}"));
@@ -5733,7 +5747,9 @@ fn modified_is_the_state_of_an_end_of_a_match_edge_and_of_no_other_clause() {
     let f = clauses_fx();
     // `modified` with no match edge.
     let mut m = paired(&f.m);
-    m.edges.retain(|e| e.kind != EdgeKind::ClauseMatches);
+    let pair = pair_edge(&m);
+    m.edges
+        .retain(|e| !(e.kind == EdgeKind::ClauseMatches && e.from == pair.from));
     let (_, new) = reworded(&m);
     let id = m.nodes[new].id.clone();
     let got = f.fails(&m, "graph_clause");
@@ -5771,7 +5787,12 @@ fn modified_is_the_state_of_an_end_of_a_match_edge_and_of_no_other_clause() {
 fn a_match_edge_runs_between_two_clause_nodes() {
     let f = clauses_fx();
     let m = paired(&f.m);
-    let at = kind_at(&m, EdgeKind::ClauseMatches);
+    let pair = pair_edge(&m);
+    let at = m
+        .edges
+        .iter()
+        .position(|e| e.kind == EdgeKind::ClauseMatches && e.from == pair.from)
+        .expect("the pair of the test");
     let hunk = hunk_at(&m, 0);
     let other_node = m
         .nodes
@@ -5800,11 +5821,14 @@ fn a_match_edge_runs_between_two_clause_nodes() {
     for (what, change) in ends {
         let mut forged = m.clone();
         change(&mut forged.edges[at]);
+        let key = (forged.edges[at].from.clone(), forged.edges[at].to.clone());
         let forged = sorted(forged);
         let i = forged
             .edges
             .iter()
-            .position(|e| e.kind == EdgeKind::ClauseMatches)
+            .position(|e| {
+                e.kind == EdgeKind::ClauseMatches && (e.from.clone(), e.to.clone()) == key
+            })
             .expect("the edge");
         let got = f.fails(&forged, "graph_endpoint");
         says(got, "graph_endpoint", &format!("edge {i}: {what}"));

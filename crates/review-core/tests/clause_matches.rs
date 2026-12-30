@@ -292,7 +292,9 @@ fn a_paragraph_that_is_only_re_wrapped_is_a_modified_pair_of_equal_text() {
         [&want(
             (f, 2),
             (f, 2),
-            ClauseVia::BlockExact,
+            // The whole section, with its heading, is equal once white space is
+            // collapsed, so the first pass pairs it.
+            ClauseVia::SectionExact,
             1000,
             ClauseRelation::InPlace
         )]
@@ -538,23 +540,33 @@ fn two_builds_of_the_scenario_are_the_same_bytes_and_the_pairs_are_not_empty() {
 // ---- the hostile scenario -----------------------------------------------------------------
 
 #[test]
-fn the_file_of_100000_paragraphs_gets_the_clause_reason_and_keeps_its_hunks() {
+fn the_files_over_a_bound_get_their_reason_and_keep_their_hunks() {
     let m = checked(&review_testkit::hostile_clause_matching());
-    let path = adr("0400-too-many.md");
-    let index = m
-        .files
-        .iter()
-        .position(|f| f.new_path.as_deref() == Some(path.as_str()))
-        .expect("the file is listed");
-    let reasons: Vec<Reason> = m
-        .not_analyzed
-        .iter()
-        .filter(|n| n.file == index)
-        .map(|n| n.reason)
-        .collect();
-    assert_eq!(reasons, [Reason::ClauseBudgetExceeded]);
-    assert!(m.hunks.iter().any(|h| h.file == index && h.new_len > 0));
-    assert!(clause_nodes(&m).iter().all(|n| n.path != path));
+    for (name, reason) in [
+        // 100,000 paragraphs of one letter: the parse cancel stops it.
+        ("0400-too-many.md", Reason::ParseBudgetExceeded),
+        // 20,001 paragraphs: one over the clause cap.
+        ("0405-over-the-cap.md", Reason::ClauseBudgetExceeded),
+    ] {
+        let path = adr(name);
+        let index = m
+            .files
+            .iter()
+            .position(|f| f.new_path.as_deref() == Some(path.as_str()))
+            .expect("the file is listed");
+        let reasons: Vec<Reason> = m
+            .not_analyzed
+            .iter()
+            .filter(|n| n.file == index)
+            .map(|n| n.reason)
+            .collect();
+        assert_eq!(reasons, [reason], "{name}");
+        assert!(
+            m.hunks.iter().any(|h| h.file == index && h.new_len > 0),
+            "{name}"
+        );
+        assert!(clause_nodes(&m).iter().all(|n| n.path != path), "{name}");
+    }
 }
 
 #[test]

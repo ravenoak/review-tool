@@ -1,0 +1,23 @@
+---
+source: crates/review-cli/tests/cli.rs
+expression: hostile_summary(out.stdout_text())
+---
+nodes by path and state:
+  docs/adr/0401-identical.md modified: 400
+  docs/adr/0402-siblings.md modified: 2004
+  docs/adr/0403-thousand.md modified: 380
+  docs/adr/0404-near.md modified: 3000
+edges by kind:
+  clause_matches: 2892
+  in_clause: 5404
+matches by via and relation:
+  block_exact in_place ambiguous=false: 190
+  block_similar in_place ambiguous=false: 2500
+  block_similar reordered ambiguous=false: 200
+  section_exact in_place ambiguous=false: 1
+  section_exact reordered ambiguous=false: 1
+not analyzed:
+  docs/adr/0400-too-many.md parse_budget_exceeded: 1
+  docs/adr/0405-over-the-cap.md clause_budget_exceeded: 1
+graph.incomplete: []
+hunks: 2704
