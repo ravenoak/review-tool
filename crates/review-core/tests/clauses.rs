@@ -777,3 +777,102 @@ fn a_side_over_the_cap_costs_no_charge() {
     assert!(reasons(&m, path_next).is_empty());
     assert_eq!(at(&m, path_next).len(), 2);
 }
+
+// ---- the output bound of the headings (M3.1, Task 50) ----
+
+/// 19,990 short paragraphs under six headings of 256 control bytes each: the
+/// worst the headings can write. A control byte is one source byte and four
+/// escaped, and hex doubles the source, so a node repeats up to 9,216 bytes.
+fn control_headings(paragraphs: usize) -> String {
+    let control = "\u{1}".repeat(256);
+    let mut s = String::new();
+    for level in 1..=6 {
+        s.push_str(&format!("{} {control}\n\n", "#".repeat(level)));
+    }
+    for i in 0..paragraphs {
+        s.push_str(&format!("p{i}\n\n"));
+    }
+    s
+}
+
+/// What a node writes of its headings, in JSON bytes: a backslash and a quote
+/// take two.
+fn heading_json_bytes(n: &Node) -> usize {
+    let f = n.clause.as_ref().expect("a clause has its fields");
+    f.heading_path
+        .iter()
+        .chain(&f.heading_path_hex)
+        .map(|s| s.len() + s.bytes().filter(|&b| b == b'\\' || b == b'"').count())
+        .sum()
+}
+
+#[test]
+fn clauses_under_six_headings_of_control_bytes_hit_the_byte_budget_and_the_model_checks() {
+    let s = scenario(
+        &[("AGENTS.md", b"# Rules\n")],
+        &[("AGENTS.md", Some(control_headings(19_990).as_bytes()))],
+    );
+    let m = checked(&s, &Options::default());
+    assert!(
+        m.graph.incomplete.iter().any(|c| c == "clause_bytes"),
+        "{:?}",
+        m.graph.incomplete
+    );
+    assert!(!m.graph.incomplete.iter().any(|c| c == "clause_nodes"));
+    let nodes = clauses(&m);
+    assert!(
+        (500..19_990).contains(&nodes.len()),
+        "{} clause nodes",
+        nodes.len()
+    );
+    let total: usize = nodes.iter().map(|n| heading_json_bytes(n)).sum();
+    assert!(total <= 8 * 1024 * 1024, "{total} heading bytes");
+    // The budget is the whole of it: the model is a little more than that.
+    let json = m.to_json();
+    assert!(
+        json.len() < 10 * 1024 * 1024,
+        "{} bytes of JSON",
+        json.len()
+    );
+    // The nodes made are whole: each has its edge.
+    assert_eq!(in_clause(&m).len(), nodes.len());
+}
+
+#[test]
+fn the_same_headings_over_few_clauses_are_under_the_budget_and_complete() {
+    let s = scenario(
+        &[("AGENTS.md", b"# Rules\n")],
+        &[("AGENTS.md", Some(control_headings(300).as_bytes()))],
+    );
+    let m = checked(&s, &Options::default());
+    assert!(m.graph.incomplete.is_empty(), "{:?}", m.graph.incomplete);
+    // 6 headings and 300 paragraphs, and the removed `# Rules`.
+    assert_eq!(clauses(&m).len(), 307);
+    // A heading of 256 control bytes is whole: 1,024 escaped bytes, not cut.
+    let deepest = clauses(&m)
+        .into_iter()
+        .filter_map(|n| n.clause.as_ref())
+        .find(|f| f.heading_path.len() == 6)
+        .expect("a clause under six headings");
+    assert_eq!(deepest.heading_path[5].len(), 1024);
+    assert_eq!(deepest.heading_cut, None);
+}
+
+#[test]
+fn a_heading_over_256_source_bytes_is_cut_and_the_clause_says_so() {
+    let long = "\u{1}".repeat(300);
+    let text = format!("# {long}\n\nBody.\n");
+    let s = scenario(
+        &[("AGENTS.md", b"# Rules\n")],
+        &[("AGENTS.md", Some(text.as_bytes()))],
+    );
+    let m = checked(&s, &Options::default());
+    let body = clauses(&m)
+        .into_iter()
+        .filter_map(|n| n.clause.as_ref())
+        .find(|f| f.block_kind == BlockKind::Paragraph)
+        .expect("the paragraph");
+    assert_eq!(body.heading_path[0].len(), 1024);
+    assert_eq!(body.heading_path_hex[0].len(), 512);
+    assert_eq!(body.heading_cut, Some(true));
+}

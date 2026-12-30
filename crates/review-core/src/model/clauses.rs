@@ -160,19 +160,33 @@ impl Run<'_> {
             let source = self.text.get(range.clone()).ok_or(ClauseStop::Budget)?;
             self.charge(source.len())?;
             let digest = digest_of(&normalized(source));
-            let mut end = source.len().min(MAX_HEADING_BYTES);
-            while !source.is_char_boundary(end) {
-                end -= 1;
-            }
-            let kept = source.get(..end).unwrap_or("");
-            let shown = HeadingText {
-                text: escape_text(kept.as_bytes()).into(),
-                source: kept.into(),
-                cut: end < source.len(),
-            };
+            let shown = shown_heading(source, MAX_HEADING_BYTES, MAX_HEADING_ESCAPED_BYTES);
             self.headings.insert(key, Heading { digest, shown });
         }
         self.headings.get(&key).ok_or(ClauseStop::Budget)
+    }
+}
+
+/// The most bytes of the escaped text of a heading that `HeadingText` keeps.
+pub(crate) const MAX_HEADING_ESCAPED_BYTES: usize = 1024;
+
+/// What a reader sees of a heading with this source text: at most `max_source`
+/// source bytes and at most `max_escaped` escaped bytes, each cut on a char
+/// boundary, with `cut` set when either cut took something. `text` is always
+/// `escape_text` of `source`.
+///
+/// STUB: the escaped length is not cut.
+pub(crate) fn shown_heading(source: &str, max_source: usize, max_escaped: usize) -> HeadingText {
+    let _ = max_escaped;
+    let mut end = source.len().min(max_source);
+    while !source.is_char_boundary(end) {
+        end -= 1;
+    }
+    let kept = source.get(..end).unwrap_or("");
+    HeadingText {
+        text: escape_text(kept.as_bytes()).into(),
+        source: kept.into(),
+        cut: end < source.len(),
     }
 }
 
@@ -863,6 +877,56 @@ mod tests {
         // The flag is per heading.
         let s = shown(&format!("# {long}\n\n## short\n\nBody."));
         assert_eq!(s, [("a".repeat(256), true), ("short".to_string(), false)]);
+    }
+
+    #[test]
+    fn the_escaped_text_of_a_heading_is_cut_too_and_still_escapes_its_source() {
+        // Each `a` is one byte and each `\x01` escapes to four: 6 source bytes
+        // fit 24 escaped bytes, so a cap of 10 keeps two of them.
+        let h = shown_heading("\u{1}\u{1}\u{1}\u{1}\u{1}\u{1}", 256, 10);
+        assert_eq!(&*h.text, "\\x01\\x01");
+        assert_eq!(&*h.source, "\u{1}\u{1}");
+        assert!(h.cut);
+        assert_eq!(&*h.text, escape_text(h.source.as_bytes()));
+        // A cap that fits is no cut, and a cap on a char boundary of the output
+        // keeps whole escapes: 9 bytes keep two escapes (8), not two and a half.
+        let h = shown_heading("\u{1}\u{1}", 256, 8);
+        assert!(!h.cut);
+        let h = shown_heading("\u{1}\u{1}\u{1}", 256, 9);
+        assert_eq!((&*h.text, h.cut), ("\\x01\\x01", true));
+        // `\u{200b}` is three source bytes and eight escaped.
+        let h = shown_heading("\u{200b}\u{200b}", 256, 15);
+        assert_eq!(
+            (&*h.text, &*h.source, h.cut),
+            ("\\u{200b}", "\u{200b}", true)
+        );
+        // The cut by source bytes still counts.
+        let h = shown_heading(&"a".repeat(300), 256, 1024);
+        assert_eq!((h.text.len(), h.cut), (256, true));
+        // Never in the middle of a character, whatever the caps.
+        for max_source in 0..8 {
+            for max_escaped in 0..14 {
+                let h = shown_heading("a\u{e9}\u{200b}\u{1}z", max_source, max_escaped);
+                assert!(h.source.len() <= max_source);
+                assert!(h.text.len() <= max_escaped);
+                assert_eq!(&*h.text, escape_text(h.source.as_bytes()));
+            }
+        }
+    }
+
+    /// The most a heading of 256 source bytes can write is 1,024 escaped bytes:
+    /// a C0 control or DEL is one byte and escapes to four. The escaped cap is
+    /// the same number, so it holds a longer escape if the table ever grows one.
+    #[test]
+    fn the_worst_heading_of_the_real_caps_is_1024_escaped_bytes() {
+        let s = shown("# \u{1}\u{1}\u{1}\u{1}\u{1}\u{1}\u{1}\u{1}\n\nBody.");
+        assert_eq!(s, [("\\x01".repeat(8), false)]);
+        let source = "\u{7f}".repeat(256);
+        let h = shown_heading(&source, MAX_HEADING_BYTES, MAX_HEADING_ESCAPED_BYTES);
+        assert_eq!((h.text.len(), h.cut), (1024, false));
+        let source = "\u{7f}".repeat(257);
+        let h = shown_heading(&source, MAX_HEADING_BYTES, MAX_HEADING_ESCAPED_BYTES);
+        assert_eq!((h.text.len(), h.cut), (1024, true));
     }
 
     #[test]

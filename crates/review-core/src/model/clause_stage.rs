@@ -79,15 +79,66 @@ pub(crate) const MAX_CLAUSE_NODES: usize = 20_000;
 /// `graph.incomplete` says `clause_edges`.
 pub(crate) const MAX_CLAUSE_EDGES: usize = 50_000;
 
+/// The most bytes, in JSON, that the `heading_path` and `heading_path_hex` of
+/// all the clause nodes of a model may hold (8 MiB). Each node repeats the
+/// headings above it, so without this a 512 KiB file could write hundreds of
+/// MiB. Past it no more nodes are made and `graph.incomplete` says
+/// `clause_bytes`.
+// RED stub: the stage reads this in the next commit.
+#[allow(dead_code)]
+pub(crate) const MAX_CLAUSE_BYTES: usize = 8 * 1024 * 1024;
+
 #[cfg(test)]
 thread_local! {
     /// The caps a test runs the stage with, on this thread, in place of
-    /// `MAX_CLAUSE_NODES` and `MAX_CLAUSE_EDGES`: a test cannot afford the real
-    /// ones for every case.
+    /// `MAX_CLAUSE_NODES`, `MAX_CLAUSE_EDGES` and `MAX_CLAUSE_BYTES`: a test
+    /// cannot afford the real ones for every case.
     pub(crate) static CLAUSE_NODES: std::cell::Cell<usize> =
         const { std::cell::Cell::new(MAX_CLAUSE_NODES) };
     pub(crate) static CLAUSE_EDGES: std::cell::Cell<usize> =
         const { std::cell::Cell::new(MAX_CLAUSE_EDGES) };
+    pub(crate) static CLAUSE_BYTES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(MAX_CLAUSE_BYTES) };
+    /// The steps the stage took to place clauses on the lines of the diff, on
+    /// this thread: one for each byte it read and each probe of a search. A test
+    /// reads it to see that the work is linear in the text.
+    pub(crate) static LINE_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count `n` steps of placing clauses on lines.
+fn line_steps(n: usize) {
+    #[cfg(test)]
+    LINE_STEPS.with(|c| c.set(c.get().saturating_add(n as u64)));
+    #[cfg(not(test))]
+    let _ = n;
+}
+
+/// The most bytes of headings in a model, or what a test set.
+// RED stub: the stage reads this in the next commit.
+#[allow(dead_code)]
+pub(crate) fn clause_byte_cap() -> usize {
+    #[cfg(test)]
+    return CLAUSE_BYTES.with(|c| c.get());
+    #[cfg(not(test))]
+    MAX_CLAUSE_BYTES
+}
+
+/// The bytes of `s` in a JSON string: a backslash and a quote take two.
+// RED stub: the stage reads this in the next commit.
+#[allow(dead_code)]
+pub(crate) fn json_len(s: &str) -> usize {
+    s.len()
+        .saturating_add(s.bytes().filter(|&b| b == b'\\' || b == b'"').count())
+}
+
+/// What the headings of a node write: `heading_path` and `heading_path_hex`.
+// RED stub: the stage reads this in the next commit.
+#[allow(dead_code)]
+pub(crate) fn heading_bytes(f: &ClauseFields) -> usize {
+    f.heading_path
+        .iter()
+        .chain(&f.heading_path_hex)
+        .fold(0, |sum, s| sum.saturating_add(json_len(s)))
 }
 
 /// The most clause nodes, or what a test set.
@@ -242,6 +293,7 @@ fn has_lone_cr(bytes: &[u8]) -> bool {
 fn diff_lines_of(text: &str, range: &Range<usize>) -> (usize, usize) {
     let bytes = text.as_bytes();
     let line_of = |at: usize| {
+        line_steps(at);
         bytes
             .get(..at)
             .map_or(0, |b| b.iter().filter(|&&c| c == b'\n').count())
@@ -536,6 +588,13 @@ mod tests {
         )
     }
 
+    fn with_byte_cap<T>(bytes: usize, f: impl FnOnce() -> T) -> T {
+        CLAUSE_BYTES.with(|c| c.set(bytes));
+        let out = f();
+        CLAUSE_BYTES.with(|c| c.set(MAX_CLAUSE_BYTES));
+        out
+    }
+
     fn with_caps<T>(nodes: usize, edges: usize, f: impl FnOnce() -> T) -> T {
         CLAUSE_NODES.with(|c| c.set(nodes));
         CLAUSE_EDGES.with(|c| c.set(edges));
@@ -614,6 +673,96 @@ mod tests {
         let m = with_caps(20_000, 3, || build(&s));
         assert_eq!(counts(&m), (1, 2));
         assert!(has(&m, "clause_edges"));
+    }
+
+    /// The bytes of the headings of the clause nodes of a model, as the stage
+    /// counts them.
+    fn heading_total(m: &Model) -> usize {
+        m.nodes
+            .iter()
+            .filter_map(|n| n.clause.as_ref())
+            .map(heading_bytes)
+            .sum()
+    }
+
+    #[test]
+    fn the_real_byte_budget_is_8_mib_and_a_json_byte_count_doubles_a_backslash_and_a_quote() {
+        assert_eq!(MAX_CLAUSE_BYTES, 8 * 1024 * 1024);
+        assert_eq!(json_len("abc"), 3);
+        assert_eq!(json_len("a\\b\"c"), 5 + 2);
+    }
+
+    #[test]
+    fn a_model_under_the_byte_budget_is_unchanged() {
+        let s = governance_clauses();
+        let m = build(&s);
+        let total = heading_total(&m);
+        assert!(total > 0, "the scenario has headings above its clauses");
+        // At exactly the total there is no excess.
+        let at = with_byte_cap(total, || build(&s));
+        assert_eq!(at.to_json(), m.to_json());
+        assert!(!has(&at, "clause_bytes"));
+    }
+
+    #[test]
+    fn past_the_byte_budget_the_stage_stops_and_says_clause_bytes() {
+        let s = governance_clauses();
+        let full = heading_total(&build(&s));
+        for cap in [0, 1, full / 2, full - 1] {
+            let m = with_byte_cap(cap, || build(&s));
+            let (nodes, edges) = counts(&m);
+            assert!(has(&m, "clause_bytes"), "cap {cap}");
+            assert!(!has(&m, "clause_nodes") && !has(&m, "clause_edges"));
+            assert!(nodes < 16, "cap {cap}: {nodes} nodes");
+            assert_eq!(edges, nodes, "each node keeps its one edge, cap {cap}");
+            assert!(heading_total(&m) <= cap, "cap {cap}");
+        }
+    }
+
+    /// A node that has a heading and would pass the budget stops the stage, even
+    /// when a later node has no heading and would fit.
+    #[test]
+    fn the_stage_stops_at_the_first_node_over_the_byte_budget() {
+        let s = governance_clauses();
+        let m = with_byte_cap(1, || build(&s));
+        let costs: Vec<usize> = m
+            .nodes
+            .iter()
+            .filter_map(|n| n.clause.as_ref())
+            .map(heading_bytes)
+            .collect();
+        assert!(costs.iter().all(|&c| c == 0), "{costs:?}");
+    }
+
+    /// Placing clauses on the lines of the diff costs a number of steps in the
+    /// text, not one in the text for each clause: 5,000 paragraphs and 10,000 on
+    /// one side with a lone CR take about twice the steps.
+    #[test]
+    fn placing_the_clauses_of_a_lone_cr_side_is_linear_in_the_text() {
+        fn text(n: usize) -> String {
+            (0..n)
+                .map(|i| format!("paragraph {i:05} of the note\r\r"))
+                .collect()
+        }
+        fn steps(n: usize) -> (u64, usize) {
+            let mut repo = RepoBuilder::new();
+            repo.write("AGENTS.md", b"# Rules\r");
+            let base = repo.commit("base");
+            repo.write("AGENTS.md", text(n).as_bytes());
+            let head = repo.commit("head");
+            let s = Scenario { repo, base, head };
+            LINE_STEPS.with(|c| c.set(0));
+            let m = build(&s);
+            (LINE_STEPS.with(|c| c.get()), counts(&m).0)
+        }
+        let (small, small_nodes) = steps(5_000);
+        let (large, large_nodes) = steps(10_000);
+        assert!(small_nodes >= 5_000 && large_nodes >= 10_000);
+        assert!(small >= 5_000, "the steps are counted: {small}");
+        assert!(
+            large <= small * 2 + 1_000,
+            "{small} steps for 5,000 clauses and {large} for 10,000"
+        );
     }
 
     #[test]
