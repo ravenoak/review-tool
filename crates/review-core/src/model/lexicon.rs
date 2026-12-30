@@ -1,9 +1,21 @@
 //! The lexicon of modal words (M3.3, Task 55; spike C, Q1; ADR 0032).
 //!
-//! RED stub: the table and the constants are in place, `mask` hides nothing and
-//! `find_modals` finds nothing. The tests below fail until the next commits.
+//! `docs/lexicon.md` is the owner's reference for the table and the rules below.
+//!
+//! `mask` blanks the bytes that carry no wording: code spans, link destinations,
+//! bare URLs, inline HTML tags and autolinks. A blank byte is 0x01, so the text
+//! keeps its length and every byte offset stays valid. `find_modals` finds the
+//! modal words of the masked text, as byte ranges into the original.
+//!
+//! Both are linear and never recurse. The mask is one pass: each byte is read
+//! once, a link or tag search continues from where the last one ended, and a
+//! search that ran to the end of the text without a closer is not made again,
+//! since a later opener would only find the same end. `work` counts the steps.
+//! No input makes either function panic: every index is read with `get`.
 
 use std::ops::Range;
+
+use super::sentences::code_span_ranges;
 
 /// Whether a word obliges (`Pos`) or forbids (`Neg`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,9 +186,131 @@ pub(crate) struct Found {
     pub(crate) confidence_milli: u16,
 }
 
-/// A copy of `text` in which the bytes that carry no wording are 0x01.
-pub(crate) fn mask(text: &str, _work: &mut u64) -> Vec<u8> {
-    text.as_bytes().to_vec()
+/// The byte that stands for a masked byte.
+const MASKED: u8 = 0x01;
+
+/// A copy of `text` in which the bytes that carry no wording are 0x01: code
+/// spans, link destinations (from `](` to the matching `)`), bare URLs
+/// (`http://`, `https://`, `ftp://`, to white space) and inline HTML tags and
+/// autolinks (`<` and an ASCII letter, `/`, `!` or `?`, to `>`). An opener with no
+/// closer masks nothing.
+pub(crate) fn mask(text: &str, work: &mut u64) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = bytes.to_vec();
+    if bytes.is_empty() {
+        return out;
+    }
+    let spans = code_span_ranges(bytes, work);
+    let mut span = 0;
+    // A search that ran to the end of the text with no closer is not made again.
+    let mut link_dead = false;
+    let mut tag_dead = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        *work += 1;
+        while spans.get(span).is_some_and(|s| s.end <= i) {
+            span += 1;
+        }
+        if let Some(end) = spans.get(span).filter(|s| s.start <= i).map(|s| s.end) {
+            *work += blank(&mut out, i..end);
+            i = end;
+            continue;
+        }
+        let next = bytes.get(i + 1).copied();
+        let end = match bytes.get(i).copied() {
+            Some(b']') if next == Some(b'(') && !link_dead => {
+                let end = close_paren(bytes, i + 2, work);
+                link_dead = end.is_none();
+                end
+            }
+            Some(b'<')
+                if !tag_dead
+                    && next.is_some_and(|c| {
+                        c.is_ascii_alphabetic() || matches!(c, b'/' | b'!' | b'?')
+                    }) =>
+            {
+                let end = find_gt(bytes, i + 1, work);
+                tag_dead = end.is_none();
+                end
+            }
+            Some(b'h' | b'H' | b'f' | b'F') => url_end(bytes, i, work),
+            _ => None,
+        };
+        match end {
+            Some(end) => {
+                *work += blank(&mut out, i..end);
+                i = end;
+            }
+            None => i += 1,
+        }
+    }
+    out
+}
+
+/// Blank `range` (clamped to `out`). Returns the number of bytes written.
+fn blank(out: &mut [u8], range: Range<usize>) -> u64 {
+    match out.get_mut(range) {
+        Some(zone) => {
+            zone.fill(MASKED);
+            zone.len() as u64
+        }
+        None => 0,
+    }
+}
+
+/// The end (exclusive) of the destination that opens at `from`, the byte after
+/// `](`: the matching `)`, with nesting. `None` when the text ends first.
+fn close_paren(bytes: &[u8], from: usize, work: &mut u64) -> Option<usize> {
+    let mut depth = 1usize;
+    for (k, &c) in bytes.get(from..)?.iter().enumerate() {
+        *work += 1;
+        match c {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(from + k + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The end (exclusive) of the tag whose body starts at `from`: just after the
+/// next `>`. `None` when the text ends first.
+fn find_gt(bytes: &[u8], from: usize, work: &mut u64) -> Option<usize> {
+    let rest = bytes.get(from..)?;
+    match rest.iter().position(|&c| c == b'>') {
+        Some(k) => {
+            *work += k as u64 + 1;
+            Some(from + k + 1)
+        }
+        None => {
+            *work += rest.len() as u64;
+            None
+        }
+    }
+}
+
+/// The end (exclusive) of a bare URL that starts at `at`: the next ASCII white
+/// space, or the end of the text. `None` when no scheme starts at `at`.
+fn url_end(bytes: &[u8], at: usize, work: &mut u64) -> Option<usize> {
+    let rest = bytes.get(at..)?;
+    let scheme = [&b"http://"[..], b"https://", b"ftp://"]
+        .into_iter()
+        .find(|s| {
+            rest.get(..s.len())
+                .is_some_and(|r| r.eq_ignore_ascii_case(s))
+        })?;
+    let body = rest.get(scheme.len()..)?;
+    let k = body
+        .iter()
+        .position(u8::is_ascii_whitespace)
+        .unwrap_or(body.len());
+    *work += k as u64;
+    Some(at + scheme.len() + k)
 }
 
 /// The modal words of `text`, in byte order.
@@ -859,8 +993,8 @@ mod tests {
 
     #[test]
     fn a_code_span_is_masked() {
-        assert_eq!(marks("a `must` b"), "a ####### b");
-        assert_eq!(marks("``a ` b`` c"), "########### c");
+        assert_eq!(marks("a `must` b"), "a ###### b");
+        assert_eq!(marks("``a ` b`` c"), "######### c");
         assert_eq!(marks("`unpaired must"), "`unpaired must");
         assert_eq!(slices("`must` never"), ["never"]);
         assert_eq!(slices("``a ` must`` never"), ["never"]);
@@ -872,7 +1006,7 @@ mod tests {
     #[test]
     fn a_link_destination_is_masked_to_the_matching_bracket() {
         assert_eq!(marks("[t](u) z"), "[t#### z");
-        assert_eq!(marks("[t](a(b)c) z"), "[t######### z");
+        assert_eq!(marks("[t](a(b)c) z"), "[t######## z");
         assert_eq!(slices("[doc](never.md) must"), ["must"]);
         assert_eq!(slices("[doc](a(b)never) must"), ["must"]);
         assert_eq!(slices("[never](x) must"), ["never", "must"]);
@@ -891,7 +1025,7 @@ mod tests {
 
     #[test]
     fn a_bare_url_is_masked_to_white_space() {
-        assert_eq!(marks("see http://a.b/c d"), "see ############# d");
+        assert_eq!(marks("see http://a.b/c d"), "see ############ d");
         assert_eq!(slices("https://x.test/must/never now never"), ["never"]);
         none("http://a.test/must");
         none("ftp://a.test/never");
@@ -926,7 +1060,7 @@ mod tests {
         one("<b never", "never", "lc.never", 800);
         assert_eq!(slices("<a <b never"), ["never"]);
         // After a failed search, a later tag is not searched either.
-        assert_eq!(marks("<a x <b>"), "<a x <b>");
+        assert_eq!(marks("<a x <b"), "<a x <b");
     }
 
     #[test]
@@ -1033,7 +1167,8 @@ mod tests {
     fn a_mebibyte_of_backticks_is_linear() {
         assert_eq!(linear(&"`".repeat(1 << 20)), 0);
         assert_eq!(linear(&"`a".repeat(1 << 19)), 0);
-        assert_eq!(linear(&"` must ".repeat(100_000)), 100_000);
+        // Backticks pair up, so every second `must` is inside a span.
+        assert_eq!(linear(&"` must ".repeat(100_000)), 50_000);
     }
 
     #[test]
