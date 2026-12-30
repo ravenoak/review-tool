@@ -342,6 +342,9 @@ mod groups;
 pub(crate) mod items;
 pub(crate) mod kinds;
 pub(crate) mod language;
+// Consumed by `wording` (Task 56) and the clause stage (Task 57).
+#[allow(dead_code)]
+pub(crate) mod lexicon;
 pub(crate) mod markdown;
 mod moves;
 mod not_analyzed;
