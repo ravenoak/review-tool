@@ -384,6 +384,20 @@ fn digest_of(s: &str) -> [u8; 32] {
     Sha256::digest(s.as_bytes()).into()
 }
 
+/// For a heading that opens a section (an ATX or setext heading outside any
+/// container): the SHA-256 of the normalized text of the heading, without its
+/// `#` marks or underline. It equals the last entry of the `heading_chain` of
+/// every clause under it. `Clause::text_digest` of the same clause is over the
+/// whole heading, marks included, so a change of level moves that and not this
+/// key. `None` for every other clause, and for a range that is not in `text`.
+/// It is not part of the id, and a `Clause` does not hold it: the matcher reads
+/// it from the text it already has (M3.2).
+#[allow(dead_code)] // the matcher of Task 52 reads it
+pub(crate) fn heading_key(text: &str, c: &Clause) -> Option<[u8; 32]> {
+    let _ = (text, c);
+    None
+}
+
 /// The id of a clause: lowercase hex SHA-256 over the domain `cla1`, the path
 /// bytes, the side (`old` or `new`), the heading chain (the digests joined into
 /// one part), the text digest and the occurrence (four bytes, little endian),
@@ -1338,6 +1352,87 @@ mod tests {
             "- a\n  b\n".repeat(15_000),
         ] {
             assert!(assert_linear(&text).clauses.is_ok());
+        }
+    }
+
+    // ---- the key of a heading ----------------------------------------------
+
+    /// `heading_key` of each clause of `text`.
+    fn keys(text: &str) -> Vec<Option<[u8; 32]>> {
+        cut(text)
+            .items
+            .iter()
+            .map(|c| heading_key(text, c))
+            .collect()
+    }
+
+    #[test]
+    fn a_heading_that_opens_a_section_has_the_digest_of_its_text_without_marks() {
+        let some = |s: &str| Some(sha(s));
+        // ATX with a closing sequence, extra spaces, a level jump.
+        assert_eq!(
+            keys("#  Top   title  ##\n\nbody\n\n### Deep\n"),
+            [some("Top title"), None, some("Deep")]
+        );
+        // Setext with `=` and `-`, and a text that begins with `#`.
+        assert_eq!(
+            keys("Setext   one\n===\n\n#hashtag\n---\n\nx\n"),
+            [some("Setext one"), some("#hashtag"), None]
+        );
+        // A two line setext heading is one text.
+        assert_eq!(keys("two\nlines\n===\n"), [some("two lines")]);
+        // An empty heading has the digest of the empty text.
+        assert_eq!(keys("#\n\nx\n"), [some(""), None]);
+    }
+
+    #[test]
+    fn a_heading_in_a_container_has_no_key() {
+        assert_eq!(keys("> # In quote\n"), [None]);
+        assert_eq!(keys("- # In item\n"), [None]);
+        // A heading in a quote does not open a section, and the heading above it
+        // is still the last entry of the chain of what follows.
+        let text = "# A\n\n> ## B\n\ntext\n";
+        let items = cut(text).items;
+        assert_eq!(heading_key(text, &items[0]), Some(sha("A")));
+        assert_eq!(heading_key(text, &items[1]), None);
+        assert_eq!(items[2].heading_chain, [sha("A")]);
+    }
+
+    #[test]
+    fn the_key_of_a_heading_is_the_last_entry_of_the_chain_of_what_is_under_it() {
+        let text = concat!(
+            "# One\n\na\n\n## Two ##\n\nb\n\nThree\n---\n\nc\n\n",
+            "#### Four\n\nd\n\n# One\n\ne\n"
+        );
+        let items = cut(text).items;
+        let mut open: Option<[u8; 32]> = None;
+        let mut headings = 0;
+        for c in &items {
+            if let Some(k) = heading_key(text, c) {
+                open = Some(k);
+                headings += 1;
+                // The chain of a heading holds its ancestors, not itself.
+                assert_ne!(c.heading_chain.last(), Some(&k));
+            } else {
+                assert_eq!(c.heading_chain.last(), open.as_ref());
+            }
+        }
+        assert_eq!(headings, 5);
+        // The key does not depend on the level, and the digest of the clause does.
+        let (a, b) = (one("## Same"), one("### Same"));
+        assert_eq!(heading_key("## Same", &a), heading_key("### Same", &b));
+        assert_ne!(a.text_digest, b.text_digest);
+        assert_eq!(heading_key("## Same", &a), Some(sha("Same")));
+    }
+
+    #[test]
+    fn only_a_heading_that_opens_a_section_has_a_key() {
+        for c in cut(MIXED).items {
+            assert_eq!(
+                heading_key(MIXED, &c).is_some(),
+                c.kind == BlockKind::Heading && c.chain == Chain::NONE,
+                "{c:?}"
+            );
         }
     }
 
