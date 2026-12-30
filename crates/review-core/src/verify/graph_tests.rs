@@ -6624,9 +6624,9 @@ fn a_heading_pair_of_unequal_text_is_section_exact_or_similar_and_not_block_exac
 }
 
 #[test]
-fn ambiguous_is_for_a_block_exact_pair_only() {
+fn ambiguous_is_for_a_block_exact_or_section_exact_pair_only() {
     let f = pairs_fx();
-    let what = "ambiguous, and not block_exact";
+    let what = "ambiguous, and not block_exact or section_exact";
     pair_refused(&f, sim_a(&f.m), |e| matched_of(e).ambiguous = true, what);
     pair_refused(
         &f,
@@ -6642,6 +6642,16 @@ fn ambiguous_is_for_a_block_exact_pair_only() {
         &f,
         rewrap(&f.m),
         |e| matched_of(e).ambiguous = true,
+        "edges",
+    );
+    // So may a `section_exact` pair (F1).
+    pair_recomputed(
+        &f,
+        rewrap(&f.m),
+        |e| {
+            matched_of(e).via = ClauseVia::SectionExact;
+            matched_of(e).ambiguous = true;
+        },
         "edges",
     );
 }

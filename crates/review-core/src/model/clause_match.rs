@@ -19,13 +19,19 @@
 //!      heading key, the kind and text digest of each clause in order, and the
 //!      hashes of the child sections), largest first. The section on the same
 //!      path first, else the one the hash is unique for on both sides. A pair
-//!      claims the whole subtree: the headings and the clauses, in order.
+//!      claims the whole subtree: the headings and the clauses, in order. When
+//!      more than one section of that hash and path waits on either side, the
+//!      order alone pairs them, and every pair of the subtree is `ambiguous`.
 //!   2. `BlockExact`: equal kind and text digest, on the same path in document
-//!      order, then unique on both sides.
+//!      order (`ambiguous` when a path has more than one such clause on either
+//!      side), then unique among the clauses that this same-path pass left: one
+//!      is left on each side, though the text may be elsewhere in the file.
 //!   3. Section correspondence: sections that share exact pairs (at least half of
 //!      the smaller section; on a tie the same path first), then the same path in
-//!      order, then a section with no clauses of its own through its paired
-//!      children (at most 8 rounds). The two roots always correspond. The heading
+//!      order, then two sections not yet paired through their paired children (at
+//!      least half of the smaller number of children of the two, whether or not
+//!      the sections have clauses of their own; at most 8 rounds). The two roots
+//!      always correspond. The heading
 //!      clauses of corresponding sections pair here: `BlockExact` when the text
 //!      is equal, else `BlockSimilar` with the Dice score of the words, whatever
 //!      it is. A heading is never paired by its words alone.
@@ -165,7 +171,8 @@ pub(crate) struct SideInput<'a> {
 /// Which pass made a pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Via {
-    /// The section, with everything in it, is equal on both sides.
+    /// The section, with everything in it, is equal on both sides, except the
+    /// marks of its heading (its level, or setext against ATX style).
     SectionExact,
     /// The kind and the text are equal, or a heading of equal text in a section
     /// that corresponds.
@@ -200,7 +207,10 @@ pub(crate) struct Pair {
     /// The normalized texts are equal (equal `text_digest`).
     pub text_equal: bool,
     pub relation: Relation,
-    /// Paired by order among equal clauses that nothing told apart.
+    /// Paired by order among equal clauses (or equal sections) that nothing
+    /// told apart: the same kind and text digest, on one path, with more than
+    /// one on either side; or the duplicates left over after those passes. It
+    /// is on a `block_exact` pair or a `section_exact` pair.
     pub ambiguous: bool,
 }
 
@@ -568,6 +578,7 @@ fn pair_headings(
     b: usize,
     h: usize,
     via: Option<Via>,
+    ambiguous: bool,
 ) -> Result<(), MatchStop> {
     if !st.free(b, h) {
         return Ok(());
@@ -587,7 +598,7 @@ fn pair_headings(
     } else {
         Via::BlockSimilar
     });
-    st.claim(cx, b, h, via, score, false);
+    st.claim(cx, b, h, via, score, ambiguous);
     Ok(())
 }
 
@@ -600,16 +611,21 @@ fn section_exact(cx: &Cx<'_>, st: &mut State, work: &mut Work) -> Result<(), Mat
     let mut queue: BTreeMap<([u8; 32], u64), VecDeque<usize>> = BTreeMap::new();
     let mut head_count: BTreeMap<[u8; 32], (usize, usize)> = BTreeMap::new();
     let mut base_count: BTreeMap<[u8; 32], usize> = BTreeMap::new();
+    // How many sections of one hash and path wait on the base and the head side:
+    // more than one on either side and only the order tells them apart.
+    let mut by_path: BTreeMap<([u8; 32], u64), (usize, usize)> = BTreeMap::new();
     work.tick(sort_cost(hs.sections.len()) + sort_cost(bs.sections.len()))?;
     for (i, s) in hs.sections.iter().enumerate() {
         if s.size == 0 {
             continue;
         }
         queue.entry((s.hash, s.path)).or_default().push_back(i);
+        by_path.entry((s.hash, s.path)).or_default().1 += 1;
         head_count.entry(s.hash).or_insert((0, i)).0 += 1;
     }
     for s in bs.sections.iter().filter(|s| s.size > 0) {
         *base_count.entry(s.hash).or_default() += 1;
+        by_path.entry((s.hash, s.path)).or_default().0 += 1;
     }
     let mut order: Vec<usize> = (0..bs.sections.len())
         .filter(|&i| bs.sections.get(i).is_some_and(|s| s.size > 0))
@@ -625,11 +641,15 @@ fn section_exact(cx: &Cx<'_>, st: &mut State, work: &mut Work) -> Result<(), Mat
             continue;
         };
         let mut pick = None;
+        let mut several = false;
         if let Some(q) = queue.get_mut(&(sec.hash, sec.path)) {
             while let Some(t) = q.pop_front() {
                 work.tick(1)?;
                 if st.hsec.get(t).copied().unwrap_or(NONE) == NONE {
                     pick = Some(t);
+                    several = by_path
+                        .get(&(sec.hash, sec.path))
+                        .is_some_and(|&(nb, nh)| nb > 1 || nh > 1);
                     break;
                 }
             }
@@ -642,19 +662,21 @@ fn section_exact(cx: &Cx<'_>, st: &mut State, work: &mut Work) -> Result<(), Mat
             pick = Some(t);
         }
         let Some(t) = pick else { continue };
-        claim_subtree(cx, st, work, s, t)?;
+        claim_subtree(cx, st, work, s, t, several)?;
     }
     Ok(())
 }
 
 /// Pair the section `a` and `b`, which have an equal hash, and everything under
 /// them: headings, clauses and child sections, in order. A stack, not recursion.
+/// `ambiguous` is for every pair of the subtree.
 fn claim_subtree(
     cx: &Cx<'_>,
     st: &mut State,
     work: &mut Work,
     a: usize,
     b: usize,
+    ambiguous: bool,
 ) -> Result<(), MatchStop> {
     let (bs, hs) = (&cx.bs, &cx.hs);
     let mut stack = vec![(a, b)];
@@ -670,11 +692,11 @@ fn claim_subtree(
         }
         st.pair_sections(x, y);
         if let (Some(p), Some(q)) = (sx.heading, sy.heading) {
-            pair_headings(cx, st, work, p, q, Some(Via::SectionExact))?;
+            pair_headings(cx, st, work, p, q, Some(Via::SectionExact), ambiguous)?;
         }
         for (&p, &q) in sx.body.iter().zip(&sy.body) {
             if st.free(p, q) && digest_equal(cx, p, q) {
-                st.claim(cx, p, q, Via::SectionExact, 1000, false);
+                st.claim(cx, p, q, Via::SectionExact, 1000, ambiguous);
             }
         }
         stack.extend(sx.children.iter().copied().zip(sy.children.iter().copied()));
@@ -734,9 +756,23 @@ fn exact_blocks(cx: &Cx<'_>, st: &mut State, work: &mut Work) -> Result<Duplicat
         while let (Some(&(pb, x)), Some(&(ph, y))) = (bp.get(i), hp.get(j)) {
             match pb.cmp(&ph) {
                 Ordering::Equal => {
-                    st.claim(cx, x, y, Via::BlockExact, 1000, false);
-                    i += 1;
-                    j += 1;
+                    // The clauses of this path: a run on each side. With more
+                    // than one on either side, nothing tells the pairs apart.
+                    let nb = bp.iter().skip(i).take_while(|p| p.0 == pb).count();
+                    let nh = hp.iter().skip(j).take_while(|p| p.0 == ph).count();
+                    let several = nb > 1 || nh > 1;
+                    let both = nb.min(nh);
+                    let (rb_run, rh_run) = (
+                        bp.get(i..i + nb).unwrap_or_default(),
+                        hp.get(j..j + nh).unwrap_or_default(),
+                    );
+                    for (&(_, x), &(_, y)) in rb_run.iter().zip(rh_run) {
+                        st.claim(cx, x, y, Via::BlockExact, 1000, several);
+                    }
+                    rb.extend(rb_run.iter().skip(both).map(|p| p.1));
+                    rh.extend(rh_run.iter().skip(both).map(|p| p.1));
+                    i += nb;
+                    j += nh;
                 }
                 Ordering::Less => {
                     rb.push(x);
@@ -754,6 +790,8 @@ fn exact_blocks(cx: &Cx<'_>, st: &mut State, work: &mut Work) -> Result<Duplicat
         rh.sort_unstable();
         match (rb.as_slice(), rh.as_slice()) {
             ([], _) | (_, []) => {}
+            // One left on each side: unique among what the same-path pass left,
+            // though the text may be in other places of the file (F5).
             (&[x], &[y]) => st.claim(cx, x, y, Via::BlockExact, 1000, false),
             _ => rem.push((rb, rh)),
         }
@@ -856,7 +894,8 @@ fn sections_correspond(cx: &Cx<'_>, st: &mut State, work: &mut Work) -> Result<(
             st.pair_sections(a, b);
         }
     }
-    // A section with no clauses of its own, through its paired children.
+    // Two sections not yet paired, through their paired children: at least half
+    // of the smaller number of children, whether or not they have clauses.
     for _ in 0..ROUNDS {
         work.tick(st.sec_pairs.len() as u64 + 1)?;
         let mut votes: Votes = BTreeMap::new();
@@ -895,7 +934,7 @@ fn sections_correspond(cx: &Cx<'_>, st: &mut State, work: &mut Work) -> Result<(
             bs.sections.get(a).and_then(|s| s.heading),
             hs.sections.get(b).and_then(|s| s.heading),
         ) {
-            pair_headings(cx, st, work, p, q, None)?;
+            pair_headings(cx, st, work, p, q, None, false)?;
         }
     }
     Ok(())
@@ -1657,8 +1696,8 @@ mod tests {
     fn p1a_two_equal_clauses_against_two_are_ambiguous() {
         assert_eq!(
             flags_of(
-                "# T\n\nSame.\n\nSame.\n",
-                "# T\n\nSame.\n\nSame.\n",
+                "# T\n\nSame.\n\nSame.\n\nZebra yoga.\n",
+                "# T\n\nSame.\n\nSame.\n\nQuartz xenon.\n",
                 "Same."
             ),
             [(true, InPlace), (true, InPlace)]

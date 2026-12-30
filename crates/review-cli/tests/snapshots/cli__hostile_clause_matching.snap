@@ -11,7 +11,7 @@ edges by kind:
   clause_matches: 2892
   in_clause: 5404
 matches by via and relation:
-  block_exact in_place ambiguous=false: 190
+  block_exact in_place ambiguous=true: 190
   block_similar in_place ambiguous=false: 2500
   block_similar reordered ambiguous=false: 200
   section_exact in_place ambiguous=false: 1

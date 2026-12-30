@@ -361,7 +361,9 @@ pub struct Edge {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ClauseVia {
-    /// The section, with everything in it, is equal on both sides.
+    /// The section, with everything in it, is equal on both sides, except the
+    /// marks of its heading: its level, or setext against ATX style. A heading
+    /// pair of that kind has `text_equal` false.
     SectionExact,
     /// The kind and the normalized text are equal.
     BlockExact,
@@ -420,7 +422,9 @@ pub struct ClauseMatch {
     /// `text_digest`). A clause that was only re-wrapped has this true.
     pub text_equal: bool,
     pub relation: ClauseRelation,
-    /// Paired by order among equal clauses that nothing told apart.
+    /// Paired by order among equal clauses (or equal sections) that nothing
+    /// told apart: more than one on either side with the same kind and text, on
+    /// the same section path, or the duplicates left over after that pass.
     pub ambiguous: bool,
 }
 

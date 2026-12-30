@@ -131,7 +131,7 @@ expression: out.stdout_text()
       "type": "object",
       "properties": {
         "ambiguous": {
-          "description": "Paired by order among equal clauses that nothing told apart.",
+          "description": "Paired by order among equal clauses (or equal sections) that nothing\ntold apart: more than one on either side with the same kind and text, on\nthe same section path, or the duplicates left over after that pass.",
           "type": "boolean"
         },
         "relation": {
@@ -184,7 +184,7 @@ expression: out.stdout_text()
       "description": "Which pass of the matcher paired two clauses (M3.2).",
       "oneOf": [
         {
-          "description": "The section, with everything in it, is equal on both sides.",
+          "description": "The section, with everything in it, is equal on both sides, except the\nmarks of its heading: its level, or setext against ATX style. A heading\npair of that kind has `text_equal` false.",
           "type": "string",
           "const": "section_exact"
         },

@@ -1484,7 +1484,7 @@ expression: redact(out.stdout_text())
         "similarity_milli": 1000,
         "text_equal": true,
         "relation": "in_place",
-        "ambiguous": false
+        "ambiguous": true
       }
     },
     {

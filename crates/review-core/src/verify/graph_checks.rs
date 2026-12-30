@@ -786,8 +786,9 @@ fn tick() {
 /// - `block_exact` needs equal text, and `section_exact` too unless the two ends
 ///   are headings (a heading's text has its `#` marks, which the key of a section
 ///   leaves out, so a heading that changed its level is a `section_exact` pair of
-///   unequal text); `ambiguous` is the flag of the duplicates pass, `block_exact`
-///   alone;
+///   unequal text); `ambiguous` is the flag of the passes that pair equal
+///   clauses or equal sections by order, so it needs `block_exact` or
+///   `section_exact`;
 /// - the evidence is the span of the base clause, then the span of the head
 ///   clause, two in all;
 /// - a clause is an end of one match edge at most;
@@ -884,8 +885,8 @@ pub(super) fn check_matches(model: &Model, node_at: &HashMap<&str, usize>) -> Re
             }
             _ => {}
         }
-        if m.ambiguous && m.via != ClauseVia::BlockExact {
-            return Err(bad("ambiguous, and not block_exact"));
+        if m.ambiguous && !matches!(m.via, ClauseVia::BlockExact | ClauseVia::SectionExact) {
+            return Err(bad("ambiguous, and not block_exact or section_exact"));
         }
         if e.evidence_total != 2 {
             return Err(bad("evidence_total is not 2"));
