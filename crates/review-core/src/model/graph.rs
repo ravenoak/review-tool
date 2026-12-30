@@ -220,6 +220,9 @@ pub enum EdgeKind {
     /// A hunk to a clause of a changed governance Markdown file whose lines meet
     /// the hunk's lines on the clause's side (M3.1).
     InClause,
+    /// A head clause to the base clause it is a match of (M3.2). It carries a
+    /// `matched` field, which no other kind has.
+    ClauseMatches,
 }
 
 #[cfg(test)]
@@ -235,13 +238,14 @@ impl EdgeKind {
         EdgeKind::Uses,
         EdgeKind::LikelyCovers,
         EdgeKind::InClause,
+        EdgeKind::ClauseMatches,
     ];
 }
 
 impl EdgeKind {
     /// The rank that orders edges (R68, R77, R82): `moved_from` 0,
     /// `same_edit_as` 1, `deviates_from` 2, `governs` 3, `defines` 4, `uses` 5,
-    /// `likely_covers` 6, `in_clause` 7.
+    /// `likely_covers` 6, `in_clause` 7, `clause_matches` 8.
     pub fn rank(self) -> u8 {
         match self {
             EdgeKind::MovedFrom => 0,
@@ -252,6 +256,7 @@ impl EdgeKind {
             EdgeKind::Uses => 5,
             EdgeKind::LikelyCovers => 6,
             EdgeKind::InClause => 7,
+            EdgeKind::ClauseMatches => 8,
         }
     }
 }
@@ -345,6 +350,78 @@ pub struct Edge {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Scope")]
     pub scope: Option<Scope>,
+    /// How the two clauses of a `clause_matches` edge were paired. Present on
+    /// that kind and on no other (M3.2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ClauseMatch")]
+    pub matched: Option<ClauseMatch>,
+}
+
+/// Which pass of the matcher paired two clauses (M3.2, ADR 0031).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ClauseVia {
+    /// The section, with everything in it, is equal on both sides.
+    SectionExact,
+    /// The kind and the normalized text are equal.
+    BlockExact,
+    /// The same bold lead-in, or the same first cell of a table row.
+    Label,
+    /// The words are alike (Dice score at least 0.5), or a heading in a section
+    /// that corresponds.
+    BlockSimilar,
+}
+
+#[cfg(test)]
+impl ClauseVia {
+    /// Every variant, for the schema tests. `schema::tests` checks the list
+    /// against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[ClauseVia] = &[
+        ClauseVia::SectionExact,
+        ClauseVia::BlockExact,
+        ClauseVia::Label,
+        ClauseVia::BlockSimilar,
+    ];
+}
+
+/// Where a matched clause went (M3.2). A statement about position, not about
+/// meaning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ClauseRelation {
+    InPlace,
+    /// In a section that does not correspond to the one it was in.
+    Moved,
+    /// In the corresponding section, off the longest run that kept its order.
+    Reordered,
+}
+
+#[cfg(test)]
+impl ClauseRelation {
+    /// Every variant, for the schema tests. `schema::tests` checks the list
+    /// against the schema, so a variant added and not listed fails.
+    pub(crate) const ALL: &[ClauseRelation] = &[
+        ClauseRelation::InPlace,
+        ClauseRelation::Moved,
+        ClauseRelation::Reordered,
+    ];
+}
+
+/// How a `clause_matches` edge paired its two clauses (M3.2). It is a statement
+/// about text and position (P3): no field says the two mean the same, or that
+/// one is better.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+pub struct ClauseMatch {
+    pub via: ClauseVia,
+    /// The Dice score of the words of the two clauses in thousandths, 0 to 1000.
+    /// 1000 exactly when `text_equal`.
+    pub similarity_milli: u16,
+    /// The two texts are equal once white space is collapsed (equal
+    /// `text_digest`). A clause that was only re-wrapped has this true.
+    pub text_equal: bool,
+    pub relation: ClauseRelation,
+    /// Paired by order among equal clauses that nothing told apart.
+    pub ambiguous: bool,
 }
 
 /// What the test-links stage checked for one source file, and what it could not
@@ -406,6 +483,8 @@ pub fn provenance_allowed(kind: EdgeKind, provenance: Provenance) -> bool {
         EdgeKind::LikelyCovers => {
             matches!(provenance, Provenance::Approximate | Provenance::Inferred)
         }
+        // RED stub: fails closed.
+        EdgeKind::ClauseMatches => false,
         // The clause is on the lines of the hunk: a fact of the parse (M3.1).
         EdgeKind::MovedFrom | EdgeKind::SameEditAs | EdgeKind::Governs | EdgeKind::InClause => {
             provenance == Provenance::Deterministic
@@ -422,7 +501,9 @@ pub fn provenance_allowed(kind: EdgeKind, provenance: Provenance) -> bool {
 impl Edge {
     /// Builds an edge, or `None` if it would be false by construction: `from`
     /// equals `to`, the provenance is not allowed for the kind, or `scope` is
-    /// present on a kind other than `governs` (or absent on it).
+    /// present on a kind other than `governs` (or absent on it). A
+    /// `clause_matches` edge has a `matched` field and is built with
+    /// `Edge::new_match`, so `new` refuses that kind.
     pub fn new(
         kind: EdgeKind,
         from: String,
@@ -432,10 +513,67 @@ impl Edge {
         evidence_total: usize,
         scope: Option<Scope>,
     ) -> Option<Edge> {
+        Edge::build(
+            kind,
+            from,
+            to,
+            provenance,
+            evidence,
+            evidence_total,
+            scope,
+            None,
+        )
+    }
+
+    /// Builds a `clause_matches` edge from a head clause to a base clause, or
+    /// `None` (M3.2). The evidence is one span of the base clause (old side) and
+    /// one of the head clause (new side).
+    pub fn new_match(
+        from: String,
+        to: String,
+        provenance: Provenance,
+        evidence: Vec<Span>,
+        matched: ClauseMatch,
+    ) -> Option<Edge> {
+        let total = evidence.len();
+        Edge::build(
+            EdgeKind::ClauseMatches,
+            from,
+            to,
+            provenance,
+            evidence,
+            total,
+            None,
+            Some(matched),
+        )
+    }
+
+    /// The one place that decides whether an edge is false by construction.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build(
+        kind: EdgeKind,
+        from: String,
+        to: String,
+        provenance: Provenance,
+        evidence: Vec<Span>,
+        evidence_total: usize,
+        scope: Option<Scope>,
+        matched: Option<ClauseMatch>,
+    ) -> Option<Edge> {
         if from == to
             || !provenance_allowed(kind, provenance)
             || scope.is_some() != (kind == EdgeKind::Governs)
+            || matched.is_some() != (kind == EdgeKind::ClauseMatches)
         {
+            return None;
+        }
+        if let Some(m) = matched {
+            let one_each = matches!(
+                evidence.as_slice(),
+                [a, b] if a.side == SpanSide::Old && b.side == SpanSide::New
+            );
+            // RED stub: fails closed.
+            let _ = (m, one_each);
             return None;
         }
         Some(Edge {
@@ -446,6 +584,7 @@ impl Edge {
             evidence,
             evidence_total,
             scope,
+            matched,
         })
     }
 }
@@ -925,6 +1064,256 @@ mod tests {
                 let fits = (kind == EdgeKind::Governs) == scope.is_some();
                 assert_eq!(built.is_some(), fits, "{kind:?} {scope:?}");
             }
+        }
+    }
+
+    // ---- `clause_matches` (M3.2, Task 53) ---------------------------------------
+
+    fn one_of(side: SpanSide, start: usize) -> Span {
+        Span {
+            file: 0,
+            side,
+            start,
+            len: 1,
+        }
+    }
+
+    /// A match with equal text, or one with a Dice score.
+    fn matched(text_equal: bool) -> ClauseMatch {
+        ClauseMatch {
+            via: if text_equal {
+                ClauseVia::BlockExact
+            } else {
+                ClauseVia::BlockSimilar
+            },
+            similarity_milli: if text_equal { 1000 } else { 640 },
+            text_equal,
+            relation: ClauseRelation::InPlace,
+            ambiguous: false,
+        }
+    }
+
+    fn match_edge(p: Provenance, m: ClauseMatch) -> Option<Edge> {
+        Edge::new_match(
+            "h".repeat(64),
+            "b".repeat(64),
+            p,
+            vec![one_of(SpanSide::Old, 2), one_of(SpanSide::New, 3)],
+            m,
+        )
+    }
+
+    #[test]
+    fn clause_matches_has_rank_8_after_in_clause() {
+        assert_eq!(EdgeKind::InClause.rank(), 7);
+        assert_eq!(EdgeKind::ClauseMatches.rank(), 8);
+        assert!(EdgeKind::InClause < EdgeKind::ClauseMatches);
+        let ranks: Vec<u8> = EdgeKind::ALL.iter().map(|k| k.rank()).collect();
+        assert_eq!(ranks, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            serde_json::to_value(EdgeKind::ClauseMatches).expect("json"),
+            serde_json::json!("clause_matches")
+        );
+    }
+
+    /// R69 for the new kind, written out by hand: a pair with equal text is a
+    /// fact, a pair by words is an approximation, and nothing is inferred.
+    #[test]
+    fn clause_matches_allows_deterministic_and_approximate_and_not_inferred() {
+        for (p, want) in [
+            (Provenance::Deterministic, true),
+            (Provenance::Approximate, true),
+            (Provenance::Inferred, false),
+        ] {
+            assert_eq!(
+                provenance_allowed(EdgeKind::ClauseMatches, p),
+                want,
+                "{p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_match_with_equal_text_is_deterministic_and_one_by_words_is_approximate() {
+        let equal = match_edge(Provenance::Deterministic, matched(true)).expect("equal text");
+        assert_eq!(equal.kind, EdgeKind::ClauseMatches);
+        assert_eq!(equal.provenance, Provenance::Deterministic);
+        assert_eq!(equal.evidence_total, 2);
+        assert_eq!(equal.scope, None);
+        assert_eq!(equal.matched, Some(matched(true)));
+        let fuzzy = match_edge(Provenance::Approximate, matched(false)).expect("by words");
+        assert_eq!(fuzzy.provenance, Provenance::Approximate);
+        assert_eq!(fuzzy.matched, Some(matched(false)));
+    }
+
+    #[test]
+    fn provenance_is_deterministic_if_and_only_if_the_text_is_equal() {
+        // The two that fit (a control: a stub that refuses all would pass below).
+        assert!(match_edge(Provenance::Deterministic, matched(true)).is_some());
+        assert!(match_edge(Provenance::Approximate, matched(false)).is_some());
+        for (p, m) in [
+            (Provenance::Approximate, matched(true)),
+            (Provenance::Deterministic, matched(false)),
+            (Provenance::Inferred, matched(true)),
+            (Provenance::Inferred, matched(false)),
+        ] {
+            assert!(match_edge(p, m).is_none(), "{p:?} {m:?}");
+        }
+    }
+
+    #[test]
+    fn a_score_of_1000_is_text_equal_and_text_equal_is_a_score_of_1000() {
+        let mut m = matched(true);
+        m.similarity_milli = 999;
+        assert!(match_edge(Provenance::Deterministic, m).is_none());
+        let mut m = matched(false);
+        m.similarity_milli = 1000;
+        assert!(match_edge(Provenance::Approximate, m).is_none());
+        let mut m = matched(false);
+        m.similarity_milli = 999;
+        assert!(match_edge(Provenance::Approximate, m).is_some(), "control");
+        m.similarity_milli = 1001;
+        assert!(match_edge(Provenance::Approximate, m).is_none());
+        m.similarity_milli = u16::MAX;
+        assert!(match_edge(Provenance::Approximate, m).is_none());
+    }
+
+    #[test]
+    fn a_match_edge_shows_one_old_span_then_one_new_span() {
+        let (old, new) = (one_of(SpanSide::Old, 2), one_of(SpanSide::New, 3));
+        let m = matched(true);
+        let build = |evidence: Vec<Span>| {
+            Edge::new_match(
+                "h".repeat(64),
+                "b".repeat(64),
+                Provenance::Deterministic,
+                evidence,
+                m,
+            )
+        };
+        assert!(build(vec![old, new]).is_some(), "control");
+        for (what, evidence) in [
+            ("none", vec![]),
+            ("one", vec![old]),
+            ("new first", vec![new, old]),
+            ("two old", vec![old, old]),
+            ("two new", vec![new, new]),
+            ("three", vec![old, new, new]),
+        ] {
+            assert!(build(evidence).is_none(), "{what}");
+        }
+    }
+
+    #[test]
+    fn edge_new_refuses_the_match_kind_and_build_refuses_a_matched_field_elsewhere() {
+        let ev = vec![one_of(SpanSide::Old, 2), one_of(SpanSide::New, 3)];
+        // `new` has no `matched`: a `clause_matches` edge without it is false.
+        for p in PROVENANCES {
+            assert!(
+                Edge::new(
+                    EdgeKind::ClauseMatches,
+                    "a".into(),
+                    "b".into(),
+                    p,
+                    ev.clone(),
+                    2,
+                    None,
+                )
+                .is_none(),
+                "{p:?}"
+            );
+        }
+        // A `matched` field on any other kind is false, whatever its provenance.
+        for kind in EdgeKind::ALL
+            .iter()
+            .copied()
+            .filter(|k| *k != EdgeKind::ClauseMatches)
+        {
+            for p in PROVENANCES {
+                let built = Edge::build(
+                    kind,
+                    "a".into(),
+                    "b".into(),
+                    p,
+                    ev.clone(),
+                    2,
+                    fitting_scope(kind),
+                    Some(matched(p == Provenance::Deterministic)),
+                );
+                assert!(built.is_none(), "{kind:?} {p:?}");
+            }
+        }
+        // `scope` is for `governs` alone, on a match edge too.
+        assert!(
+            Edge::build(
+                EdgeKind::ClauseMatches,
+                "a".into(),
+                "b".into(),
+                Provenance::Deterministic,
+                ev.clone(),
+                2,
+                Some(Scope::Glob),
+                Some(matched(true)),
+            )
+            .is_none()
+        );
+        // An edge from a node to itself.
+        assert!(
+            Edge::new_match(
+                "a".into(),
+                "a".into(),
+                Provenance::Deterministic,
+                ev,
+                matched(true)
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn the_other_kinds_write_no_matched_key_and_a_match_edge_writes_the_fields_in_order() {
+        let plain = edge(EdgeKind::InClause, "a", "b");
+        assert_eq!(plain.matched, None);
+        let json = serde_json::to_string(&plain).expect("json");
+        assert!(!json.contains("matched"), "{json}");
+        let m = match_edge(Provenance::Approximate, matched(false)).expect("a match edge");
+        let json = serde_json::to_string(&m).expect("json");
+        let keys = [
+            "\"kind\":\"clause_matches\"",
+            "\"provenance\":\"approximate\"",
+            "\"evidence\"",
+            "\"matched\":{\"via\":\"block_similar\",\"similarity_milli\":640,\"text_equal\":false,\"relation\":\"in_place\",\"ambiguous\":false}",
+        ];
+        let at: Vec<usize> = keys
+            .iter()
+            .map(|k| json.find(k).unwrap_or_else(|| panic!("no {k} in {json}")))
+            .collect();
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "{json}");
+        assert!(!json.contains("scope"), "{json}");
+    }
+
+    #[test]
+    fn the_new_enums_have_their_json_names() {
+        for (via, name) in [
+            (ClauseVia::SectionExact, "section_exact"),
+            (ClauseVia::BlockExact, "block_exact"),
+            (ClauseVia::Label, "label"),
+            (ClauseVia::BlockSimilar, "block_similar"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(via).expect("json"),
+                serde_json::json!(name)
+            );
+        }
+        for (rel, name) in [
+            (ClauseRelation::InPlace, "in_place"),
+            (ClauseRelation::Moved, "moved"),
+            (ClauseRelation::Reordered, "reordered"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(rel).expect("json"),
+                serde_json::json!(name)
+            );
         }
     }
 
