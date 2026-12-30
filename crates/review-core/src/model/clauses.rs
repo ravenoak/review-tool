@@ -509,6 +509,20 @@ mod tests {
     }
 
     #[test]
+    fn a_second_row_with_text_in_it_is_kept() {
+        // Task 48 lists the delimiter row after the header. If it did not, the
+        // second row would be a row of text, and must stay a clause.
+        let text = "| a |\n| b |\n";
+        let mut doc = forged([0..5, 6..11]);
+        for b in &mut doc.blocks {
+            b.kind = BlockKind::TableRow;
+            b.containers.clear();
+        }
+        let clauses = clauses_of(text, &doc).expect("clauses");
+        assert_eq!(clauses.items.len(), 2);
+    }
+
+    #[test]
     fn a_list_item_is_a_container_with_its_own_text_only() {
         use BlockKind::Paragraph;
         use Container::ListItem;

@@ -619,6 +619,14 @@ mod tests {
     }
 
     #[test]
+    fn sentences_is_the_split_with_all_four_rules_on() {
+        for (name, _, text, want) in cases() {
+            let got: Vec<&str> = sentences(text).into_iter().map(|r| &text[r]).collect();
+            assert_eq!(got, want, "{name}");
+        }
+    }
+
+    #[test]
     fn closing_markup_stays_with_the_sentence_it_ends() {
         let text = "**Lookup structure.** REC: store `range` and slice.";
         assert_eq!(
