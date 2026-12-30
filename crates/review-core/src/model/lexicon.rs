@@ -313,9 +313,166 @@ fn url_end(bytes: &[u8], at: usize, work: &mut u64) -> Option<usize> {
     Some(at + scheme.len() + k)
 }
 
-/// The modal words of `text`, in byte order.
-pub(crate) fn find_modals(_text: &str, _work: &mut u64) -> Vec<Found> {
-    Vec::new()
+/// The id of the entry that needs the month and `MAY NOT` checks.
+const MAY: &str = "caps.may";
+
+/// A byte that is part of a word: a match must not touch one.
+fn is_word(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')
+}
+
+/// A byte allowed in the gap between the two words of a form.
+fn is_gap(c: u8) -> bool {
+    matches!(c, b' ' | b'\n' | b'\r' | b'\t' | b'*' | b'_')
+}
+
+/// The modal words of `text`, in byte order, as ranges into `text`. The words are
+/// read in the masked text (see `mask`). A match is a whole word: no ASCII
+/// letter, digit, `_` or `-` touches it. Of the entries that match at one place
+/// the longest wins, and the earlier one in `ENTRIES` on a tie, so `MUST NOT` is
+/// one match and `MUST` reads as the capital entry. The upper-case tier matches
+/// only its own upper-case text and the other tier ignores ASCII case. `MAY` as a
+/// month, `MAY NOT`, and a modal that is the whole quoted token match nothing.
+pub(crate) fn find_modals(text: &str, work: &mut u64) -> Vec<Found> {
+    let b = mask(text, work);
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        *work += 1;
+        let starts_word = b.get(i).is_some_and(u8::is_ascii_alphabetic)
+            && (i == 0 || !b.get(i - 1).copied().is_some_and(is_word));
+        if !starts_word {
+            i += 1;
+            continue;
+        }
+        *work += ENTRIES.len() as u64;
+        let mut best: Option<(usize, usize)> = None;
+        for (index, e) in ENTRIES.iter().enumerate() {
+            if let Some(end) = match_entry(&b, i, e) {
+                if best.is_none_or(|(_, longest)| end > longest) {
+                    best = Some((index, end));
+                }
+            }
+        }
+        let Some((index, end)) = best else {
+            i += 1;
+            continue;
+        };
+        let Some(e) = ENTRIES.get(index) else {
+            i += 1;
+            continue;
+        };
+        let skipped = (e.id == MAY && (is_month(&b, end, work) || is_may_not(&b, end)))
+            || is_quoted(&b, i, end);
+        if !skipped {
+            let all_caps = b
+                .get(i..end)
+                .is_some_and(|w| !w.iter().any(u8::is_ascii_lowercase));
+            found.push(Found {
+                range: i..end,
+                entry: index,
+                confidence_milli: if all_caps {
+                    e.caps_confidence_milli
+                } else {
+                    e.confidence_milli
+                },
+            });
+        }
+        i = end;
+    }
+    found
+}
+
+/// The end of `e` at `at`, if the whole entry (one word or two) matches there
+/// and no word byte follows.
+fn match_entry(b: &[u8], at: usize, e: &Entry) -> Option<usize> {
+    let mut words = e.text.split(' ');
+    let mut pos = match_word(b, at, words.next()?, e.caps_only)?;
+    if let Some(second) = words.next() {
+        let gap = b
+            .get(pos..)?
+            .iter()
+            .take(4)
+            .take_while(|&&c| is_gap(c))
+            .count();
+        // One to three gap bytes, and the first is not `_`, which is a word byte.
+        if gap == 0 || gap > 3 || b.get(pos) == Some(&b'_') {
+            return None;
+        }
+        pos = match_word(b, pos + gap, second, e.caps_only)?;
+    }
+    if b.get(pos).copied().is_some_and(is_word) {
+        return None;
+    }
+    Some(pos)
+}
+
+/// The end of `word` at `at`. An apostrophe in `word` is an ASCII apostrophe or
+/// U+2019 in the text.
+fn match_word(b: &[u8], at: usize, word: &str, caps_only: bool) -> Option<usize> {
+    let mut pos = at;
+    for &p in word.as_bytes() {
+        if p == b'\'' {
+            if b.get(pos) == Some(&b'\'') {
+                pos += 1;
+            } else if b.get(pos..pos + 3) == Some(&[0xE2, 0x80, 0x99][..]) {
+                pos += 3;
+            } else {
+                return None;
+            }
+            continue;
+        }
+        let c = *b.get(pos)?;
+        if (caps_only && c != p) || !c.eq_ignore_ascii_case(&p) {
+            return None;
+        }
+        pos += 1;
+    }
+    Some(pos)
+}
+
+/// Is the text after `MAY` (which ends at `end`) a year of four digits, or a day
+/// with an ordinal suffix? Then `MAY` is a month.
+fn is_month(b: &[u8], end: usize, work: &mut u64) -> bool {
+    let rest = b.get(end..).unwrap_or_default();
+    let spaces = rest.iter().take_while(|&&c| c == b' ').count();
+    let after = rest.get(spaces..).unwrap_or_default();
+    let digits = after.iter().take_while(|c| c.is_ascii_digit()).count();
+    *work += (spaces + digits) as u64;
+    if digits == 4 {
+        return true;
+    }
+    let suffix = after.get(digits..digits + 2).unwrap_or_default();
+    let ordinal = [&b"st"[..], b"nd", b"rd", b"th"]
+        .iter()
+        .any(|s| suffix.eq_ignore_ascii_case(s));
+    let ends = !after
+        .get(digits + 2)
+        .copied()
+        .is_some_and(|c| c.is_ascii_alphanumeric());
+    digits > 0 && ordinal && ends
+}
+
+/// Is the text after `MAY` (which ends at `end`) a gap and the word `NOT`?
+fn is_may_not(b: &[u8], end: usize) -> bool {
+    let rest = b.get(end..).unwrap_or_default();
+    let gap = rest.iter().take(4).take_while(|&&c| is_gap(c)).count();
+    if gap == 0 || gap > 3 {
+        return false;
+    }
+    let word = rest.get(gap..gap + 3).unwrap_or_default();
+    word.eq_ignore_ascii_case(b"not") && !rest.get(gap + 3).copied().is_some_and(is_word)
+}
+
+/// Is the match at `start..end` the whole quoted token: a quote before, a quote
+/// after? A quote is `"` or, before, U+201C and, after, U+201D.
+fn is_quoted(b: &[u8], start: usize, end: usize) -> bool {
+    const OPEN: [u8; 3] = [0xE2, 0x80, 0x9C];
+    const CLOSE: [u8; 3] = [0xE2, 0x80, 0x9D];
+    let before = b.get(..start).unwrap_or_default();
+    let after = b.get(end..).unwrap_or_default();
+    (before.ends_with(b"\"") || before.ends_with(&OPEN))
+        && (after.starts_with(b"\"") || after.starts_with(&CLOSE))
 }
 
 #[cfg(test)]
