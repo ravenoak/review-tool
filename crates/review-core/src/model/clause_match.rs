@@ -2449,6 +2449,268 @@ mod tests {
         assert!(steps <= 256, "{steps}");
     }
 
+    // ---- found by the mutation table ---------------------------------------
+
+    #[test]
+    fn p1a_the_same_path_beats_the_votes_of_clauses_that_moved() {
+        // `X text.` is in A and in B on both sides, and `Z1` and `Z2` swapped
+        // sections. Each section has one vote for the section it was and one for
+        // the other: the same path decides, and the equal clauses stay where they
+        // were.
+        let base = "# A\n\nX text.\n\nZ1 text.\n\n# B\n\nX text.\n\nZ2 text.\n";
+        let head = "# A\n\nX text.\n\nZ2 text.\n\n# B\n\nX text.\n\nZ1 text.\n";
+        let (b, h, m) = run(base, head);
+        assert_eq!(
+            got(&b, &h, &m),
+            [
+                same("# A", BlockExact, InPlace),
+                same("X text.", BlockExact, InPlace),
+                same("Z2 text.", BlockExact, Moved),
+                same("# B", BlockExact, InPlace),
+                same("X text.", BlockExact, InPlace),
+                same("Z1 text.", BlockExact, Moved),
+            ]
+        );
+        assert!(ix(&m).contains(&(1, 1)) && ix(&m).contains(&(4, 4)));
+    }
+
+    #[test]
+    fn p2a_a_clause_in_its_own_section_is_taken_before_a_better_one_elsewhere() {
+        // The head clause shares 6 of 10 words with the clause in its section
+        // (0.6) and 10 of 10 and 11 with one in another section (0.95). The pass
+        // inside the sections goes first, so it keeps its section.
+        let h1 = words("a", 1..=10);
+        let near = format!("{} {}", words("a", 1..=6), words("b", 1..=4));
+        let far = format!("{h1} x1");
+        let base = format!("# A\n\nAnchor one.\n\n{near}\n\n# C\n\nAnchor two.\n\n{far}\n");
+        let head = format!("# A\n\nAnchor one.\n\n{h1}\n\n# C\n\nAnchor two.\n");
+        assert_eq!(
+            pairs_of(&base, &head),
+            [
+                same("# A", BlockExact, InPlace),
+                same("Anchor one.", BlockExact, InPlace),
+                edit(&near, &h1, BlockSimilar, InPlace, 600),
+                same("# C", BlockExact, InPlace),
+                same("Anchor two.", BlockExact, InPlace),
+            ]
+        );
+    }
+
+    #[test]
+    fn p2b_the_index_finds_the_clause_that_the_window_does_not() {
+        // 30 clauses in two sections that do not correspond, in the opposite
+        // order: the clause at the same rank is far from its partner, and only a
+        // word of its own leads to it.
+        let para = |k: usize, tail: &str| format!("alpha{k} beta{k} gamma{k}{tail}\n\n");
+        let base: String =
+            "# U\n\n".to_string() + &(0..30).map(|k| para(k, "")).collect::<String>();
+        let head: String =
+            "# V\n\n".to_string() + &(0..30).rev().map(|k| para(k, " zeta")).collect::<String>();
+        let (_, _, m) = run(&base, &head);
+        // Head clause `j + 1` is the one for base clause `30 - j`.
+        let want: Vec<(usize, usize)> = (0..30).map(|j| (30 - j, j + 1)).collect();
+        assert_eq!(ix(&m), want);
+        assert!(
+            m.pairs
+                .iter()
+                .all(|p| (p.via, p.relation, p.score_milli) == (BlockSimilar, Moved, 857))
+        );
+    }
+
+    #[test]
+    fn the_last_tie_is_the_lower_head_clause() {
+        // One base clause, two head clauses that are as alike and as far: the
+        // lower head wins.
+        let base = "Qqqq www.\n\nred green blue yellow orange\n";
+        let head = "red green blue yellow pink\n\nZzzz vvv.\n\nred green blue yellow plum\n";
+        assert_eq!(
+            pairs_of(base, head),
+            [edit(
+                "red green blue yellow orange",
+                "red green blue yellow pink",
+                BlockSimilar,
+                InPlace,
+                800
+            )]
+        );
+    }
+
+    #[test]
+    fn select_takes_the_same_section_before_the_nearer_clause_on_equal_scores() {
+        let b = parsed("p\n\nq\n\nr\n");
+        let (bi, hi) = (b.input(), b.input());
+        let mut w = Work::new(1 << 20);
+        let cx = Cx {
+            bs: build(&bi, &mut w).expect("builds"),
+            hs: build(&hi, &mut w).expect("builds"),
+            b: &bi,
+            h: &hi,
+        };
+        let cand = |same_section, distance, base, head| Candidate {
+            score: 800,
+            same_section,
+            distance,
+            base,
+            head,
+        };
+        let mut taken = |cands: Vec<Candidate>| {
+            let mut st = State::new(&cx);
+            select(&cx, &mut st, &mut w, cands).expect("selects");
+            st.pairs
+                .iter()
+                .map(|p| (p.base, p.head))
+                .collect::<Vec<_>>()
+        };
+        // The same section first, though the base clause has the higher index.
+        assert_eq!(
+            taken(vec![cand(false, 1, 0, 1), cand(true, 1, 2, 1)]),
+            [(2, 1)]
+        );
+        // Then the nearer, then the lower base, then the lower head.
+        assert_eq!(
+            taken(vec![cand(true, 2, 0, 1), cand(true, 1, 2, 1)]),
+            [(2, 1)]
+        );
+        assert_eq!(
+            taken(vec![cand(true, 1, 2, 1), cand(true, 1, 0, 1)]),
+            [(0, 1)]
+        );
+        assert_eq!(
+            taken(vec![cand(true, 1, 0, 2), cand(true, 1, 0, 1)]),
+            [(0, 1)]
+        );
+        // A better score first, whatever the rest.
+        let better = Candidate {
+            score: 801,
+            ..cand(false, 2, 2, 2)
+        };
+        assert_eq!(taken(vec![cand(true, 0, 0, 0), better]), [(2, 2), (0, 0)]);
+    }
+
+    #[test]
+    fn a_label_is_found_before_the_similar_clauses() {
+        // The head clause with the lead-in is far from its partner (0.36) and
+        // another head clause is near it (0.8): the label goes first.
+        let base = "Anchor text.\n\n**Lead.** alpha beta gamma delta\n";
+        let head = concat!(
+            "Anchor text.\n\n**Lead.** epsilon zeta eta theta alpha\n\n",
+            "alpha beta gamma delta epsilon\n"
+        );
+        assert_eq!(
+            pairs_of(base, head),
+            [
+                same("Anchor text.", BlockExact, InPlace),
+                edit(
+                    "**Lead.** alpha beta gamma delta",
+                    "**Lead.** epsilon zeta eta theta alpha",
+                    Label,
+                    InPlace,
+                    364
+                ),
+            ]
+        );
+    }
+
+    /// A text of exactly `len` bytes made of 11 short words that both sides
+    /// share, then one long word.
+    fn sized(len: usize) -> String {
+        let short: Vec<String> = (1..=11).map(|i| format!("l{i:02}")).collect();
+        let head = short.join(" ");
+        format!("{head} {}", "z".repeat(len - head.len() - 1))
+    }
+
+    #[test]
+    fn a_lead_in_of_80_bytes_is_a_label_and_one_of_81_is_not() {
+        // The two sides share the lead-in (12 words) and have 36 words each of
+        // their own: 24/96 = 0.25, over 0.15 and under 0.5.
+        let para = |len: usize, tag: char| {
+            format!("**{}** {}", sized(len), words(&tag.to_string(), 1..=36))
+        };
+        let (b, h) = (para(80, 'r'), para(80, 's'));
+        assert_eq!(pairs_of(&b, &h), [edit(&b, &h, Label, InPlace, 250)]);
+        let (b, h) = (para(81, 'r'), para(81, 's'));
+        assert_eq!(pairs_of(&b, &h), no_pairs());
+    }
+
+    #[test]
+    fn a_first_cell_of_60_bytes_is_a_label_and_one_of_61_is_not() {
+        let table = |len: usize, tag: char| {
+            format!(
+                "| Key | Detail |\n|---|---|\n| {} | {} |\n",
+                sized(len),
+                words(&tag.to_string(), 1..=36)
+            )
+        };
+        let row = |len: usize, tag: char| {
+            format!("| {} | {} |", sized(len), words(&tag.to_string(), 1..=36))
+        };
+        assert_eq!(
+            pairs_of(&table(60, 'r'), &table(60, 's')),
+            [
+                same("| Key | Detail |", BlockExact, InPlace),
+                edit(&row(60, 'r'), &row(60, 's'), Label, InPlace, 250),
+            ]
+        );
+        assert_eq!(
+            pairs_of(&table(61, 'r'), &table(61, 's')),
+            [same("| Key | Detail |", BlockExact, InPlace)]
+        );
+    }
+
+    #[test]
+    fn a_lead_in_does_not_pair_with_a_cell_of_the_same_name() {
+        let base = "**Gate** one two three\n";
+        let head = "| Key | Detail |\n|---|---|\n| Gate | one two three |\n";
+        assert_eq!(pairs_of(base, head), no_pairs());
+    }
+
+    #[test]
+    fn sections_correspond_when_they_share_at_least_half_of_the_smaller_one() {
+        // Two of four clauses shared: half, so the sections correspond and the
+        // headings pair (with no word in common).
+        let base = "# A\n\nS1 line.\n\nS2 line.\n\naa1 aa2 aa3\n\nbb1 bb2 bb3\n";
+        let head = "# B\n\nS1 line.\n\nS2 line.\n\ncc1 cc2 cc3\n\ndd1 dd2 dd3\n";
+        assert_eq!(
+            pairs_of(base, head),
+            [
+                edit("# A", "# B", BlockSimilar, InPlace, 0),
+                same("S1 line.", BlockExact, InPlace),
+                same("S2 line.", BlockExact, InPlace),
+            ]
+        );
+        // One of three shared is less than half: the clause is moved between
+        // sections that do not correspond, and the headings do not pair.
+        let base = "# A\n\nS1 line.\n\naa1 aa2 aa3\n\nbb1 bb2 bb3\n";
+        let head = "# B\n\nS1 line.\n\ncc1 cc2 cc3\n\ndd1 dd2 dd3\n";
+        assert_eq!(pairs_of(base, head), [same("S1 line.", BlockExact, Moved)]);
+    }
+
+    #[test]
+    fn the_work_is_linear_on_20000_duplicates_inside_corresponding_sections() {
+        // Half the clauses of each section are unique and shared, so the sections
+        // correspond, and the 9,999 equal ones pair inside them, in order, with a
+        // queue, and not flagged.
+        let _heavy = heavy();
+        let make = |name: char| {
+            let mut s = format!("# {name}\n\n");
+            for i in 0..10_000 {
+                s += &format!("u{i} text\n\n");
+            }
+            s + &"Dup text.\n\n".repeat(9_999)
+        };
+        let (b, h) = (parsed(&make('A')), parsed(&make('B')));
+        let mut w = Work::new(MAX_FILE_PAIR_WORK);
+        let m = match_clauses(&b.input(), &h.input(), &mut w).expect("matches");
+        invariants(&b, &h, &m);
+        assert_eq!(m.pairs.len(), 20_000);
+        assert!(
+            m.pairs
+                .iter()
+                .all(|p| !p.ambiguous && p.relation == InPlace)
+        );
+        assert!(w.used <= bound(20_000), "{}", w.used);
+    }
+
     // ---- many clauses: the work is linear ----------------------------------
 
     /// The bound on work: `C * n * (log2 n + 1)`, for `n` clauses on the larger
