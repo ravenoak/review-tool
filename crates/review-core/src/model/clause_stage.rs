@@ -2687,6 +2687,80 @@ teams must plan
         assert!(wording_on(&m, SpanSide::New)[0].1.is_none());
     }
 
+    /// A head clause that loses its modal word, or gains one, has a class and a
+    /// wording whether or not it has a modal word of its own.
+    #[test]
+    fn a_head_clause_that_has_a_class_has_wording_without_a_modal_of_its_own() {
+        let m = build(&agents_changes(
+            "# Rules\n\nTeams must tag every release.\n",
+            "# Rules\n\nTeams tag every release.\n",
+        ));
+        let (b, h) = (wording_on(&m, SpanSide::Old), wording_on(&m, SpanSide::New));
+        let (bw, hw) = (b[0].1.expect("base"), h[0].1.expect("head"));
+        assert_eq!(bw.modals.len(), 1);
+        assert!(bw.classes.is_empty());
+        assert!(hw.modals.is_empty());
+        assert_eq!(hw.classes, [WordingClass::Removed]);
+        assert_eq!(hw.rules, [WordingRule::Remove]);
+        assert_eq!(hw.confidence_milli, Some(600));
+        let m = build(&agents_changes(
+            "# Rules\n\nTeams tag every release.\n",
+            "# Rules\n\nTeams must tag every release.\n",
+        ));
+        let (b, h) = (wording_on(&m, SpanSide::Old), wording_on(&m, SpanSide::New));
+        assert!(b[0].1.is_none(), "no modal and no class on the base node");
+        let hw = h[0].1.expect("head");
+        assert_eq!(
+            (hw.modals.len(), hw.classes.clone()),
+            (1, vec![WordingClass::Added])
+        );
+        assert_eq!(hw.rules, [WordingRule::Add]);
+    }
+
+    /// A re-wrap inside a code span changes the span's text but not the digest of
+    /// the clause. The pair has equal digests, so it has no class, though the rules
+    /// would read the two spans as different.
+    #[test]
+    fn a_re_wrap_inside_a_code_span_gives_no_class() {
+        let m = build(&agents_changes(
+            "# Rules\n\nRun `foo\nbar` which must pass.\n",
+            "# Rules\n\nRun `foo bar` which must pass.\n",
+        ));
+        for side in [SpanSide::Old, SpanSide::New] {
+            let w = wording_on(&m, side)[0].1.expect("modal words");
+            assert_eq!(w.modals.len(), 1);
+            assert!(w.classes.is_empty() && w.rules.is_empty() && w.signals.is_empty());
+        }
+    }
+
+    /// The offsets of a signal are in the file of its own side: the base clause
+    /// and the head clause start at different bytes here.
+    #[test]
+    fn a_signal_is_at_the_offset_of_its_own_side() {
+        let base = "# Rules\n\nAn intro line.\n\nEvery service must keep a log.\n";
+        let head = "# Rules\n\nEach service must keep a log.\n";
+        let m = build(&agents_changes(base, head));
+        let hw = wording_on(&m, SpanSide::New)[0].1.expect("head wording");
+        assert_eq!(hw.classes, [WordingClass::Rescoped]);
+        let (every, each) = (
+            base.find("Every").expect("every"),
+            head.find("Each").expect("each"),
+        );
+        assert_ne!(every, each);
+        let got: Vec<_> = hw
+            .signals
+            .iter()
+            .map(|x| (x.rule, x.side, x.start, x.len))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (WordingRule::ScopeQuantifier, SpanSide::Old, every, 5),
+                (WordingRule::ScopeQuantifier, SpanSide::New, each, 4),
+            ]
+        );
+    }
+
     /// A pair of clauses with equal digests has no class, and each node keeps its
     /// modal words.
     #[test]
