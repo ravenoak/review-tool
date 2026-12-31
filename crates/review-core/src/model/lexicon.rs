@@ -1125,6 +1125,44 @@ mod tests {
     }
 
     #[test]
+    fn a_prefix_of_tabs_and_marks_after_a_break_is_one_unit() {
+        for text in [
+            "MUST\n\t\t\t\tNOT",
+            "MUST\n \t>\t > \tNOT",
+            "MUST\r\n\t\t\t\t\t\tNOT",
+            "MUST\n>>>>>>>>>>NOT",
+        ] {
+            assert_eq!(ids(text), ["caps.must_not"], "{text:?}");
+        }
+    }
+
+    /// The work of the gap scan, on a text that is masked already, so that only
+    /// `find_modals_in` counts: every byte of a gap is a step.
+    fn gap_work(text: &[u8]) -> u64 {
+        let mut work = 0;
+        let _ = find_modals_in(text, &mut work);
+        work
+    }
+
+    #[test]
+    fn the_gap_scan_counts_each_byte_it_reads() {
+        // One byte more in the gap is one step more, for each kind of unit.
+        assert!(gap_work(b"MUST  NOT") > gap_work(b"MUST NOT"));
+        assert!(gap_work(b"MUST\r\nNOT") > gap_work(b"MUST\nNOT"));
+        assert!(gap_work(b"MUST\n    NOT") > gap_work(b"MUST\n NOT"));
+        assert!(gap_work(b"MUST\n>>>>NOT") > gap_work(b"MUST\n>NOT"));
+        for n in [1000usize, 4000] {
+            let spaces = format!("MUST\n{}NOT", " ".repeat(n));
+            let marks = format!("MUST\n{}NOT", "> ".repeat(n / 2));
+            for text in [spaces, marks] {
+                let w = gap_work(text.as_bytes());
+                let n = n as u64;
+                assert!(n <= w && w <= 4 * n + 64, "work {w} for a gap of {n}");
+            }
+        }
+    }
+
+    #[test]
     fn a_gap_of_two_line_breaks_or_of_four_units_does_not_join() {
         for text in [
             "MUST\n\nNOT",
