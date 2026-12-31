@@ -2,7 +2,7 @@
 
 This file is the reference for the modal words that review-tool reads in a governance document, and for the rules that turn a change of those words into a class. The code is in `crates/review-core/src/model/lexicon.rs`. Tests compare this file with the code, so the two cannot drift. The design is in ADR 0032 and in spike C (`docs/superpowers/spikes/2026-12-27-m3-c-lexicon.md`).
 
-Lexicon version: 1. The hash of the table is in the source as `LEXICON_HASH`. Changing a row, a scope list, a mask rule or a matching rule needs a new version.
+Lexicon version: 2. The hash of the table is in the source as `LEXICON_HASH`. Changing a row, a scope list, a mask rule or a matching rule needs a new version.
 
 ## The table
 
@@ -46,12 +46,12 @@ Force is the order of the scale: mandatory (3) above recommended (2) above permi
 
 ## How a word is matched
 
-- A match is a whole word. No ASCII letter, digit, `_` or `-` may touch it, before or after. So `must-have`, `do-not-use`, `never-ending` and `must_not` match nothing. A letter outside ASCII does not end a word.
+- A match is a whole word. No ASCII letter, digit, `_` or `-` may touch it, before or after. So `must-have`, `do-not-use`, `never-ending` and `must_not` match nothing. A letter outside ASCII does not stop a match, so `must` inside `日本must語` matches. That is a known gap (#181).
 - At one place the longest form wins. `MUST NOT` is one match, not `MUST`. Of two matches of the same length, the capital entry wins.
-- A two-word form (`MUST NOT`, `do not`, `NOT RECOMMENDED`) joins across one to three gap characters: a space, a line break, a tab, `*` or `_`. The first gap character is not `_`. Four gap characters do not join, so `MUST    NOT` is `MUST`. A carriage return and a tab count as gap characters, so a file with CRLF line ends reads the same as one with LF.
+- A two-word form (`MUST NOT`, `do not`, `NOT RECOMMENDED`) joins across a gap of one to three units. A unit is one space, tab, `*` or `_`, or one line break with the prefix of its container that follows it. A line break is `\n`, `\r\n` or a lone `\r`. Its prefix is any run of spaces, tabs and `>`, so a quote marker or the indent of a list item adds no unit. The first byte of the gap is not `_`. A gap has at most one line break: a blank line ends the form. Four units do not join, so `MUST    NOT` and `MUST   \nNOT` are `MUST`, while `MUST\n> NOT`, `MUST\n   NOT` and `MUST  \nNOT` are `MUST NOT`. A file with CRLF line ends reads the same as one with LF. Unicode white space is not a gap (#181).
 - `NEVER` and `ALWAYS` written fully in capitals get confidence 950. `Never`, `never`, `Always` and `always` get the lower value of the table.
 - `MAY` followed after spaces by a four-digit year, or by digits and an ordinal suffix (`st`, `nd`, `rd`, `th`), is a month and matches nothing. `Version 0 MAY use it` is a modal.
-- `MAY NOT` matches nothing at all, neither `MAY` nor `NOT`. RFC 2119 does not define it. The same holds for `MAY not` and for any gap of one to three characters between the two words.
+- `MAY NOT` matches nothing at all, neither `MAY` nor `NOT`. RFC 2119 does not define it. The same holds for `MAY not` and for any gap, as defined above, between the two words, including a line break and its prefix.
 - A modal that is the whole quoted token is a mention and is skipped: `"always"`, `“never”`, `"must not"`. Other quoted text is kept, so `"never run"` is found. Only the double quote and the curly double quotes count.
 
 ## What is masked
@@ -63,7 +63,7 @@ Before the words are read, these bytes are blanked. The text keeps its length, s
 - Bare URLs: `http://`, `https://` and `ftp://`, up to the next white space.
 - Inline HTML tags and autolinks: `<` and an ASCII letter, `/`, `!` or `?`, up to the next `>`.
 
-An opener with no closer masks nothing. Once a search for a closer has run to the end of the text, the scan does not search again, so the work stays linear. Link text is not masked. Table cells are read.
+An opener with no closer masks nothing. Once a search for a closer has run to the end of the text, the scan does not search again, so the work stays linear. For a link destination that is a known gap: the search tracks nested parentheses, so in `](a [x](never.md) b` the first search fails and the later `](never.md)` is not masked (#185). Link text is not masked. Table cells are read.
 
 Clause kinds that are read: heading, paragraph, table row. Code blocks, HTML blocks, link definitions and front matter have no wording.
 
@@ -107,7 +107,7 @@ A rule has two spellings: the id of spike C and the name in the JSON. A class is
 | `G-FLIP` | `flip` | `reversed` | the same count, the same force and a different polarity (`MUST` to `MUST NOT`, `never` to `always`) |
 | `G-SCOPE-COND` | `scope_condition` | `rescoped` | both sides have a modal, no modal rule fired, and the condition words differ |
 | `G-SCOPE-QUANT` | `scope_quantifier` | `rescoped` | the same, and the quantifier words differ |
-| `G-SCOPE-REF` | `scope_reference` | `rescoped` | the same, and a code span on one side is in no code span and not a substring of the other side |
+| `G-SCOPE-REF` | `scope_reference` | `rescoped` | the same, and the text inside a code span on one side is not a substring of the whole text of the other side, in ASCII lower case, with nothing masked (#186) |
 
 ## What a class does not mean
 
