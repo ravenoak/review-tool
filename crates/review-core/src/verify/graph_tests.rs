@@ -4635,6 +4635,7 @@ fn heavy_clause_fields() -> ClauseFields {
         },
         byte_start: 0,
         byte_len: 1,
+        wording: None,
     }
 }
 
@@ -6928,4 +6929,1432 @@ fn the_check_itself_refuses_an_edge_whose_end_or_field_is_missing() {
     let head = node_by_id(&m, &m.edges[at].from.clone());
     m.nodes[head].clause = None;
     say(&m);
+}
+
+// ---- `graph_wording`: the wording of clause nodes (M3.3 Task 58) ----
+//
+// The model is hostile. Each model here is an honest one (`wording_changes`) with
+// one rule forged, and the checks must say `graph_wording` at that node. The
+// structural rules read the model alone (`check_wording`, and the counts that
+// `check_graph` reads before the byte sum); the rules about the bytes of the
+// file (the text of a modal word, its case) read the blob (`check_wording_text`).
+// What the checks cannot know, a class the rules would not give, a modal word
+// that is not there, a wrong confidence, is the recompute's: the last tests show
+// models that pass every rule here and fail it.
+
+use super::graph_checks::{
+    class_of, reset_wording_steps, reset_wording_text_cost, wording_steps, wording_text_cost,
+};
+use crate::model::graph::{Modal, Wording, WordingClass, WordingRule, WordingSignal};
+use crate::model::lexicon::ENTRIES;
+
+const NEW_SIDE: SpanSide = SpanSide::New;
+const OLD_SIDE: SpanSide = SpanSide::Old;
+
+fn wording_fx() -> Fx {
+    fx(review_testkit::wording_changes())
+}
+
+/// The first clause node of `kind` on `side` in the file whose path ends with
+/// `file`.
+fn clause_in(m: &Model, file: &str, side: SpanSide, kind: BlockKind) -> usize {
+    clause_where(m, file, |n, c| {
+        n.path.ends_with(file) && c.side == side && c.block_kind == kind
+    })
+}
+
+fn para(m: &Model, file: &str, side: SpanSide) -> usize {
+    clause_in(m, file, side, BlockKind::Paragraph)
+}
+
+fn words(m: &mut Model, at: usize) -> &mut Wording {
+    cf(&mut m.nodes[at]).wording.as_mut().expect("wording")
+}
+
+fn words_of(m: &Model, at: usize) -> &Wording {
+    m.nodes[at]
+        .clause
+        .as_ref()
+        .and_then(|c| c.wording.as_ref())
+        .expect("wording")
+}
+
+/// The model with the wording of node `at` changed.
+fn forged_wording(f: &Fx, at: usize, change: impl FnOnce(&mut Wording)) -> Model {
+    let mut m = f.m.clone();
+    change(words(&mut m, at));
+    m
+}
+
+/// Asserts that `graph_wording` refuses the model at node `at` with `what`.
+fn wording_says(f: &Fx, m: &Model, at: usize, what: &str) {
+    let got = f.fails(m, "graph_wording");
+    says(got, "graph_wording", &format!("node {at}: {what}"));
+}
+
+/// The wording of node `at`, changed, is refused with `what`.
+fn wording_refused(f: &Fx, at: usize, change: impl FnOnce(&mut Wording), what: &str) {
+    let m = forged_wording(f, at, change);
+    wording_says(f, &m, at, what);
+}
+
+/// The wording of node `at`, changed, passes every check that reads the model
+/// alone and the check of the bytes, and the recompute refuses it in `part`.
+fn wording_recomputed(f: &Fx, at: usize, change: impl FnOnce(&mut Wording), part: &str) {
+    f.recompute_fails(&forged_wording(f, at, change), part);
+}
+
+/// `check_wording` on a model, which reads nothing but the model.
+fn structural(m: &Model) -> Result<(), Error> {
+    super::graph_checks::check_wording(m, &index_of(m))
+}
+
+/// `n` modal words of one byte each, in the range of the clause, two bytes apart.
+fn spread(c: &ClauseFields, n: usize) -> Vec<Modal> {
+    (0..n)
+        .map(|k| Modal {
+            start: c.byte_start + 2 * k,
+            len: 1,
+            entry: "lc.must".to_owned(),
+            confidence_milli: 600,
+        })
+        .collect()
+}
+
+fn a_signal(rule: WordingRule, side: SpanSide, start: usize, len: usize) -> WordingSignal {
+    WordingSignal {
+        rule,
+        side,
+        start,
+        len,
+    }
+}
+
+/// The paragraphs the tests below forge. Each name is the file, then `_new` or
+/// `_old`.
+struct Nodes {
+    weak_new: usize,
+    weak_old: usize,
+    strong_new: usize,
+    both_new: usize,
+    rev_new: usize,
+    cond_new: usize,
+    quant_new: usize,
+    ref_new: usize,
+    added_new: usize,
+    removed_old: usize,
+    code_new: usize,
+    move_from_old: usize,
+    move_to_new: usize,
+    wrapped_new: usize,
+}
+
+fn nodes_of(m: &Model) -> Nodes {
+    Nodes {
+        weak_new: para(m, "0500-weakened.md", NEW_SIDE),
+        weak_old: para(m, "0500-weakened.md", OLD_SIDE),
+        strong_new: para(m, "0501-strengthened.md", NEW_SIDE),
+        both_new: para(m, "0516-both.md", NEW_SIDE),
+        rev_new: para(m, "0502-reversed.md", NEW_SIDE),
+        cond_new: para(m, "0505-condition.md", NEW_SIDE),
+        quant_new: para(m, "0506-quantifier.md", NEW_SIDE),
+        ref_new: para(m, "0517-reference.md", NEW_SIDE),
+        added_new: para(m, "0503-added-rule.md", NEW_SIDE),
+        removed_old: para(m, "0504-removed-rule.md", OLD_SIDE),
+        code_new: clause_in(m, "0515-code.md", NEW_SIDE, BlockKind::CodeBlock),
+        move_from_old: para(m, "0513-from.md", OLD_SIDE),
+        move_to_new: para(m, "0514-to.md", NEW_SIDE),
+        wrapped_new: para(m, "0507-wrapped.md", NEW_SIDE),
+    }
+}
+
+#[test]
+fn the_wording_fixture_has_the_shapes_the_graph_wording_tests_rely_on() {
+    use WordingClass as C;
+    use WordingRule as R;
+    let f = wording_fx();
+    let (m, n) = (&f.m, nodes_of(&f.m));
+    let shape = |at: usize| {
+        let w = words_of(m, at);
+        (
+            w.classes.clone(),
+            w.rules.clone(),
+            w.modals.len(),
+            w.signals.len(),
+        )
+    };
+    assert_eq!(shape(n.weak_new), (vec![C::Weakened], vec![R::Down], 1, 0));
+    assert_eq!(shape(n.weak_old), (vec![], vec![], 1, 0));
+    assert_eq!(
+        shape(n.strong_new),
+        (vec![C::Strengthened], vec![R::Up], 1, 0)
+    );
+    assert_eq!(
+        shape(n.both_new),
+        (
+            vec![C::Strengthened, C::Weakened],
+            vec![R::Up, R::Down],
+            2,
+            0
+        )
+    );
+    assert_eq!(shape(n.rev_new), (vec![C::Reversed], vec![R::Flip], 1, 0));
+    assert_eq!(
+        shape(n.cond_new),
+        (vec![C::Rescoped], vec![R::ScopeCondition], 1, 1)
+    );
+    assert_eq!(
+        shape(n.quant_new),
+        (vec![C::Rescoped], vec![R::ScopeQuantifier], 1, 2)
+    );
+    assert_eq!(
+        shape(n.ref_new),
+        (vec![C::Rescoped], vec![R::ScopeReference], 1, 1)
+    );
+    assert_eq!(shape(n.added_new), (vec![C::Added], vec![R::Add], 1, 0));
+    assert_eq!(
+        shape(n.removed_old),
+        (vec![C::Removed], vec![R::Remove], 1, 0)
+    );
+    // The ends of the pair across two files and of a re-wrap hold their modal
+    // words and no class.
+    for at in [n.move_from_old, n.move_to_new, n.wrapped_new] {
+        assert_eq!(shape(at), (vec![], vec![], 1, 0), "node {at}");
+    }
+    // A code block has no wording.
+    assert!(
+        m.nodes[n.code_new]
+            .clause
+            .as_ref()
+            .unwrap()
+            .wording
+            .is_none()
+    );
+    // The unpaired nodes are `added` and `removed`, the pair ends `modified`.
+    assert_eq!(m.nodes[n.added_new].state, DocState::Added);
+    assert_eq!(m.nodes[n.removed_old].state, DocState::Removed);
+    assert_eq!(m.nodes[n.weak_new].state, DocState::Modified);
+    f.passes(m);
+}
+
+#[test]
+fn an_honest_model_passes_graph_wording_alone_and_with_the_bytes() {
+    let f = wording_fx();
+    structural(&f.m).unwrap_or_else(|e| panic!("check_wording: {e}"));
+    f.passes(&f.m);
+}
+
+#[test]
+fn a_model_with_no_wording_passes_and_costs_no_step() {
+    let f = clauses_fx();
+    reset_wording_steps();
+    structural(&f.m).expect("no wording");
+    assert_eq!(wording_steps(), 0);
+}
+
+// ---- counts first ----
+
+#[test]
+fn more_modals_signals_classes_or_rules_than_the_engine_makes_are_refused_by_their_count() {
+    let f = wording_fx();
+    let n = nodes_of(&f.m);
+    let at = n.both_new;
+    let modal = words_of(&f.m, at).modals[0].clone();
+    let signal = a_signal(WordingRule::ScopeCondition, NEW_SIDE, 0, 1);
+    let rule_total = WordingRule::ALL.len();
+    let class_total = WordingClass::ALL.len();
+    assert_eq!((class_total, rule_total), (6, 12));
+    wording_refused(
+        &f,
+        at,
+        |w| w.modals = vec![modal.clone(); 17],
+        "17 modals, at most 16",
+    );
+    wording_refused(
+        &f,
+        at,
+        |w| w.signals = vec![signal.clone(); 17],
+        "17 signals, at most 16",
+    );
+    wording_refused(
+        &f,
+        at,
+        |w| w.classes = vec![WordingClass::Added; 7],
+        "7 classes, at most 6",
+    );
+    wording_refused(
+        &f,
+        at,
+        |w| w.rules = vec![WordingRule::Add; 13],
+        "13 rules, at most 12",
+    );
+}
+
+#[test]
+fn the_most_the_engine_makes_is_not_refused_by_a_count() {
+    let f = wording_fx();
+    let at = nodes_of(&f.m).both_new;
+    let modal = words_of(&f.m, at).modals[0].clone();
+    let m = forged_wording(&f, at, |w| {
+        w.modals = vec![modal.clone(); 16];
+        w.signals = vec![a_signal(WordingRule::ScopeCondition, NEW_SIDE, 0, 1); 16];
+        w.classes = vec![WordingClass::Added; 6];
+        w.rules = vec![WordingRule::Add; 12];
+    });
+    let got = message(f.independent(&m, &Options::default()));
+    assert!(!got.contains("at most"), "{got}");
+}
+
+#[test]
+fn a_hostile_node_of_100000_modals_is_refused_by_the_count_before_any_loop() {
+    let f = wording_fx();
+    let at = nodes_of(&f.m).both_new;
+    let modal = words_of(&f.m, at).modals[0].clone();
+    let m = forged_wording(&f, at, |w| w.modals = vec![modal.clone(); 100_000]);
+    // The model is over the byte budget too: the count is read first.
+    assert!(
+        m.nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::Clause)
+            .map(node_bytes)
+            .sum::<usize>()
+            > MAX_CLAUSE_BYTES
+    );
+    reset_wording_steps();
+    let got = f.fails(&m, "graph_wording");
+    says(
+        got,
+        "graph_wording",
+        &format!("node {at}: 100000 modals, at most 16"),
+    );
+    assert_eq!(wording_steps(), 0, "no modal was read");
+}
+
+#[test]
+fn the_wording_of_other_nodes_than_the_first_is_counted_too() {
+    // The count is read for every clause node before any is decoded.
+    let f = wording_fx();
+    let m0 = nodes_of(&f.m);
+    let last =
+        f.m.nodes
+            .iter()
+            .rposition(|n| n.clause.as_ref().is_some_and(|c| c.wording.is_some()))
+            .expect("a node with wording");
+    assert!(last > 0);
+    let modal = words_of(&f.m, m0.both_new).modals[0].clone();
+    wording_refused(
+        &f,
+        last,
+        |w| w.modals = vec![modal.clone(); 17],
+        "17 modals, at most 16",
+    );
+}
+
+// ---- the node: its kind and that it holds something ----
+
+#[test]
+fn wording_on_a_block_kind_that_is_not_prose_is_refused() {
+    let f = wording_fx();
+    let n = nodes_of(&f.m);
+    let wording = words_of(&f.m, n.added_new).clone();
+    for kind in BlockKind::ALL {
+        let mut m = f.m.clone();
+        cf(&mut m.nodes[n.added_new]).block_kind = *kind;
+        let prose = matches!(
+            kind,
+            BlockKind::Heading | BlockKind::Paragraph | BlockKind::TableRow
+        );
+        if prose {
+            structural(&m).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        } else {
+            wording_says(&f, &m, n.added_new, "block kind");
+        }
+    }
+    // The code block of the fixture, with the wording of a paragraph.
+    let mut m = f.m.clone();
+    cf(&mut m.nodes[n.code_new]).wording = Some(wording);
+    wording_says(&f, &m, n.code_new, "block kind");
+}
+
+#[test]
+fn a_wording_with_no_modal_and_no_class_is_refused() {
+    let f = wording_fx();
+    let n = nodes_of(&f.m);
+    // `weak_old` holds one modal and no class: take the modal away.
+    wording_refused(
+        &f,
+        n.weak_old,
+        |w| w.modals.clear(),
+        "no modals and no classes",
+    );
+    // With a class and no modal it is the wording of a head clause that lost its
+    // modal words (`remove`), which is honest.
+    let mut m = f.m.clone();
+    let w = words(&mut m, n.weak_new);
+    (w.classes, w.rules) = (vec![WordingClass::Removed], vec![WordingRule::Remove]);
+    w.modals.clear();
+    structural(&m).expect("a class and no modal");
+}
+
+// ---- the modal words ----
+
+#[test]
+fn a_modal_range_that_is_empty_or_leaves_its_clause_is_refused() {
+    let f = wording_fx();
+    let n = nodes_of(&f.m);
+    let at = n.weak_new;
+    let c = f.m.nodes[at].clause.as_ref().unwrap();
+    let (start, end) = (c.byte_start, c.byte_start + c.byte_len);
+    let change = |s: usize, l: usize| {
+        move |w: &mut Wording| {
+            w.modals[0].start = s;
+            w.modals[0].len = l;
+        }
+    };
+    let what = "modal 0: range";
+    wording_refused(&f, at, change(start + 2, 0), what);
+    wording_refused(&f, at, change(start - 1, 6), what);
+    wording_refused(&f, at, change(end - 2, 6), what);
+    wording_refused(&f, at, change(end, 1), what);
+    wording_refused(&f, at, change(usize::MAX, 6), what);
+    wording_refused(&f, at, change(usize::MAX - 2, 6), what);
+    wording_refused(&f, at, change(start, usize::MAX), what);
+    // The first and the last byte of the clause are inside.
+    let mut m = f.m.clone();
+    words(&mut m, at).modals[0].start = start;
+    words(&mut m, at).modals[0].len = 1;
+    structural(&m).expect("the first byte");
+    words(&mut m, at).modals[0].start = end - 1;
+    structural(&m).expect("the last byte");
+    words(&mut m, at).modals[0].start = start;
+    words(&mut m, at).modals[0].len = end - start;
+    structural(&m).expect("the whole clause");
+}
+
+#[test]
+fn a_modal_range_that_wraps_at_the_end_of_the_address_space_is_refused() {
+    // A clause that ends at `usize::MAX` (the stage never makes one) and a modal
+    // whose end wraps: `start + len` must be checked, not saturated.
+    let f = wording_fx();
+    let at = nodes_of(&f.m).weak_new;
+    let mut m = f.m.clone();
+    let c = cf(&mut m.nodes[at]);
+    c.byte_start = usize::MAX - 10;
+    c.byte_len = 10;
+    let w = c.wording.as_mut().expect("wording");
+    w.modals[0].start = usize::MAX - 2;
+    w.modals[0].len = 6;
+    let got = message(structural(&m));
+    assert_eq!(got, format!("graph_wording (node {at}: modal 0: range)"));
+    // The same range with a length that does not wrap is inside.
+    let c = cf(&mut m.nodes[at]);
+    c.wording.as_mut().expect("wording").modals[0].len = 2;
+    structural(&m).expect("a range that ends at the end of the clause");
+}
+
+#[test]
+fn modal_words_are_in_byte_order_and_do_not_overlap() {
+    let f = wording_fx();
+    let at = nodes_of(&f.m).both_new;
+    let what = "modal 1: not after the one before";
+    // Out of order.
+    wording_refused(&f, at, |w| w.modals.reverse(), what);
+    // Equal, and overlapping by one byte.
+    wording_refused(
+        &f,
+        at,
+        |w| {
+            w.modals[1] = Modal {
+                ..w.modals[0].clone()
+            }
+        },
+        what,
+    );
+    wording_refused(
+        &f,
+        at,
+        |w| w.modals[1].start = w.modals[0].start + w.modals[0].len - 1,
+        what,
+    );
+    // Next to each other is not overlapping.
+    let mut m = f.m.clone();
+    let first = words(&mut m, at).modals[0].clone();
+    words(&mut m, at).modals[1].start = first.start + first.len;
+    structural(&m).expect("adjacent words");
+}
+
+#[test]
+fn a_modal_entry_that_is_not_in_the_table_is_refused() {
+    let f = wording_fx();
+    let at = nodes_of(&f.m).weak_new;
+    for entry in [
+        "",
+        "lc.maybe",
+        "EXT.SHOULD",
+        "ext.should ",
+        "caps.must.",
+        "x",
+    ] {
+        wording_refused(
+            &f,
+            at,
+            |w| w.modals[0].entry = entry.to_owned(),
+            "modal 0: entry",
+        );
+    }
+}
+
+#[test]
+fn a_modal_confidence_that_its_entry_does_not_allow_is_refused() {
+    let f = wording_fx();
+    let at = nodes_of(&f.m).weak_new;
+    // `ext.should` has one value, 500.
+    for confidence in [0, 499, 501, 600, 1000, u16::MAX] {
+        wording_refused(
+            &f,
+            at,
+            |w| w.modals[0].confidence_milli = confidence,
+            "modal 0: confidence",
+        );
+    }
+    // Every entry of the table allows its own two values and no other: a value
+    // of another entry is refused.
+    for e in ENTRIES {
+        for ok in [e.confidence_milli, e.caps_confidence_milli] {
+            let m = forged_wording(&f, at, |w| {
+                w.modals[0].entry = e.id.to_owned();
+                w.modals[0].confidence_milli = ok;
+            });
+            structural(&m).unwrap_or_else(|err| panic!("{} {ok}: {err}", e.id));
+        }
+        let other = (0..=1000u16)
+            .find(|v| *v != e.confidence_milli && *v != e.caps_confidence_milli)
+            .expect("a value");
+        let m = forged_wording(&f, at, |w| {
+            w.modals[0].entry = e.id.to_owned();
+            w.modals[0].confidence_milli = other;
+        });
+        let got = message(structural(&m));
+        assert_eq!(
+            got,
+            format!("graph_wording (node {at}: modal 0: confidence)")
+        );
+    }
+}
+
+#[test]
+fn modals_cut_is_true_only_with_exactly_16_modals() {
+    let f = wording_fx();
+    let at = nodes_of(&f.m).both_new;
+    let c = f.m.nodes[at].clause.clone().unwrap();
+    let what = "modals_cut";
+    for n in [0usize, 1, 2, 15] {
+        wording_refused(
+            &f,
+            at,
+            |w| {
+                w.modals = spread(&c, n);
+                w.modals_cut = Some(true);
+            },
+            what,
+        );
+    }
+    // `false` is never written.
+    for n in [0usize, 15, 16] {
+        wording_refused(
+            &f,
+            at,
+            |w| {
+                w.modals = spread(&c, n);
+                w.modals_cut = Some(false);
+            },
+            what,
+        );
+    }
+    // 16 modals, with the flag or without it, pass the model alone.
+    for cut in [Some(true), None] {
+        let m = forged_wording(&f, at, |w| {
+            w.modals = spread(&c, 16);
+            w.modals_cut = cut;
+        });
+        structural(&m).unwrap_or_else(|e| panic!("{cut:?}: {e}"));
+    }
+}
+
+// ---- the classes and the rules ----
+
+#[test]
+fn classes_are_sorted_by_rank_without_repeats() {
+    use WordingClass as C;
+    let f = wording_fx();
+    let at = nodes_of(&f.m).both_new;
+    let what = "classes not sorted";
+    // The same set of classes as the rules give, in the wrong order or twice.
+    wording_refused(
+        &f,
+        at,
+        |w| w.classes = vec![C::Weakened, C::Strengthened],
+        what,
+    );
+    wording_refused(
+        &f,
+        at,
+        |w| w.classes = vec![C::Strengthened, C::Strengthened, C::Weakened],
+        what,
+    );
+    wording_refused(
+        &f,
+        at,
+        |w| w.classes = vec![C::Strengthened, C::Weakened, C::Weakened],
+        what,
+    );
+    // Sorted and without repeats is the honest list.
+    structural(&f.m).expect("honest");
+}
+
+#[test]
+fn rules_are_sorted_by_rank_without_repeats() {
+    use WordingRule as R;
+    let f = wording_fx();
+    let at = nodes_of(&f.m).both_new;
+    let what = "rules not sorted";
+    wording_refused(&f, at, |w| w.rules = vec![R::Down, R::Up], what);
+    wording_refused(&f, at, |w| w.rules = vec![R::Up, R::Up, R::Down], what);
+    wording_refused(&f, at, |w| w.rules = vec![R::Up, R::Down, R::Down], what);
+}
+
+#[test]
+fn the_classes_are_the_classes_of_the_rules() {
+    use WordingClass as C;
+    use WordingRule as R;
+    let f = wording_fx();
+    let at = nodes_of(&f.m).both_new;
+    let what = "classes are not the classes of the rules";
+    wording_refused(&f, at, |w| w.classes = vec![C::Strengthened], what);
+    wording_refused(&f, at, |w| w.classes = vec![C::Weakened], what);
+    wording_refused(
+        &f,
+        at,
+        |w| w.classes = vec![C::Strengthened, C::Weakened, C::Reversed],
+        what,
+    );
+    wording_refused(&f, at, |w| w.rules = vec![R::Up], what);
+    wording_refused(&f, at, |w| w.rules = vec![R::Down], what);
+    wording_refused(&f, at, |w| w.rules = vec![R::Up, R::Down, R::Flip], what);
+    wording_refused(&f, at, |w| w.rules = vec![R::Up, R::Flip], what);
+    wording_refused(&f, at, |w| w.classes = vec![], what);
+    wording_refused(&f, at, |w| w.rules = vec![], what);
+    // Two rules of one class give that class: honest.
+    let mut m = f.m.clone();
+    let w = words(&mut m, at);
+    (w.classes, w.rules) = (vec![C::Strengthened], vec![R::Up, R::UpMax]);
+    structural(&m).expect("two rules, one class");
+}
+
+#[test]
+fn the_class_of_each_rule_is_the_one_the_engine_gives() {
+    use crate::model::wording::Rule;
+    let rules = [
+        Rule::Add,
+        Rule::Remove,
+        Rule::Up,
+        Rule::Down,
+        Rule::UpMax,
+        Rule::DownMax,
+        Rule::AddModal,
+        Rule::RemoveModal,
+        Rule::Flip,
+        Rule::ScopeCondition,
+        Rule::ScopeQuantifier,
+        Rule::ScopeReference,
+    ];
+    assert_eq!(rules.len(), WordingRule::ALL.len());
+    for (rule, wire) in rules.into_iter().zip(WordingRule::ALL) {
+        assert_eq!(WordingRule::from(rule), *wire);
+        assert_eq!(
+            class_of(*wire),
+            WordingClass::from(rule.class()),
+            "{wire:?}"
+        );
+    }
+}
+
+#[test]
+fn the_confidence_is_present_exactly_when_there_is_a_class_and_is_at_most_1000() {
+    let f = wording_fx();
+    let n = nodes_of(&f.m);
+    let what = "confidence_milli";
+    // A class and no confidence.
+    wording_refused(&f, n.weak_new, |w| w.confidence_milli = None, what);
+    // A confidence and no class: a base end holds modals only.
+    wording_refused(&f, n.weak_old, |w| w.confidence_milli = Some(600), what);
+    // Above 1000.
+    wording_refused(&f, n.weak_new, |w| w.confidence_milli = Some(1001), what);
+    wording_refused(
+        &f,
+        n.weak_new,
+        |w| w.confidence_milli = Some(u16::MAX),
+        what,
+    );
+    // Exactly 1000 is a value.
+    let m = forged_wording(&f, n.weak_new, |w| w.confidence_milli = Some(1000));
+    structural(&m).expect("1000");
+    f.independent(&m, &Options::default())
+        .unwrap_or_else(|e| panic!("independent_checks: {e}"));
+}
+
+// ---- the signals ----
+
+#[test]
+fn signals_are_for_the_class_rescoped_alone() {
+    use WordingClass as C;
+    use WordingRule as R;
+    let f = wording_fx();
+    let n = nodes_of(&f.m);
+    let what = "signals, and the classes are not exactly rescoped";
+    // Another class, no class, and `rescoped` among others.
+    let c = f.m.nodes[n.weak_new].clause.clone().unwrap();
+    let inside = c.byte_start + 2;
+    let signal_inside = || vec![a_signal(R::ScopeCondition, NEW_SIDE, inside, 1)];
+    wording_refused(&f, n.weak_new, |w| w.signals = signal_inside(), what);
+    wording_refused(&f, n.weak_old, |w| w.signals = signal_inside(), what);
+    let c = f.m.nodes[n.cond_new].clause.clone().unwrap();
+    let inside = c.byte_start + 2;
+    wording_refused(
+        &f,
+        n.cond_new,
+        |w| {
+            w.classes = vec![C::Rescoped, C::Reversed];
+            w.rules = vec![R::Flip, R::ScopeCondition];
+            w.signals = vec![a_signal(R::ScopeCondition, NEW_SIDE, inside, 1)];
+        },
+        what,
+    );
+    wording_refused(
+        &f,
+        n.cond_new,
+        |w| {
+            w.classes = vec![C::Added, C::Rescoped];
+            w.rules = vec![R::Add, R::ScopeCondition];
+            w.signals = vec![a_signal(R::ScopeCondition, NEW_SIDE, inside, 1)];
+        },
+        what,
+    );
+    // With no class and no signal, nothing is wrong: honest.
+    structural(&f.m).expect("honest");
+}
+
+#[test]
+fn a_signal_is_for_a_scope_rule() {
+    use WordingRule as R;
+    let f = wording_fx();
+    let at = nodes_of(&f.m).cond_new;
+    for rule in WordingRule::ALL {
+        let scope = matches!(
+            rule,
+            R::ScopeCondition | R::ScopeQuantifier | R::ScopeReference
+        );
+        let m = forged_wording(&f, at, |w| w.signals[0].rule = *rule);
+        if scope {
+            structural(&m).unwrap_or_else(|e| panic!("{rule:?}: {e}"));
+        } else {
+            wording_says(&f, &m, at, "signal 0: rule");
+        }
+    }
+}
+
+#[test]
+fn a_signal_of_the_head_is_in_the_head_clause_and_a_signal_of_the_base_in_the_base_clause() {
+    use WordingRule as R;
+    let f = wording_fx();
+    let n = nodes_of(&f.m);
+    let what = "signal 0: range";
+    // The head clause of `0505-condition.md`: [18, 59). Its base clause: [18, 46).
+    let head = f.m.nodes[n.cond_new].clause.clone().unwrap();
+    let (hs, he) = (head.byte_start, head.byte_start + head.byte_len);
+    let sig = |side: SpanSide, start: usize, len: usize| {
+        move |w: &mut Wording| w.signals[0] = a_signal(R::ScopeCondition, side, start, len)
+    };
+    wording_refused(&f, n.cond_new, sig(NEW_SIDE, hs - 1, 2), what);
+    wording_refused(&f, n.cond_new, sig(NEW_SIDE, he - 1, 2), what);
+    wording_refused(&f, n.cond_new, sig(NEW_SIDE, hs + 2, 0), what);
+    wording_refused(&f, n.cond_new, sig(NEW_SIDE, usize::MAX, 2), what);
+    wording_refused(&f, n.cond_new, sig(NEW_SIDE, hs, usize::MAX), what);
+    // On the old side the range is the base clause's: past its end, though inside
+    // the head clause.
+    let base =
+        f.m.nodes
+            .iter()
+            .find_map(|x| {
+                let c = x.clause.as_ref()?;
+                (x.path.ends_with("0505-condition.md") && c.side == OLD_SIDE).then_some(c.clone())
+            })
+            .expect("the base clause");
+    let be = base.byte_start + base.byte_len;
+    assert!(be < he);
+    wording_refused(&f, n.cond_new, sig(OLD_SIDE, be - 1, 2), what);
+    wording_refused(&f, n.cond_new, sig(OLD_SIDE, base.byte_start - 1, 2), what);
+    // The same bytes on the new side are inside the head clause.
+    let m = forged_wording(&f, n.cond_new, sig(NEW_SIDE, be - 1, 2));
+    structural(&m).expect("inside the head clause");
+    // The first and the last byte of each clause are inside.
+    for (side, s, e) in [(NEW_SIDE, hs, he), (OLD_SIDE, base.byte_start, be)] {
+        for (start, len) in [(s, 1), (e - 1, 1), (s, e - s)] {
+            let m = forged_wording(&f, n.cond_new, sig(side, start, len));
+            structural(&m).unwrap_or_else(|err| panic!("{side:?} {start} {len}: {err}"));
+        }
+    }
+    // The other fixtures keep their honest signals of both sides.
+    structural(&f.m).expect("honest");
+}
+
+// ---- the classes of a node that is an end of a match edge, or of none ----
+
+#[test]
+fn the_base_end_of_a_pair_has_no_class() {
+    use WordingClass as C;
+    use WordingRule as R;
+    let f = wording_fx();
+    let n = nodes_of(&f.m);
+    let what = "class on a base clause";
+    // The base clause of an in-place pair, and of the pair across two files.
+    for at in [n.weak_old, n.move_from_old] {
+        for (class, rule) in [
+            (C::Weakened, R::Down),
+            (C::Added, R::Add),
+            (C::Removed, R::Remove),
+            (C::Rescoped, R::ScopeCondition),
+            (C::Reversed, R::Flip),
+        ] {
+            wording_refused(
+                &f,
+                at,
+                |w| {
+                    w.classes = vec![class];
+                    w.rules = vec![rule];
+                    w.confidence_milli = Some(500);
+                },
+                what,
+            );
+        }
+    }
+}
+
+#[test]
+fn a_head_end_of_a_pair_may_carry_any_class() {
+    use WordingClass as C;
+    use WordingRule as R;
+    let f = wording_fx();
+    let n = nodes_of(&f.m);
+    for (class, rule) in [
+        (C::Added, R::Add),
+        (C::Removed, R::Remove),
+        (C::Strengthened, R::UpMax),
+        (C::Weakened, R::DownMax),
+        (C::Reversed, R::Flip),
+    ] {
+        for at in [n.weak_new, n.move_to_new, n.wrapped_new] {
+            let mut m = f.m.clone();
+            let w = words(&mut m, at);
+            w.classes = vec![class];
+            w.rules = vec![rule];
+            w.confidence_milli = Some(500);
+            structural(&m).unwrap_or_else(|e| panic!("{class:?} on node {at}: {e}"));
+        }
+    }
+}
+
+#[test]
+fn a_clause_with_no_partner_has_no_class_but_the_one_of_its_state() {
+    use WordingClass as C;
+    use WordingRule as R;
+    let f = wording_fx();
+    let n = nodes_of(&f.m);
+    let what = "a class of a clause with no partner is not the one of its state";
+    let set = |classes: Vec<C>, rules: Vec<R>| {
+        move |w: &mut Wording| {
+            w.confidence_milli = (!classes.is_empty()).then_some(900);
+            w.classes = classes.clone();
+            w.rules = rules.clone();
+        }
+    };
+    // An added clause: `added` by `add` and no other.
+    for (classes, rules) in [
+        (vec![C::Removed], vec![R::Remove]),
+        (vec![C::Added], vec![R::AddModal]),
+        (vec![C::Strengthened], vec![R::Up]),
+        (vec![C::Weakened], vec![R::Down]),
+        (vec![C::Rescoped], vec![R::ScopeCondition]),
+        (vec![C::Reversed], vec![R::Flip]),
+        (vec![C::Added, C::Removed], vec![R::Add, R::Remove]),
+        (vec![C::Added], vec![R::Add, R::AddModal]),
+    ] {
+        wording_refused(&f, n.added_new, set(classes, rules), what);
+    }
+    // A removed clause: `removed` by `remove` and no other.
+    for (classes, rules) in [
+        (vec![C::Added], vec![R::Add]),
+        (vec![C::Removed], vec![R::RemoveModal]),
+        (vec![C::Weakened], vec![R::Down]),
+        (vec![C::Added, C::Removed], vec![R::Add, R::Remove]),
+    ] {
+        wording_refused(&f, n.removed_old, set(classes, rules), what);
+    }
+    // No class at all, and the class of the state, are honest.
+    for (at, classes, rules) in [
+        (n.added_new, vec![], vec![]),
+        (n.added_new, vec![C::Added], vec![R::Add]),
+        (n.removed_old, vec![], vec![]),
+        (n.removed_old, vec![C::Removed], vec![R::Remove]),
+    ] {
+        let mut m = f.m.clone();
+        set(classes, rules)(words(&mut m, at));
+        structural(&m).unwrap_or_else(|e| panic!("node {at}: {e}"));
+    }
+}
+
+// ---- the bytes of the file ----
+
+/// Two paragraphs each of `Never`, `NEVER`, two words over a line break, an
+/// apostrophe of three bytes, and a modal word after a two-byte letter. Each is
+/// reworded at its end, so each has a pair.
+fn case_fx() -> Fx {
+    let mut repo = RepoBuilder::new();
+    repo.write(
+        "docs/adr/0700-case.md",
+        "# 0700 Case\n\nNever merge on red.\n\nWe NEVER skip the log.\n\nTeams do\nnot ship and don\u{2019}t wait.\n\nZo\u{eb} must wait here.\n".as_bytes(),
+    );
+    let base = repo.commit("base");
+    repo.write(
+        "docs/adr/0700-case.md",
+        "# 0700 Case\n\nNever merge on red today.\n\nWe NEVER skip the log now.\n\nTeams do\nnot ship and don\u{2019}t wait long.\n\nZo\u{eb} must wait there.\n".as_bytes(),
+    );
+    let head = repo.commit("head");
+    fx(Scenario { repo, base, head })
+}
+
+/// The text of `0700-case.md` at the head commit, which the byte ranges of its
+/// nodes are into.
+const CASE_HEAD: &str = "# 0700 Case\n\nNever merge on red today.\n\nWe NEVER skip the log now.\n\nTeams do\nnot ship and don\u{2019}t wait long.\n\nZo\u{eb} must wait there.\n";
+
+/// The head paragraph of `0700-case.md` that starts with `start`.
+fn head_para(f: &Fx, start: &str) -> usize {
+    clause_where(&f.m, start, |_, c| {
+        c.side == NEW_SIDE
+            && c.block_kind == BlockKind::Paragraph
+            && CASE_HEAD
+                .get(c.byte_start..c.byte_start + c.byte_len)
+                .is_some_and(|t| t.starts_with(start))
+    })
+}
+
+#[test]
+fn the_modal_forms_of_the_lexicon_that_are_not_one_plain_word_are_honest() {
+    let f = case_fx();
+    // `Never` 800, `NEVER` 950, `do` and `not` over a line break, `don’t` with
+    // an apostrophe of three bytes, and `must` after a letter of two bytes.
+    let want = [
+        ("Never", "lc.never", 800u16),
+        ("We NEVER", "lc.never", 950),
+        ("Teams do", "lc.do_not", 800),
+        ("Zo\u{eb} must", "lc.must", 600),
+    ];
+    for (start, entry, confidence) in want {
+        let at = head_para(&f, start);
+        let first = &words_of(&f.m, at).modals[0];
+        assert_eq!(
+            (first.entry.as_str(), first.confidence_milli),
+            (entry, confidence),
+            "{start}"
+        );
+    }
+    let teams = head_para(&f, "Teams do");
+    let entries: Vec<&str> = words_of(&f.m, teams)
+        .modals
+        .iter()
+        .map(|m| m.entry.as_str())
+        .collect();
+    assert_eq!(entries, ["lc.do_not", "lc.dont"]);
+    f.passes(&f.m);
+}
+
+#[test]
+fn the_text_at_a_modal_range_is_the_entry_it_names() {
+    let f = case_fx();
+    let at = head_para(&f, "Never");
+    let what = "modal 0: text";
+    // The range moves one byte, in each direction and in its end.
+    wording_refused(&f, at, |w| w.modals[0].start += 1, what);
+    let caps = head_para(&f, "We NEVER");
+    wording_refused(&f, caps, |w| w.modals[0].start -= 1, what);
+    wording_refused(&f, at, |w| w.modals[0].len += 1, what);
+    wording_refused(&f, at, |w| w.modals[0].len -= 1, what);
+    // Another entry of the table, with a confidence that it allows.
+    wording_refused(
+        &f,
+        at,
+        |w| {
+            w.modals[0].entry = "lc.must".to_owned();
+            w.modals[0].confidence_milli = 600;
+        },
+        what,
+    );
+    // An entry of the upper-case tier does not read lower-case text.
+    wording_refused(
+        &f,
+        at,
+        |w| {
+            w.modals[0].entry = "caps.must".to_owned();
+            w.modals[0].confidence_milli = 1000;
+        },
+        what,
+    );
+    // The text of a two-word entry needs both words: `do` alone is not `do not`.
+    let teams = head_para(&f, "Teams do");
+    wording_refused(
+        &f,
+        teams,
+        |w| {
+            w.modals[0].len = 2;
+        },
+        what,
+    );
+}
+
+#[test]
+fn the_text_check_reads_the_wording_fixture_too() {
+    let f = wording_fx();
+    let n = nodes_of(&f.m);
+    let what = "modal 0: text";
+    // `should` read as `must`, and as `shall`, a moved range, a longer range.
+    wording_refused(
+        &f,
+        n.weak_new,
+        |w| {
+            w.modals[0].entry = "lc.must".to_owned();
+            w.modals[0].confidence_milli = 600;
+        },
+        what,
+    );
+    wording_refused(
+        &f,
+        n.weak_new,
+        |w| {
+            w.modals[0].entry = "lc.shall".to_owned();
+            w.modals[0].confidence_milli = 900;
+        },
+        what,
+    );
+    wording_refused(&f, n.weak_new, |w| w.modals[0].start += 1, what);
+    wording_refused(&f, n.weak_new, |w| w.modals[0].len += 1, what);
+    // The second modal of a node is named by its index.
+    wording_refused(&f, n.both_new, |w| w.modals[1].start += 1, "modal 1: text");
+}
+
+#[test]
+fn a_range_that_starts_inside_a_multi_byte_character_is_refused() {
+    let f = case_fx();
+    let at = head_para(&f, "Zo\u{eb}");
+    let c = f.m.nodes[at].clause.clone().unwrap();
+    // `Zoë` is 4 bytes; the second byte of `ë` is a continuation byte.
+    let inside = c.byte_start + 3;
+    wording_refused(
+        &f,
+        at,
+        |w| {
+            w.modals[0].start = inside;
+            w.modals[0].len = 1;
+        },
+        "modal 0: text",
+    );
+}
+
+#[test]
+fn the_confidence_of_a_modal_is_the_one_of_the_case_of_its_text() {
+    let f = case_fx();
+    let what = "modal 0: confidence for the case of its text";
+    // `Never` has a lower-case letter, so 800; 950 is its entry's value for the
+    // capitals, and passes the model alone.
+    let lower = head_para(&f, "Never");
+    let m = forged_wording(&f, lower, |w| w.modals[0].confidence_milli = 950);
+    structural(&m).expect("a value the entry has");
+    wording_says(&f, &m, lower, what);
+    // `NEVER` is all capitals, so 950, and 800 is the other value.
+    let caps = head_para(&f, "We NEVER");
+    let m = forged_wording(&f, caps, |w| w.modals[0].confidence_milli = 800);
+    structural(&m).expect("a value the entry has");
+    wording_says(&f, &m, caps, what);
+}
+
+// ---- what only the recompute knows ----
+
+#[test]
+fn a_class_swapped_for_another_with_its_rules_passes_every_rule_and_fails_the_recompute() {
+    use WordingClass as C;
+    use WordingRule as R;
+    let f = wording_fx();
+    let n = nodes_of(&f.m);
+    // `strengthened` by `up` becomes `weakened` by `down`.
+    wording_recomputed(
+        &f,
+        n.strong_new,
+        |w| {
+            w.classes = vec![C::Weakened];
+            w.rules = vec![R::Down];
+        },
+        "nodes",
+    );
+    // A rule of the same class.
+    wording_recomputed(&f, n.weak_new, |w| w.rules = vec![R::DownMax], "nodes");
+    // A class on a head clause that the rules do not give, with a rule that does.
+    wording_recomputed(
+        &f,
+        n.weak_new,
+        |w| {
+            w.classes = vec![C::Reversed];
+            w.rules = vec![R::Flip];
+        },
+        "nodes",
+    );
+}
+
+#[test]
+fn a_dropped_modal_or_a_changed_confidence_passes_every_rule_and_fails_the_recompute() {
+    let f = wording_fx();
+    let n = nodes_of(&f.m);
+    // The second modal word is gone.
+    wording_recomputed(&f, n.both_new, |w| drop(w.modals.pop()), "nodes");
+    // The first one is gone.
+    wording_recomputed(&f, n.both_new, |w| drop(w.modals.remove(0)), "nodes");
+    // The confidence of the node is not the lowest of its words.
+    wording_recomputed(&f, n.weak_new, |w| w.confidence_milli = Some(600), "nodes");
+    wording_recomputed(&f, n.weak_new, |w| w.confidence_milli = Some(1), "nodes");
+    // A signal that moved one byte, inside its clause.
+    let quant = n.quant_new;
+    wording_recomputed(&f, quant, |w| w.signals[1].start += 1, "nodes");
+}
+
+#[test]
+fn a_modal_word_inside_a_code_span_passes_every_rule_and_fails_the_recompute() {
+    // `must` in a code span is the text of an entry, at a range inside its clause,
+    // and no modal word: the scan masks code spans. Only the recompute knows.
+    let f = wording_fx();
+    let at = para(&f.m, "0508-masked.md", NEW_SIDE);
+    let c = f.m.nodes[at].clause.clone().unwrap();
+    assert!(c.wording.is_none());
+    let head = review_testkit::wording_changes_files()
+        .into_iter()
+        .find(|(path, ..)| path.ends_with("0508-masked.md"))
+        .and_then(|(_, _, head)| head)
+        .expect("the head text");
+    let start = head.find("`must`").expect("a code span") + 1;
+    let mut m = f.m.clone();
+    cf(&mut m.nodes[at]).wording = Some(Wording {
+        classes: vec![],
+        rules: vec![],
+        confidence_milli: None,
+        modals: vec![Modal {
+            start,
+            len: 4,
+            entry: "lc.must".to_owned(),
+            confidence_milli: 600,
+        }],
+        modals_cut: None,
+        signals: vec![],
+    });
+    f.recompute_fails(&m, "nodes");
+}
+
+// ---- the byte budget and the steps ----
+
+#[test]
+fn the_wording_of_the_nodes_counts_to_the_clause_byte_cap_of_the_check() {
+    let f = wording_fx();
+    let at = nodes_of(&f.m).weak_new;
+    let said = |n: usize| {
+        format!("{n} bytes of paths, headings and containers, at most {MAX_CLAUSE_BYTES}")
+    };
+    let total = clause_bytes(&f.m);
+    // The wording is part of the total: without it the total is smaller by 64 and
+    // by 160 for each modal and signal of each node.
+    let mut bare = f.m.clone();
+    let mut extra = 0usize;
+    for node in bare.nodes.iter_mut().filter(|n| n.clause.is_some()) {
+        if let Some(w) = cf(node).wording.take() {
+            extra += 64 + 160 * (w.modals.len() + w.signals.len());
+        }
+    }
+    assert!(extra > 0);
+    assert_eq!(clause_bytes(&bare) + extra, total);
+    // Exactly the budget is not too many; one byte more is.
+    let pad = MAX_CLAUSE_BYTES - (total - json_len(&f.m.nodes[at].path));
+    let mut m = f.m.clone();
+    m.nodes[at].path = "x".repeat(pad);
+    assert_eq!(clause_bytes(&m), MAX_CLAUSE_BYTES);
+    let got = message(f.independent(&m, &Options::default()));
+    assert!(!got.contains("bytes of paths"), "{got}");
+    m.nodes[at].path = "x".repeat(pad + 1);
+    let got = f.fails(&m, "graph_clause");
+    says(got, "graph_clause", &said(MAX_CLAUSE_BYTES + 1));
+    // The wording of one node of 16 modals and 16 signals is the one that tips
+    // it over, and is not counted when it is absent.
+    let mut m = f.m.clone();
+    m.nodes[at].path = "x".repeat(pad - 160);
+    let w = words(&mut m, at);
+    let modal = w.modals[0].clone();
+    w.modals = vec![modal; 2];
+    assert_eq!(clause_bytes(&m), MAX_CLAUSE_BYTES);
+    let got = message(f.independent(&m, &Options::default()));
+    assert!(!got.contains("bytes of paths"), "{got}");
+    words(&mut m, at).signals = vec![a_signal(WordingRule::ScopeCondition, NEW_SIDE, 0, 1); 1];
+    let got = f.fails(&m, "graph_clause");
+    says(got, "graph_clause", &said(MAX_CLAUSE_BYTES + 160));
+}
+
+#[test]
+fn the_steps_of_the_wording_check_are_counted_and_linear_in_the_wording() {
+    let f = wording_fx();
+    reset_wording_steps();
+    structural(&f.m).expect("honest");
+    let matches =
+        f.m.edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::ClauseMatches)
+            .count();
+    let held: usize =
+        f.m.nodes
+            .iter()
+            .filter_map(|n| n.clause.as_ref()?.wording.as_ref())
+            .map(|w| 1 + w.modals.len() + w.signals.len() + w.classes.len() + w.rules.len())
+            .sum();
+    assert!(matches > 0 && held > 0);
+    // One step for each match edge, for each node that has wording and for each
+    // modal, signal, class and rule of it.
+    assert_eq!(wording_steps(), matches + held);
+
+    // A node of the most the engine makes (16 modals, 16 signals, 6 classes, 12
+    // rules, though not an honest one) adds what it holds, and no more.
+    let at = nodes_of(&f.m).both_new;
+    let c = f.m.nodes[at].clause.clone().unwrap();
+    let mut m = f.m.clone();
+    let w = words(&mut m, at);
+    w.modals = spread(&c, 16);
+    w.signals = vec![a_signal(WordingRule::ScopeCondition, NEW_SIDE, c.byte_start, 1); 16];
+    w.classes = WordingClass::ALL.to_vec();
+    w.rules = WordingRule::ALL.to_vec();
+    w.confidence_milli = Some(500);
+    reset_wording_steps();
+    let _ = structural(&m);
+    // The classes are not exactly `rescoped`, so the check stops at the signals,
+    // after the nodes before this one and the modals, classes and rules of it.
+    let before: usize = f.m.nodes[..at]
+        .iter()
+        .filter_map(|n| n.clause.as_ref()?.wording.as_ref())
+        .map(|w| 1 + w.modals.len() + w.signals.len() + w.classes.len() + w.rules.len())
+        .sum();
+    assert_eq!(
+        wording_steps(),
+        matches + before + 1 + 16 + WordingClass::ALL.len() + WordingRule::ALL.len()
+    );
+}
+
+// ---- the work of reading the gap of a modal word (M3.3 review F1, F2) ----------
+//
+// A line break and the prefix of its container are one gap unit, and the prefix
+// is a run of any length, so the verifier reads the gap of each modal word it
+// checks: the bytes read are charged to the scan budget (`MAX_TEXT_SCAN`).
+
+/// A governance file whose one paragraph is `MUST`, a line break, `gap` spaces and
+/// `NOT`. The head adds a word at the end of the paragraph.
+fn gap_fx(gap: usize) -> Fx {
+    let text = |end: &str| {
+        format!(
+            "# 0801 Gap\n\nYou MUST\n{}NOT run it{end}\n",
+            " ".repeat(gap)
+        )
+    };
+    let mut repo = RepoBuilder::new();
+    repo.write("docs/adr/0801-gap.md", text(".").as_bytes());
+    let base = repo.commit("base");
+    repo.write("docs/adr/0801-gap.md", text(" today.").as_bytes());
+    let head = repo.commit("head");
+    fx(Scenario { repo, base, head })
+}
+
+/// A governance file added at the head, whose one paragraph is `MUST`, a line
+/// break, `gap` spaces and `NOT`: one clause node, with no partner.
+fn gap_added_fx(gap: usize) -> Fx {
+    let mut repo = RepoBuilder::new();
+    repo.write("README.md", b"# Notes\n");
+    let base = repo.commit("base");
+    repo.write(
+        "docs/adr/0803-added.md",
+        format!("# 0803 Added\n\nYou MUST\n{}NOT run it.\n", " ".repeat(gap)).as_bytes(),
+    );
+    let head = repo.commit("head");
+    fx(Scenario { repo, base, head })
+}
+
+/// The work that `check_wording_text` charged for `m`, which must pass the check
+/// of the bytes under the default budget.
+fn wording_text_cost_of(f: &Fx, m: &Model) -> usize {
+    let repo = Repo::open(f.s.repo.path()).unwrap();
+    reset_wording_text_cost();
+    graph_checks::check_graph_bytes(&repo, m, &Options::default()).expect("the bytes pass");
+    wording_text_cost()
+}
+
+#[test]
+fn the_gap_of_a_modal_is_charged_to_the_scan_budget_by_the_bytes_it_reads() {
+    // `MUST NOT` with a gap of `n` spaces after a line break is on both sides:
+    // each reads the line break and the `n` spaces, and nothing else.
+    for n in [50_000usize, 100_000, 200_000] {
+        let f = gap_fx(n);
+        f.passes(&f.m);
+        let cost = wording_text_cost_of(&f, &f.m);
+        assert!(
+            2 * n <= cost && cost <= 2 * n + 64,
+            "{cost} for two gaps of {n}"
+        );
+    }
+}
+
+#[test]
+fn a_modal_is_charged_its_gap_and_one_for_the_word() {
+    // `MUST`, a line break and 10 spaces: 11 bytes of gap and 1 for the word.
+    let f = gap_added_fx(10);
+    assert_eq!(wording_text_cost_of(&f, &f.m), 12);
+    let f = gap_added_fx(0);
+    assert_eq!(wording_text_cost_of(&f, &f.m), 2);
+}
+
+#[test]
+fn sixteen_modals_each_followed_by_a_long_gap_cost_no_more_than_the_clause_has_bytes() {
+    // 16 forms of `must not`, each with a gap of 20,000 spaces after a line break.
+    let gap = 20_000usize;
+    let para = |tail: &str| {
+        format!(
+            "{}{tail}\n",
+            format!("must\n{}not ok. ", " ".repeat(gap)).repeat(16)
+        )
+    };
+    let mut repo = RepoBuilder::new();
+    repo.write(
+        "docs/adr/0802-gaps.md",
+        format!("# 0802 Gaps\n\n{}", para("a")).as_bytes(),
+    );
+    let base = repo.commit("base");
+    repo.write(
+        "docs/adr/0802-gaps.md",
+        format!("# 0802 Gaps\n\n{}", para("b")).as_bytes(),
+    );
+    let head = repo.commit("head");
+    let f = fx(Scenario { repo, base, head });
+    f.passes(&f.m);
+    let held: Vec<usize> =
+        f.m.nodes
+            .iter()
+            .filter_map(|n| n.clause.as_ref()?.wording.as_ref().map(|w| w.modals.len()))
+            .collect();
+    assert_eq!(held, [16, 16], "two clauses of 16 modals");
+    let bytes: usize =
+        f.m.nodes
+            .iter()
+            .filter_map(|n| n.clause.as_ref())
+            .map(|c| c.byte_len)
+            .sum();
+    let cost = wording_text_cost_of(&f, &f.m);
+    // Each of the 32 modals reads its gap of 20,001 bytes: 640,032 in all, which
+    // is under the 649,000 or so bytes of the two clauses.
+    assert!(
+        32 * gap <= cost && cost <= 32 * (gap + 16) && cost <= bytes,
+        "{cost} for 32 gaps of {gap} in {bytes} bytes"
+    );
+}
+
+#[test]
+fn a_budget_that_the_gaps_exhaust_gives_graph_wording() {
+    let f = gap_fx(100_000);
+    let cost = wording_text_cost_of(&f, &f.m);
+    assert!(cost > 0, "nothing was charged");
+    {
+        let _caps = Caps::set(usize::MAX, cost);
+        f.independent(&f.m, &Options::default())
+            .expect("exactly the budget");
+    }
+    let _caps = Caps::set(usize::MAX, cost - 1);
+    let got = f.fails(&f.m, "graph_wording");
+    assert!(
+        got.starts_with("graph_wording (node ") && got.ends_with(": modal 0: scan budget)"),
+        "{got}"
+    );
+}
+
+#[test]
+fn many_clause_nodes_over_one_long_gap_are_charged_for_each_and_the_budget_ends_the_flood() {
+    // A hostile model: 400 clause nodes with the same byte range (the checks of
+    // the model alone do not refuse a range that another node has), each over a
+    // gap of 100,000 bytes. Reading each costs its gap, so the cost is that of one
+    // node times the number of nodes, and it stops at the budget: the work does not
+    // grow with the nodes times their range once the budget is spent.
+    let f = gap_added_fx(100_000);
+    let one = wording_text_cost_of(&f, &f.m);
+    assert!((100_000..=100_064).contains(&one), "{one}");
+    let head =
+        f.m.nodes
+            .iter()
+            .position(|n| {
+                n.clause
+                    .as_ref()
+                    .and_then(|c| c.wording.as_ref())
+                    .is_some_and(|w| !w.modals.is_empty())
+            })
+            .unwrap();
+    let own =
+        f.m.edges
+            .iter()
+            .find(|e| e.kind == EdgeKind::InClause && e.to == f.m.nodes[head].id)
+            .expect("the edge of the clause")
+            .clone();
+    let mut m = f.m.clone();
+    // Every clone has its own id, an edge and the byte range of the original.
+    for k in 0..400 {
+        let id = format!("{:064x}", k + 1);
+        m.nodes.push(Node {
+            id: id.clone(),
+            ..m.nodes[head].clone()
+        });
+        m.edges.push(
+            Edge::new(
+                EdgeKind::InClause,
+                own.from.clone(),
+                id,
+                Provenance::Deterministic,
+                own.evidence.clone(),
+                own.evidence_total,
+                None,
+            )
+            .expect("an edge"),
+        );
+    }
+    let m = sorted(m);
+    f.independent(&m, &Options::default())
+        .expect("no check of the model alone refuses an overlap: the recompute does");
+    // The honest node and its 400 clones, each over the same 100,000 bytes.
+    let all = wording_text_cost_of(&f, &m);
+    assert_eq!(all, 401 * one, "{all} for 401 nodes of {one}");
+    let budget = 10 * one + one / 2;
+    let _caps = Caps::set(usize::MAX, budget);
+    let got = f.fails(&m, "graph_wording");
+    assert!(got.ends_with("scan budget)"), "{got}");
+    // One run of the check of the bytes charges the budget and no more: ten nodes
+    // and a half, not the 401 nodes of the model.
+    let repo = Repo::open(f.s.repo.path()).unwrap();
+    reset_wording_text_cost();
+    graph_checks::check_graph_bytes(&repo, &m, &Options::default()).expect_err("over the budget");
+    assert_eq!(
+        wording_text_cost(),
+        10 * one,
+        "ten nodes of {one} fit {budget}"
+    );
 }

@@ -152,11 +152,13 @@ fn mask(text: &str, rules: Rules, work: &mut u64) -> String {
     String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
 }
 
-/// A code span is a run of backticks and the next run of the same length: the
-/// bytes between them and the two runs are masked. A run that has no partner is
-/// text. Each run looks up its partner in a table made in one pass from the end,
-/// so a text of many unmatched runs does not take a scan to the end for each.
-fn mask_code(bytes: &[u8], out: &mut [u8], work: &mut u64) {
+/// The code spans of `bytes` as byte ranges, in order and without overlap. A code
+/// span is a run of backticks and the next run of the same length: each range
+/// covers the first run, the bytes between and the second run. A run that has no
+/// partner is text. Each run looks up its partner in a table made in one pass
+/// from the end, so a text of many unmatched runs does not take a scan to the end
+/// for each. `work` counts the steps after the first pass (a few per run).
+pub(crate) fn code_span_ranges(bytes: &[u8], work: &mut u64) -> Vec<Range<usize>> {
     let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
@@ -178,6 +180,7 @@ fn mask_code(bytes: &[u8], out: &mut [u8], work: &mut u64) {
         partner[r] = next_of_len.insert(len, r);
     }
     *work += runs.len() as u64;
+    let mut spans = Vec::new();
     let mut r = 0;
     while let Some(&(from, _)) = runs.get(r) {
         *work += 1;
@@ -188,17 +191,26 @@ fn mask_code(bytes: &[u8], out: &mut [u8], work: &mut u64) {
             .and_then(|j| runs.get(j).map(|&(s, l)| (j, s + l)))
         {
             Some((j, to)) => {
-                if let Some(span) = out.get_mut(from..to) {
-                    *work += span.len() as u64;
-                    for b in span {
-                        if *b != b' ' {
-                            *b = b'X';
-                        }
-                    }
-                }
+                spans.push(from..to);
                 r = j + 1;
             }
             None => r += 1,
+        }
+    }
+    spans
+}
+
+/// Mask every code span (see `code_span_ranges`) in `out`: each byte but a space
+/// becomes `X`.
+fn mask_code(bytes: &[u8], out: &mut [u8], work: &mut u64) {
+    for span in code_span_ranges(bytes, work) {
+        if let Some(span) = out.get_mut(span) {
+            *work += span.len() as u64;
+            for b in span {
+                if *b != b' ' {
+                    *b = b'X';
+                }
+            }
         }
     }
 }
@@ -280,6 +292,46 @@ mod tests {
             .into_iter()
             .map(|r| text.get(r).expect("a range of the text"))
             .collect()
+    }
+
+    fn spans(text: &str) -> (Vec<Range<usize>>, u64) {
+        let mut work = 0;
+        let r = code_span_ranges(text.as_bytes(), &mut work);
+        (r, work)
+    }
+
+    #[test]
+    fn code_span_ranges_pairs_runs_of_equal_length() {
+        assert_eq!(spans("a `b` c").0, vec![2..5]);
+        assert_eq!(spans("`a` `b`").0, vec![0..3, 4..7]);
+        assert_eq!(spans("x ``a`b`` y").0, vec![2..9]);
+        assert_eq!(spans("`a``b`").0, vec![0..6]);
+    }
+
+    #[test]
+    fn code_span_ranges_skips_a_run_with_no_partner() {
+        assert!(spans("no code").0.is_empty());
+        assert!(spans("one ` only").0.is_empty());
+        assert!(spans("`a`` b").0.is_empty());
+        assert!(spans("").0.is_empty());
+        // The unpaired run does not hide the pair after it.
+        assert_eq!(spans("`` x `a` y").0, vec![5..8]);
+    }
+
+    #[test]
+    fn code_span_ranges_counts_its_steps() {
+        // Two runs: one step each for the first table, the partner table, and
+        // one for the single pair visited.
+        assert_eq!(spans("`a`").1, 5);
+        assert_eq!(spans("plain").1, 0);
+    }
+
+    #[test]
+    fn code_span_ranges_is_linear_on_hostile_input() {
+        for text in ["`".repeat(1 << 20), "`a".repeat(1 << 19)] {
+            let (_, work) = spans(&text);
+            assert!(work <= 4 * text.len() as u64, "work {work}");
+        }
     }
 
     /// What the plain UAX #29 split gives, trimmed.

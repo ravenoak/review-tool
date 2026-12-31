@@ -209,6 +209,33 @@ fn clause_matches_output_is_identical_across_two_processes() {
     assert!(one.stdout_text().contains("\"kind\": \"clause_matches\""));
 }
 
+/// M3.3, I5: the wording of the clauses (modal words, classes, rules, signals) is
+/// the same bytes in two processes and in two builds of the same history, and the
+/// hostile scenario too. Each process seeds its `HashMap`s differently, so an
+/// order that reached the output would show here.
+#[test]
+fn wording_output_is_identical_across_two_processes() {
+    let s = review_testkit::wording_changes();
+    let first = run(&cmd_args("model", &s, &[]));
+    let second = run(&cmd_args("model", &s, &[]));
+    assert_eq!(first.code, Some(0), "{}", first.stderr_text());
+    assert_eq!(first.stdout, second.stdout, "two runs differ");
+    let text = first.stdout_text();
+    assert!(text.matches("\"wording\":").count() >= 20);
+    assert!(text.contains("\"classes\": [\n"));
+    let other = review_testkit::wording_changes();
+    assert_ne!(s.repo.path(), other.repo.path());
+    let third = run(&cmd_args("model", &other, &[]));
+    assert_eq!(first.stdout, third.stdout, "the model depends on the path");
+
+    let h = review_testkit::hostile_wording();
+    let one = run(&cmd_args("model", &h, &[]));
+    let two = run(&cmd_args("model", &h, &[]));
+    assert_eq!(one.code, Some(0), "{}", one.stderr_text());
+    assert_eq!(one.stdout, two.stdout, "the hostile model differs");
+    assert!(one.stdout_text().contains("\"modals_cut\": true"));
+}
+
 /// What the hostile scenario's model holds, in a form a snapshot can show: the
 /// counts of its nodes and edges, the states, the files with a reason and what
 /// `graph.incomplete` says. The model itself is megabytes.
@@ -292,6 +319,60 @@ fn hostile_clause_matching_summary_snapshot() {
     );
 }
 
+/// What the wording of the hostile scenario holds, for a snapshot: the counts of
+/// the clause nodes by file, state and wording (the classes, or `modals` when
+/// there is no class, or `none`), then what `hostile_summary` shows.
+fn wording_summary(json: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(json).expect("the model is JSON");
+    let mut seen: std::collections::BTreeMap<String, usize> = Default::default();
+    for n in v["nodes"].as_array().expect("nodes") {
+        if n["kind"] != "clause" {
+            continue;
+        }
+        let w = &n["wording"];
+        let what = if w.is_null() {
+            "none".to_owned()
+        } else {
+            let classes: Vec<&str> = w["classes"]
+                .as_array()
+                .expect("classes")
+                .iter()
+                .filter_map(|c| c.as_str())
+                .collect();
+            let cut = if w["modals_cut"] == true { " cut" } else { "" };
+            format!(
+                "classes=[{}] modals={}{cut} signals={}",
+                classes.join(","),
+                w["modals"].as_array().expect("modals").len(),
+                w["signals"].as_array().expect("signals").len()
+            )
+        };
+        let path = n["path"].as_str().unwrap_or("");
+        let path = if path.len() > 40 { "<long path>" } else { path };
+        *seen
+            .entry(format!(
+                "{path} {} {}: {what}",
+                n["side"].as_str().unwrap_or(""),
+                n["state"].as_str().unwrap_or("")
+            ))
+            .or_default() += 1;
+    }
+    let mut out = String::from("clause nodes by file, side, state and wording:\n");
+    for (k, n) in seen {
+        out.push_str(&format!("  {k}: {n}\n"));
+    }
+    out.push_str(&hostile_summary(json));
+    out
+}
+
+#[test]
+fn hostile_wording_summary_snapshot() {
+    let out = run(&cmd_args("model", &review_testkit::hostile_wording(), &[]));
+    assert_eq!(out.code, Some(0), "{}", out.stderr_text());
+    assert_terminal_safe("hostile_wording", &out.stdout);
+    insta::assert_snapshot!("hostile_wording", wording_summary(out.stdout_text()));
+}
+
 #[test]
 fn model_json_ends_with_single_newline() {
     let out = run(&cmd_args("model", &rename_edit(), &[]));
@@ -372,6 +453,7 @@ fn model_snapshots() {
         ("governance_clauses", review_testkit::governance_clauses()),
         ("hostile_markdown", review_testkit::hostile_markdown()),
         ("clause_matches", review_testkit::clause_matches()),
+        ("wording_changes", review_testkit::wording_changes()),
     ] {
         let out = run(&cmd_args("model", &scenario, &[]));
         assert_eq!(out.code, Some(0), "{name}: {}", out.stderr_text());

@@ -32,6 +32,7 @@ mod symbols;
 mod test_links;
 mod unchanged;
 mod uses;
+mod wording;
 
 pub use changes::*;
 pub use clause_matches::*;
@@ -51,6 +52,7 @@ pub use symbols::*;
 pub use test_links::*;
 pub use unchanged::*;
 pub use uses::*;
+pub use wording::*;
 
 /// Path and bytes at `head` in `sha256`, `reftable`, `annotated_tag` and the
 /// other two-commit scenarios.

@@ -422,6 +422,38 @@ expression: out.stdout_text()
         "rust"
       ]
     },
+    "Modal": {
+      "description": "A modal word of a clause (M3.3): where it is and which entry of the lexicon\nit is. It holds no text of the file.",
+      "type": "object",
+      "properties": {
+        "confidence_milli": {
+          "description": "How sure the lexicon is that the word is a modal word, in thousandths.",
+          "type": "integer",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "entry": {
+          "description": "The id of the lexicon entry, such as `caps.must` or `lc.never`. The\nverifier checks it against the table of the lexicon.",
+          "type": "string"
+        },
+        "len": {
+          "description": "The length of the word in bytes.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "start": {
+          "description": "The byte offset of the word in the file on the side of the node.",
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "start",
+        "len",
+        "entry",
+        "confidence_milli"
+      ]
+    },
     "ModelFile": {
       "description": "One changed file. Paths are `escape_text` of the raw bytes, so the JSON is\nvalid text whatever the name holds. The `_bytes_hex` fields carry the exact\nbytes (lowercase hex), for tools that must open the file or compare raw\nnames: the escaped form is for people.",
       "type": "object",
@@ -667,6 +699,10 @@ expression: out.stdout_text()
         "text_digest": {
           "description": "Lowercase hex SHA-256 of the text of the clause with each run of white\nspace made one space.",
           "type": "string"
+        },
+        "wording": {
+          "description": "The modal words of the clause and, for a clause that changed, how its\nwording changed (M3.3). Present on a heading, paragraph or table-row\nclause that has a modal word or a class, and absent otherwise.",
+          "$ref": "#/$defs/Wording"
         }
       },
       "required": [
@@ -936,6 +972,186 @@ expression: out.stdout_text()
         "t1",
         "t2",
         "t3"
+      ]
+    },
+    "Wording": {
+      "description": "The wording of a clause (M3.3). A matched pair holds the classes on its head\nnode; the base node of the pair holds its modal words only. A clause that has\nno partner holds `added` (head side) or `removed` (base side) when it has a\nmodal word. A class says where a word moved on the lexicon scale and is no\nverdict (P3).",
+      "type": "object",
+      "properties": {
+        "classes": {
+          "description": "The classes, sorted, without repeats. Empty on a node that has modal\nwords and no class.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WordingClass"
+          }
+        },
+        "confidence_milli": {
+          "description": "The lowest confidence among the modal words of the node and, for a pair,\nof its partner, in thousandths. Present exactly when `classes` is not\nempty.",
+          "type": "integer",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "modals": {
+          "description": "The modal words of this node's own text, in byte order, at most 16.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Modal"
+          }
+        },
+        "modals_cut": {
+          "description": "`true` when the clause has more than 16 modal words. Absent otherwise.",
+          "type": "boolean"
+        },
+        "rules": {
+          "description": "Every rule that fired, sorted, without repeats.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WordingRule"
+          }
+        },
+        "signals": {
+          "description": "The evidence of a `rescoped` class, at most 16. Empty for every other\nclass.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WordingSignal"
+          }
+        }
+      },
+      "required": [
+        "classes",
+        "rules",
+        "modals",
+        "signals"
+      ]
+    },
+    "WordingClass": {
+      "description": "A class of change in the wording of a clause (M3.3). A class says where a\nmodal word moved on the lexicon scale (`docs/lexicon.md`), that one appeared\nor went, or that the scope words changed. It is a statement about the words\n(P3), not about their effect. The variants are declared in rank order.",
+      "oneOf": [
+        {
+          "description": "The head clause has a modal word that the base does not: the clause has\nno partner, or its partner has none, or the head has more of them.",
+          "type": "string",
+          "const": "added"
+        },
+        {
+          "description": "The base clause has a modal word that the head does not: the clause has\nno partner, or its partner has none, or the head has fewer of them.",
+          "type": "string",
+          "const": "removed"
+        },
+        {
+          "description": "A modal word moved up the lexicon scale.",
+          "type": "string",
+          "const": "strengthened"
+        },
+        {
+          "description": "A modal word moved down the lexicon scale.",
+          "type": "string",
+          "const": "weakened"
+        },
+        {
+          "description": "Both clauses have a modal word and the condition words, the quantifier\nwords or the code spans differ.",
+          "type": "string",
+          "const": "rescoped"
+        },
+        {
+          "description": "A modal word changed polarity at equal force (`MUST` to `MUST NOT`).",
+          "type": "string",
+          "const": "reversed"
+        }
+      ]
+    },
+    "WordingRule": {
+      "description": "A rule of the lexicon doc that fired for a clause (M3.3), by its id in\n`docs/lexicon.md`. The variants are declared in rank order.",
+      "oneOf": [
+        {
+          "description": "The head clause has modal words and the base side has none.",
+          "type": "string",
+          "const": "add"
+        },
+        {
+          "description": "The base clause has modal words and the head side has none.",
+          "type": "string",
+          "const": "remove"
+        },
+        {
+          "description": "The two clauses have as many modal words, paired by byte order, and a\nword of the head is higher on the scale than its pair.",
+          "type": "string",
+          "const": "up"
+        },
+        {
+          "description": "As `up`, with a word of the head lower on the scale than its pair.",
+          "type": "string",
+          "const": "down"
+        },
+        {
+          "description": "The counts differ and the highest force of the head is higher.",
+          "type": "string",
+          "const": "up_max"
+        },
+        {
+          "description": "The counts differ and the highest force of the head is lower.",
+          "type": "string",
+          "const": "down_max"
+        },
+        {
+          "description": "The head has more modal words and the highest force is equal.",
+          "type": "string",
+          "const": "add_modal"
+        },
+        {
+          "description": "The head has fewer modal words and the highest force is equal.",
+          "type": "string",
+          "const": "remove_modal"
+        },
+        {
+          "description": "The modal words are paired by order, and one changed polarity at equal\nforce.",
+          "type": "string",
+          "const": "flip"
+        },
+        {
+          "description": "The condition words of the two clauses differ.",
+          "type": "string",
+          "const": "scope_condition"
+        },
+        {
+          "description": "The quantifier words of the two clauses differ.",
+          "type": "string",
+          "const": "scope_quantifier"
+        },
+        {
+          "description": "The text inside a code span of one clause is not a substring of the whole\ntext of the other clause, in ASCII lower case. Both texts are read as they\nare, with nothing masked (#186).",
+          "type": "string",
+          "const": "scope_reference"
+        }
+      ]
+    },
+    "WordingSignal": {
+      "description": "The bytes that are evidence for a scope rule (M3.3): a scope word or a code\nspan of one clause that the other clause lacks. It holds no text of the file.",
+      "type": "object",
+      "properties": {
+        "len": {
+          "description": "The length in bytes.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "rule": {
+          "description": "The scope rule the bytes are evidence for.",
+          "$ref": "#/$defs/WordingRule"
+        },
+        "side": {
+          "description": "The side of the file the bytes are on: `old` for the base clause, `new`\nfor the head clause.",
+          "$ref": "#/$defs/SpanSide"
+        },
+        "start": {
+          "description": "The byte offset in the file on `side`.",
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "rule",
+        "side",
+        "start",
+        "len"
       ]
     }
   }

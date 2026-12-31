@@ -342,6 +342,9 @@ mod groups;
 pub(crate) mod items;
 pub(crate) mod kinds;
 pub(crate) mod language;
+// Consumed by `wording` (Task 56) and the clause stage (Task 57).
+#[allow(dead_code)]
+pub(crate) mod lexicon;
 pub(crate) mod markdown;
 mod moves;
 mod not_analyzed;
@@ -353,7 +356,10 @@ pub(crate) mod test_links_rules;
 pub(crate) mod unchanged;
 pub(crate) mod uses;
 mod version;
+// Consumed by the clause stage (Task 57).
 pub(crate) mod whitespace;
+#[allow(dead_code)]
+pub(crate) mod wording;
 
 pub use builder::build_model;
 #[cfg(test)]
