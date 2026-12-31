@@ -171,7 +171,7 @@ pub(crate) const QUANTIFIER_WORDS: &[&str] = &[
 /// Bump when a row, a scope list, a mask rule or a matching rule changes. The
 /// hash below covers the rows and the two lists only, so a change to a rule
 /// needs this bump by hand.
-pub(crate) const LEXICON_VERSION: u32 = 1;
+pub(crate) const LEXICON_VERSION: u32 = 2;
 
 /// SHA-256 (lower-case hex) of the canonical text of the table (see the test
 /// `the_hash_is_the_hash_of_the_table`).
@@ -322,9 +322,55 @@ pub(crate) fn is_word(c: u8) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')
 }
 
-/// A byte allowed in the gap between the two words of a form.
-fn is_gap(c: u8) -> bool {
-    matches!(c, b' ' | b'\n' | b'\r' | b'\t' | b'*' | b'_')
+/// The most units in the gap between the two words of a form.
+const MAX_GAP_UNITS: u8 = 3;
+
+/// The end of the gap that starts at `from`, the place where the second word of
+/// a form starts, or `None` when the bytes there are no gap. A unit is one space,
+/// tab, `*` or `_`, or one line break (`\n`, `\r\n` or a lone `\r`) together with
+/// the prefix of its container that follows it: any run of spaces, tabs and `>`.
+/// A gap has one to three units, at most one line break, and does not start with
+/// `_`, which is a word byte. It ends at the first byte that is none of these, so
+/// the scan reads only the bytes of the gap, and the gaps of two forms do not
+/// overlap. Each byte read is a step of `work`.
+fn gap_end(b: &[u8], from: usize, work: &mut u64) -> Option<usize> {
+    if b.get(from) == Some(&b'_') {
+        return None;
+    }
+    let (mut at, mut units, mut broke) = (from, 0u8, false);
+    loop {
+        let width = match b.get(at) {
+            Some(b' ' | b'\t' | b'*' | b'_') => {
+                at += 1;
+                units += 1;
+                *work += 1;
+                if units > MAX_GAP_UNITS {
+                    return None;
+                }
+                continue;
+            }
+            Some(b'\n') => 1,
+            Some(b'\r') if b.get(at + 1) == Some(&b'\n') => 2,
+            Some(b'\r') => 1,
+            _ => break,
+        };
+        // A second line break ends a paragraph, and no form crosses it.
+        if broke {
+            return None;
+        }
+        broke = true;
+        at += width;
+        *work += width as u64;
+        while matches!(b.get(at), Some(b' ' | b'\t' | b'>')) {
+            at += 1;
+            *work += 1;
+        }
+        units += 1;
+        if units > MAX_GAP_UNITS {
+            return None;
+        }
+    }
+    (units > 0).then_some(at)
 }
 
 /// The modal words of `text`, in byte order, as ranges into `text`. The words are
@@ -355,7 +401,7 @@ pub(crate) fn find_modals_in(b: &[u8], work: &mut u64) -> Vec<Found> {
         *work += ENTRIES.len() as u64;
         let mut best: Option<(usize, usize)> = None;
         for (index, e) in ENTRIES.iter().enumerate() {
-            if let Some(end) = match_entry(b, i, e)
+            if let Some(end) = match_entry(b, i, e, work)
                 && best.is_none_or(|(_, longest)| end > longest)
             {
                 best = Some((index, end));
@@ -369,8 +415,8 @@ pub(crate) fn find_modals_in(b: &[u8], work: &mut u64) -> Vec<Found> {
             i += 1;
             continue;
         };
-        let skipped =
-            (e.id == MAY && (is_month(b, end, work) || is_may_not(b, end))) || is_quoted(b, i, end);
+        let skipped = (e.id == MAY && (is_month(b, end, work) || is_may_not(b, end, work)))
+            || is_quoted(b, i, end);
         if !skipped {
             let all_caps = b
                 .get(i..end)
@@ -391,23 +437,14 @@ pub(crate) fn find_modals_in(b: &[u8], work: &mut u64) -> Vec<Found> {
 }
 
 /// The end of `e` at `at`, if the whole entry (one word or two) matches there
-/// and no word byte follows. The verifier reads a modal word of a model by the
-/// same function (`graph_wording`).
-pub(crate) fn match_entry(b: &[u8], at: usize, e: &Entry) -> Option<usize> {
+/// and no word byte follows. The two words of a form are joined by a gap
+/// (`gap_end`). The verifier reads a modal word of a model by the same function
+/// (`graph_wording`).
+pub(crate) fn match_entry(b: &[u8], at: usize, e: &Entry, work: &mut u64) -> Option<usize> {
     let mut words = e.text.split(' ');
     let mut pos = match_word(b, at, words.next()?, e.caps_only)?;
     if let Some(second) = words.next() {
-        let gap = b
-            .get(pos..)?
-            .iter()
-            .take(4)
-            .take_while(|&&c| is_gap(c))
-            .count();
-        // One to three gap bytes, and the first is not `_`, which is a word byte.
-        if gap == 0 || gap > 3 || b.get(pos) == Some(&b'_') {
-            return None;
-        }
-        pos = match_word(b, pos + gap, second, e.caps_only)?;
+        pos = match_word(b, gap_end(b, pos, work)?, second, e.caps_only)?;
     }
     if b.get(pos).copied().is_some_and(is_word) {
         return None;
@@ -462,14 +499,13 @@ fn is_month(b: &[u8], end: usize, work: &mut u64) -> bool {
 }
 
 /// Is the text after `MAY` (which ends at `end`) a gap and the word `NOT`?
-fn is_may_not(b: &[u8], end: usize) -> bool {
-    let rest = b.get(end..).unwrap_or_default();
-    let gap = rest.iter().take(4).take_while(|&&c| is_gap(c)).count();
-    if gap == 0 || gap > 3 {
+fn is_may_not(b: &[u8], end: usize, work: &mut u64) -> bool {
+    let Some(next) = gap_end(b, end, work) else {
         return false;
-    }
-    let word = rest.get(gap..gap + 3).unwrap_or_default();
-    word.eq_ignore_ascii_case(b"not") && !rest.get(gap + 3).copied().is_some_and(is_word)
+    };
+    let rest = b.get(next..).unwrap_or_default();
+    let word = rest.get(..3).unwrap_or_default();
+    word.eq_ignore_ascii_case(b"not") && !rest.get(3).copied().is_some_and(is_word)
 }
 
 /// Is the match at `start..end` the whole quoted token: a quote before, a quote
@@ -622,7 +658,7 @@ mod tests {
             QUANTIFIER_WORDS.join(" "),
             "all any each every some no none both either neither"
         );
-        assert_eq!(LEXICON_VERSION, 1);
+        assert_eq!(LEXICON_VERSION, 2);
     }
 
     fn canonical() -> String {

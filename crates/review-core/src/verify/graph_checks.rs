@@ -1209,7 +1209,7 @@ fn check_wording_text(i: usize, c: &ClauseFields, blob: &[u8]) -> Result<(), Err
         let (Some(at), Some(end)) = (at, end) else {
             return Err(fail("graph_wording", format!("node {i}: modal {j}: text")));
         };
-        if match_entry(node, at, e) != Some(end) {
+        if match_entry(node, at, e, &mut 0) != Some(end) {
             return Err(fail("graph_wording", format!("node {i}: modal {j}: text")));
         }
         let capitals = node
