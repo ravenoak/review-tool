@@ -1007,6 +1007,113 @@ mod tests {
         one("\rmust\r", "must", "lc.must", 600);
     }
 
+    /// Forms of one entry split over two lines: the line break and the prefix of
+    /// the container that follows it (spaces, tabs and `>`) are one gap unit.
+    /// (text, the match, the entry, its confidence.)
+    const SPLIT: &[(&str, &str, &str, u16)] = &[
+        (
+            "> You MUST\n> NOT run it.",
+            "MUST\n> NOT",
+            "caps.must_not",
+            1000,
+        ),
+        (
+            "> > You MUST\n> > NOT run it.",
+            "MUST\n> > NOT",
+            "caps.must_not",
+            1000,
+        ),
+        (
+            "1. You MUST\n   NOT run it.",
+            "MUST\n   NOT",
+            "caps.must_not",
+            1000,
+        ),
+        (
+            "- You MUST\n  NOT run it.",
+            "MUST\n  NOT",
+            "caps.must_not",
+            1000,
+        ),
+        (
+            "You MUST  \nNOT run it.",
+            "MUST  \nNOT",
+            "caps.must_not",
+            1000,
+        ),
+        (
+            "You MUST\n\t NOT run it.",
+            "MUST\n\t NOT",
+            "caps.must_not",
+            1000,
+        ),
+        ("> you do\n> not run it", "do\n> not", "lc.do_not", 800),
+        (
+            "> NOT\n> RECOMMENDED",
+            "NOT\n> RECOMMENDED",
+            "caps.not_recommended",
+            1000,
+        ),
+        (
+            "- you shall\n    not run it",
+            "shall\n    not",
+            "lc.shall_not",
+            900,
+        ),
+        // Four spaces after a break are a prefix, one unit.
+        ("MUST\n    NOT", "MUST\n    NOT", "caps.must_not", 1000),
+        // A space and then a break with its prefix are two units.
+        ("MUST \n> NOT", "MUST \n> NOT", "caps.must_not", 1000),
+    ];
+
+    #[test]
+    fn a_line_break_and_the_prefix_of_its_container_are_one_gap_unit() {
+        for &(text, slice, id, confidence) in SPLIT {
+            one(text, slice, id, confidence);
+        }
+    }
+
+    #[test]
+    fn a_split_form_reads_the_same_with_crlf_and_with_lf() {
+        for &(text, slice, id, confidence) in SPLIT {
+            let crlf = text.replace('\n', "\r\n");
+            let want = slice.replace('\n', "\r\n");
+            one(&crlf, &want, id, confidence);
+            // And with a lone carriage return for a line break.
+            let cr = text.replace('\n', "\r");
+            one(&cr, &slice.replace('\n', "\r"), id, confidence);
+        }
+    }
+
+    #[test]
+    fn a_gap_of_two_line_breaks_or_of_four_units_does_not_join() {
+        for text in [
+            "MUST\n\nNOT",
+            "MUST\r\n\r\nNOT",
+            "MUST\n>\n> NOT",
+            "MUST\n> \n> NOT",
+            "MUST   \nNOT",
+            "MUST   \r\nNOT",
+            "MUST \n> *_NOT",
+        ] {
+            assert_eq!(ids(text), ["caps.must"], "{text:?}");
+        }
+        // A prefix is not a gap before the line break.
+        assert_eq!(ids("MUST> NOT"), ["caps.must"]);
+        assert_eq!(ids("MUST >> NOT"), ["caps.must"]);
+    }
+
+    #[test]
+    fn may_not_matches_nothing_across_a_line_break_and_its_prefix() {
+        for text in ["MAY\n> NOT", "MAY\r\n   NOT", "MAY \n NOT", "> MAY\n> NOT"] {
+            none(text);
+        }
+        // A year after a month is still skipped, and `MAY` before a second line
+        // break is a modal.
+        none("MAY 2026");
+        assert_eq!(ids("MAY\n\nNOT"), ["caps.may"]);
+    }
+
     #[test]
     fn a_longer_word_after_the_first_word_leaves_the_first_alone() {
         assert_eq!(ids("MUST NOTE"), ["caps.must"]);
@@ -1373,6 +1480,21 @@ mod tests {
         assert_eq!(linear(&format!("MAY{}", " ".repeat(1 << 20))), 1);
         assert_eq!(linear(&"MAY NOT ".repeat(100_000)), 0);
         assert_eq!(linear(&format!("MUST{}NOT", " ".repeat(1 << 20))), 1);
+    }
+
+    #[test]
+    fn long_runs_of_gap_bytes_after_a_first_word_are_linear() {
+        let n: usize = 512 * 1024;
+        assert_eq!(linear(&format!("must\n{}", " >\t".repeat(n / 3))), 1);
+        assert_eq!(linear(&format!("MUST\r\n{}", "> ".repeat(n / 2))), 1);
+        assert_eq!(linear(&"must\n> ".repeat(n / 7)), n / 7);
+        assert_eq!(linear(&"must \n>>>>> ".repeat(n / 11)), n / 11);
+        assert_eq!(linear(&format!("MAY\n{}", ">".repeat(n))), 1);
+        assert_eq!(linear(&"MAY\n> ".repeat(n / 7)), n / 7);
+        assert_eq!(linear(&format!("MUST{}NOT", "\n".repeat(n))), 1);
+        assert_eq!(linear(&"must\n \n \n ".repeat(n / 10)), n / 10);
+        assert_eq!(linear(&"do \t>\n>\t ".repeat(n / 8)), 0);
+        assert_eq!(linear(&format!("MUST\n{} NOT", " ".repeat(n))), 1);
     }
 
     /// Pieces that stress every rule, joined at random.

@@ -458,6 +458,26 @@ mod tests {
         judge_pair(base, head, &b, &h, &mut 0)
     }
 
+    #[test]
+    fn a_re_wrap_inside_a_quote_or_a_list_gives_no_class() {
+        for (base, head) in [
+            ("> You MUST NOT run it.", "> You MUST\n> NOT run it."),
+            ("You MUST NOT run it.", "You MUST\n> NOT run it."),
+            ("- You MUST NOT run it.", "- You MUST\n  NOT run it."),
+            ("1. You MUST NOT run it.", "1. You MUST\r\n   NOT run it."),
+            ("You do not run it.", "You do\n> not run it."),
+        ] {
+            let j = judge(base, head);
+            assert_eq!(j.rules, [], "{base:?} {head:?}");
+            assert_eq!(j.classes, [], "{base:?} {head:?}");
+        }
+        // A real flip across the break is still a flip.
+        assert_eq!(
+            rules("> You MUST NOT run it.", "> You MUST\n> run it."),
+            [Rule::Flip]
+        );
+    }
+
     fn rules(base: &str, head: &str) -> Vec<Rule> {
         judge(base, head).rules
     }

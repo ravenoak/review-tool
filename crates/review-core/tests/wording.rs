@@ -13,7 +13,7 @@ use review_core::model::graph::{
 };
 use review_core::model::{Model, SCHEMA_VERSION};
 use review_core::{Options, build_model, check_conservation};
-use review_testkit::Scenario;
+use review_testkit::{RepoBuilder, Scenario};
 
 fn build(s: &Scenario) -> Model {
     build_model(s.repo.path(), &s.base, &s.head, None, &Options::default())
@@ -721,5 +721,37 @@ fn the_wording_of_16000_clauses_stops_the_stage_with_clause_bytes() {
         );
         assert_eq!(w.modals.len(), 1);
         assert_eq!(w.modals_cut, None);
+    }
+}
+
+// ---- a pure line-ending change of a list or a quote (M3.3 review F1, F2) ------
+
+/// A file whose line ends change from LF to CRLF and nothing else has no class on
+/// any clause: a rule split over two lines with the indent of its list item reads
+/// the same with both.
+#[test]
+fn a_line_ending_change_of_a_list_or_a_quote_gives_no_class() {
+    let text = "# 0800 Ends\n\n- You MUST\n  NOT run it.\n\n1. Teams do\n   not skip it.\n\n> You SHALL\n> NOT skip it.\n\n- Notes live in the tracker.\n";
+    let mut repo = RepoBuilder::new();
+    repo.write("docs/adr/0800-ends.md", text.as_bytes());
+    let base = repo.commit("base");
+    repo.write(
+        "docs/adr/0800-ends.md",
+        text.replace('\n', "\r\n").as_bytes(),
+    );
+    let head = repo.commit("head");
+    let s = Scenario { repo, base, head };
+    let m = checked(&s);
+    let nodes = clause_nodes(&m);
+    assert!(!nodes.is_empty());
+    for n in nodes {
+        let f = n.clause.as_ref().expect("fields");
+        let classes = f.wording.as_ref().map(|w| w.classes.clone());
+        assert!(
+            classes.is_none_or(|c| c.is_empty()),
+            "{:?} {:?}",
+            f.side,
+            f.wording
+        );
     }
 }
