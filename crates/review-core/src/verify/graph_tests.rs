@@ -8220,6 +8220,15 @@ fn the_gap_of_a_modal_is_charged_to_the_scan_budget_by_the_bytes_it_reads() {
 }
 
 #[test]
+fn a_modal_is_charged_its_gap_and_one_for_the_word() {
+    // `MUST`, a line break and 10 spaces: 11 bytes of gap and 1 for the word.
+    let f = gap_added_fx(10);
+    assert_eq!(wording_text_cost_of(&f, &f.m), 12);
+    let f = gap_added_fx(0);
+    assert_eq!(wording_text_cost_of(&f, &f.m), 2);
+}
+
+#[test]
 fn sixteen_modals_each_followed_by_a_long_gap_cost_no_more_than_the_clause_has_bytes() {
     // 16 forms of `must not`, each with a gap of 20,000 spaces after a line break.
     let gap = 20_000usize;
