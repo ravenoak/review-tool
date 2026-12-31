@@ -1118,7 +1118,7 @@ expression: out.stdout_text()
           "const": "scope_quantifier"
         },
         {
-          "description": "A code span of one clause is in no code span of the other.",
+          "description": "The text inside a code span of one clause is not a substring of the whole\ntext of the other clause, in ASCII lower case. Both texts are read as they\nare, with nothing masked (#186).",
           "type": "string",
           "const": "scope_reference"
         }

@@ -263,7 +263,9 @@ pub enum WordingRule {
     ScopeCondition,
     /// The quantifier words of the two clauses differ.
     ScopeQuantifier,
-    /// A code span of one clause is in no code span of the other.
+    /// The text inside a code span of one clause is not a substring of the whole
+    /// text of the other clause, in ASCII lower case. Both texts are read as they
+    /// are, with nothing masked (#186).
     ScopeReference,
 }
 
