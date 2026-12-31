@@ -6942,7 +6942,9 @@ fn the_check_itself_refuses_an_edge_whose_end_or_field_is_missing() {
 // that is not there, a wrong confidence, is the recompute's: the last tests show
 // models that pass every rule here and fail it.
 
-use super::graph_checks::{class_of, reset_wording_steps, wording_steps};
+use super::graph_checks::{
+    class_of, reset_wording_steps, reset_wording_text_cost, wording_steps, wording_text_cost,
+};
 use crate::model::graph::{Modal, Wording, WordingClass, WordingRule, WordingSignal};
 use crate::model::lexicon::ENTRIES;
 
@@ -8153,5 +8155,184 @@ fn the_steps_of_the_wording_check_are_counted_and_linear_in_the_wording() {
     assert_eq!(
         wording_steps(),
         matches + before + 1 + 16 + WordingClass::ALL.len() + WordingRule::ALL.len()
+    );
+}
+
+// ---- the work of reading the gap of a modal word (M3.3 review F1, F2) ----------
+//
+// A line break and the prefix of its container are one gap unit, and the prefix
+// is a run of any length, so the verifier reads the gap of each modal word it
+// checks: the bytes read are charged to the scan budget (`MAX_TEXT_SCAN`).
+
+/// A governance file whose one paragraph is `MUST`, a line break, `gap` spaces and
+/// `NOT`. The head adds a word at the end of the paragraph.
+fn gap_fx(gap: usize) -> Fx {
+    let text = |end: &str| {
+        format!(
+            "# 0801 Gap\n\nYou MUST\n{}NOT run it{end}\n",
+            " ".repeat(gap)
+        )
+    };
+    let mut repo = RepoBuilder::new();
+    repo.write("docs/adr/0801-gap.md", text(".").as_bytes());
+    let base = repo.commit("base");
+    repo.write("docs/adr/0801-gap.md", text(" today.").as_bytes());
+    let head = repo.commit("head");
+    fx(Scenario { repo, base, head })
+}
+
+/// A governance file added at the head, whose one paragraph is `MUST`, a line
+/// break, `gap` spaces and `NOT`: one clause node, with no partner.
+fn gap_added_fx(gap: usize) -> Fx {
+    let mut repo = RepoBuilder::new();
+    repo.write("README.md", b"# Notes\n");
+    let base = repo.commit("base");
+    repo.write(
+        "docs/adr/0803-added.md",
+        format!("# 0803 Added\n\nYou MUST\n{}NOT run it.\n", " ".repeat(gap)).as_bytes(),
+    );
+    let head = repo.commit("head");
+    fx(Scenario { repo, base, head })
+}
+
+/// The work that `check_wording_text` charged for `m`, which must pass the check
+/// of the bytes under the default budget.
+fn wording_text_cost_of(f: &Fx, m: &Model) -> usize {
+    let repo = Repo::open(f.s.repo.path()).unwrap();
+    reset_wording_text_cost();
+    graph_checks::check_graph_bytes(&repo, m, &Options::default()).expect("the bytes pass");
+    wording_text_cost()
+}
+
+#[test]
+fn the_gap_of_a_modal_is_charged_to_the_scan_budget_by_the_bytes_it_reads() {
+    // `MUST NOT` with a gap of `n` spaces after a line break is on both sides:
+    // each reads the line break and the `n` spaces, and nothing else.
+    for n in [50_000usize, 100_000, 200_000] {
+        let f = gap_fx(n);
+        f.passes(&f.m);
+        let cost = wording_text_cost_of(&f, &f.m);
+        assert!(
+            2 * n <= cost && cost <= 2 * n + 64,
+            "{cost} for two gaps of {n}"
+        );
+    }
+}
+
+#[test]
+fn sixteen_modals_each_followed_by_a_long_gap_cost_no_more_than_the_clause_has_bytes() {
+    // 16 forms of `must not`, each with a gap of 20,000 spaces after a line break.
+    let gap = 20_000usize;
+    let para = |tail: &str| {
+        format!(
+            "{}{tail}\n",
+            format!("must\n{}not ok. ", " ".repeat(gap)).repeat(16)
+        )
+    };
+    let mut repo = RepoBuilder::new();
+    repo.write(
+        "docs/adr/0802-gaps.md",
+        format!("# 0802 Gaps\n\n{}", para("a")).as_bytes(),
+    );
+    let base = repo.commit("base");
+    repo.write(
+        "docs/adr/0802-gaps.md",
+        format!("# 0802 Gaps\n\n{}", para("b")).as_bytes(),
+    );
+    let head = repo.commit("head");
+    let f = fx(Scenario { repo, base, head });
+    f.passes(&f.m);
+    let held: Vec<usize> =
+        f.m.nodes
+            .iter()
+            .filter_map(|n| n.clause.as_ref()?.wording.as_ref().map(|w| w.modals.len()))
+            .collect();
+    assert_eq!(held, [16, 16], "two clauses of 16 modals");
+    let bytes: usize =
+        f.m.nodes
+            .iter()
+            .filter_map(|n| n.clause.as_ref())
+            .map(|c| c.byte_len)
+            .sum();
+    let cost = wording_text_cost_of(&f, &f.m);
+    // Each of the 32 modals reads its gap of 20,001 bytes: 640,032 in all, which
+    // is under the 649,000 or so bytes of the two clauses.
+    assert!(
+        32 * gap <= cost && cost <= 32 * (gap + 16) && cost <= bytes,
+        "{cost} for 32 gaps of {gap} in {bytes} bytes"
+    );
+}
+
+#[test]
+fn a_budget_that_the_gaps_exhaust_gives_graph_wording() {
+    let f = gap_fx(100_000);
+    let cost = wording_text_cost_of(&f, &f.m);
+    assert!(cost > 0, "nothing was charged");
+    {
+        let _caps = Caps::set(usize::MAX, cost);
+        f.independent(&f.m, &Options::default())
+            .expect("exactly the budget");
+    }
+    let _caps = Caps::set(usize::MAX, cost - 1);
+    let got = f.fails(&f.m, "graph_wording");
+    assert!(
+        got.starts_with("graph_wording (node ") && got.ends_with(": modal 0: scan budget)"),
+        "{got}"
+    );
+}
+
+#[test]
+fn many_clause_nodes_over_one_long_gap_are_charged_for_each_and_the_budget_ends_the_flood() {
+    // A hostile model: 400 clause nodes with the same byte range (the checks of
+    // the model alone do not refuse a range that another node has), each over a
+    // gap of 100,000 bytes. Reading each costs its gap, so the cost is that of one
+    // node times the number of nodes, and it stops at the budget: the work does not
+    // grow with the nodes times their range once the budget is spent.
+    let f = gap_added_fx(100_000);
+    let one = wording_text_cost_of(&f, &f.m);
+    assert!(100_000 <= one && one <= 100_064, "{one}");
+    let head = f.m.nodes.iter().position(|n| n.clause.is_some()).unwrap();
+    let own =
+        f.m.edges
+            .iter()
+            .find(|e| e.kind == EdgeKind::InClause && e.to == f.m.nodes[head].id)
+            .expect("the edge of the clause")
+            .clone();
+    let mut m = f.m.clone();
+    // Every clone has its own id, an edge and the byte range of the original.
+    for k in 0..400 {
+        let id = format!("{:064x}", k + 1);
+        m.nodes.push(Node {
+            id: id.clone(),
+            ..m.nodes[head].clone()
+        });
+        m.edges.push(
+            Edge::new(
+                EdgeKind::InClause,
+                own.from.clone(),
+                id,
+                Provenance::Deterministic,
+                own.evidence.clone(),
+                own.evidence_total,
+                None,
+            )
+            .expect("an edge"),
+        );
+    }
+    let m = sorted(m);
+    f.independent(&m, &Options::default())
+        .expect("no check of the model alone refuses an overlap: the recompute does");
+    // The honest node and its 400 clones, each over the same 100,000 bytes.
+    let all = wording_text_cost_of(&f, &m);
+    assert_eq!(all, 401 * one, "{all} for 401 nodes of {one}");
+    let budget = 10 * one + one / 2;
+    let _caps = Caps::set(usize::MAX, budget);
+    reset_wording_text_cost();
+    let got = f.fails(&m, "graph_wording");
+    assert!(got.ends_with("scan budget)"), "{got}");
+    assert!(
+        wording_text_cost() <= budget,
+        "{} charged of {budget}",
+        wording_text_cost()
     );
 }

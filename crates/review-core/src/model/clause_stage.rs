@@ -3078,6 +3078,42 @@ teams must plan
         );
     }
 
+    /// The gap of a two-word form after a line break is a run of any length (its
+    /// prefix), and each byte of it is a step: 16 forms with a gap each cost their
+    /// bytes, and twice the gap is about twice the steps (M3.3 review F1, F2).
+    #[test]
+    fn modals_followed_by_long_gaps_cost_steps_in_the_bytes_of_the_gaps() {
+        let mut steps = Vec::new();
+        for gap in [5_000usize, 10_000, 20_000] {
+            let one = format!("must\n{}not. ", " \t".repeat(gap / 2));
+            let text = format!("# Rules\n\n{}\n", one.repeat(16));
+            let (m, k) = wording_steps_of(&agents_becomes(&text));
+            assert_eq!(counts(&m).0, 1);
+            assert!(
+                16 * gap as u64 <= k && k <= 40 * text.len() as u64,
+                "{k} steps for 16 gaps of {gap} in {} bytes",
+                text.len()
+            );
+            steps.push(k);
+        }
+        assert!(steps[1] * 10 <= steps[0] * 22, "{steps:?}");
+        assert!(steps[2] * 10 <= steps[1] * 22, "{steps:?}");
+    }
+
+    /// One form whose prefix after the line break is 256 KiB of spaces and tabs:
+    /// the scan reads it once.
+    #[test]
+    fn a_gap_of_256_kib_is_read_once() {
+        let n = 256 * 1024;
+        let text = format!("# Rules\n\nmust\n{}not.\n", " \t".repeat(n / 2));
+        let (_, k) = wording_steps_of(&agents_becomes(&text));
+        assert!(
+            n as u64 <= k && k <= 40 * text.len() as u64,
+            "{k} steps for {} bytes",
+            text.len()
+        );
+    }
+
     /// A pair of 5,000 code spans each reads at most 16 spans of each side, so
     /// the work stays a small multiple of the text.
     #[test]

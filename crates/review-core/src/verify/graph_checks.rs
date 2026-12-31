@@ -935,6 +935,24 @@ pub(super) fn reset_wording_steps() {
     WORDING_STEPS.with(|c| c.set(0));
 }
 
+// The work `check_wording_text` has charged to the scan budget, for the tests.
+#[cfg(test)]
+thread_local! {
+    static WORDING_TEXT_COST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The work charged to the scan budget by `check_wording_text` on this thread
+/// since the last reset.
+#[cfg(test)]
+pub(super) fn wording_text_cost() -> usize {
+    WORDING_TEXT_COST.with(|c| c.get())
+}
+
+#[cfg(test)]
+pub(super) fn reset_wording_text_cost() {
+    WORDING_TEXT_COST.with(|c| c.set(0));
+}
+
 /// One step of `check_wording`, counted for the tests.
 fn wtick() {
     #[cfg(test)]
