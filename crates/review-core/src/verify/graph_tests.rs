@@ -8299,7 +8299,7 @@ fn many_clause_nodes_over_one_long_gap_are_charged_for_each_and_the_budget_ends_
     // grow with the nodes times their range once the budget is spent.
     let f = gap_added_fx(100_000);
     let one = wording_text_cost_of(&f, &f.m);
-    assert!(100_000 <= one && one <= 100_064, "{one}");
+    assert!((100_000..=100_064).contains(&one), "{one}");
     let head =
         f.m.nodes
             .iter()
