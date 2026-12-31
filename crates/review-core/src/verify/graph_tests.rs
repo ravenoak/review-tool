@@ -8291,7 +8291,16 @@ fn many_clause_nodes_over_one_long_gap_are_charged_for_each_and_the_budget_ends_
     let f = gap_added_fx(100_000);
     let one = wording_text_cost_of(&f, &f.m);
     assert!(100_000 <= one && one <= 100_064, "{one}");
-    let head = f.m.nodes.iter().position(|n| n.clause.is_some()).unwrap();
+    let head =
+        f.m.nodes
+            .iter()
+            .position(|n| {
+                n.clause
+                    .as_ref()
+                    .and_then(|c| c.wording.as_ref())
+                    .is_some_and(|w| !w.modals.is_empty())
+            })
+            .unwrap();
     let own =
         f.m.edges
             .iter()
@@ -8327,12 +8336,16 @@ fn many_clause_nodes_over_one_long_gap_are_charged_for_each_and_the_budget_ends_
     assert_eq!(all, 401 * one, "{all} for 401 nodes of {one}");
     let budget = 10 * one + one / 2;
     let _caps = Caps::set(usize::MAX, budget);
-    reset_wording_text_cost();
     let got = f.fails(&m, "graph_wording");
     assert!(got.ends_with("scan budget)"), "{got}");
-    assert!(
-        wording_text_cost() <= budget,
-        "{} charged of {budget}",
-        wording_text_cost()
+    // One run of the check of the bytes charges the budget and no more: ten nodes
+    // and a half, not the 401 nodes of the model.
+    let repo = Repo::open(f.s.repo.path()).unwrap();
+    reset_wording_text_cost();
+    graph_checks::check_graph_bytes(&repo, &m, &Options::default()).expect_err("over the budget");
+    assert_eq!(
+        wording_text_cost(),
+        10 * one,
+        "ten nodes of {one} fit {budget}"
     );
 }

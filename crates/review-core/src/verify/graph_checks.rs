@@ -1200,14 +1200,20 @@ pub(super) fn check_wording(model: &Model, node_at: &HashMap<&str, usize>) -> Re
 /// `check_clause_text` has put inside the blob, so the text of the clause is read
 /// from the blob and each modal is matched there by the matcher of the lexicon
 /// (`match_entry`): the entry's words in ASCII case (capitals only for an entry of
-/// the upper-case tier), one to three bytes of white space or `*` or `_` between
-/// the two words of a form, an apostrophe of one byte or of three, and no word
-/// byte after it. A range that starts inside a multi-byte character, or that ends
+/// the upper-case tier), a gap of one to three units between the two words of a
+/// form (a line break and the prefix of its container are one unit), an
+/// apostrophe of one byte or of three, and no word byte after it. The bytes read
+/// for each modal are charged to `scan_left`. A range that starts inside a multi-byte character, or that ends
 /// inside one, is not that text, so the range is on character boundaries. The
 /// confidence is the one of the case: the entry's value for capitals when the
 /// bytes hold no lower-case letter, the other value otherwise. Which words are
 /// modal words (not in a code span, a URL or a tag) is the recompute's.
-fn check_wording_text(i: usize, c: &ClauseFields, blob: &[u8]) -> Result<(), Error> {
+fn check_wording_text(
+    i: usize,
+    c: &ClauseFields,
+    blob: &[u8],
+    scan_left: &mut usize,
+) -> Result<(), Error> {
     let Some(w) = c.wording.as_ref() else {
         return Ok(());
     };
@@ -1227,7 +1233,22 @@ fn check_wording_text(i: usize, c: &ClauseFields, blob: &[u8]) -> Result<(), Err
         let (Some(at), Some(end)) = (at, end) else {
             return Err(fail("graph_wording", format!("node {i}: modal {j}: text")));
         };
-        if match_entry(node, at, e, &mut 0) != Some(end) {
+        // The gap between the two words of a form is a run of any length, and a
+        // hostile model can name the same bytes from many nodes, so the bytes
+        // `match_entry` reads are charged to the scan budget, one more for the word.
+        let mut work = 0;
+        let found = match_entry(node, at, e, &mut work);
+        let cost = usize::try_from(work).map_or(usize::MAX, |w| w.saturating_add(1));
+        if cost > *scan_left {
+            return Err(fail(
+                "graph_wording",
+                format!("node {i}: modal {j}: scan budget"),
+            ));
+        }
+        *scan_left -= cost;
+        #[cfg(test)]
+        WORDING_TEXT_COST.with(|c| c.set(c.get() + cost));
+        if found != Some(end) {
             return Err(fail("graph_wording", format!("node {i}: modal {j}: text")));
         }
         let capitals = node
@@ -2032,6 +2053,11 @@ fn wrong_id(
 ///   bytes passes, and the recompute is what knows the site. Each span is charged
 ///   the bytes read up to the end of the name, and the whole line when it is not
 ///   there, against `MAX_TEXT_SCAN`.
+/// - `graph_wording`, the text: each modal word of a clause node is the entry it
+///   names (`check_wording_text`). The gap between the two words of a form can
+///   be as long as the node, and nodes may share a byte range, so the bytes read
+///   to match a modal are charged against `MAX_TEXT_SCAN` too, and the check
+///   ends with `scan budget` when it is spent.
 ///
 /// A side whose blob is not reachable is skipped with what it holds: a symlink, a
 /// submodule, an entry that lies about its object, a blob over `max_blob_bytes`.
@@ -2154,7 +2180,7 @@ pub(super) fn check_graph_bytes(repo: &Repo, model: &Model, opts: &Options) -> R
         for &i in &w.clauses {
             if let Some(c) = model.nodes.get(i).and_then(|n| n.clause.as_ref()) {
                 check_clause_text(i, c, &blob, &starts)?;
-                check_wording_text(i, c, &blob)?;
+                check_wording_text(i, c, &blob, &mut scan_left)?;
             }
         }
 
