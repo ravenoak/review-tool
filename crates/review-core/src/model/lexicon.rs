@@ -9,8 +9,11 @@
 //!
 //! Both are linear and never recurse. The mask is one pass: each byte is read
 //! once, a link or tag search continues from where the last one ended, and a
-//! search that ran to the end of the text without a closer is not made again,
-//! since a later opener would only find the same end. `work` counts the steps.
+//! search that ran to the end of the text without a closer is not made again.
+//! That is exact for a tag, whose search does not nest. It is a known gap for a
+//! link destination, whose search tracks the depth of parentheses: a later
+//! opener could close where the failed search could not, and is not masked
+//! (#185). `work` counts the steps.
 //! No input makes either function panic: every index is read with `get`.
 
 use std::ops::Range;
@@ -1330,7 +1333,9 @@ mod tests {
         one("see ](a never", "never", "lc.never", 800);
         // The parentheses never balance.
         assert_eq!(slices("[x](a(b never) must"), ["never", "must"]);
-        // Once a search has run to the end, a later opener is not searched.
+        // Once a search has run to the end, a later opener is not searched. For
+        // a link destination that is a known gap (#185): `](a [x](n) b` leaves
+        // `](n)` unmasked. This assertion pins the behaviour as it is.
         assert_eq!(marks("](a(b ](c) x"), "](a(b ](c) x");
     }
 
