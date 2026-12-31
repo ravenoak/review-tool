@@ -169,7 +169,7 @@ pub const HOSTILE_WORDING_CLAUSES: usize = 16_000;
 
 /// A path long enough that a clause node costs about 600 bytes with its wording,
 /// so `HOSTILE_WORDING_CLAUSES` of them pass the 8 MiB budget of the clause stage.
-const LONG_NAME: &str = "0603-many-clauses-with-one-modal-word-each-in-a-file-whose-name-is-long-enough-to-make-every-node-of-the-file-cost-a-good-deal-of-the-byte-budget.md";
+const LONG_NAME: &str = "0603-many-clauses-with-one-modal-word-each-in-a-file-whose-name-is-long-enough-to-make-every-node-of-the-file-cost-a-whole-lot-of-the-byte-budget.md";
 
 /// Governance documents with a lot of wording, each inside the caps of the
 /// Markdown stage:

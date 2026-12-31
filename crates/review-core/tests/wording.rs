@@ -699,7 +699,7 @@ fn the_wording_of_16000_clauses_stops_the_stage_with_clause_bytes() {
     assert_eq!(m.graph.incomplete, ["clause_bytes"]);
     let nodes = in_file(
         &m,
-        "-whose-name-is-long-enough-to-make-every-node-of-the-file-cost-a-good-deal-of-the-byte-budget.md",
+        "-whose-name-is-long-enough-to-make-every-node-of-the-file-cost-a-whole-lot-of-the-byte-budget.md",
     );
     // The removed paragraph `One rule.` of the base has no modal word.
     let nodes: Vec<_> = nodes

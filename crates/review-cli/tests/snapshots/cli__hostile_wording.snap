@@ -17,8 +17,8 @@ nodes by path and state:
   docs/adr/0601-ticks.md added: 1
   docs/adr/0601-ticks.md removed: 1
   docs/adr/0602-spans.md modified: 2
-  docs/adr/0603-many-clauses-with-one-modal-word-each-in-a-file-whose-name-is-long-enough-to-make-every-node-of-the-file-cost-a-good-deal-of-the-byte-budget.md added: 11611
-  docs/adr/0603-many-clauses-with-one-modal-word-each-in-a-file-whose-name-is-long-enough-to-make-every-node-of-the-file-cost-a-good-deal-of-the-byte-budget.md removed: 1
+  docs/adr/0603-many-clauses-with-one-modal-word-each-in-a-file-whose-name-is-long-enough-to-make-every-node-of-the-file-cost-a-whole-lot-of-the-byte-budget.md added: 11611
+  docs/adr/0603-many-clauses-with-one-modal-word-each-in-a-file-whose-name-is-long-enough-to-make-every-node-of-the-file-cost-a-whole-lot-of-the-byte-budget.md removed: 1
 edges by kind:
   clause_matches: 1
   in_clause: 11618
